@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDeferred, ReplKernelManager } from "../src/core/kernel/index.js";
-import { manifestPathIn, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
+import { createDeferred, type ExecuteResult, ReplKernelManager } from "../src/core/kernel/index.js";
+import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
 import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import type { ReloadInputSnapshot } from "../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
@@ -280,6 +280,97 @@ describe("daemon automatic reload", () => {
 			expect(f.captured).toEqual([]);
 		},
 	);
+	it("does not deliver a stale success when the kernel restore fails after automatic reload", async () => {
+		const root = mkdtempSync(join(tmpdir(), "daemon-reload-failed-restore-"));
+		roots.push(root);
+		const persisted = SessionManager.create(root, join(root, "sessions"));
+		persisted.flushNow();
+		const artifactDir = persisted.getSessionArtifactDir()!;
+		const path = snapshotPathIn(artifactDir);
+		mkdirSync(artifactDir, { recursive: true });
+		writeFileSync(path, "stub kernel payload");
+		writeFileSync(manifestPathIn(artifactDir), '{"skipped":[]}');
+		vi.spyOn(ReplKernelManager.prototype, "start").mockImplementation(async function (this: ReplKernelManager) {
+			(this as unknown as { state: string }).state = "running";
+		});
+		const transport = ReplKernelManager.prototype as unknown as {
+			executeInner: (request: { type: string }) => Promise<ExecuteResult & { doneFields?: RestoreResult }>;
+		};
+		let reloading = false;
+		vi.spyOn(transport, "executeInner").mockImplementation(async ({ type }) => ({
+			status: type === "restore" && reloading ? "error" : "ok",
+			stdout: "",
+			stderr: "",
+			durationMs: 0,
+			doneFields: type === "restore" && !reloading ? { path, restored: ["kept"], failed: [] } : undefined,
+		}));
+		vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
+		const f = await fixture(1, undefined, persisted.getSessionFile()!);
+		const h = f.hs[0]!;
+		const api = getApiProvider(h.faux.api)!;
+		const session = h.session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner };
+		await session._ipythonKernelProvisioner.ensure();
+		expect(h.session.getPendingNextTurnMessageSnapshots()).toMatchObject([
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: expect.stringContaining("state was revived") },
+		]);
+		reloading = true;
+		await f.flush(2);
+		expect(f.captured).toEqual(["0"]);
+		await session._ipythonKernelProvisioner.ensure();
+		const pending = h.session.getPendingNextTurnMessageSnapshots();
+		registerApiProvider(api);
+		const delivered: string[][] = [];
+		h.setResponses([
+			(context) => {
+				delivered.push(context.messages.map(getMessageText));
+				return fauxAssistantMessage("first reply");
+			},
+		]);
+		await h.session.prompt("first prompt");
+		expect([pending.map((message) => message.content), ...delivered]).toEqual([
+			[],
+			expect.not.arrayContaining([expect.stringContaining("state was revived")]),
+		]);
+	});
+
+	it("reports skipped-only snapshots through the ordinary restore message", async () => {
+		const root = mkdtempSync(join(tmpdir(), "daemon-reload-skipped-"));
+		roots.push(root);
+		const persisted = SessionManager.create(root, join(root, "sessions"));
+		persisted.flushNow();
+		const artifactDir = persisted.getSessionArtifactDir()!;
+		const path = snapshotPathIn(artifactDir);
+		mkdirSync(artifactDir, { recursive: true });
+		writeFileSync(path, "stub kernel payload");
+		writeFileSync(manifestPathIn(artifactDir), '{"skipped":[{"name":"unsaved","reason":"not serializable"}]}');
+		vi.spyOn(ReplKernelManager.prototype, "start").mockImplementation(async function (this: ReplKernelManager) {
+			(this as unknown as { state: string }).state = "running";
+		});
+		const transport = ReplKernelManager.prototype as unknown as {
+			executeInner: (request: { type: string }) => Promise<ExecuteResult & { doneFields?: RestoreResult }>;
+		};
+		vi.spyOn(transport, "executeInner").mockImplementation(async ({ type }) => ({
+			status: "ok",
+			stdout: "",
+			stderr: "",
+			durationMs: 0,
+			doneFields: type === "restore" ? { path, restored: [], failed: [] } : undefined,
+		}));
+		vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
+		const {
+			hs: [{ session }],
+		} = await fixture(1, undefined, persisted.getSessionFile()!);
+		await (
+			session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner }
+		)._ipythonKernelProvisioner.ensure();
+		expect(session.getPendingNextTurnMessageSnapshots()).toEqual([
+			expect.objectContaining({
+				customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+				content: expect.stringContaining("unsaved"),
+			}),
+		]);
+	});
+
 	it.each([
 		{ reloads: 1, scenario: "with no prior losses" },
 		{ reloads: 2, scenario: "with unreadable snapshot diagnostics" },
@@ -299,15 +390,21 @@ describe("daemon automatic reload", () => {
 			writeFileSync(path, "stub kernel payload");
 			const manifest = manifestPathIn(artifactDir);
 			writeFileSync(manifest, badManifest ? "{ malformed" : '{"skipped":[]}');
-			vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
-			vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
+			vi.spyOn(ReplKernelManager.prototype, "start").mockImplementation(async function (this: ReplKernelManager) {
+				(this as unknown as { state: string }).state = "running";
+			});
+			const restore = vi.fn<() => Promise<RestoreResult>>();
+			const transport = ReplKernelManager.prototype as unknown as {
+				executeInner: (request: { type: string }) => Promise<ExecuteResult & { doneFields?: RestoreResult }>;
+			};
+			vi.spyOn(transport, "executeInner").mockImplementation(async ({ type }) => ({
 				status: "ok",
 				stdout: "",
 				stderr: "",
 				durationMs: 0,
-			});
+				doneFields: type === "restore" ? await restore() : undefined,
+			}));
 			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
-			const restore = vi.spyOn(ReplKernelManager.prototype, "restoreState");
 			const failure = (name: string) => ({ name, reason: "fixture failure" });
 			restore.mockResolvedValueOnce({
 				path,

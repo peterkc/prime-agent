@@ -41,6 +41,8 @@ config_files = list(Path(".").rglob("*.toml"))
 large_files = [path for path in config_files if path.stat().st_size > 10_000]
 ```
 
+If the saved Python state cannot be restored, the first Python or ACP MCP tool result reports the failure and names the recovery files. If you close without running a cell, Prime Agent leaves the old snapshot untouched and sends no notice. After the new kernel receives a cell, the next save keeps the old files under a separate name before writing the fresh state.
+
 Run a project's normal commands through its own environment with `bash()`:
 
 ```python

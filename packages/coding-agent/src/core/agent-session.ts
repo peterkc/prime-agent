@@ -2339,7 +2339,7 @@ export class AgentSession {
 				"    raise _prime_mcp_errors[0]",
 				"del _prime_mcp, _prime_importlib, _prime_mcp_names, _prime_mcp_errors, _prime_mcp_name",
 			].join("\n");
-			const result = await manager.execute(code);
+			const result = await manager.execute(code, { internal: true });
 			if (result.status !== "ok") {
 				throw new Error(`Failed to close ACP MCP kernel transports: ${result.stderr || "kernel error"}`);
 			}
@@ -10355,7 +10355,7 @@ export class AgentSession {
 		this._emit({ type: "message_end", message });
 	}
 
-	private _onIpythonStateRestored(result: RestoreResult, includeSnapshotDiagnostics?: boolean): void {
+	private _onIpythonStateRestored(result: RestoreResult | undefined, includeSnapshotDiagnostics?: boolean): void {
 		const previouslyLost: string[] = [];
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter((message) => {
 			if (message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE) return true;
@@ -10368,8 +10368,10 @@ export class AgentSession {
 			return false;
 		});
 
+		if (!result) return;
+		const emptyRestore = result.restored.length === 0 && result.failed.length === 0;
 		let skippedNames: string[] = [];
-		if (includeSnapshotDiagnostics && this._ipythonKernelSnapshotDir) {
+		if ((includeSnapshotDiagnostics || emptyRestore) && this._ipythonKernelSnapshotDir) {
 			try {
 				skippedNames = readSnapshotManifest(this._ipythonKernelSnapshotDir)
 					.skipped.filter(({ reason }) => reason !== undefined)
@@ -10389,9 +10391,12 @@ export class AgentSession {
 		const lostNames = [
 			...new Set([...result.failed.map(({ name }) => name), ...skippedNames, ...previouslyLost]),
 		].filter((name) => !restoredNames.has(name));
+		if (emptyRestore && lostNames.length === 0) return;
 		const description = result.restored.length
 			? `Your Python kernel state was revived from your previous session. ${result.restored.length} names were restored.`
-			: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
+			: emptyRestore
+				? "No Python names were saved in the snapshot."
+				: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
 		const content = kernelNotice(
 			"[python-state-restored]",
 			description,

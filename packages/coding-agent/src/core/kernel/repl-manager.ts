@@ -7,6 +7,7 @@ import {
 	closeSync,
 	existsSync,
 	fchmodSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	renameSync,
@@ -14,7 +15,7 @@ import {
 	statSync,
 	writeSync,
 } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, extname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { v4 as uuid } from "uuid";
 import { spawnHidden } from "../../utils/child-process.js";
@@ -127,6 +128,23 @@ function capCellSourceCode(code: string | undefined): string | undefined {
 /** ExecuteResult plus the raw fields of the request's `done` event (state ops). */
 interface InternalExecuteResult extends ExecuteResult {
 	doneFields?: Record<string, unknown>;
+	snapshotSkipped?: boolean;
+}
+
+type SnapshotWriteState =
+	| { readonly kind: "unrestored" }
+	| { readonly kind: "failed"; readonly reason: string; userCellSent: boolean; reported?: true }
+	| { readonly kind: "ready"; readonly restored?: RestoreResult };
+
+function unrestoredPath(path: string, id: string): string {
+	const extension = extname(path);
+	return `${path.slice(0, path.length - extension.length)}.unrestored-${id}${extension}`;
+}
+
+function moveSnapshotFile(from: string, to: string): boolean {
+	if (!lstatSync(from, { throwIfNoEntry: false })) return false;
+	renameSync(from, to);
+	return true;
 }
 
 interface ArchiveStream {
@@ -241,6 +259,7 @@ export class ReplKernelManager {
 		| "noSetup"
 		| "snapshot"
 		| "onIdleRestore"
+		| "onRestoreFailure"
 		| "bootstrapCode"
 		| "stderrLogPath"
 	>;
@@ -288,6 +307,7 @@ export class ReplKernelManager {
 	private pendingRebootstrap = false;
 	/** Restore the saved namespace on that fresh start too (false when the snapshot itself is the declared culprit). */
 	private pendingRestore = false;
+	private snapshotWrite: SnapshotWriteState = { kind: "unrestored" };
 	private completedExecutions = 0;
 	/** Tri-state: undefined = no non-repair restore attempted yet, null = manifest was missing at that attempt. */
 	private restoredManifestStat?: { mtimeMs: number; size: number } | null;
@@ -312,7 +332,7 @@ export class ReplKernelManager {
 	};
 	private pendingRequests = 0;
 	private idleParkReason?: "idle" | "crash";
-	private idleRestoreNotice?: { text: string; failed: boolean };
+	private idleRestoreNotice?: string;
 
 	constructor(options: KernelManagerOptions) {
 		const minutes = options.kernelIdleShutdownMinutes;
@@ -329,6 +349,7 @@ export class ReplKernelManager {
 			noSetup: options.noSetup,
 			snapshot: options.snapshot,
 			onIdleRestore: options.onIdleRestore,
+			onRestoreFailure: options.onRestoreFailure,
 			bootstrapCode: options.bootstrapCode,
 			stderrLogPath: options.stderrLogPath,
 		};
@@ -489,6 +510,7 @@ export class ReplKernelManager {
 		}
 
 		this.state = "running";
+		if (!this.options.snapshot || !existsSync(this.options.snapshot.path)) this.snapshotWrite = { kind: "ready" };
 		this.resetIdleShutdownTimer();
 	}
 
@@ -691,7 +713,7 @@ export class ReplKernelManager {
 			// costs at most one bounded restore per later attempt.
 			const snapshotSuspect = this.pendingRestore;
 			this.killChildToIdle();
-			if (snapshotSuspect) this.pendingRestore = false;
+			if (snapshotSuspect) this.skipRestoreAfterFailedRepair(diagnostic);
 			return;
 		}
 		const owner = { superseded: false };
@@ -739,9 +761,9 @@ export class ReplKernelManager {
 		if (this.options.snapshot && restored === null) {
 			if (owner.superseded || this.protocolRepairOwner !== owner) return;
 			this.appendKernelDiagnostic("protocol repair restore failed; discarding replacement kernel");
+			const reason = this.lastRestoreFailure;
 			this.killChildToIdle();
-			// The snapshot is the declared culprit; the lazy path must not retry it.
-			this.pendingRestore = false;
+			this.skipRestoreAfterFailedRepair(reason ?? "The replacement kernel could not restore the snapshot.");
 			return;
 		}
 
@@ -762,7 +784,7 @@ export class ReplKernelManager {
 		} else {
 			this.pendingRebootstrap = false;
 		}
-		this.completeIdleRestore(restored);
+		this.completeRestore(restored);
 	}
 
 	/** Returns false on bootstrap failure. Never throws. */
@@ -841,9 +863,8 @@ export class ReplKernelManager {
 
 	/** Restore (one-shot, best-effort) then bootstrap the lazily started fresh kernel. */
 	private async reprovisionFreshKernel(code: string | undefined): Promise<boolean> {
-		let restored: RestoreResult | null = null;
 		if (this.options.snapshot && this.pendingRestore) {
-			restored = await this.performRestore(true); // clears pendingRestore on success
+			await this.performRestore(true); // clears pendingRestore on success
 			// Corrupted during the restore: the spawned repair owns the kernel now.
 			if (this.protocolRepairPromise || this.state !== "running") return false;
 			// One attempt per discard: a clean restore failure falls back to an
@@ -857,16 +878,33 @@ export class ReplKernelManager {
 			return false;
 		}
 		if (!code) this.pendingRebootstrap = false;
-		this.completeIdleRestore(restored);
+		this.completeRestore(this.lastRestoreResult ?? null);
 		return true;
 	}
 
-	private completeIdleRestore(restored: RestoreResult | null): void {
+	/** Publish the restore outcome only once the kernel bootstrap has succeeded. */
+	completeRestore(restored: RestoreResult | null): void {
 		const parkReason = this.idleParkReason;
-		if (!parkReason) return;
-		this.idleParkReason = undefined;
-		const notice = this.options.onIdleRestore?.(restored, parkReason === "crash");
-		if (notice) this.idleRestoreNotice = { text: notice, failed: restored === null };
+		if (parkReason) {
+			this.idleParkReason = undefined;
+			this.idleRestoreNotice = this.options.onIdleRestore?.(
+				restored,
+				parkReason === "crash",
+				this.lastRestoreFailure,
+			);
+			if (this.snapshotWrite.kind === "failed") this.snapshotWrite.reported = true;
+		} else if (restored) {
+			this.idleRestoreNotice = undefined;
+		} else if (this.snapshotWrite.kind === "failed" && !this.snapshotWrite.reported) {
+			this.snapshotWrite.reported = true;
+			this.idleRestoreNotice = this.options.onRestoreFailure?.(this.snapshotWrite.reason);
+		}
+	}
+
+	private skipRestoreAfterFailedRepair(reason: string): void {
+		// The repair already tried this snapshot. The next child must not retry it or save over it.
+		this.pendingRestore = false;
+		this.snapshotWrite = { kind: "failed", reason, userCellSent: false };
 	}
 
 	/** Kill the current child and settle at clean idle, so the next start spawns fresh. */
@@ -875,6 +913,7 @@ export class ReplKernelManager {
 		// restored namespace; a lazily started replacement must reprovision both.
 		this.pendingRebootstrap = true;
 		this.pendingRestore = true;
+		this.snapshotWrite = { kind: "unrestored" };
 		this.state = "shutdown";
 		liveKernels.delete(this);
 		this.cleanupResources("SIGKILL");
@@ -1157,7 +1196,7 @@ export class ReplKernelManager {
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
 		}
-		if (this.flushingSnapshotForDispose && !opts.internal) {
+		if (this.flushingSnapshotForDispose && requestFields.type !== "snapshot") {
 			throw new Error("Kernel is shutting down");
 		}
 		if (this.idleParkReason && this.state !== "running") throw new Error(IDLE_SHUTDOWN_RETRY);
@@ -1170,7 +1209,7 @@ export class ReplKernelManager {
 		// Re-check: a final flush may have started while this request awaited the
 		// lazy re-bootstrap; admitting it now would splice it between the flush's
 		// captured queue and the final snapshot, unbounding the teardown.
-		if (this.flushingSnapshotForDispose && !opts.internal) {
+		if (this.flushingSnapshotForDispose && requestFields.type !== "snapshot") {
 			throw new Error("Kernel is shutting down");
 		}
 
@@ -1206,6 +1245,15 @@ export class ReplKernelManager {
 				resolveNext();
 				await this.waitForProtocolRepair(opts.signal);
 				return this.enqueueRequest(requestFields, code, opts, executionTimeoutMs);
+			}
+			if (requestFields.type === "snapshot" && !this.prepareSnapshotWrite()) {
+				return {
+					stdout: "",
+					stderr: "",
+					status: "aborted",
+					durationMs: Date.now() - started,
+					snapshotSkipped: true,
+				};
 			}
 			if (executionTimeoutMs === undefined) {
 				return await this.executeInner(requestFields, code, opts, started);
@@ -1304,8 +1352,21 @@ export class ReplKernelManager {
 				this.lastCellCode = code;
 			}
 			try {
+				const writeState = this.snapshotWrite;
 				const sendPromise = this.writeLine({ ...requestFields, id: requestId });
-				sendPromise.catch(() => undefined);
+				void sendPromise.then(
+					() => {
+						if (
+							requestFields.type === "execute" &&
+							!opts.internal &&
+							this.snapshotWrite === writeState &&
+							writeState.kind === "failed"
+						) {
+							writeState.userCellSent = true;
+						}
+					},
+					() => undefined,
+				);
 				await Promise.race([sendPromise, result.promise.then(() => undefined)]);
 				if (this.activeExecution === execution && execution.status !== "aborted") {
 					await sendPromise;
@@ -1856,6 +1917,10 @@ export class ReplKernelManager {
 				this.pendingRestore = false;
 				this.pendingRebootstrap = false;
 			}
+			// Explicit restart still starts fresh. If it bypasses restore, retain the old pair before saving new work.
+			this.snapshotWrite = this.pendingRestore
+				? { kind: "unrestored" }
+				: { kind: "failed", reason: "The Python kernel was restarted without restoring.", userCellSent: false };
 			this.state = "idle";
 			this.kernelStderr = "";
 			await this.start();
@@ -1886,11 +1951,44 @@ export class ReplKernelManager {
 		return this.captureSnapshot({ executionTimeoutMs: SNAPSHOT_EXECUTION_TIMEOUT_MS, pruneOversized: true });
 	}
 
+	private prepareSnapshotWrite(): boolean {
+		const cfg = this.options.snapshot;
+		if (!cfg || this.snapshotWrite.kind === "unrestored") return false;
+		if (this.snapshotWrite.kind === "ready") return true;
+		if (!this.snapshotWrite.userCellSent) return false;
+
+		const id = uuid();
+		const payload = unrestoredPath(cfg.path, id);
+		const manifest = unrestoredPath(cfg.manifestPath, id);
+		let movedPayload = false;
+		try {
+			if (existsSync(payload) || existsSync(manifest)) throw new Error("Recovery destination already exists");
+			movedPayload = moveSnapshotFile(cfg.path, payload);
+			moveSnapshotFile(cfg.manifestPath, manifest);
+		} catch (error) {
+			this.appendKernelDiagnostic(
+				`Could not move the previous Python snapshot aside; not saving: ${errorMessage(error)}`,
+			);
+			if (movedPayload) {
+				try {
+					renameSync(payload, cfg.path);
+				} catch (rollbackError) {
+					this.appendKernelDiagnostic(
+						`Could not move ${payload} back to ${cfg.path}; not saving: ${errorMessage(rollbackError)}`,
+					);
+				}
+			}
+			return false;
+		}
+		this.snapshotWrite = { kind: "ready" };
+		return true;
+	}
+
 	private async captureSnapshot(
 		options: { executionTimeoutMs?: number; pruneOversized?: boolean } = {},
 	): Promise<SnapshotResult | null> {
 		const cfg = this.options.snapshot;
-		if (!cfg || !this.isRunning || this.idleRestoreNotice?.failed) return null;
+		if (!cfg || !this.isRunning) return null;
 		try {
 			const r = await this.enqueueRequest(
 				{
@@ -1905,6 +2003,7 @@ export class ReplKernelManager {
 				{ internal: true },
 				options.executionTimeoutMs,
 			);
+			if (r.snapshotSkipped) return null;
 			if (r.status !== "ok" || !r.doneFields) {
 				this.appendKernelDiagnostic(
 					`state snapshot ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,
@@ -1934,6 +2033,14 @@ export class ReplKernelManager {
 		return this.performRestore(false);
 	}
 
+	get lastRestoreResult(): RestoreResult | undefined {
+		return this.snapshotWrite.kind === "ready" ? this.snapshotWrite.restored : undefined;
+	}
+
+	get lastRestoreFailure(): string | undefined {
+		return this.snapshotWrite.kind === "failed" ? this.snapshotWrite.reason : undefined;
+	}
+
 	/** Repair restores bypass the repair gate and are bounded so a stalled kernel cannot wedge it. */
 	private async performRestore(protocolRepair: boolean): Promise<RestoreResult | null> {
 		const cfg = this.options.snapshot;
@@ -1941,7 +2048,19 @@ export class ReplKernelManager {
 		// Before the attempt, so a failed or timed-out restore still arms the skip;
 		// repair retries (reprovision after a failed first restore) keep the non-repair stat.
 		if (!protocolRepair) this.restoredManifestStat = manifestStatOf(cfg.manifestPath);
+		let attempt: SnapshotWriteState = { kind: "unrestored" };
+		this.snapshotWrite = attempt;
+		const fail = (reason: string): null => {
+			// A replacement or a newer attempt now owns the write state.
+			if (this.snapshotWrite === attempt) {
+				this.snapshotWrite = { kind: "failed", reason, userCellSent: false };
+				if (!protocolRepair) this.pendingRestore = true;
+			}
+			return null;
+		};
 		try {
+			await this.start();
+			this.snapshotWrite = attempt = { kind: "unrestored" };
 			const r = await this.enqueueRequest(
 				{ type: "restore", path: cfg.path },
 				"",
@@ -1949,31 +2068,30 @@ export class ReplKernelManager {
 				protocolRepair ? REPAIR_STEP_TIMEOUT_MS : RESTORE_EXECUTION_TIMEOUT_MS,
 			);
 			if (r.status !== "ok" || !r.doneFields) {
-				this.appendKernelDiagnostic(
-					`state restore ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,
-				);
-				// The namespace never got the saved state, so the on-disk payload must stay the fresher copy.
-				if (!protocolRepair) this.pendingRestore = true;
-				return null;
+				const reason =
+					r.status === "aborted" ? "Restore timed out." : r.error?.evalue || r.stderr || "Restore failed.";
+				this.appendKernelDiagnostic(`state restore failed: ${reason}`);
+				return fail(reason);
 			}
-			this.pendingRestore = false;
-			return {
+			if (this.snapshotWrite !== attempt) return null;
+			const restored = {
 				restored: asStringArray(r.doneFields.restored),
 				failed: asReasonArray(r.doneFields.failed),
 				path: cfg.path,
 			};
+			this.pendingRestore = false;
+			this.snapshotWrite = { kind: "ready", restored };
+			return restored;
 		} catch (error) {
-			this.appendKernelDiagnostic(`state restore error: ${errorMessage(error)}`);
-			if (!protocolRepair) this.pendingRestore = true;
-			return null;
+			const reason = errorMessage(error);
+			this.appendKernelDiagnostic(`state restore error: ${reason}`);
+			return fail(reason);
 		}
 	}
 
 	/**
-	 * Arm the one-shot post-restore snapshot skip: the bootstrap-scheduled snapshot would
-	 * rewrite identical content, or after a failed restore clobber the healthy on-disk
-	 * copy with a skills-only payload. Call after the bootstrap succeeds — its own
-	 * settled execution must not defeat the arm.
+	 * Skip a redundant snapshot from bootstrap. The write state, not this skip, protects
+	 * an unrestored snapshot. Arm after bootstrap so its execution has already settled.
 	 */
 	markRestoredNamespaceFresh(): void {
 		if (this.restoredManifestStat === undefined) return; // no attempted non-repair restore to match
@@ -2067,7 +2185,7 @@ export class ReplKernelManager {
 			this.inFlightHostRequests.size === 0 &&
 			!this.hasBackgroundWork &&
 			!this.protocolRepairPromise &&
-			!this.pendingRestore &&
+			this.snapshotWrite.kind === "ready" &&
 			!this.pendingRebootstrap
 		);
 	}
@@ -2176,6 +2294,7 @@ export class ReplKernelManager {
 		this.cleanupResources(outcome === "timed-out" ? "SIGKILL" : null, true);
 		this.pendingRebootstrap = true;
 		this.pendingRestore = true;
+		this.snapshotWrite = { kind: "unrestored" };
 		this.idleParkReason = outcome === "crashed" ? "crash" : "idle";
 		this.state = "idle";
 	}
@@ -2242,10 +2361,7 @@ export class ReplKernelManager {
 
 	private async runSnapshotFlushForDispose(): Promise<void> {
 		if (!this.options.snapshot || !this.isRunning) return;
-		// A kernel that never restored the saved namespace must not overwrite it:
-		// the on-disk snapshot is strictly fresher than this namespace.
-		if (this.pendingRestore) return;
-		// Block new external executions so none can splice ahead of the final snapshot and stall dispose.
+		// Block non-snapshot requests so none can splice ahead of the final snapshot and stall dispose.
 		this.flushingSnapshotForDispose = true;
 		try {
 			const pendingExecutions = this.executionQueue;
@@ -2282,7 +2398,7 @@ export class ReplKernelManager {
 	takeIdleRestoreNotice(): string | undefined {
 		const notice = this.idleRestoreNotice;
 		this.idleRestoreNotice = undefined;
-		return notice?.text;
+		return notice;
 	}
 
 	get isParkedForIdle(): boolean {

@@ -417,6 +417,8 @@ Entries form a tree:
    - Then messages after compaction
 4. Converts `BranchSummaryEntry` and `CustomMessageEntry` to appropriate message formats
 
+A whole Python snapshot restore failure is reported in the next Python or ACP MCP tool result, not as an `ipython_state_restored` prefix. It follows the same retention rules as that tool result.
+
 Before a model request, the newest reminder for the live goal supplies current goal context. Reminders for the same goal keep their original text across status changes so new turns can reuse the prompt cache. If a goal is cleared or a reminder no longer matches the goal ID or objective, the agent uses a hidden custom placeholder and preserves the reminder’s images. It sends that placeholder to the model with the user role. This does not change the visible transcript.
 
 A queued continuation refreshes its usage at delivery, then keeps the same text on later requests. If context contains a compaction summary but no reminder for the active goal, the model gets a fallback just after the summary. Its text stays stable within the running session for that goal and compaction. On reload or restart, the fallback is created from the current state. It never enters the transcript and is omitted when a matching reminder is present.

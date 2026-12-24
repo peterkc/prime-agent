@@ -231,6 +231,10 @@ For a persisted root session, the relevant layout is:
 
 Exact artifact files are created only when their features are used. Non-persistent sessions place RLM directories under the OS temporary directory and do not gain revivable session artifacts.
 
+If the whole Python snapshot cannot be restored, the kernel starts fresh. The next Python or ACP MCP tool result that completes tells you that the old files are kept and gives their recovery naming pattern. An aborted ACP MCP call leaves the notice for a later result. If you close before that result, the notice is not recorded. Closing, compacting, or idle parking before the kernel runs a user cell leaves the unrestored files untouched. After a user cell, the next snapshot first moves the previous payload and its manifest, if present, to `kernel-state.unrestored-<id>.dill` and `kernel-state.unrestored-<id>.json`. If the move fails, Prime Agent does not write a new snapshot. The retained files stay with the session artifacts until the session is deleted.
+
+To recover a retained snapshot, close the session first. Keep a separate copy of any current snapshot you want to keep. Rename the retained files back to `kernel-state.dill` and `kernel-state.json` in the session artifacts, then reopen the session. If the retained snapshot has no manifest, remove or set aside the current manifest so it does not describe the wrong payload. Do not replace the files while the kernel is live: its next save can overwrite them.
+
 ## Trust Boundary
 
 The REPL runtime and `bash()` run with [host execution permissions](daemon.md#host-execution-and-isolation). The process boundary separates protocol and lifecycle concerns. Installed Python packages, skills, and extensions are trusted code. Use an external sandbox or restricted execution environment when the workspace or generated code is untrusted.

@@ -209,6 +209,7 @@ const ipythonSchema = Type.Object({
 	}),
 });
 
+const IPYTHON_ABORT_RESULT_GRACE_MS = 5000;
 const BUSY_KERNEL_WAIT_CHOICE = "Wait and preserve state";
 const BUSY_KERNEL_KILL_CHOICE = "Kill kernel and restart";
 const BUSY_KERNEL_PROMPT = [
@@ -363,10 +364,10 @@ export interface IpythonToolOptions {
 	 * /reload's old-kernel snapshot flush can't race the new kernel's restore. */
 	readyGate?: Promise<unknown>;
 	/**
-	 * Fires once per kernel start when a previous session's namespace was revived
-	 * (some names restored or some failed), so the session can tell the model.
+	 * Fires after attempting to restore a previous snapshot, once the kernel is usable.
+	 * A whole restore failure passes undefined so an older success notice can be cleared.
 	 */
-	onRestore?: (result: RestoreResult) => void;
+	onRestore?: (result: RestoreResult | undefined) => void;
 	/**
 	 * Fires once per kernel start when installed Python skills failed to import
 	 * into the kernel (skill import name -> import error), so the session can tell
@@ -593,15 +594,20 @@ export class IpythonKernelProvisioner {
 					: undefined,
 				kernelIdleShutdownMinutes: this.options?.kernelIdleShutdownMinutes,
 				onIdleRestore: snapshotDir
-					? (result, idleSaveCrashed) => {
+					? (result, idleSaveCrashed, reason) => {
 							this._lastRestore = result ?? undefined;
-							return formatIdleRestoreNotice(snapshotDir, result, idleSaveCrashed);
+							return formatSnapshotRestoreNotice(snapshotDir, result, reason, idleSaveCrashed);
+						}
+					: undefined,
+				onRestoreFailure: snapshotDir
+					? (reason) => {
+							this._lastRestore = undefined;
+							return formatSnapshotRestoreNotice(snapshotDir, null, reason);
 						}
 					: undefined,
 				stderrLogPath: snapshotDir ? join(snapshotDir, "kernel-stderr.log") : undefined,
 				bootstrapCode,
 			});
-			let pendingRestore: RestoreResult | undefined;
 			let snapshotExisted = false;
 			try {
 				// Emitted synchronously (before the permit await) so a listener attaching
@@ -625,15 +631,10 @@ export class IpythonKernelProvisioner {
 				if (snapshotDir) {
 					snapshotExisted = existsSync(snapshotPathIn(snapshotDir));
 					this.emitStartupProgress("Restoring Python state...");
-					const restore = await raceWithAbort(m.restoreState(), startupSignal);
-					if (snapshotExisted) {
-						pendingRestore = restore ?? { restored: [], failed: [], path: snapshotPathIn(snapshotDir) };
-					}
+					await raceWithAbort(m.restoreState(), startupSignal);
 				}
 				this.emitStartupProgress("Preparing Python runtime...");
-				const bootstrap = await m.execute(bootstrapCode, {
-					signal: startupSignal,
-				});
+				const bootstrap = await m.execute(bootstrapCode, { signal: startupSignal, internal: true });
 				if (bootstrap.status !== "ok") {
 					const details = [bootstrap.stderr, bootstrap.error?.traceback.join("\n")].filter(Boolean).join("\n");
 					throw new Error(`Failed to initialize rlm runtime in the Python kernel:\n${details}`);
@@ -657,9 +658,11 @@ export class IpythonKernelProvisioner {
 			}
 			// Only tell the model what was revived once the kernel is actually usable —
 			// a notice claiming restored state must never outlive a failed bootstrap.
-			if (pendingRestore) {
-				this._lastRestore = pendingRestore;
-				this.options?.onRestore?.(pendingRestore);
+			const result = m.lastRestoreResult;
+			if (snapshotDir) m.completeRestore(result ?? null);
+			if (snapshotDir && snapshotExisted) {
+				this._lastRestore = result;
+				this.options?.onRestore?.(result);
 			}
 			return m;
 		} finally {
@@ -735,7 +738,14 @@ async function executeWithBusyKernelChoice(
 	}
 }
 
-function formatIdleRestoreNotice(snapshotDir: string, result: RestoreResult | null, idleSaveCrashed: boolean): string {
+function formatSnapshotRestoreNotice(
+	snapshotDir: string,
+	result: RestoreResult | null,
+	reason?: string,
+	idleSaveCrashed?: boolean,
+): string | undefined {
+	const missingPayload = !result && !existsSync(snapshotPathIn(snapshotDir));
+	if (missingPayload && idleSaveCrashed === undefined) return undefined;
 	const lost = new Set(result?.failed.map(({ name }) => name));
 	let diagnostics = "";
 	try {
@@ -750,13 +760,23 @@ function formatIdleRestoreNotice(snapshotDir: string, result: RestoreResult | nu
 	for (const name of result?.restored ?? []) lost.delete(name);
 	const outcome = result
 		? `Saved values were restored for ${result.restored.length} names.`
-		: "The saved state could not be restored. Re-create any variables, imports, or loaded data you need.";
-	const restart = idleSaveCrashed
-		? "Your Python kernel stopped unexpectedly while idle. Changes since the last save may be lost."
-		: "Your Python kernel restarted in this session after being idle.";
+		: missingPayload
+			? "No Python snapshot was available; its values are gone."
+			: "The saved state could not be restored. The previous snapshot was kept. After a new Python cell, the next save keeps the old files as kernel-state.unrestored-<id>.dill and kernel-state.unrestored-<id>.json in the session artifacts. Re-create any variables, imports, or loaded data you need.";
+	const failureReason = reason ? ` Reason: ${reason.replace(/[\p{Cc}\u2028\u2029]/gu, " ").slice(0, 300)}` : "";
+	const restart =
+		idleSaveCrashed === undefined
+			? "Your Python kernel is starting fresh."
+			: idleSaveCrashed
+				? "Your Python kernel stopped unexpectedly while idle. Changes since the last save may be lost."
+				: "Your Python kernel restarted in this session after being idle.";
+	const reset =
+		idleSaveCrashed === undefined
+			? ""
+			: " Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.";
 	return kernelNotice(
 		"[python-state-restored]",
-		`${restart} ${outcome} Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.${diagnostics}`,
+		`${restart} ${outcome}${failureReason}${reset}${diagnostics}`,
 		"These could not be restored and must be recreated if needed",
 		[...lost],
 	);
@@ -942,9 +962,18 @@ export function createIpythonToolDefinition(
 		// The kernel is single-threaded — pi must not run two ipython calls in parallel within a batch.
 		executionMode: "sequential",
 		// Give the kernel time to return its interrupted cell, including nested call records.
-		abortResultGraceMs: 5000,
+		abortResultGraceMs: IPYTHON_ABORT_RESULT_GRACE_MS,
 		parameters: ipythonSchema,
 		execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+			let abortDeadline = Infinity;
+			const onAbort = () => {
+				abortDeadline = Date.now() + IPYTHON_ABORT_RESULT_GRACE_MS;
+			};
+			if (signal?.aborted) abortDeadline = Date.now();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+			// Do not consume a notice into a result the agent loop will no longer accept.
+			const takeNotice = () =>
+				Date.now() < abortDeadline ? provisioner.manager?.takeIdleRestoreNotice() : undefined;
 			let hasWorkingMessage = false;
 			const setToolWorkingMessage = (message?: string) => {
 				setWorkingMessage(ctx, message);
@@ -979,7 +1008,7 @@ export function createIpythonToolDefinition(
 					spill ? true : undefined,
 				);
 
-				const notice = provisioner.manager?.takeIdleRestoreNotice();
+				const notice = takeNotice();
 				const text = formatCellText(r, kernelRestarted, notice);
 				const preview = spill ? spillCellText(spill, toolCallId, text, r, kernelRestarted, notice) : undefined;
 				const imageBlocks = imageBlocksFromAttachments(r.attachments);
@@ -1016,7 +1045,7 @@ export function createIpythonToolDefinition(
 					...(r.terminate ? { terminate: true } : {}),
 				};
 			} catch (error) {
-				const notice = provisioner.manager?.takeIdleRestoreNotice();
+				const notice = takeNotice();
 				if (!notice) throw error;
 				const message = error instanceof Error ? error.message : String(error);
 				return {
@@ -1025,6 +1054,7 @@ export function createIpythonToolDefinition(
 					isError: true,
 				};
 			} finally {
+				signal?.removeEventListener("abort", onAbort);
 				if (hasWorkingMessage) {
 					setToolWorkingMessage();
 				}

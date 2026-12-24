@@ -68,6 +68,7 @@ function configuredManager(
 	});
 	Object.assign(internals, {
 		state: "running",
+		snapshotWrite: { kind: "ready" },
 		writeLine: vi.fn(async (request: Record<string, unknown>) => onSend(request, internals)),
 		child,
 	});
@@ -93,6 +94,36 @@ describe("ReplKernelManager graceful shutdown", () => {
 			await expect(shutdown).resolves.toBe(true);
 			expect(internals.kernelStderr).toContain("Kernel did not shut down within 5000ms");
 			expect(internals.child).toBeUndefined();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("refuses internal cells during the final flush and still saves the snapshot", async () => {
+		vi.useFakeTimers();
+		try {
+			const pending = createDeferred<void>();
+			const requests: unknown[] = [];
+			const { manager, internals } = configuredManager(
+				(request, state) => {
+					requests.push(request.type);
+					state.handleEvent({ event: "done", id: request.id, status: "ok", saved: ["kept"] });
+					if (request.type === "shutdown") {
+						state.child.exitCode = 0;
+						state.child.emit("exit", 0, null);
+					}
+				},
+				undefined,
+				true,
+			);
+			internals.executionQueue = pending.promise;
+			const shutdown = manager.shutdown({ snapshot: true });
+			const internal = manager.execute("pass", { internal: true }).catch((error: unknown) => error);
+			await vi.advanceTimersByTimeAsync(0);
+			pending.resolve();
+			await expect(shutdown).resolves.toBe(true);
+			expect(await internal).toEqual(new Error("Kernel is shutting down"));
+			expect(requests).toEqual(["snapshot", "shutdown"]);
 		} finally {
 			vi.useRealTimers();
 		}
