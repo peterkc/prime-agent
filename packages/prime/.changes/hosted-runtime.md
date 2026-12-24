@@ -1,0 +1,5 @@
+- Added `compact.status()` and `compact.run()` to hosted Python to check context use and request compaction without resetting Python variables.
+- Kept the loaded harness digest stable until a successful compaction or session reopen.
+- Added `agent_message.list_mesh_peers()` to list enrolled Cotal peers without checking whether they are online.
+- Added outbound messaging to verified external agy recipients over Cotal.
+- Added `pi-agent notify` for a selected daemon with an enrolled session named `gate-watcher`. A stored receipt confirms storage, not delivery. An uncertain receipt does not trigger a resend.

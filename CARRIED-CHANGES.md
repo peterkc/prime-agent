@@ -166,7 +166,8 @@ New fork-only files are not changes to pi-owned files.
   caches when a callback loses its async scope. Only the ordinary Prime CLI,
   coding-agent CLI, and standalone RPC executable opt in via
   `useCliLocationFallback`. An active async location scope wins. The fallback
-  is restored when the executable call returns or throws.
+  is restored when the executable call returns or throws. The config tests
+  verify both exits and that a nested SDK session keeps its own locations.
 - **Limit:** Programmatic `main()` stays scoped by default. The SDK, daemon
   supervisor, and workers do not install the executable fallback.
 - **Kind:** required integration.
@@ -734,6 +735,13 @@ New fork-only files are not changes to pi-owned files.
 - **Kind:** required integration
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
 - **Delivery renewal:** `packages/prime/src/daemon/cotal.ts` catches and reports renewal errors while Cotal reconnects. `packages/prime/test/daemon/cotal.test.ts` checks that only persistence confirmation triggers acknowledgment. Remove the catch when Cotal guarantees that `working()` cannot throw during a connection loss or consumer rebind.
+- **Prime runtime:** The Python peer list reports enrolled addresses, not
+  liveness. Outbound messages to external agy recipients require matching
+  directory, enrollment, principal and private marker records. `notify` needs
+  an enrolled session named `gate-watcher` in the chosen daemon. It reports
+  storage, not delivery, and does not resend when storage is uncertain. Retire
+  these fork-only paths when the daemon and Cotal provide equivalent discovery,
+  recipient verification and notification receipts without borrowing a sender.
 
 ## Chord watcher test races
 
@@ -798,6 +806,25 @@ New fork-only files are not changes to pi-owned files.
   compaction cycle cap and preserves admitted user and native daemon inputs
   at the cutoff without treating live extension messages as new work.
 
+## Requested compaction in hosted sessions
+
+- **Files:** `packages/coding-agent/src/core/agent-session.ts`
+- **Reason:** Let a hosted agent request compaction during an active turn without
+  interrupting a tool or provider call. Use pi's native compaction path at a turn
+  boundary, preserve the current input, and pass optional instructions to the
+  summary. Drop an unconsumed request on cancellation, an aborted provider
+  response, run settlement, or disposal. Keep ordinary automatic compaction and
+  overflow recovery behavior for callers that do not request compaction.
+- **Prime runtime:** Hosted Python exposes `compact.run()` and `compact.status()`.
+  The host keeps one model-visible harness digest. Once loaded, it refreshes
+  only after a successful compaction or session reopen. Updating the digest does
+  not alter the saved transcript or reset Python variables.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when pi exposes an equivalent hosted request and
+  pending status, processes the request at a safe turn boundary, and clears it
+  on abort or teardown. Retire the fork-only digest projection when the host
+  supplies the same stable digest and refresh behavior.
+
 ## Local session append rollback (fork #303)
 
 - **Files:**
@@ -818,6 +845,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/test/suite/agent-session-bash-persistence.test.ts`
   - `packages/coding-agent/test/suite/agent-session-retry-events.test.ts`
   - `packages/coding-agent/test/suite/agent-session-write-recovery.test.ts`
+  - `packages/coding-agent/test/suite/virtual-models.test.ts`
 - **Reason:** A local save that failed partway left a partial line, and reopening
   then dropped the next saved entry. A failed append now truncates the file to its
   previous length, and a failed first write removes the file it just created. The
@@ -842,9 +870,10 @@ New fork-only files are not changes to pi-owned files.
   A start that fails before dispatch does not report a started or settled run.
   A failure in the session's own agent-event handling, including a throwing
   session listener, stops retry, automatic compaction, and continuation. A
-  failed turn-end boundary also stops them. A `message_end` failure after a
-  message other than an assistant message has its entry and a deliberate stop
-  that discards an injected input do not mark the run. A marked run restores live context from saved entries
+  failed turn-end boundary also stops them. A routing error before the first
+  provider call still follows the normal retry policy. A `message_end` failure
+  after a message other than an assistant message has its entry and a deliberate
+  stop that discards an injected input do not mark the run. A marked run restores live context from saved entries
   before settlement, even if a saved error reply lets the prompt resolve.
   `agent_before_settle` is skipped and `turn_end` handlers may not run. When
   the session API rejects, it preserves the first error. Unsaved local next-turn
@@ -874,7 +903,7 @@ New fork-only files are not changes to pi-owned files.
   these native writes with the daemon, keeps unheld writable transcripts usable,
   and reports refusals without crashing or silently dropping cache usage.
   Drop the run cleanup change when pi settles the run even if pending result
-  persistence fails.
+  persistence fails, without suppressing retries for ordinary routing errors.
 
 ## Hosted session model and effort restore
 
