@@ -72,6 +72,7 @@ _ALWAYS_SKIP = {
     "open",
     "agent_message",
     "agent_observe",
+    "compact",
     "rlm_heartbeat",
 }
 # IPython-injected names that may appear in a snapshot payload; never restored.
@@ -81,6 +82,7 @@ _RESTORE_SKIP = {
     "get_ipython",
     "agent_message",
     "agent_observe",
+    "compact",
     "rlm_heartbeat",
 }
 

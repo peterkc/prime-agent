@@ -558,6 +558,7 @@ export class CotalMesh {
 		target: string,
 		message: string,
 		scheduling: AgentMessageSchedulingOptions,
+		assertSender?: (sender: AgentSessionMessageEndpoint) => void,
 	): Promise<AgentMessageReceipt> {
 		const deadline = Date.now() + SEND_MS;
 		const row = this.sessions.get(sessionId);
@@ -616,6 +617,9 @@ export class CotalMesh {
 		} catch (error) {
 			throw notStored(meshError(error));
 		}
+		// A reconnect may have let the sender rename since the supervisor first selected it.
+		const sender = row.session.endpoint;
+		assertSender?.(sender);
 		const marked = followUp && scheduling.canWait === true;
 		const replyTo = scheduling.replyTo?.replace(/^agentmsg_/, "");
 		try {
@@ -638,7 +642,7 @@ export class CotalMesh {
 				cotalId: msg.id,
 				sequence: ack.seq,
 				source: AGENT_MESSAGE_CUSTOM_TYPE,
-				from: row.session.endpoint,
+				from: sender,
 				target: {
 					sessionId: recipient.sessionId,
 					activeSessionId: recipient.sessionId,

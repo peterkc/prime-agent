@@ -1095,9 +1095,8 @@ export async function supervise(
 		// Every other command changes a session, and only the state folder's owner may.
 		lease.assertHeld();
 		if (command.type === "notify") {
-			const candidates = [...roots.values()].filter(
-				(root) => normalizeStoredSessionName(root.descriptor.name)?.toLowerCase() === "gate-watcher",
-			);
+			const isWatcher = (name?: string) => normalizeStoredSessionName(name)?.toLowerCase() === "gate-watcher";
+			const candidates = [...roots.values()].filter((root) => isWatcher(root.descriptor.name));
 			if (candidates.length > 1) {
 				throw new DaemonError("mesh_not_stored", "This daemon has more than one session named gate-watcher");
 			}
@@ -1123,7 +1122,10 @@ export async function supervise(
 			} catch (error) {
 				throw new DaemonError("mesh_not_stored", String(error));
 			}
-			return mesh.send(sessionId, owner, target, message, {});
+			return mesh.send(sessionId, owner, target, message, {}, (sender) => {
+				if (!isWatcher(root.descriptor.name) || !isWatcher(sender.sessionName))
+					throw new DaemonError("mesh_not_stored", "This daemon has no enrolled session named gate-watcher");
+			});
 		}
 		if (command.type === "create") {
 			const { root, worker } = await createRoot(command);

@@ -738,7 +738,8 @@ New fork-only files are not changes to pi-owned files.
 - **Prime runtime:** The Python peer list reports enrolled addresses, not
   liveness. Outbound messages to external agy recipients require matching
   directory, enrollment, principal and private marker records. `notify` needs
-  an enrolled session named `gate-watcher` in the chosen daemon. It reports
+  an enrolled session named `gate-watcher` in the chosen daemon. The daemon
+  roster and mesh sender names must still agree when it publishes. It reports
   storage, not delivery, and does not resend when storage is uncertain. Retire
   these fork-only paths when the daemon and Cotal provide equivalent discovery,
   recipient verification and notification receipts without borrowing a sender.
@@ -815,8 +816,10 @@ New fork-only files are not changes to pi-owned files.
   summary. Drop an unconsumed request on cancellation, an aborted provider
   response, run settlement, or disposal. Keep ordinary automatic compaction and
   overflow recovery behavior for callers that do not request compaction.
-- **Prime runtime:** Hosted Python exposes `compact.run()` and `compact.status()`.
-  The host keeps one model-visible harness digest. Once loaded, it refreshes
+- **Prime runtime:** Hosted Python loads `compact.run()` and `compact.status()`
+  only from its installed runtime. `compact` is a reserved name and is not
+  saved or restored with Python variables. The host keeps one model-visible
+  harness digest. Once loaded, it refreshes
   only after a successful compaction or session reopen. Updating the digest does
   not alter the saved transcript or reset Python variables.
 - **Kind:** upstreamable hook.

@@ -80,7 +80,7 @@ import {
 	writeLocalModel,
 	writeMeshConfig,
 } from "./fixtures.ts";
-import { wire } from "./wire.ts";
+import { whileWorkersLive, wire } from "./wire.ts";
 
 let root: string;
 let meshRoot: string;
@@ -659,6 +659,80 @@ describe("authenticated standalone broker", () => {
 		expect(publish).toHaveBeenCalledTimes(2);
 		expect(intended).toHaveBeenCalledTimes(2);
 		expect(unrelated).not.toHaveBeenCalled();
+	});
+
+	it("refuses notify until the roster and mesh agree on the watcher name", async () => {
+		const daemon = await startDeleteDaemon();
+		const { activeSessionId, workerPid } = await daemon.create("original-name");
+		const worker = daemon.workers.get(workerPid);
+		if (!worker) throw new Error("Missing watcher worker");
+		const recipient = createMesh("notify-target");
+		const received = Promise.withResolvers<AgentMessageDelivery>();
+		await recipient.register(session("recipient"), {}, async (delivery) => received.resolve(delivery));
+		const originalRename = CotalMesh.prototype.rename;
+		const rename = vi.spyOn(CotalMesh.prototype, "rename");
+		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
+		const window = await wire(socketPath());
+		try {
+			window.send("attach", { type: "attach", activeSessionId }, ["attach"], daemon.locations);
+			const attached = (await whileWorkersLive(window.read(), "watcher attachment", worker)) as {
+				data: { bindingId: string };
+			};
+			expect(attached).toMatchObject({ success: true });
+			async function refuseDuringRename(name: string) {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				rename.mockImplementationOnce(async function (this: CotalMesh, ...args) {
+					entered.resolve();
+					await release.promise;
+					await originalRename.apply(this, args);
+				});
+				window.send(
+					"rename",
+					{
+						type: "move",
+						activeSessionId,
+						bindingId: attached.data.bindingId,
+						operation: { type: "rename", name },
+					},
+					["attach"],
+					daemon.locations,
+				);
+				try {
+					await whileWorkersLive(entered.promise, "watcher rename before mesh update", worker!);
+					expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, name }] });
+					await expect(
+						request({ type: "notify", target: "recipient", message: "must not publish during rename" }),
+					).rejects.toMatchObject({
+						code: "mesh_not_stored",
+						message: "This daemon has no enrolled session named gate-watcher",
+					});
+				} finally {
+					release.resolve();
+				}
+				expect(await whileWorkersLive(window.read(), "watcher rename event", worker!)).toMatchObject({
+					type: "attach_event",
+					event: { type: "name", name },
+				});
+				expect(await whileWorkersLive(window.read(), "watcher rename reply", worker!)).toMatchObject({
+					id: "rename",
+					success: true,
+				});
+			}
+			await refuseDuringRename("gate-watcher");
+			expect(publish).not.toHaveBeenCalled();
+			await expect(
+				request({ type: "notify", target: "recipient", message: "send only after the rename" }),
+			).resolves.toMatchObject({
+				from: { sessionName: "gate-watcher" },
+				deliveryStatus: "stored",
+			});
+			expect(await received.promise).toMatchObject({ message: "send only after the rename" });
+			await refuseDuringRename("new-name");
+			expect(publish).toHaveBeenCalledTimes(1);
+		} finally {
+			window.close();
+		}
 	});
 
 	it("delivers to a verified external marker and rejects mismatched marker addresses before publishing", async () => {

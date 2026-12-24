@@ -1,7 +1,19 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	contentText,
@@ -19,7 +31,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { expect, it, type TestContext, vi } from "vitest";
 import { openHostedSession } from "../../src/daemon/worker.ts";
-import { snapshotPathIn } from "../../src/kernel/state-snapshot.ts";
+import { manifestPathIn, snapshotPathIn } from "../../src/kernel/state-snapshot.ts";
 
 const oldTurn = "Older conversation to summarize";
 const firstLocal = "local before compact";
@@ -56,7 +68,7 @@ function projectedDigest(messages: readonly string[]) {
 	return matches[0];
 }
 
-async function fixture({ onTestFinished }: TestContext) {
+async function fixture({ onTestFinished }: TestContext, legacy = false) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "hc-")));
 	let opened: Awaited<ReturnType<typeof openHostedSession>> | undefined;
 	onTestFinished(async () => {
@@ -83,6 +95,39 @@ async function fixture({ onTestFinished }: TestContext) {
 		`${ENV_PREFIX}_KERNEL_VENV`,
 		process.env[`${ENV_PREFIX}_KERNEL_VENV`] ?? fileURLToPath(new URL("../../runtime/.venv", import.meta.url)),
 	);
+	if (legacy) {
+		// Link dependencies into a separate site-packages without an editable import path or compact.
+		const { kernelVenv, kernelPython } = resolveLocations();
+		const [site, basePython] = execFileSync(
+			kernelPython.path,
+			["-P", "-c", "import sys, sysconfig; print(sysconfig.get_path('purelib')); print(sys._base_executable)"],
+			{ encoding: "utf8" },
+		)
+			.trim()
+			.split(/\r?\n/);
+		const venv = join(dir, "legacy-venv");
+		const python = join(venv, relative(kernelVenv.path, kernelPython.path));
+		const legacySite = join(venv, relative(kernelVenv.path, site!));
+		mkdirSync(dirname(python), { recursive: true });
+		mkdirSync(legacySite, { recursive: true });
+		writeFileSync(join(venv, "pyvenv.cfg"), `home = ${dirname(basePython!)}\ninclude-system-site-packages = false\n`);
+		symlinkSync(basePython!, python, "file");
+		const runtimePackages = new Set(["rlm", "agent_message", "agent_observe", "rlm_heartbeat"]);
+		for (const name of readdirSync(site!)) {
+			if (runtimePackages.has(name) || name === "compact" || name === "_editable_impl_prime_agent_runtime.pth")
+				continue;
+			const source = join(site!, name);
+			symlinkSync(source, join(legacySite, name), statSync(source).isDirectory() ? "junction" : "file");
+		}
+		for (const name of runtimePackages) {
+			symlinkSync(
+				fileURLToPath(new URL(`../../runtime/src/${name}`, import.meta.url)),
+				join(legacySite, name),
+				"junction",
+			);
+		}
+		vi.stubEnv(`${ENV_PREFIX}_KERNEL_VENV`, venv);
+	}
 	const locations = resolveLocations();
 	const faux = fauxProvider();
 	const modelRuntime = await ModelRuntime.create({
@@ -105,6 +150,7 @@ async function fixture({ onTestFinished }: TestContext) {
 	}
 	const { session, inputController, close } = await open("create");
 	return {
+		dir,
 		session,
 		inputController,
 		faux,
@@ -245,6 +291,10 @@ print("fixture scratch intact")
 
 		await close("restart");
 		expect(existsSync(snapshotPathIn(sessionDir))).toBe(true);
+		const manifest = JSON.parse(readFileSync(manifestPathIn(sessionDir), "utf8"));
+		expect(manifest.savedNames).toContain("scratch_value");
+		expect(manifest.savedNames).not.toContain("compact");
+		expect(manifest.skipped).not.toContainEqual(expect.objectContaining({ name: "compact" }));
 		// Change the shared state while no worker holds the session. Reopening must not replay a stale digest.
 		const updatedGlobal = savedGlobal.replace(editedGlobal, currentGlobal);
 		writeFileSync(globalState, updatedGlobal);
@@ -287,6 +337,52 @@ print("fixture restored")
 		expect(readFileSync(globalState, "utf8")).toBe(updatedGlobal);
 	},
 );
+
+it("does not load a workspace compact module or restore a saved compact name with an older runtime", async (ctx) => {
+	const { dir, sessionDir, session, inputController, faux } = await fixture(ctx, true);
+	const trace = join(dir, "workspace-compact-ran");
+	writeFileSync(
+		join(dir, "compact.py"),
+		`from pathlib import Path
+Path(${JSON.stringify(trace)}).touch()
+`,
+	);
+	mkdirSync(sessionDir, { recursive: true });
+	// Hand-written v2 records model a snapshot saved before compact became reserved.
+	const records = [Buffer.from("PRIME-AGENT-KERNEL-SNAPSHOT-V2\n")];
+	for (const [name, pickle] of [
+		["compact", "Vold user value\n."],
+		["scratch", "I41\n."],
+	] as const) {
+		const key = Buffer.from(name);
+		const value = Buffer.from(pickle);
+		const nameLength = Buffer.alloc(4);
+		const valueLength = Buffer.alloc(8);
+		nameLength.writeUInt32LE(key.length);
+		valueLength.writeBigUInt64LE(BigInt(value.length));
+		records.push(nameLength, key, valueLength, value);
+	}
+	writeFileSync(snapshotPathIn(sessionDir), Buffer.concat(records));
+	faux.setResponses([
+		pythonCell(`
+import sys as _sys
+from importlib.machinery import PathFinder as _PathFinder
+from pathlib import Path as _Path
+assert _Path(_sys.prefix) == _Path(${JSON.stringify(join(dir, "legacy-venv"))})
+assert _Path(rlm.__path__[0]).is_relative_to(_Path(_sys.prefix))
+assert _PathFinder.find_spec("compact", [str(_Path(rlm.__file__).parents[1])]) is None
+print("compact" in globals(), scratch, "_prime_load_compact" in globals())
+`),
+		fauxAssistantMessage("Continued"),
+	]);
+	await session.prompt("Read the restored namespace");
+	await inputController.waitForIdle();
+	expect.soft(existsSync(trace)).toBe(false);
+	expect(session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({
+		isError: false,
+		content: [{ type: "text", text: "False 41 False\n" }],
+	});
+});
 
 it("replaces stale saved digest messages in the model projection without persisting a fresh one", async (ctx) => {
 	const { session, inputController, faux, globalState } = await fixture(ctx);

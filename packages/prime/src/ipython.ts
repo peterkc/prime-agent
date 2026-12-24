@@ -36,11 +36,24 @@ const schema = Type.Object({
 });
 const baseBootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
 // Existing private environments need not be reprovisioned to use unrelated Python tools.
-const compactBootstrapCode = `try:
-    import compact
-except ModuleNotFoundError as error:
-    if error.name != "compact":
-        raise`;
+const compactBootstrapCode = `def _prime_load_compact():
+    import sys
+    from importlib.machinery import PathFinder
+    from importlib.util import module_from_spec
+    from pathlib import Path
+
+    # Older runtimes must not fall through to a workspace module.
+    spec = PathFinder.find_spec("compact", [str(Path(rlm.__file__).parents[1])])
+    if spec is not None and spec.loader is not None:
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["compact"] = module
+        globals()["compact"] = module
+
+try:
+    _prime_load_compact()
+finally:
+    del _prime_load_compact`;
 const harnessDigestType = "harness_digest";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
