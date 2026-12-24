@@ -278,7 +278,8 @@ another live process already holds the lock beside the transcript.
 
 - A worker acquires a target lease before opening a session.
 - Runtime replacement acquires the new lease before releasing the old one.
-- Concurrent opens return `session_already_active` with the owning active-session ID.
+- Concurrent opens return `session_already_active`. It names the owning active-session ID only when
+  the owner uses the same agent directory.
 - Concurrent creates for the same path converge on one worker launch.
 
 This prevents daemon workers and one-shot clients from writing the same transcript concurrently.
@@ -589,8 +590,8 @@ session header are skipped, without creating lease records.
 The artifact scan is a point-in-time snapshot. Files created after the scan are not reserved.
 A `.jsonl` transcript also has a lock beside it, so deletes see leases of daemons with a
 different agent directory too. They still miss such leases for files without the `.jsonl`
-name, for child transcripts that are missing, empty or damaged, and in folders where the
-other daemon could not write its lock.
+name (links are followed first), for child transcripts that are missing, empty or damaged, and in
+folders where the other daemon could not write its lock.
 
 After a successful forwarded delete, the worker releases its lease before the
 supervisor's unchanged mesh cleanup. That cleanup still checks the exact file's absence.

@@ -96,8 +96,8 @@ export class SessionLease {
 		}
 		this.released = true;
 		if (ownedSessionLeases.get(this.directory) === this) ownedSessionLeases.delete(this.directory);
-		releaseClaim({ directory: this.directory, token: this.token });
 		if (this.transcriptClaim) releaseClaim(this.transcriptClaim);
+		releaseClaim({ directory: this.directory, token: this.token });
 	}
 }
 
@@ -328,7 +328,10 @@ function withLeaseGuard<T>(directory: string, action: () => T, onUnwritable?: ()
 			break;
 		} catch (error) {
 			const { code, syscall } = error as NodeJS.ErrnoException;
-			if (onUnwritable && syscall === "mkdir" && isUnwritableCode(code)) return onUnwritable();
+			// rmdir: proper-lockfile could not remove a stale guard.
+			if (onUnwritable && (syscall === "mkdir" || syscall === "rmdir") && isUnwritableCode(code)) {
+				return onUnwritable();
+			}
 			if (code !== "ELOCKED") {
 				throw error;
 			}
@@ -475,15 +478,18 @@ export function acquireSessionLease(
 		return undefined;
 	}
 	const canonicalPath = leaseSessionPath(sessionPath);
-	const transcriptClaim = transcriptLock && claimTranscriptLock(canonicalPath, transcriptLock, environment);
+	const root = join(agentDir, "session-leases");
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	const directory = leaseDirectory(agentDir, canonicalPath);
+	// The agent folder lease comes first: its refusal names an active session of this daemon's agent folder.
+	const token = withLeaseGuard(directory, () => claimLeaseDirectory(directory, canonicalPath, environment));
 	try {
-		const root = join(agentDir, "session-leases");
-		mkdirSync(root, { recursive: true, mode: 0o700 });
-		const directory = leaseDirectory(agentDir, canonicalPath);
-		const token = withLeaseGuard(directory, () => claimLeaseDirectory(directory, canonicalPath, environment));
+		const transcriptClaim = transcriptLock && claimTranscriptLock(canonicalPath, transcriptLock, environment);
 		return new SessionLease(canonicalPath, directory, token, transcriptClaim);
 	} catch (error) {
-		if (transcriptClaim) releaseClaim(transcriptClaim);
+		releaseClaim({ directory, token });
+		// The owner of the lock beside the transcript belongs to another agent folder: its ID means nothing here.
+		if (error instanceof SessionAlreadyActiveError) throw new SessionAlreadyActiveError(canonicalPath);
 		throw error;
 	}
 }

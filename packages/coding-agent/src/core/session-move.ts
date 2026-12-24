@@ -1321,10 +1321,11 @@ function removeOriginalMoveArtifacts(journal: SessionMoveJournal): void {
 		fsyncPath(dirname(path));
 	}
 	function prune(path: string): void {
-		for (const name of readdirSync(path)) {
-			const child = join(path, name);
-			if (!lstatSync(child).isDirectory()) continue;
-			if (isSessionLeaseDirectoryName(name)) rmSync(child, { recursive: true, force: true });
+		// The entry types come with the listing: another daemon's guard may vanish at any moment.
+		for (const entry of readdirSync(path, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const child = join(path, entry.name);
+			if (isSessionLeaseDirectoryName(entry.name)) rmSync(child, { recursive: true, force: true });
 			else prune(child);
 		}
 		if (!readdirSync(path).length) {
@@ -1424,7 +1425,7 @@ function acquireMoveLeases(
 	transcripts: readonly string[],
 	agentDir: string,
 ): { release(): void } {
-	const locked = new Set(transcripts.filter((path) => path.endsWith(".jsonl")).map(leaseSessionPath));
+	const locked = new Set(transcripts.map(leaseSessionPath).filter((path) => path.endsWith(".jsonl")));
 	const leases: SessionLease[] = [];
 	function release(): void {
 		for (const lease of leases.reverse()) lease.release();

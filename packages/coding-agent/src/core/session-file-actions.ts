@@ -103,7 +103,7 @@ export function acquireSessionDeleteLeases(sessionPath: string, agentDir: string
 		acquire(sessionPath, true);
 		if (basename(sessionPath).replace(/\.jsonl$/, "")) {
 			for (const path of sessionArtifactFiles(getSessionArtifactPathForFile(sessionPath), agentDir))
-				acquire(path, path.endsWith(".jsonl"));
+				acquire(path, leaseSessionPath(path).endsWith(".jsonl"));
 		}
 		return { release };
 	} catch (error) {

@@ -9,6 +9,7 @@ import {
 	readFileSync,
 	rmSync,
 	symlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -386,6 +387,21 @@ function writeSharedOwner(path: string, owner: object): void {
 	);
 }
 
+function refusal(action: () => unknown): unknown {
+	try {
+		action();
+	} catch (error) {
+		return error;
+	}
+	return undefined;
+}
+
+// A guard that a killed locker left behind: old enough that the next one removes it.
+function leaveStaleGuard(path: string): void {
+	mkdirSync(`${path}.lock.guard`);
+	utimesSync(`${path}.lock.guard`, new Date(0), new Date(0));
+}
+
 describe("session leases shared by daemons with other agent folders", () => {
 	it("refuses a second agent folder and leaves the session folder unchanged", () => {
 		const { agentX, agentY, folder, path, take } = twoDaemons();
@@ -399,6 +415,25 @@ describe("session leases shared by daemons with other agent folders", () => {
 			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
 			expect([path, jobs, state].map((file) => readFileSync(file))).toEqual(before);
 		} finally {
+			held?.release();
+		}
+	});
+
+	// The ID names a session of the refusing daemon's peers. Another daemon's ID would send a client to it.
+	it("names the owner's active session only to a daemon with the same agent folder", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		const held = take(agentX);
+		try {
+			expect(refusal(() => take(agentY))).toMatchObject({
+				code: "session_already_active",
+				activeSessionId: undefined,
+			});
+			expect(readdirSync(join(agentY, "session-leases"))).toEqual([]);
+			expect(refusal(() => take(agentX))).toMatchObject({ activeSessionId: agentX });
+			chmodSync(folder, 0o500);
+			expect(refusal(() => take(agentX))).toMatchObject({ activeSessionId: agentX });
+		} finally {
+			chmodSync(folder, 0o700);
 			held?.release();
 		}
 	});
@@ -497,6 +532,32 @@ describe("session leases shared by daemons with other agent folders", () => {
 	it("refuses a live lock in a folder that was made read-only afterwards", () => {
 		const { agentX, agentY, folder, take } = twoDaemons();
 		const held = take(agentX);
+		chmodSync(folder, 0o500);
+		try {
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			chmodSync(folder, 0o700);
+			held?.release();
+		}
+	});
+
+	it("opens a session whose unwritable folder holds a stale guard", () => {
+		const { agentX, folder, path, take } = twoDaemons();
+		leaveStaleGuard(path);
+		chmodSync(folder, 0o500);
+		try {
+			const lease = take(agentX);
+			expect(lease?.isHeld()).toBe(true);
+			lease?.release();
+		} finally {
+			chmodSync(folder, 0o700);
+		}
+	});
+
+	it("refuses a live lock behind a stale guard in a folder that cannot be written", () => {
+		const { agentX, agentY, folder, path, take } = twoDaemons();
+		const held = take(agentX);
+		leaveStaleGuard(path);
 		chmodSync(folder, 0o500);
 		try {
 			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
@@ -627,6 +688,23 @@ describe("session leases shared by daemons with other agent folders", () => {
 		acquireSessionDeleteLeases(path, agentX).release();
 		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
 		expect(readdirSync(join(child, ".."))).toEqual(["child.jsonl"]);
+	});
+
+	it("refuses a delete whose artifacts link without the suffix to a transcript another daemon holds", () => {
+		const { root, agentX, agentY, folder, path, take } = twoDaemons();
+		const target = join(folder, "linked.jsonl");
+		writeFileSync(target, `${JSON.stringify({ type: "session", id: "linked" })}\n`);
+		const artifacts = join(root, "session-artifacts", "session");
+		mkdirSync(artifacts, { recursive: true });
+		symlinkSync(target, join(artifacts, "link"));
+		const held = take(agentY, target);
+		try {
+			expect(() => acquireSessionDeleteLeases(path, agentX)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+		}
+		acquireSessionDeleteLeases(path, agentX).release();
+		expect(readdirSync(folder).sort()).toEqual(["linked.jsonl", "session.jsonl"]);
 	});
 
 	it("keeps the results of a delete or saved edit for a missing file or folder", () => {
