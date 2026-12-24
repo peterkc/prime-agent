@@ -188,6 +188,32 @@ it("honors explicit native even with a present but unusable mesh", () => {
 	expect(selectMessageTransport(root, bin)).toEqual({ kind: "native" });
 });
 
+it("refuses notify when two local roots have the gate-watcher name", async () => {
+	vi.stubEnv(ENV_AGENT_DIR, root);
+	vi.stubEnv("PI_AGENT_HOME", root);
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", join(root, "daemon", "notify.sock"));
+	const path = join(root, "daemon", "roster.json");
+	mkdirSync(join(root, "daemon"));
+	writeFileSync(
+		path,
+		JSON.stringify(
+			["first", "second"].map((id) => ({
+				activeSessionId: id,
+				cwd: root,
+				name: "gate-watcher",
+				sessionPath: session(id).path,
+			})),
+		),
+	);
+	await startSupervisorFixture(undefined, () => {
+		throw new Error("There is no worker in this fixture");
+	});
+	await expect(request({ type: "notify", target: "recipient", message: "text" })).rejects.toMatchObject({
+		code: "mesh_not_stored",
+		message: "This daemon has more than one session named gate-watcher",
+	});
+});
+
 it("refuses sends to a configured but non-listening broker", async () => {
 	const auth = await createSpaceAuth("prime");
 	configure(auth, `nats://127.0.0.1:${await reserveLoopback()}`);
@@ -566,6 +592,124 @@ describe("authenticated standalone broker", () => {
 		const [deleted, shutdown] = finished;
 		if (shutdown.status === "rejected") throw shutdown.reason;
 		expect(deleted).toMatchObject({ status: "fulfilled", value: { success: true, data: { deleted: true } } });
+	});
+
+	it("notifies only from the selected daemon despite a same-named foreign enrollment", async () => {
+		const daemon = await startDeleteDaemon();
+		const watcher = await daemon.create("gate-watcher");
+		const other = createMesh("foreign-daemon");
+		const received = Promise.withResolvers<AgentMessageDelivery>();
+		const uncertainDelivery = Promise.withResolvers<AgentMessageDelivery>();
+		const intended = vi.fn(async (message: AgentMessageDelivery) => {
+			if (message.message === "one notification") received.resolve(message);
+			else uncertainDelivery.resolve(message);
+		});
+		const unrelated = vi.fn(receiveNothing);
+		await other.register(session("notify-recipient"), {}, intended);
+		await other.register(session("foreign-watcher"), {}, unrelated);
+		const foreign = rootMeshFiles("foreign-watcher")[1];
+		writeFileSync(foreign, JSON.stringify({ ...JSON.parse(readFileSync(foreign, "utf8")), name: "gate-watcher" }));
+		const args = ["notify", "--daemon-socket", socketPath(), "--json"];
+		const addressed = [...args, "notify-recipient", "--"];
+		const options = { cwd: root, env: process.env };
+		const unicast = CotalEndpoint.prototype.unicastAttributed;
+		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
+		const result = await runCli([...addressed, "one notification"], options);
+		expect(JSON.parse(result)).toMatchObject({
+			outcome: "stored",
+			receipt: { from: { sessionId: watcher.activeSessionId }, sequence: expect.any(Number) },
+		});
+		expect(await received.promise).toMatchObject({
+			from: { sessionId: watcher.activeSessionId },
+			message: "one notification",
+		});
+		publish.mockImplementationOnce(async function (this: CotalEndpoint, ...call) {
+			await unicast.apply(this, call);
+			throw new Error("fixture lost publish acknowledgement");
+		});
+		await expect(runCli([...addressed, "receipt lost"], options)).rejects.toMatchObject({
+			code: 2,
+			stdout: expect.stringContaining('"outcome":"unknown"'),
+		});
+		expect(await uncertainDelivery.promise).toMatchObject({ message: "receipt lost" });
+		await expect(
+			runCli([...args, "no-such-recipient", "--", "must not find another recipient"], options),
+		).rejects.toMatchObject({
+			code: 1,
+			stdout: expect.stringContaining('"outcome":"failed"'),
+		});
+		const ownDirectory = rootMeshFiles(watcher.activeSessionId)[1];
+		const ownRow = readFileSync(ownDirectory, "utf8");
+		writeFileSync(ownDirectory, JSON.stringify({ ...JSON.parse(ownRow), homeSocket: foreign }));
+		try {
+			await expect(
+				request({ type: "notify", target: "notify-recipient", message: "must not publish from an unowned sender" }),
+			).rejects.toMatchObject({
+				code: "mesh_not_stored",
+				message: "This daemon has no enrolled session named gate-watcher",
+			});
+		} finally {
+			writeFileSync(ownDirectory, ownRow);
+		}
+		await request({ type: "kill", activeSessionId: watcher.activeSessionId });
+		await expect(runCli([...addressed, "must not borrow foreign sender"], options)).rejects.toMatchObject({
+			code: 1,
+			stdout: expect.stringContaining("This daemon has no enrolled session named gate-watcher"),
+		});
+		expect(publish).toHaveBeenCalledTimes(2);
+		expect(intended).toHaveBeenCalledTimes(2);
+		expect(unrelated).not.toHaveBeenCalled();
+	});
+
+	it("delivers to a verified external marker and rejects mismatched marker addresses before publishing", async () => {
+		const from = createMesh("ordinary-source");
+		const to = createMesh("recipient-home");
+		const owner = {};
+		const delivered = Promise.withResolvers<AgentMessageDelivery>();
+		const external = session("agy-fixture");
+		const handed = vi.fn(async (message: AgentMessageDelivery) => delivered.resolve(message));
+		const wrong = vi.fn(receiveNothing);
+		await from.register(session("source"), owner, receiveNothing);
+		await to.register(external, {}, handed);
+		await to.register(session("ordinary-decoy"), {}, wrong);
+		const [enrollment, directory] = rootMeshFiles("agy-fixture");
+		const row = JSON.parse(readFileSync(directory, "utf8"));
+		const marker = join(root, "agy-fixture.marker");
+		writeFileSync(
+			enrollment,
+			JSON.stringify({ ...JSON.parse(readFileSync(enrollment, "utf8")), sessionFile: marker }),
+		);
+		const externalRow = { ...row, homeSocket: "external:agy" };
+		const goodMarker = { peer: "agy-fixture", kind: "external-agy" };
+		writeFileSync(directory, JSON.stringify(externalRow));
+		writeFileSync(marker, JSON.stringify(goodMarker), { mode: 0o600 });
+		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
+		await expect(from.send("source", owner, "prime/AGY-FIXTURE", "marker delivery", {})).resolves.toMatchObject({
+			target: { sessionId: "agy-fixture", runtimeKind: "top-level" },
+			deliveryStatus: "stored",
+		});
+		expect(await delivered.promise).toMatchObject({ message: "marker delivery" });
+		for (const [badRow, badMarker] of [
+			[externalRow, { ...goodMarker, peer: "ordinary-decoy" }],
+			[externalRow, { ...goodMarker, kind: "ordinary" }],
+			[
+				{
+					...externalRow,
+					principal: JSON.parse(readFileSync(rootMeshFiles("ordinary-decoy")[1], "utf8")).principal,
+				},
+				goodMarker,
+			],
+			[{ ...externalRow, homeSocket: row.homeSocket }, goodMarker],
+		]) {
+			writeFileSync(directory, JSON.stringify(badRow));
+			writeFileSync(marker, JSON.stringify(badMarker));
+			await expect(from.send("source", owner, "agy-fixture", "must not publish", {})).rejects.toMatchObject({
+				code: "mesh_not_stored",
+			});
+		}
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(handed).toHaveBeenCalledTimes(1);
+		expect(wrong).not.toHaveBeenCalled();
 	});
 
 	it("publishes from one daemon context to another and acknowledges only after the recipient confirms", async () => {
@@ -1188,6 +1332,7 @@ process.disconnect();`,
 		let abandonOriginal: () => void;
 		let target: { activeSessionId: string; sessionPath: string; workerPid: number };
 		let received: ReturnType<typeof Promise.withResolvers<string>>;
+		let parkedNotice: ReturnType<typeof Promise.withResolvers<AgentMessageDelivery>>;
 		let mesh: CotalMesh;
 		let owner: object;
 		let stored: Awaited<ReturnType<CotalMesh["send"]>>;
@@ -1238,11 +1383,17 @@ process.disconnect();`,
 			const abandoned = task.name === earlyCleanup ? new AbortController() : undefined;
 			const releaseOn = abandoned ? AbortSignal.any([signal, abandoned.signal]) : signal;
 			const sendsWhileHeld = task.name.includes("sends from a woken root");
+			const notifiesFromParked = task.name.includes("notifies from the parked gate-watcher");
 			const started = await forkWakeSupervisor(plainSupervisor, releaseOn);
 			signal.throwIfAborted();
-			const opened = (await request({ type: "create", cwd: root, name: "target" })) as typeof target;
+			const opened = (await request({
+				type: "create",
+				cwd: root,
+				name: notifiesFromParked ? "gate-watcher" : "target",
+			})) as typeof target;
 			signal.throwIfAborted();
 			target = opened;
+			if (notifiesFromParked) await request({ type: "abort", activeSessionId: target.activeSessionId });
 			if (abandoned) {
 				original = started;
 				abandonOriginal = () => abandoned.abort();
@@ -1263,7 +1414,8 @@ process.disconnect();`,
 			owner = {};
 			const startEndpoint = vi.spyOn(CotalEndpoint.prototype, "start");
 			try {
-				await mesh.register(session("sender"), owner, async () => {});
+				parkedNotice = Promise.withResolvers<AgentMessageDelivery>();
+				await mesh.register(session("sender"), owner, async (delivery) => parkedNotice.resolve(delivery));
 				senderEndpoint = startEndpoint.mock.contexts.find(
 					(endpoint): endpoint is CotalEndpoint =>
 						endpoint instanceof CotalEndpoint && endpoint.card.name === "sender",
@@ -1564,6 +1716,21 @@ process.disconnect();`,
 			expect(await inbox()).toMatchObject({ num_pending: 1, num_ack_pending: 0 });
 			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 			expect(entriesFor(target.sessionPath, next.cotalId)).toEqual([]);
+		});
+
+		it("notifies from the parked gate-watcher without waking it or clearing its stop", async () => {
+			const heldPath = `${target.sessionPath}.held-inputs.json`;
+			const held = readFileSync(heldPath, "utf8");
+			const transcript = readFileSync(target.sessionPath, "utf8");
+			expect(JSON.parse(held)).toEqual({ paused: true });
+			const reply = await request({ type: "notify", target: "sender", message: "notice from the parked root" });
+			expect(reply).toMatchObject({ from: { sessionName: "gate-watcher" }, deliveryStatus: "stored" });
+			expect(await parkedNotice.promise).toMatchObject({ message: "notice from the parked root" });
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [{ name: "gate-watcher", state: "stopped" }],
+			});
+			expect(readFileSync(target.sessionPath, "utf8")).toBe(transcript);
+			expect(readFileSync(heldPath, "utf8")).toBe(held);
 		});
 
 		async function wakeWithName(name: string) {

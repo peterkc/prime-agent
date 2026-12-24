@@ -161,6 +161,7 @@ async function host(
 		settings?: Record<string, unknown>;
 		beforeOpen?: (faux: ReturnType<typeof fauxProvider>) => void;
 		allowCloseFailure?: boolean;
+		mesh?: Parameters<typeof openHostedSession>[0]["mesh"];
 	} = {},
 ) {
 	setSettings(options.settings);
@@ -179,6 +180,7 @@ async function host(
 			...(create ? { mode: "create", ...create } : { mode: "reopen" }),
 			selection: { model: faux.getModel() },
 			scheduleChildReopen,
+			mesh: options.mesh,
 		});
 		cleanups.push(() =>
 			options.allowCloseFailure ? hosted.close("restart").catch(() => {}) : hosted.close("restart"),
@@ -199,6 +201,69 @@ async function host(
 	bodyStarted = performance.now();
 	return { ...hosted, cell: cellIn.bind(null, hosted), cellIn, open, descriptor, runtime, faux };
 }
+
+it("lists current enrolled mesh peer addresses from Python without sending", async () => {
+	const meshRoot = join(dir, "mesh");
+	const mesh = { root: meshRoot, register: vi.fn(), close: vi.fn(), delete: vi.fn(), send: vi.fn() };
+	const f = await host({ mesh });
+	const enrolled = join(meshRoot, "enrollments");
+	const directory = join(meshRoot, "directory");
+	mkdirSync(enrolled, { recursive: true });
+	mkdirSync(directory);
+	const identity = `U${"A".repeat(55)}`;
+	function peer(id: string, name: string, homeSocket: string, agrees = true) {
+		const sessionFile = join(meshRoot, `${id}.fixture`);
+		writeFileSync(sessionFile, "fixture");
+		writeFileSync(
+			join(enrolled, `${id}.json`),
+			JSON.stringify({
+				sessionId: id,
+				sessionFile,
+				identity: { id: identity, seed: "fixture" },
+				lifecycleUid: "fixture",
+				allowSubscribe: [],
+			}),
+			{ mode: 0o600 },
+		);
+		writeFileSync(
+			join(directory, `${id}.json`),
+			JSON.stringify({
+				sessionId: id,
+				name,
+				homeSocket,
+				principal: `local.${agrees ? identity : `U${"B".repeat(55)}`}`,
+			}),
+		);
+		return { sessionId: id, sessionName: name, homeSocket };
+	}
+	const external = peer("agy", "agy", "external:agy");
+	const ordinary = peer("ordinary", "ordinary", "/fixture.sock");
+	peer(f.session.sessionId, "self", "/fixture.sock");
+	peer("stale", "stale", "/fixture.sock", false);
+	const cell = "print(pack(await agent_message.list_mesh_peers()))";
+	expect(payload(await f.cell(cell))).toEqual([external, ordinary]);
+	rmSync(join(enrolled, "ordinary.json"));
+	expect(payload(await f.cell(cell))).toEqual([external]);
+	const replacement = peer("ordinary", "renamed", "/fixture.sock");
+	expect(payload(await f.cell(cell))).toEqual([external, replacement]);
+	expect(mesh.send).not.toHaveBeenCalled();
+	expect(mesh.register).toHaveBeenCalledTimes(1);
+	expect(mesh.delete).not.toHaveBeenCalled();
+});
+
+it("refuses Python mesh discovery without Cotal", async () => {
+	const f = await host();
+	expect(
+		await f.cell(`
+try:
+    await agent_message.list_mesh_peers()
+except RuntimeError as exc:
+    print(str(exc))
+else:
+    raise AssertionError("native mesh discovery succeeded")
+`),
+	).toBe("Mesh peer discovery is not available in this session");
+});
 
 const childPrompt = "do work";
 const startChild = `a = await rlm.spawn('${childPrompt}', name='worker-a')`;

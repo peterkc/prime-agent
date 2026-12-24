@@ -146,6 +146,48 @@ it.each(["wait", "kill", "restart"])("refuses extra arguments to daemon %s witho
 	expect(output).not.toHaveBeenCalled();
 });
 
+it("refuses malformed notify selectors without contacting the default daemon", async () => {
+	const send = vi
+		.spyOn(daemonProtocol, "request")
+		.mockRejectedValue(new daemonProtocol.DaemonError("command_not_dispatched", "Fixture refused"));
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	for (const argv of [
+		["--json", "recipient", "--", "text"],
+		["--daemon-socket", "--json", "recipient", "--", "text"],
+		["--daemon-socket=--json", "--json", "recipient", "--", "text"],
+		["--daemon-socket", "socket", "--json", "--json", "recipient", "--", "text"],
+	]) {
+		await run(["notify", ...argv], main);
+		expect(process.exitCode).toBe(1);
+		expect(JSON.parse(output.mock.calls.at(-1)![0])).toMatchObject({ outcome: "failed" });
+	}
+	expect(send).not.toHaveBeenCalled();
+});
+
+it.for(["not stored", "lost reply", "invalid receipt"] as const)(
+	"prints one notify receipt for %s",
+	async (outcome) => {
+		const send = vi.spyOn(daemonProtocol, "request");
+		if (outcome === "not stored")
+			send.mockRejectedValueOnce(new daemonProtocol.DaemonError("mesh_not_stored", "No recipient"));
+		else if (outcome === "lost reply")
+			send.mockRejectedValueOnce(new daemonProtocol.DaemonError("command_result_uncertain", "Lost broker reply"));
+		else send.mockResolvedValueOnce({ deliveryStatus: "stored" });
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		const socket = join(dir, "selected.sock");
+		await run(["notify", "--daemon-socket", socket, "--json", "recipient", "--", "--daemon-socket is text"], main);
+		expect(send).toHaveBeenCalledExactlyOnceWith(
+			{ type: "notify", target: "recipient", message: "--daemon-socket is text" },
+			undefined,
+			socket,
+		);
+		const failed = outcome === "not stored";
+		expect(process.exitCode).toBe(failed ? 1 : 2);
+		expect(output).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({ outcome: failed ? "failed" : "unknown" });
+	},
+);
+
 it("runs later fixture cleanups even if an earlier cleanup throws", async () => {
 	const ran: string[] = [];
 	const first = new Error("daemon stop failed");

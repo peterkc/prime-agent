@@ -24,7 +24,12 @@ import { Check } from "typebox/value";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { readSessionHeader } from "./cotal-names.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
-import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
+import {
+	type AgentMessageDelivery,
+	type AgentSessionMessageEndpoint,
+	normalizeAgentSessionMessage,
+	type PeerRoot,
+} from "./messages.ts";
 import {
 	type AttachEventFrame,
 	type AttachmentSnapshot,
@@ -1089,6 +1094,37 @@ export async function supervise(
 		}
 		// Every other command changes a session, and only the state folder's owner may.
 		lease.assertHeld();
+		if (command.type === "notify") {
+			const candidates = [...roots.values()].filter(
+				(root) => normalizeStoredSessionName(root.descriptor.name)?.toLowerCase() === "gate-watcher",
+			);
+			if (candidates.length > 1) {
+				throw new DaemonError("mesh_not_stored", "This daemon has more than one session named gate-watcher");
+			}
+			const root = candidates[0];
+			const sessionId = root?.wakeMeshId ?? root?.endpoint?.sessionId;
+			const owner = root?.wakeMeshId ? root : root?.worker;
+			if (
+				!root ||
+				root.closing ||
+				root.removing ||
+				!mesh ||
+				!sessionId ||
+				!owner ||
+				!mesh.ownsEnrolledRoot(sessionId, owner, root.descriptor.sessionPath)
+			) {
+				throw new DaemonError("mesh_not_stored", "This daemon has no enrolled session named gate-watcher");
+			}
+			let message: string;
+			const target = command.target.trim();
+			try {
+				if (!target) throw new Error("Agent message target cannot be empty");
+				message = normalizeAgentSessionMessage(command.message);
+			} catch (error) {
+				throw new DaemonError("mesh_not_stored", String(error));
+			}
+			return mesh.send(sessionId, owner, target, message, {});
+		}
 		if (command.type === "create") {
 			const { root, worker } = await createRoot(command);
 

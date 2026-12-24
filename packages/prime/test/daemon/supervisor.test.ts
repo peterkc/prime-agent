@@ -134,6 +134,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"list",
 				"create",
 				"prompt",
+				"notify",
 				"attach",
 				"extension_ui_response",
 				"move",

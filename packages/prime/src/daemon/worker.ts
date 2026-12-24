@@ -23,7 +23,7 @@ import {
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
-import { assertMeshNameAvailable, readSessionHeader, withMeshName } from "./cotal-names.ts";
+import { assertMeshNameAvailable, listMeshPeers, readSessionHeader, withMeshName } from "./cotal-names.ts";
 import { workerDialogs } from "./dialogs.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
@@ -545,6 +545,10 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		);
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
+		handlers["agent_message.list_mesh_peers"] = async () => {
+			if (!mesh?.root) throw new Error("Mesh peer discovery is not available in this session");
+			return { peers: listMeshPeers(mesh.root, session.sessionId) };
+		};
 		handlers["compact.run"] = async ({ instructions }) => {
 			if (closing) throw new Error("Session is closing");
 			return session.requestCompaction(instructions);

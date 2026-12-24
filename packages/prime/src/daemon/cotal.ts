@@ -18,6 +18,7 @@ import {
 } from "@cotal-ai/core";
 import { getMeshDir, getSettingsPath } from "@earendil-works/pi-coding-agent";
 import {
+	assertExternalAgyPeer,
 	type DirectoryEntry,
 	directoryEntries,
 	directoryPath,
@@ -539,6 +540,18 @@ export class CotalMesh {
 		await deprovisionAgent({ servers: config.server, space: config.space, targetId: principal, lifecycleUid, creds });
 	}
 
+	/** Check an existing root sender without opening a worker or enrolling it. */
+	ownsEnrolledRoot(sessionId: string, owner: object, path: string): boolean {
+		const row = this.sessions.get(sessionId);
+		if (!row || row.owner !== owner || row.failure || row.abort.signal.aborted || !row.endpoint) return false;
+		try {
+			const proof = this.rootEnrollment(sessionId, canonicalSessionPath(path));
+			return row.endpoint.card.id === `local.${proof.principal}`;
+		} catch {
+			return false;
+		}
+	}
+
 	async send(
 		sessionId: string,
 		owner: object,
@@ -560,19 +573,27 @@ export class CotalMesh {
 		const endpoint = row.endpoint;
 		if (!endpoint) throw notStored(row.failure ?? "sender is not enrolled");
 		let recipient: DirectoryEntry;
-		let targetInfo: ReturnType<CotalMesh["peerInfo"]>;
+		let runtimeKind: AgentSessionMessageEndpoint["runtimeKind"];
 		try {
 			if (!row.connected) await untilConnected(row, endpoint, deadline);
 			row.abort.signal.throwIfAborted();
 			const rows = directoryEntries(meshRoot);
+			const resolveRecipient = (entry: DirectoryEntry) => {
+				if (entry.homeSocket === "external:agy") {
+					assertExternalAgyPeer(meshRoot, entry);
+					return { entry, kind: "top-level" as const };
+				}
+				const { header } = this.peerInfo(entry);
+				return { entry, kind: header.depth > 0 ? ("subagent" as const) : ("top-level" as const) };
+			};
 			const find = (selector: string) => {
 				const exact = rows.find((entry) => entry.sessionId === selector);
-				if (exact) return [{ entry: exact, info: this.peerInfo(exact) }];
+				if (exact) return [resolveRecipient(exact)];
 				const key = selector.toLowerCase();
 				return rows.flatMap((entry) => {
 					if (entry.idOnly || entry.name.toLowerCase() !== key) return [];
 					try {
-						return [{ entry, info: this.peerInfo(entry) }];
+						return [resolveRecipient(entry)];
 					} catch {
 						return [];
 					}
@@ -590,7 +611,7 @@ export class CotalMesh {
 						? `Ambiguous mesh target: ${matches.map(({ entry }) => entry.sessionId).join(", ")}`
 						: `Unknown mesh target ${JSON.stringify(target)}`,
 				);
-			({ entry: recipient, info: targetInfo } = matches[0]!);
+			({ entry: recipient, kind: runtimeKind } = matches[0]!);
 			if (Date.now() >= deadline) throw new Error("Mesh deadline elapsed before publish");
 		} catch (error) {
 			throw notStored(meshError(error));
@@ -622,7 +643,7 @@ export class CotalMesh {
 					sessionId: recipient.sessionId,
 					activeSessionId: recipient.sessionId,
 					sessionName: recipient.idOnly ? recipient.sessionId : recipient.name,
-					runtimeKind: targetInfo.header.depth > 0 ? "subagent" : "top-level",
+					runtimeKind,
 				},
 				message,
 				deliveryStatus: "stored",
