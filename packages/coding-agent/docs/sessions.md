@@ -73,7 +73,9 @@ Both same-filesystem and cross-filesystem moves copy, fsync and verify before pu
 
 After an interruption, the source daemon uses its move journal. If the parent transcript has not been published and a child transcript is open at the destination, recovery skips the move. Close the writer before trying again.
 
-On rollback, recovery restores the original session. It removes the destination artifact copy only if it matches the verified copy. If the files changed, verification fails or an older journal has no digest, recovery keeps the folder beside the destination as `<sessionId>.kept-<uuid>` and reports the backup path. Check that folder for new work before deleting it. If the rename fails, recovery stays pending.
+On rollback, recovery restores the original session. If both the original transcript and its backup are missing, recovery stays pending and leaves the destination files in place.
+
+Recovery removes the destination artifact copy only if it matches the verified copy. If the files changed, verification fails or an older journal has no digest, recovery keeps the folder beside the destination as `<sessionId>.kept-<device>-<inode>` and reports the backup path. The device and inode identify the copied folder, so a retry can report the same backup after an interruption. Check that folder for new work before deleting it. If the rename fails or a different folder occupies that name, recovery stays pending.
 
 A published target ledger and imported tombstones remain after rollback, including a ledger created by this move. It is seeded from other target sessions before publication and becomes shared state. Imported tombstones refer only to unpublished target paths; later ledger appends do not keep recovery pending. After publication, recovery verifies the moved transcripts and archives, finishes redirects and mesh updates, and reports original backups for manual cleanup. Recovery does not recursively delete originals. Keep any reported backups until the target and inherited evidence have been checked. When cleaning up original artifact contents, preserve `.relocated` records and their directories; external forks still need them.
 

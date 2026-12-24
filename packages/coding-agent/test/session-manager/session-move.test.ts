@@ -767,7 +767,7 @@ function segmentedFixture(gitEdge?: "direct" | "cut") {
 async function moveCrash(f: ReturnType<typeof segmentedFixture>, point: string) {
 	const moveUrl = new URL("../../src/core/session-move.ts", import.meta.url).href;
 	const script = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
-import {relocateSession,acquireSessionMoveLeases} from ${JSON.stringify(moveUrl)};
+import {relocateSession,acquireSessionMoveLeases,recoverSessionMove} from ${JSON.stringify(moveUrl)};
 const [paths,cwd,point]=JSON.parse(process.argv[1]); const rename=fs.renameSync;
 fs.renameSync=(from,to)=>{ const archive=to.endsWith('/archive/'+paths.sessionId);
 const active=to===paths.targetFile; const redirect=to===paths.sourceFile+'.relocated';
@@ -784,6 +784,10 @@ if(point==='ledger-eexist-before-cleanup')fs.copyFileSync(from,to);
 link(from,to);if(point==='ledger-link-after')process.exit(73);};
 const rm=fs.rmSync;fs.rmSync=(path,...args)=>{if(point==='ledger-eexist-before-cleanup'&&path===paths.journalPath+'.ledger-moving')process.exit(73);return rm(path,...args);};
 syncBuiltinESMExports(); const leases=acquireSessionMoveLeases(paths,paths.agentDir);
+if(point==='kept-after') {
+  await recoverSessionMove({...paths,callbacks:{acquireLeases:()=>({...leases,onRename:()=>process.exit(73)})}});
+  process.exit(74);
+}
 await relocateSession({paths,targetCwd:cwd,targetSocket:'new.sock',callbacks:{suspend:async()=>true,resume:async()=>{},writeMeshRecords:async()=>{if(point==='mesh-after')process.exit(73);},releaseClaim:()=>{},releaseLeases:()=>leases.release()}}); process.exit(74);`;
 	const child = spawnHidden(
 		process.execPath,
@@ -1049,6 +1053,71 @@ describe("uncommitted move recovery (peterkc/prime-agent#625)", () => {
 		expect(result.backups).toEqual([]);
 		expect(readFileSync(f.paths.sourceFile)).toEqual(sourceParent);
 		expect(existsSync(f.paths.targetArtifactRoot)).toBe(false);
+	});
+
+	it.each(["fsync failure", "process exit"])("reports the kept folder after a post-rename %s", async (failure) => {
+		const state = await interruptedMove();
+		const { f, journal } = state;
+		const { paths } = f;
+		writeFileSync(join(paths.targetArtifacts, "new"), "keep");
+		const { dev, ino } = lstatSync(paths.targetArtifacts, { bigint: true });
+		if (failure === "process exit") {
+			await moveCrash(f, "kept-after");
+			expect(existsSync(paths.sourceFile)).toBe(false);
+		} else {
+			const root = lstatSync(paths.targetArtifactRoot, { bigint: true });
+			const sync = fs.fsyncSync;
+			vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+				if (fs.fstatSync(fd, { bigint: true }).ino === root.ino) throw new Error("directory sync failed");
+				sync(fd);
+			});
+			syncBuiltinESMExports();
+			const failed = await recover(f);
+			expect(failed.status).toBe("pending");
+			expect(failed.messages.join(" ")).toContain("directory sync failed");
+		}
+		expect(readFileSync(paths.journalPath)).toEqual(journal);
+		expect(existsSync(paths.targetArtifacts)).toBe(false);
+		const kept = await recoverWithBackup(state);
+		expect(kept).toBe(`${paths.targetArtifacts}.kept-${dev}-${ino}`);
+		expect(readdirSync(paths.targetArtifactRoot)).toEqual([basename(kept)]);
+		expect(readFileSync(join(kept, "new"), "utf8")).toBe("keep");
+	});
+
+	it("stays pending if the kept folder was replaced before retry", async () => {
+		const f = fixture();
+		const j = journalState(f, "committing", "promoted");
+		const journal = readFileSync(j.journalPath);
+		const { dev, ino } = lstatSync(j.targetArtifacts, { bigint: true });
+		const kept = `${j.targetArtifacts}.kept-${dev}-${ino}`;
+		renameSync(j.targetArtifacts, join(home, "moved-away"));
+		mkdirSync(kept);
+		writeFileSync(join(kept, "other"), "foreign");
+		const result = await recover(f);
+		expect(result.status).toBe("pending");
+		expect(result.backups).toEqual([]);
+		expect(result.messages.join(" ")).toContain(kept);
+		expect(readFileSync(join(kept, "other"), "utf8")).toBe("foreign");
+		expect(readFileSync(j.journalPath)).toEqual(journal);
+	});
+
+	it("keeps the last copies when a committed move loses its target transcript", async () => {
+		const f = segmentedFixture();
+		const { paths } = f;
+		mkdirSync(paths.sourceArtifacts);
+		writeFileSync(join(paths.sourceArtifacts, "only.bin"), "keep");
+		await moveCrash(f, "journal-committed-after");
+		rmSync(paths.sourceBackup);
+		rmSync(paths.sourceArtifacts, { recursive: true });
+		rmSync(dirname(f.archive), { recursive: true });
+		rmSync(paths.targetFile);
+		const archive = sessionArchivePath(paths.targetFile, paths.sessionId, 0);
+		const files = [join(paths.targetArtifacts, "only.bin"), archive, paths.journalPath];
+		const bytes = files.map((file) => readFileSync(file));
+		const result = await recover(f);
+		expect(result.status).toBe("pending");
+		expect(result.messages.join(" ")).toContain("source transcript and its backup");
+		expect(files.map((file) => readFileSync(file))).toEqual(bytes);
 	});
 
 	it("keeps the journal and changed folder when the backup rename fails", async () => {

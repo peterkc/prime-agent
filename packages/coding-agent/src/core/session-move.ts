@@ -1201,6 +1201,8 @@ export async function rollbackSessionMove(
 	if (!valid.ok) return report(journal, "pending", [valid.reason]);
 	if (present(journal.targetFile))
 		return report(journal, "pending", ["Target exists; recovery must inspect it before any rollback"]);
+	if (!present(journal.sourceFile) && !present(journal.sourceBackup))
+		return report(journal, "pending", ["Cannot roll back: the source transcript and its backup are missing"]);
 	const errors: string[] = [];
 	const backups: SessionMoveBackup[] = [];
 	const staging = `${journal.journalPath}.ledger-moving`;
@@ -1236,22 +1238,28 @@ export async function rollbackSessionMove(
 	for (const path of [journal.targetArtifacts, journal.fileTemporary, journal.artifactTemporary]) {
 		try {
 			if (path !== journal.fileTemporary && !journal.artifactsPresent) continue;
-			// Promotion is only attempted after the committing journal is durable.
-			if (path === journal.targetArtifacts && journal.phase !== "committing" && journal.phase !== "committed")
-				continue;
-			if (!present(path)) continue;
 			if (path === journal.targetArtifacts) {
-				if (!journal.artifactIdentity)
-					throw new Error("Artifact ownership is unknown; keep the journal for recovery");
-				if (artifactIdentity(path) !== journal.artifactIdentity) continue;
+				// Promotion is only attempted after the committing journal is durable.
+				if (journal.phase !== "committing" && journal.phase !== "committed") continue;
+				const identity = journal.artifactIdentity;
+				const kept = identity && `${path}.kept-${identity.replace(":", "-")}`;
+				// A previous rollback may have renamed the folder before it could report the backup.
+				if (kept && present(kept)) {
+					if (artifactIdentity(kept) !== identity)
+						throw new Error(`Kept artifact folder ownership changed: ${kept}`);
+					backups.push({ path: kept, reason: "Destination artifacts kept during an earlier rollback" });
+					continue;
+				}
+				if (!present(path)) continue;
+				if (!kept) throw new Error("Artifact ownership is unknown; keep the journal for recovery");
+				if (artifactIdentity(path) !== identity) continue;
 				const reason = destinationBackupReason(journal);
 				if (reason) {
-					const kept = `${path}.kept-${randomUUID()}`;
 					renameAbsent(path, kept, onRename);
 					backups.push({ path: kept, reason });
 					continue;
 				}
-			}
+			} else if (!present(path)) continue;
 			rmSync(path, { recursive: true });
 			fsyncPath(dirname(path));
 		} catch (error) {
