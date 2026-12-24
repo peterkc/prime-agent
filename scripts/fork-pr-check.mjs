@@ -16,6 +16,7 @@ const testFilePattern =
 const codeFilePattern = /\.(?:[cm]?[jt]sx?|py)$/;
 const runnableTestPattern = /^(packages\/[^/]+)\/(.+\.(?:test|spec)\.[cm]?[jt]sx?)$/;
 const seeds = [17, 43, 101];
+const shuffledRunTimeoutMs = 20 * 60_000;
 
 function git(args) {
 	return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
@@ -113,7 +114,15 @@ function runShuffled(files) {
 		for (const seed of seeds) {
 			console.log(`\n${pkg}, seed ${seed}: ${tests.join(" ")}`);
 			const [command, args] = shuffledCommand(pkg, tests, seed);
-			const result = spawnSync(command, args, { cwd: resolve(root, pkg), stdio: "inherit" });
+			const result = spawnSync(command, args, {
+				cwd: resolve(root, pkg),
+				stdio: "inherit",
+				timeout: shuffledRunTimeoutMs,
+			});
+			if (result.error?.code === "ETIMEDOUT") {
+				console.error(`${pkg}, seed ${seed}: shuffled test run hit the time limit (${shuffledRunTimeoutMs / 1000}s).`);
+				return false;
+			}
 			if (result.status !== 0) return false;
 		}
 	}
