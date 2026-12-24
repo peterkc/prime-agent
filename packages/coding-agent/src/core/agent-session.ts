@@ -257,6 +257,7 @@ import {
 	type HarnessDigestDetails,
 	HEARTBEAT_PROMPT_CUSTOM_TYPE,
 	HEARTBEAT_PROMPT_PREVIEW_LABEL,
+	IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
 	IPYTHON_STATE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 	isSessionSlashCommandMessage,
@@ -951,6 +952,10 @@ export function classifyNextTurnContext(messages: readonly CustomMessage[]): Nex
 	const ordinary: CustomMessage[] = [];
 	const recovered: CustomMessage[] = [];
 	for (const message of messages) {
+		if (message.customType === IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE && message.details === "failure") {
+			ordinary.push(message);
+			continue;
+		}
 		switch (message.customType) {
 			case IPYTHON_STATE_RESTORED_CUSTOM_TYPE:
 			case PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE:
@@ -12725,10 +12730,17 @@ export class AgentSession {
 				onRestore: notifyRestore
 					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,
-				onSnapshotNotice: (content) => {
-					void this.sendCustomMessage({ customType: "ipython_snapshot_notice", content, display: true }).catch(
-						() => {},
-					);
+				onSnapshotNotice: (content, kind) => {
+					if (kind === "failure") {
+						this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
+							(message) =>
+								message.customType !== IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE || message.details !== "failure",
+						);
+					}
+					void this.sendCustomMessage(
+						{ customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, content, display: true, details: kind },
+						{ deliverAs: "nextTurn" },
+					).catch(() => {});
 				},
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {

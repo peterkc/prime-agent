@@ -5,7 +5,7 @@ import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@eare
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDeferred, type ExecuteResult, ReplKernelManager } from "../src/core/kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
-import { IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
+import { IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, IPYTHON_STATE_RESTORED_CUSTOM_TYPE } from "../src/core/messages.js";
 import type { ReloadInputSnapshot } from "../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { SessionManager } from "../src/core/session-manager.js";
@@ -280,6 +280,95 @@ describe("daemon automatic reload", () => {
 			expect(f.captured).toEqual([]);
 		},
 	);
+	it.each(["failure", "moved", "both", "with unrelated pending text"] as const)(
+		"handles pending Python snapshot notices during automatic reload: %s",
+		async (mode) => {
+			const f = await fixture(),
+				h = f.hs[0]!;
+			const api = getApiProvider(h.faux.api)!;
+			const pending: string[] = [];
+			for (const kind of ["failure", "moved"] as const) {
+				if ((mode === "failure" && kind !== "failure") || (mode === "moved" && kind !== "moved")) continue;
+				const content = `snapshot fixture: ${kind}`;
+				pending.push(content);
+				await h.session.sendCustomMessage(
+					{ customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, content, display: true, details: kind },
+					{ deliverAs: "nextTurn" },
+				);
+			}
+			if (mode === "with unrelated pending text") {
+				await h.session.sendCustomMessage(
+					{ customType: "fixture", content: "unrelated", display: true },
+					{ deliverAs: "nextTurn" },
+				);
+			}
+			await f.flush(2);
+			expect(f.captured).toEqual(mode === "with unrelated pending text" ? [] : ["0"]);
+			if (mode === "with unrelated pending text") return;
+			expect(h.session.getPendingNextTurnMessageSnapshots().map((m) => m.content)).toEqual(pending);
+			const recovery = h.session.getNextTurnRecoverySnapshot();
+			expect(recovery.ordinary.map((m) => m.details)).toEqual(mode === "moved" ? [] : ["failure"]);
+			expect(recovery.recovered.map((m) => m.details)).toEqual(mode === "failure" ? [] : ["moved"]);
+			registerApiProvider(api);
+			const delivered: string[] = [];
+			h.setResponses([
+				(context) => {
+					delivered.push(...context.messages.map(getMessageText).filter((text) => pending.includes(text)));
+					return fauxAssistantMessage("first reply");
+				},
+			]);
+			await h.session.prompt("first prompt");
+			expect(delivered).toEqual(pending);
+			expect(h.session.getPendingNextTurnMessageSnapshots()).toEqual([]);
+		},
+	);
+	it.each(["during the final answer", "multiple failures"] as const)(
+		"queues snapshot notices without steering the active turn: %s",
+		async (mode) => {
+			const root = mkdtempSync(join(tmpdir(), "daemon-reload-snapshot-notice-"));
+			roots.push(root);
+			const persisted = SessionManager.create(root, join(root, "sessions"));
+			persisted.flushNow();
+			vi.spyOn(ReplKernelManager.prototype, "start").mockResolvedValue(undefined);
+			vi.spyOn(ReplKernelManager.prototype, "restoreState").mockResolvedValue(null);
+			vi.spyOn(ReplKernelManager.prototype, "execute").mockResolvedValue({
+				status: "ok",
+				stdout: "",
+				stderr: "",
+				durationMs: 0,
+			});
+			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
+			const f = await fixture(1, undefined, persisted.getSessionFile()!);
+			const h = f.hs[0]!;
+			const session = h.session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner };
+			const manager = (await session._ipythonKernelProvisioner.ensure()) as ReplKernelManager;
+			const send = manager.reportSnapshotNotice.bind(manager) as (notice: string, kind: string) => void;
+			const failure = "The previous snapshot was kept; the next save moves it aside.";
+			if (mode === "during the final answer") {
+				const extraReply = vi.fn(() => fauxAssistantMessage("extra answer"));
+				h.setResponses([
+					() => {
+						send(failure, "failure");
+						return fauxAssistantMessage("only answer");
+					},
+					extraReply,
+				]);
+				await h.session.prompt("one turn");
+				expect(extraReply).not.toHaveBeenCalled();
+				expect(h.session.getPendingNextTurnMessageSnapshots().map((m) => m.content)).toEqual([failure]);
+			} else {
+				send("older failure", "failure");
+				send("Previous pair kept as kernel-state.unrestored-example.dill.", "moved");
+				send(failure, "failure");
+				const pending = h.session.getNextTurnRecoverySnapshot();
+				expect(pending.ordinary.map((m) => m.content)).toEqual([failure]);
+				expect(pending.recovered.map((m) => m.content)).toEqual([
+					"Previous pair kept as kernel-state.unrestored-example.dill.",
+				]);
+			}
+		},
+	);
+
 	it.each([
 		{ reloads: 1, scenario: "with no prior losses" },
 		{ reloads: 2, scenario: "with unreadable snapshot diagnostics" },

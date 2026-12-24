@@ -33,7 +33,12 @@ import { createGoalContextMessage, GOAL_STATE_CUSTOM_TYPE, restoreGoalState } fr
 import { GUARDED_ORIGIN, GUARDED_READ, guardedOrigins } from "../../src/core/guarded-turn.js";
 import { type HostRequestHandlers, type KernelClient, ReplKernelManager } from "../../src/core/kernel/index.js";
 import { manifestPathIn, type RestoreResult } from "../../src/core/kernel/state-snapshot.js";
-import { type CustomMessage, convertToLlm, createRlmChildTerminalNoticeMessage } from "../../src/core/messages.js";
+import {
+	type CustomMessage,
+	convertToLlm,
+	createRlmChildTerminalNoticeMessage,
+	IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
+} from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../../src/core/session-manager.js";
@@ -897,6 +902,17 @@ describe("AgentSession compaction", () => {
 			{ customType: "ipython_state_restored", content: "marker:restored", display: true },
 			{ deliverAs: "nextTurn" },
 		);
+		for (const kind of ["failure", "moved"] as const) {
+			await h.session.sendCustomMessage(
+				{
+					customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
+					content: `marker:snapshot-${kind}`,
+					display: true,
+					details: kind,
+				},
+				{ deliverAs: "nextTurn" },
+			);
+		}
 		h.setResponses([fauxAssistantMessage("resumed")]);
 		await h.session.prompt("marker:primary");
 		await addBlock("goal_context", "goal2");
@@ -909,6 +925,8 @@ describe("AgentSession compaction", () => {
 			"marker:live1",
 			"marker:beads1",
 			"marker:restored",
+			"marker:snapshot-failure",
+			"marker:snapshot-moved",
 			"marker:primary",
 			"marker:live2",
 			"marker:beads2",
@@ -930,10 +948,11 @@ describe("AgentSession compaction", () => {
 		expect(requests).toHaveLength(4);
 		for (const request of requests) {
 			const view = request.messages.map(getMessageText);
-			expect(view.slice(1, 12)).toEqual([
+			expect(view.slice(1, 13)).toEqual([
 				"[python-state: superseded]",
 				"[earlier goal turn]",
 				"[beads-context: superseded]",
+				"marker:snapshot-moved",
 				"marker:primary",
 				"resumed",
 				"[earlier goal turn]",

@@ -7,6 +7,7 @@ import {
 	closeSync,
 	existsSync,
 	fchmodSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	renameSync,
@@ -62,6 +63,7 @@ import {
 	raceStartupWithAbort,
 	type ScratchIndex,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
+	type SnapshotNoticeKind,
 } from "./shared.js";
 import {
 	DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -132,12 +134,18 @@ interface InternalExecuteResult extends ExecuteResult {
 
 type SnapshotWriteState =
 	| { readonly kind: "unrestored" }
-	| { readonly kind: "failed"; readonly reason: string; userCellSent: boolean }
+	| { readonly kind: "failed"; readonly reason: string; userCellSent: boolean; reported?: true }
 	| { readonly kind: "ready"; readonly restored?: RestoreResult };
 
 function unrestoredPath(path: string, id: string): string {
 	const extension = extname(path);
 	return `${path.slice(0, path.length - extension.length)}.unrestored-${id}${extension}`;
+}
+
+function moveSnapshotFile(from: string, to: string): boolean {
+	if (!lstatSync(from, { throwIfNoEntry: false })) return false;
+	renameSync(from, to);
+	return true;
 }
 
 interface ArchiveStream {
@@ -780,7 +788,7 @@ export class ReplKernelManager {
 		} else {
 			this.pendingRebootstrap = false;
 		}
-		this.completeIdleRestore(restored);
+		this.completeRestore(restored);
 	}
 
 	/** Returns false on bootstrap failure. Never throws. */
@@ -874,22 +882,36 @@ export class ReplKernelManager {
 			return false;
 		}
 		if (!code) this.pendingRebootstrap = false;
-		this.completeIdleRestore(this.lastRestoreResult ?? null);
+		this.completeRestore(this.lastRestoreResult ?? null);
 		return true;
 	}
 
-	private completeIdleRestore(restored: RestoreResult | null): void {
+	private completeRestore(restored: RestoreResult | null): void {
 		const parkReason = this.idleParkReason;
-		if (!parkReason) return;
-		this.idleParkReason = undefined;
-		this.idleRestoreNotice = this.options.onIdleRestore?.(restored, parkReason === "crash", this.lastRestoreFailure);
+		if (parkReason) {
+			this.idleParkReason = undefined;
+			this.idleRestoreNotice = this.options.onIdleRestore?.(
+				restored,
+				parkReason === "crash",
+				this.lastRestoreFailure,
+			);
+			if (this.snapshotWrite.kind === "failed") this.snapshotWrite.reported = true;
+		} else if (!restored) {
+			this.reportRestoreFailure();
+		}
+	}
+
+	reportRestoreFailure(): void {
+		const write = this.snapshotWrite;
+		if (write.kind !== "failed" || write.reported) return;
+		write.reported = true;
+		this.options.onRestoreFailure?.(write.reason);
 	}
 
 	private skipRestoreAfterFailedRepair(reason: string): void {
 		// The repair already tried this snapshot. The next child must not retry it or save over it.
 		this.pendingRestore = false;
 		this.snapshotWrite = { kind: "failed", reason, userCellSent: false };
-		if (!this.idleParkReason) this.options.onRestoreFailure?.(reason);
 	}
 
 	/** Kill the current child and settle at clean idle, so the next start spawns fresh. */
@@ -1946,12 +1968,11 @@ export class ReplKernelManager {
 		const payload = unrestoredPath(cfg.path, id);
 		const manifest = unrestoredPath(cfg.manifestPath, id);
 		let movedPayload = false;
-		const hasManifest = existsSync(cfg.manifestPath);
+		let movedManifest = false;
 		try {
 			if (existsSync(payload) || existsSync(manifest)) throw new Error("Recovery destination already exists");
-			renameSync(cfg.path, payload);
-			movedPayload = true;
-			if (hasManifest) renameSync(cfg.manifestPath, manifest);
+			movedPayload = moveSnapshotFile(cfg.path, payload);
+			movedManifest = moveSnapshotFile(cfg.manifestPath, manifest);
 		} catch (error) {
 			this.appendKernelDiagnostic(
 				`Could not move the previous Python snapshot aside; not saving: ${errorMessage(error)}`,
@@ -1968,9 +1989,9 @@ export class ReplKernelManager {
 			return false;
 		}
 		this.snapshotWrite = { kind: "ready" };
-		this.reportSnapshotNotice(
-			`Previous Python snapshot kept as ${basename(payload)}${hasManifest ? ` and ${basename(manifest)}` : ""}.`,
-		);
+		const retained = [movedPayload ? basename(payload) : "", movedManifest ? basename(manifest) : ""].filter(Boolean);
+		if (retained.length)
+			this.reportSnapshotNotice(`Previous Python snapshot kept as ${retained.join(" and ")}.`, "moved");
 		return true;
 	}
 
@@ -2080,10 +2101,8 @@ export class ReplKernelManager {
 	}
 
 	/**
-	 * Arm the one-shot post-restore snapshot skip: the bootstrap-scheduled snapshot would
-	 * rewrite identical content, or after a failed restore clobber the healthy on-disk
-	 * copy with a skills-only payload. Call after the bootstrap succeeds — its own
-	 * settled execution must not defeat the arm.
+	 * Skip a redundant snapshot from bootstrap. The write state, not this skip, protects
+	 * an unrestored snapshot. Arm after bootstrap so its execution has already settled.
 	 */
 	markRestoredNamespaceFresh(): void {
 		if (this.restoredManifestStat === undefined) return; // no attempted non-repair restore to match
@@ -2387,8 +2406,8 @@ export class ReplKernelManager {
 		return this.idleShutdown?.promise;
 	}
 
-	reportSnapshotNotice(notice: string): void {
-		if (this.options.onSnapshotNotice) this.options.onSnapshotNotice(notice);
+	reportSnapshotNotice(notice: string, kind: SnapshotNoticeKind): void {
+		if (this.options.onSnapshotNotice) this.options.onSnapshotNotice(notice, kind);
 		else this.snapshotNotices.push(notice);
 	}
 

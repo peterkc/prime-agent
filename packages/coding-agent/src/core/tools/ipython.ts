@@ -22,6 +22,7 @@ import {
 	MAX_ARCHIVE_STREAM_CHARS,
 	ReplKernelManager,
 	type ScratchIndex,
+	type SnapshotNoticeKind,
 } from "../kernel/index.js";
 import {
 	kernelNotice,
@@ -368,7 +369,7 @@ export interface IpythonToolOptions {
 	 */
 	onRestore?: (result: RestoreResult) => void;
 	/** Report a failed whole restore or the recovery filenames before the active snapshot is replaced. */
-	onSnapshotNotice?: (text: string) => void;
+	onSnapshotNotice?: (text: string, kind: SnapshotNoticeKind) => void;
 	/**
 	 * Fires once per kernel start when installed Python skills failed to import
 	 * into the kernel (skill import name -> import error), so the session can tell
@@ -601,7 +602,11 @@ export class IpythonKernelProvisioner {
 						}
 					: undefined,
 				onRestoreFailure: snapshotDir
-					? (reason) => m.reportSnapshotNotice(formatSnapshotRestoreNotice(snapshotDir, null, reason))
+					? (reason) => {
+							this._lastRestore = undefined;
+							const notice = formatSnapshotRestoreNotice(snapshotDir, null, reason);
+							if (notice) m.reportSnapshotNotice(notice, "failure");
+						}
 					: undefined,
 				onSnapshotNotice: this.options?.onSnapshotNotice,
 				stderrLogPath: snapshotDir ? join(snapshotDir, "kernel-stderr.log") : undefined,
@@ -662,8 +667,11 @@ export class IpythonKernelProvisioner {
 				this._lastRestore = result;
 				if (result && (result.restored.length || result.failed.length)) {
 					this.options?.onRestore?.(result);
-				} else if (!result) {
-					m.reportSnapshotNotice(formatSnapshotRestoreNotice(snapshotDir, null, m.lastRestoreFailure));
+				} else if (result) {
+					const notice = formatSnapshotRestoreNotice(snapshotDir, result);
+					if (notice) m.reportSnapshotNotice(notice, "skipped");
+				} else {
+					m.reportRestoreFailure();
 				}
 			}
 			return m;
@@ -745,7 +753,7 @@ function formatSnapshotRestoreNotice(
 	result: RestoreResult | null,
 	reason?: string,
 	idleSaveCrashed?: boolean,
-): string {
+): string | undefined {
 	const lost = new Set(result?.failed.map(({ name }) => name));
 	let diagnostics = "";
 	try {
@@ -758,9 +766,19 @@ function formatSnapshotRestoreNotice(
 		diagnostics = " The snapshot manifest could not be read; some lost names may not be listed.";
 	}
 	for (const name of result?.restored ?? []) lost.delete(name);
+	if (idleSaveCrashed === undefined && result) {
+		return lost.size
+			? kernelNotice(
+					"[python-state-restored]",
+					"No Python names were saved in the snapshot.",
+					"These names were skipped",
+					[...lost],
+				)
+			: undefined;
+	}
 	const outcome = result
 		? `Saved values were restored for ${result.restored.length} names.`
-		: `The saved state could not be restored. The previous snapshot was kept. Re-create any variables, imports, or loaded data you need.${reason ? ` Reason: ${reason.replace(/[\p{Cc}\u2028\u2029]/gu, " ").slice(0, 300)}` : ""}`;
+		: `The saved state could not be restored. The previous snapshot was kept. After a new Python cell, the next save keeps the old files as kernel-state.unrestored-<id>.dill and kernel-state.unrestored-<id>.json in the session artifacts. Re-create any variables, imports, or loaded data you need.${reason ? ` Reason: ${reason.replace(/[\p{Cc}\u2028\u2029]/gu, " ").slice(0, 300)}` : ""}`;
 	const restart =
 		idleSaveCrashed === undefined
 			? "Your Python kernel is starting fresh."
