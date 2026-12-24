@@ -1,3 +1,4 @@
+import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
@@ -37,5 +38,26 @@ export async function wire(path: string) {
 	} catch (error) {
 		close();
 		throw error;
+	}
+}
+
+// A worker can disappear while its supervisor still owns the client socket.
+export async function whileWorkersLive<T>(pending: Promise<T>, label: string, ...workers: ChildProcess[]): Promise<T> {
+	const stop = new AbortController();
+	try {
+		return await Promise.race([
+			pending,
+			...workers.map(async (worker) => {
+				const [code, signal] =
+					worker.exitCode !== null || worker.signalCode !== null
+						? [worker.exitCode, worker.signalCode]
+						: await once(worker, "exit", { signal: stop.signal }).catch((error: unknown) => {
+								throw new Error(`${label}: worker ${worker.pid} error: ${String(error)}`, { cause: error });
+							});
+				throw new Error(`${label}: worker ${worker.pid} exited (${signal ?? code})`);
+			}),
+		]);
+	} finally {
+		stop.abort();
 	}
 }
