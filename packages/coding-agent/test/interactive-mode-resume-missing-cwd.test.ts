@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Editor, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import type { AgentSession } from "../src/core/agent-session.ts";
 import { SessionReplacementRefusedError } from "../src/core/agent-session-runtime.ts";
 import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -24,15 +25,19 @@ type ResumeContext = {
 	promptForMissingSessionCwd: unknown;
 	recoverSessionReplacementRefusal: unknown;
 	resumeSession: unknown;
-	switchToForkedSession: unknown;
+	switchToForkedSession: (sourcePath: string, cwd: string) => Promise<{ cancelled: boolean }>;
 };
 
 type InteractiveModePrototype = {
+	bindCurrentSessionExtensions(this: ResumeContext): Promise<void>;
+	getPathCommandArgument(text: string, command: string): string | undefined;
+	handleImportCommand(text: string): Promise<void>;
+	setupEditorSubmitHandler(this: ResumeContext & { defaultEditor: Editor }): void;
 	handleResumeSession(this: ResumeContext, sessionPath: string): Promise<{ cancelled: boolean }>;
 	promptForMissingSessionCwd: unknown;
 	recoverSessionReplacementRefusal: unknown;
 	resumeSession: unknown;
-	switchToForkedSession: unknown;
+	switchToForkedSession: (sourcePath: string, cwd: string) => Promise<{ cancelled: boolean }>;
 };
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrototype;
@@ -183,6 +188,107 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 			expect(showError).toHaveBeenCalledExactlyOnceWith("Failed to resume session: session held");
 			expect(handleFatalRuntimeError).not.toHaveBeenCalled();
 			expect(mode.editor.getText()).toBe("unsent draft");
+		},
+	);
+
+	it.for([
+		{ entry: "/resume", failureKind: "plain" },
+		{ entry: "/import", failureKind: "plain" },
+		{ entry: "extension switchSession", failureKind: "plain" },
+		{ entry: "/resume", failureKind: "held" },
+	] as const)(
+		"keeps the session and draft when $entry cannot fork ($failureKind)",
+		async ({ entry, failureKind }, { onTestFinished }) => {
+			const {
+				context,
+				currentCwd,
+				currentSessionDir,
+				sessionPath,
+				original,
+				switchSession,
+				showError,
+				handleFatalRuntimeError,
+			} = setup({ choice: "fork", switchCancelled: false });
+			const message = failureKind === "held" ? "session held" : "cannot write fork";
+			const error =
+				failureKind === "held"
+					? new Error(message, {
+							cause: Object.assign(new Error("transcript locked"), { code: "session_already_active" }),
+						})
+					: new Error(message);
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom").mockImplementationOnce(() => {
+				throw error;
+			});
+			onTestFinished(() => {
+				forkFrom.mockRestore();
+			});
+			const session = context.sessionManager;
+			const modeContext = {
+				...context,
+				editor: new Editor(new TuiMainScreen(new VirtualTerminal()), getEditorTheme()),
+			};
+			const forkAttempt = vi.spyOn(modeContext, "switchToForkedSession");
+			onTestFinished(() => {
+				forkAttempt.mockRestore();
+			});
+			const { editor } = modeContext;
+			editor.setText("unsent draft");
+
+			if (entry === "/import") {
+				const mode = Object.assign(modeContext, {
+					runtimeHost: {
+						switchSession,
+						importFromJsonl: vi.fn(async () => {
+							throw new MissingSessionCwdError({
+								sessionFile: sessionPath,
+								sessionCwd: join(currentCwd, "renamed-away"),
+								fallbackCwd: currentCwd,
+							});
+						}),
+					},
+					defaultEditor: editor,
+					getPathCommandArgument: interactiveModePrototype.getPathCommandArgument,
+					handleImportCommand: interactiveModePrototype.handleImportCommand,
+					showExtensionConfirm: vi.fn(async () => true),
+				});
+				interactiveModePrototype.setupEditorSubmitHandler.call(mode);
+				await editor.onSubmit?.(`/import "${sessionPath}"`);
+			} else if (entry === "extension switchSession") {
+				const bindExtensions = vi.fn<AgentSession["bindExtensions"]>(async () => {});
+				const mode = Object.assign(modeContext, {
+					handleResumeSession: interactiveModePrototype.handleResumeSession,
+					session: { bindExtensions, resourceLoader: { getThemes: () => ({ themes: [] }) } },
+					createExtensionUIContext: vi.fn(),
+					setupAutocompleteProvider: vi.fn(),
+					setupExtensionShortcuts: vi.fn(),
+					showLoadedResources: vi.fn(),
+					showStartupNoticesIfNeeded: vi.fn(),
+				});
+				await interactiveModePrototype.bindCurrentSessionExtensions.call(mode);
+				const switchFromExtension = bindExtensions.mock.calls[0]?.[0]?.commandContextActions?.switchSession;
+				if (!switchFromExtension) throw new Error("Extension switchSession was not bound");
+				await expect(switchFromExtension(sessionPath)).resolves.toEqual({ cancelled: true });
+			} else {
+				await expect(interactiveModePrototype.handleResumeSession.call(modeContext, sessionPath)).resolves.toEqual({
+					cancelled: true,
+				});
+			}
+
+			await expect(forkAttempt.mock.results[0]?.value).rejects.toMatchObject({
+				name: "SessionReplacementRefusedError",
+				message,
+			});
+			await expect(forkAttempt.mock.results[0]?.value).rejects.toHaveProperty("cause", error);
+			expect(handleFatalRuntimeError).not.toHaveBeenCalled();
+			expect(showError).toHaveBeenCalledExactlyOnceWith(
+				`Failed to ${entry === "/import" ? "import" : "resume"} session: ${message}`,
+			);
+			expect(forkFrom).toHaveBeenCalledExactlyOnceWith(sessionPath, currentCwd, currentSessionDir);
+			expect(switchSession.mock.calls.map(([path]) => path)).toEqual(entry === "/import" ? [] : [sessionPath]);
+			expect(modeContext.sessionManager).toBe(session);
+			expect(editor.getText()).toBe("unsent draft");
+			expect(readFileSync(sessionPath, "utf8")).toBe(original);
+			expect(readdirSync(currentSessionDir)).toEqual([]);
 		},
 	);
 

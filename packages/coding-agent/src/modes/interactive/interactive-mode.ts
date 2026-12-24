@@ -76,7 +76,6 @@ import {
 } from "../../core/agent-session.ts";
 import {
 	type AgentSessionRuntime,
-	prepareSessionReplacement,
 	SessionImportFileNotFoundError,
 	SessionReplacementRefusedError,
 } from "../../core/agent-session-runtime.ts";
@@ -6166,9 +6165,15 @@ export class InteractiveMode {
 		cwd: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		const fork = prepareSessionReplacement(() =>
-			SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir()),
-		);
+		const sessionDir = this.sessionManager.getCustomSessionDir();
+		let fork: SessionManager;
+		try {
+			fork = SessionManager.forkFrom(sourcePath, cwd, sessionDir);
+		} catch (error: unknown) {
+			throw new SessionReplacementRefusedError(error instanceof Error ? error.message : String(error), {
+				cause: error,
+			});
+		}
 		const forkPath = fork.getSessionFile()!;
 		const result = await this.runtimeHost.switchSession(forkPath, {
 			withSession: options?.withSession,

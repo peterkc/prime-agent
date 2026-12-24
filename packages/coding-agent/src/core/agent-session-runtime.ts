@@ -53,7 +53,7 @@ export class SessionImportFileNotFoundError extends Error {
 	}
 }
 
-/** A held transcript refused a replacement before the current runtime was torn down. */
+/** A replacement was refused before the current runtime was torn down. */
 export class SessionReplacementRefusedError extends Error {
 	override readonly name = "SessionReplacementRefusedError";
 }
