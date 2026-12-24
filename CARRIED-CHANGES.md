@@ -10,6 +10,10 @@ Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 New fork-only files are not changes to pi-owned files. Separate entries record
 their behavior and when it can be retired.
 
+Removal conditions name the main behaviors, not every behavior. Before removing
+a fork-only file, read it, its tests and its docs. Keep or move every behavior
+still needed, including wiring covered by another entry.
+
 
 ## Stage 2c: project Python skills on `sys.path` (AC-7)
 
@@ -827,6 +831,7 @@ their behavior and when it can be retired.
   - `packages/agent/test/agent-loop.test.ts`,
     `packages/coding-agent/test/print-mode.test.ts`, and
     `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
+  - `packages/prime/test/daemon/compaction-fixture.ts` supports hosted cutoff tests.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
 - **Limit:** Extension or SDK code that keeps resending, replays
@@ -842,7 +847,7 @@ their behavior and when it can be retired.
 - **Files:** `packages/coding-agent/src/core/agent-session.ts`,
   `packages/coding-agent/test/suite/agent-session-requested-compaction.test.ts`,
   `packages/prime/runtime/src/compact/__init__.py`,
-  `packages/prime/test/daemon/compaction-fixture.ts` and
+  `packages/prime/src/ipython.ts` and
   `packages/prime/test/daemon/hosted-compaction.test.ts`.
 - **Reason:** Let a hosted agent request compaction during an active turn without
   interrupting a tool or provider call. Use pi's native compaction path at a turn
@@ -859,10 +864,11 @@ their behavior and when it can be retired.
   other scope visible and the host reads both scopes again on the next request.
   Updating the digest does not alter the saved transcript or reset Python variables.
 - **Kind:** upstreamable hook.
-- **Removal condition:** Remove when pi exposes an equivalent hosted request and
-  pending status, processes the request at a safe turn boundary, and clears it
-  on abort or teardown. Retire the fork-only digest projection when the host
-  supplies the same stable digest and refresh behavior.
+- **Removal condition:** Remove the pi changes when pi exposes an equivalent
+  hosted request and pending status, processes the request at a safe turn
+  boundary, and clears it on abort or teardown. Retire the fork-only runtime
+  wiring and its tests only when the hosted Python runtime provides equivalent
+  compaction control and the same stable digest and refresh behavior.
 
 ## Local session append rollback (fork #303)
 
@@ -1061,10 +1067,12 @@ their behavior and when it can be retired.
   writers, restore stopped and restarted workers, and bind the remote terminal
   and its dialogs to one worker. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
+  `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.
 - **Kind:** required integration
 - **Removal condition:** Retire each path only when the replacement preserves
-  its socket and transcript custody, stop and recovery behavior, and remote
-  input and dialog semantics.
+  its socket and transcript custody, stop and recovery behavior, remote input
+  and dialog semantics, fail-closed project trust, and ownership checks before
+  session deletion.
 
 ## Native child and Cotal session delivery
 
@@ -1076,7 +1084,10 @@ their behavior and when it can be retired.
   the correct session. Confirm storage separately from recipient delivery.
 - **Kind:** required integration
 - **Removal condition:** Retire when the host provides equivalent child custody,
-  addressed delivery, verified receipts and owner-scoped cleanup.
+  addressed delivery, verified receipts and owner-scoped cleanup. Require a
+  loopback broker and private key files. Report startup fallback to native
+  delivery, but never fall back after a failed Cotal send. Acknowledge accepted
+  deliveries only after saving them. Log and acknowledge invalid deliveries.
 
 ## Agent-owned heartbeats
 
@@ -1101,14 +1112,18 @@ their behavior and when it can be retired.
 - **Reason:** Run Python with a locked runtime in a private environment. Restore
   saved state, contain child processes, and route named MCP and typed tools
   through the host while preserving configuration origin and trust.
+  `rlm/harness.py` saves local and global harness state as user data.
+  `ipython.ts` registers the network hooks and wires hosted compaction.
 - **Kind:** required integration
 - **Removal condition:** Retire each integration when the host supplies the
-  same runtime selection, saved-state and process custody, and tool permissions.
+  same runtime selection, process custody and tool permissions, and preserves
+  saved kernel state and local and global harness data.
 
 ## Network defaults and privacy capture
 
-- **Files:** `packages/prime/src/network.ts`, `packages/prime/docs/privacy.md`,
-  `packages/prime/test/network.test.ts`, `packages/prime/test/privacy-capture/*`.
+- **Files:** `packages/prime/src/network.ts`, `packages/prime/src/ipython.ts`,
+  `packages/prime/docs/privacy.md`, `packages/prime/test/network.test.ts`,
+  `packages/prime/test/privacy-capture/*`.
 - **Reason:** Keep management traffic off by default without disabling chosen
   providers or MCP servers. Warn when fd or ripgrep is missing, because the
   offline default blocks pi's download of them. Remove pi's identity headers
