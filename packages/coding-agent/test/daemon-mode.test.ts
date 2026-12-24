@@ -52,12 +52,18 @@ import { GOAL_STATE_CUSTOM_TYPE, GOAL_USER_STOP_PAUSE_REASON, restoreGoalState }
 import {
 	convertToLlm,
 	createRlmChildTerminalNoticeMessage,
+	IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../src/core/messages.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
-import { canonicalSessionPath } from "../src/core/session-lease.js";
+import {
+	acquireSessionLease,
+	bindSessionWriterLease,
+	canonicalSessionPath,
+	SESSION_LEASES_ENABLED_ENV,
+} from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
 	getSessionArtifactPathForFile,
@@ -5409,6 +5415,89 @@ describe("mesh worker persistence", () => {
 			await successor.live.cleanup();
 		}
 	});
+
+	it.each(["stage_next_turn", "restore_next_turn"] as const)(
+		"replays a moved snapshot notice once across an update using %s",
+		async (type) => {
+			const source = await liveFixture();
+			let successor: Awaited<ReturnType<typeof liveFixture>> | undefined;
+			try {
+				const content = "Previous Python snapshot kept as kernel-state.unrestored-example.dill.";
+				await source.live.session.sendCustomMessage(
+					{ customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, content, display: true, details: "moved" },
+					{ deliverAs: "nextTurn" },
+				);
+				const internals = source.h.internals as unknown as {
+					createUpdateRestartSession(state: ActiveSessionState): {
+						sessionFile: string;
+						queue: { nextTurn: unknown[] };
+					};
+				};
+				const { sessionFile, queue } = internals.createUpdateRestartSession(source.state);
+				expect(queue.nextTurn).toEqual([expect.objectContaining({ content })]);
+				source.live.session.abortForUpdateRestart();
+				await source.live.session.disposeAsync();
+				expect(readFileSync(sessionFile, "utf8")).toContain(content);
+				successor = await liveFixture({ existingSessionFile: sessionFile });
+				const { h, state, live } = successor;
+				await h.internals.handleLine(
+					h.client,
+					JSON.stringify({
+						id: "recover-move",
+						type,
+						activeSessionId: state.activeSessionId,
+						messages: queue.nextTurn,
+					}),
+				);
+				expect(h.frames().find((frame) => frame.id === "recover-move")).toMatchObject({ success: true });
+				const seen: string[] = [];
+				live.setResponses([
+					(context) => {
+						seen.push(...context.messages.map(getMessageText).filter((text) => text.includes(content)));
+						return fauxAssistantMessage("next reply");
+					},
+				]);
+				await live.session.prompt("next");
+				expect(seen).toEqual([expect.stringContaining(content)]);
+			} finally {
+				await successor?.live.cleanup();
+				await source.live.cleanup();
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"persists staged moved notices only while it holds the session lease (lost=%s)",
+		async (lost) => {
+			const { live, h } = await liveFixture();
+			const sessionFile = live.session.sessionFile!;
+			live.sessionManager.flushNow();
+			const lease = acquireSessionLease(sessionFile, h.root, { [SESSION_LEASES_ENABLED_ENV]: "1" })!;
+			try {
+				bindSessionWriterLease(live.sessionManager, lease);
+				const content = "Previous Python snapshot kept as kernel-state.unrestored-staged.dill.";
+				live.session.stagePendingNextTurnMessages([
+					{
+						role: "custom",
+						customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
+						content,
+						display: true,
+						details: "moved",
+						timestamp: 1,
+					},
+				]);
+				if (lost) lease.release();
+				await live.session.disposeAsync();
+				const notices = readFileSync(sessionFile, "utf8")
+					.split("\n")
+					.filter((line) => line.includes(content));
+				expect(notices).toHaveLength(lost ? 0 : 1);
+			} finally {
+				lease.release();
+				await live.cleanup();
+			}
+		},
+	);
 
 	it("#178 releases staged context through the worker dispatch without duplicate delivery", async () => {
 		const { live, h, state } = await liveFixture();

@@ -164,6 +164,12 @@ export function bindSessionWriterLease(manager: object, lease: SessionLease | un
 	} else runtimeWriterLeases.delete(manager);
 }
 
+/** An unbound writer can be local-only; a bound writer must still own its lease. */
+export function hasLostSessionWriterLease(manager: object): boolean {
+	const lease = runtimeWriterLeases.get(manager);
+	return lease !== undefined && (!lease.isWriter(manager) || !lease.isHeld());
+}
+
 export function ownsSessionLease(manager: object, sessionPath: string, agentDir: string): boolean {
 	const path = leaseSessionPath(sessionPath);
 	const lease = runtimeWriterLeases.get(manager);

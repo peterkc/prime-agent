@@ -1,20 +1,33 @@
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { resolveKernelBootConcurrency, withKernelBootPermit } from "../src/core/kernel/boot-gate.js";
 import { ReplKernelManager } from "../src/core/kernel/index.js";
 import {
 	createDeferred,
+	DEFAULT_SNAPSHOT_DEBOUNCE_MS,
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "../src/core/kernel/shared.js";
+import { SessionManager } from "../src/core/session-manager.js";
 import { createIpythonTool, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 import { useKernelPython } from "./helpers/kernel-bootstrap-timeout.js";
+import { createHarness } from "./suite/harness.js";
 
 vi.mock("node:fs", { spy: true });
 
@@ -583,15 +596,71 @@ kept = _SavedValue()`;
 		}
 	});
 
+	it.each(["during close", "before close", "before a delivered turn"] as const)(
+		"records the moved snapshot exactly once when it moves %s",
+		async (mode) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-close-notice-"));
+			const persisted = SessionManager.create(snapshotDir, join(snapshotDir, "sessions"));
+			persisted.flushNow();
+			const transcript = persisted.getSessionFile()!;
+			const artifactDir = persisted.getSessionArtifactDir()!;
+			let h: Awaited<ReturnType<typeof createHarness>> | undefined;
+			vi.useFakeTimers();
+			try {
+				mkdirSync(artifactDir, { recursive: true });
+				const code = restorableValue(42).replace(
+					"if os.environ.get('TEST_CANCEL_PYTHON_RESTORE') == '1':",
+					"if True:",
+				);
+				await seedSnapshot(artifactDir, code);
+				h = await createHarness({ existingSessionFile: transcript });
+				const session = h.session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner };
+				const manager = await session._ipythonKernelProvisioner.ensure();
+				const modelCall = vi.fn(() => fauxAssistantMessage("unexpected close-time model call"));
+				h.setResponses([modelCall]);
+				if (mode === "during close") {
+					// An error cell changes the namespace but does not schedule a debounced save.
+					expect((await manager.execute("kept = 59\nraise ValueError('after setting kept')")).status).toBe(
+						"error",
+					);
+				} else {
+					expect((await manager.execute("kept = 59")).status).toBe("ok");
+					await vi.advanceTimersByTimeAsync(DEFAULT_SNAPSHOT_DEBOUNCE_MS);
+					await manager.listNamespaceNames(); // Wait for the earlier snapshot request to finish.
+					expect(movedSnapshots(artifactDir)).toHaveLength(1);
+				}
+				if (mode === "before a delivered turn") await h.session.prompt("continue");
+				await h.session.disposeAsync();
+				const [archived] = movedSnapshots(artifactDir);
+				expect(archived).toBeDefined();
+				const notices = readFileSync(transcript, "utf8")
+					.split("\n")
+					.filter((line) => line.includes(archived));
+				expect(notices).toHaveLength(1);
+				expect(JSON.parse(notices[0])).toMatchObject({ type: "custom_message", details: "moved", display: true });
+				expect(modelCall).toHaveBeenCalledTimes(mode === "before a delivered turn" ? 1 : 0);
+			} finally {
+				vi.useRealTimers();
+				await h?.session.disposeAsync();
+				h?.cleanup();
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it.each(["new session", "removed payload", "leftover manifest"] as const)(
 		"saves new values after a failed restore with a missing payload: %s",
 		async (mode) => {
 			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-missing-restore-"));
 			const { payload, manifest } = openSnapshot(snapshotDir);
+			const failures: string[] = [];
 			const provisioner = new IpythonKernelProvisioner(snapshotDir, {
 				python: python(),
 				snapshotDir,
 				env: { TEST_CANCEL_PYTHON_RESTORE: "1" },
+				onSnapshotNotice: (text, kind) => {
+					if (kind === "failure") failures.push(text);
+				},
 			});
 			const wire = ReplKernelManager.prototype as unknown as {
 				writeLine(request: Record<string, unknown>): Promise<void>;
@@ -630,6 +699,7 @@ kept = _SavedValue()`;
 					expect(readFileSync(join(snapshotDir, copies[0]))).toEqual(oldManifest);
 				} else expect(copies).toEqual([]);
 				await verifyRestored(snapshotDir, "55");
+				expect(failures).toHaveLength(mode === "new session" ? 0 : 1);
 			} finally {
 				vi.restoreAllMocks();
 				vi.useRealTimers();

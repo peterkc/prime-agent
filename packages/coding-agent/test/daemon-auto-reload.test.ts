@@ -369,6 +369,54 @@ describe("daemon automatic reload", () => {
 		},
 	);
 
+	it.each(["automatic empty restore", "manual successful restore"] as const)(
+		"drops a stale failure but keeps the recovery filename after %s",
+		async (mode) => {
+			const root = mkdtempSync(join(tmpdir(), "daemon-reload-restore-succeeded-"));
+			roots.push(root);
+			const persisted = SessionManager.create(root, join(root, "sessions"));
+			persisted.flushNow();
+			const dir = persisted.getSessionArtifactDir()!;
+			const path = snapshotPathIn(dir);
+			mkdirSync(dir, { recursive: true });
+			writeFileSync(path, "stub payload");
+			writeFileSync(manifestPathIn(dir), '{"skipped":[]}');
+			vi.spyOn(ReplKernelManager.prototype, "start").mockImplementation(async function (this: ReplKernelManager) {
+				(this as unknown as { state: string }).state = "running";
+			});
+			const transport = ReplKernelManager.prototype as unknown as {
+				executeInner: (request: { type: string }) => Promise<ExecuteResult & { doneFields?: RestoreResult }>;
+			};
+			let recovered = false;
+			vi.spyOn(transport, "executeInner").mockImplementation(async ({ type }) => ({
+				status: type === "restore" && !recovered ? "error" : "ok",
+				stdout: "",
+				stderr: "",
+				durationMs: 0,
+				doneFields:
+					type === "restore"
+						? { path, restored: recovered && mode === "manual successful restore" ? ["kept"] : [], failed: [] }
+						: undefined,
+			}));
+			vi.spyOn(ReplKernelManager.prototype, "shutdown").mockResolvedValue(true);
+			const f = await fixture(1, undefined, persisted.getSessionFile()!);
+			const h = f.hs[0]!;
+			const session = h.session as unknown as { _ipythonKernelProvisioner: IpythonKernelProvisioner };
+			const manager = (await session._ipythonKernelProvisioner.ensure()) as ReplKernelManager;
+			const move = "Previous Python snapshot kept as kernel-state.unrestored-example.dill.";
+			manager.reportSnapshotNotice(move, "moved");
+			expect(h.session.getPendingNextTurnMessageSnapshots().map((m) => m.details)).toEqual(["failure", "moved"]);
+			recovered = true;
+			if (mode === "manual successful restore") await h.session.reload();
+			else {
+				await f.flush(2);
+				expect(f.captured).toEqual(["0"]);
+			}
+			await session._ipythonKernelProvisioner.ensure();
+			expect(h.session.getPendingNextTurnMessageSnapshots().map((m) => m.content)).toEqual([move]);
+		},
+	);
+
 	it.each([
 		{ reloads: 1, scenario: "with no prior losses" },
 		{ reloads: 2, scenario: "with unreadable snapshot diagnostics" },

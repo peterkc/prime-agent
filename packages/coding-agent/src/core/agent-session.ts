@@ -374,6 +374,7 @@ import {
 	type WakePolicy,
 } from "./session-action-store.js";
 import { clearUserStop, persistUserStop, readUserStop } from "./session-input-stop.js";
+import { hasLostSessionWriterLease } from "./session-lease.js";
 import type {
 	BranchSummaryEntry,
 	ChildUsageAttributionEntry,
@@ -945,6 +946,10 @@ export interface SessionActionRecoveryAction {
 export interface SessionActionRecoverySnapshot {
 	formatVersion: typeof SESSION_ACTION_RECOVERY_FORMAT_VERSION;
 	actions: SessionActionRecoveryAction[];
+}
+
+function isIpythonSnapshotMove(message: Pick<CustomMessage, "customType" | "details">): boolean {
+	return message.customType === IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE && message.details === "moved";
 }
 
 /** Split carried context by whether a new runtime can regenerate it. */
@@ -5854,8 +5859,29 @@ export class AgentSession {
 		} catch {
 			// a failed kernel startup already cleaned up after itself
 		}
+		this._persistPendingIpythonMoves();
 		this.dispose();
 		await this._disposeCallbacksPromise;
+	}
+
+	private _persistPendingIpythonMoves(): void {
+		const moves = this.getPendingNextTurnMessageSnapshots().filter(isIpythonSnapshotMove);
+		const seen = new Set<CustomMessage["content"]>();
+		for (const message of this._withoutRecordedIpythonMoves(moves)) {
+			if (hasLostSessionWriterLease(this.sessionManager)) return;
+			if (seen.has(message.content)) continue;
+			try {
+				this.sessionManager.appendCustomMessageEntryWithRollback(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+				);
+				seen.add(message.content);
+			} catch (error) {
+				console.warn(`Warning: Could not persist Python snapshot notice: ${this._asError(error).message}`);
+			}
+		}
 	}
 
 	private _startDisposeCallbacks(): Promise<void> {
@@ -9744,6 +9770,19 @@ export class AgentSession {
 		return classifyNextTurnContext(messages);
 	}
 
+	private _withoutRecordedIpythonMoves(messages: readonly CustomMessage[]): readonly CustomMessage[] {
+		if (!messages.some(isIpythonSnapshotMove)) return messages;
+		// An update checkpoint can carry a filename that the old runtime wrote at close.
+		const recorded = new Set(
+			this.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom_message" && isIpythonSnapshotMove(entry) ? [entry.content] : [],
+				),
+		);
+		return messages.filter((message) => !isIpythonSnapshotMove(message) || !recorded.has(message.content));
+	}
+
 	stagePendingNextTurnMessages(messages: readonly CustomMessage[], ordinary: readonly CustomMessage[] = []): void {
 		const fingerprint = createHash("sha256")
 			.update(JSON.stringify([messages, ordinary]))
@@ -9755,7 +9794,9 @@ export class AgentSession {
 		}
 		this._nextTurnRecovery = {
 			fingerprint,
-			context: classifyNextTurnContext([...ordinary, ...messages].map(cloneCustomMessage)),
+			context: classifyNextTurnContext(
+				this._withoutRecordedIpythonMoves([...ordinary, ...messages]).map(cloneCustomMessage),
+			),
 		};
 	}
 
@@ -9771,7 +9812,9 @@ export class AgentSession {
 	}
 
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		const { ordinary, recovered } = classifyNextTurnContext(messages.map(cloneCustomMessage));
+		const { ordinary, recovered } = classifyNextTurnContext(
+			this._withoutRecordedIpythonMoves(messages).map(cloneCustomMessage),
+		);
 		this._pendingNextTurnMessages.push(...ordinary);
 		this._recoveredNextTurnMessages.push(...recovered);
 		this._flushDeferredRlmTerminalNotices();
@@ -10358,6 +10401,14 @@ export class AgentSession {
 		this.sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, undefined);
 		this._emit({ type: "message_start", message });
 		this._emit({ type: "message_end", message });
+	}
+
+	private _clearPendingIpythonRestoreFailure(): void {
+		const keep = (message: CustomMessage) =>
+			message.customType !== IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE || message.details !== "failure";
+		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(keep);
+		const staged = this._nextTurnRecovery?.context;
+		if (staged) staged.ordinary = staged.ordinary.filter(keep);
 	}
 
 	private _onIpythonStateRestored(result: RestoreResult, includeSnapshotDiagnostics?: boolean): void {
@@ -12730,13 +12781,9 @@ export class AgentSession {
 				onRestore: notifyRestore
 					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,
+				onRestoreSuccess: () => this._clearPendingIpythonRestoreFailure(),
 				onSnapshotNotice: (content, kind) => {
-					if (kind === "failure") {
-						this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
-							(message) =>
-								message.customType !== IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE || message.details !== "failure",
-						);
-					}
+					if (kind === "failure") this._clearPendingIpythonRestoreFailure();
 					void this.sendCustomMessage(
 						{ customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, content, display: true, details: kind },
 						{ deliverAs: "nextTurn" },

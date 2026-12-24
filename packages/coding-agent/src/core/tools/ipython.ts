@@ -368,6 +368,8 @@ export interface IpythonToolOptions {
 	 * (some names restored or some failed), so the session can tell the model.
 	 */
 	onRestore?: (result: RestoreResult) => void;
+	/** Fires after a usable restore, even if no names were restored or reported. */
+	onRestoreSuccess?: () => void;
 	/** Report a failed whole restore or the recovery filenames before the active snapshot is replaced. */
 	onSnapshotNotice?: (text: string, kind: SnapshotNoticeKind) => void;
 	/**
@@ -601,6 +603,7 @@ export class IpythonKernelProvisioner {
 							return formatSnapshotRestoreNotice(snapshotDir, result, reason, idleSaveCrashed);
 						}
 					: undefined,
+				onRestoreSuccess: this.options?.onRestoreSuccess,
 				onRestoreFailure: snapshotDir
 					? (reason) => {
 							this._lastRestore = undefined;
@@ -662,16 +665,15 @@ export class IpythonKernelProvisioner {
 			}
 			// Only tell the model what was revived once the kernel is actually usable —
 			// a notice claiming restored state must never outlive a failed bootstrap.
+			const result = m.lastRestoreResult;
+			if (snapshotDir) m.completeRestore(result ?? null);
 			if (snapshotDir && snapshotExisted) {
-				const result = m.lastRestoreResult;
 				this._lastRestore = result;
 				if (result && (result.restored.length || result.failed.length)) {
 					this.options?.onRestore?.(result);
 				} else if (result) {
 					const notice = formatSnapshotRestoreNotice(snapshotDir, result);
 					if (notice) m.reportSnapshotNotice(notice, "skipped");
-				} else {
-					m.reportRestoreFailure();
 				}
 			}
 			return m;
@@ -754,6 +756,7 @@ function formatSnapshotRestoreNotice(
 	reason?: string,
 	idleSaveCrashed?: boolean,
 ): string | undefined {
+	if (!result && !existsSync(snapshotPathIn(snapshotDir))) return undefined;
 	const lost = new Set(result?.failed.map(({ name }) => name));
 	let diagnostics = "";
 	try {

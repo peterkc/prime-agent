@@ -260,6 +260,7 @@ export class ReplKernelManager {
 		| "noSetup"
 		| "snapshot"
 		| "onIdleRestore"
+		| "onRestoreSuccess"
 		| "onRestoreFailure"
 		| "onSnapshotNotice"
 		| "bootstrapCode"
@@ -352,6 +353,7 @@ export class ReplKernelManager {
 			noSetup: options.noSetup,
 			snapshot: options.snapshot,
 			onIdleRestore: options.onIdleRestore,
+			onRestoreSuccess: options.onRestoreSuccess,
 			onRestoreFailure: options.onRestoreFailure,
 			onSnapshotNotice: options.onSnapshotNotice,
 			bootstrapCode: options.bootstrapCode,
@@ -886,7 +888,9 @@ export class ReplKernelManager {
 		return true;
 	}
 
-	private completeRestore(restored: RestoreResult | null): void {
+	/** Publish the restore outcome only once the kernel bootstrap has succeeded. */
+	completeRestore(restored: RestoreResult | null): void {
+		if (restored) this.options.onRestoreSuccess?.();
 		const parkReason = this.idleParkReason;
 		if (parkReason) {
 			this.idleParkReason = undefined;
@@ -901,7 +905,7 @@ export class ReplKernelManager {
 		}
 	}
 
-	reportRestoreFailure(): void {
+	private reportRestoreFailure(): void {
 		const write = this.snapshotWrite;
 		if (write.kind !== "failed" || write.reported) return;
 		write.reported = true;

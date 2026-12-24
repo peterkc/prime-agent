@@ -86,6 +86,7 @@ export interface KernelManagerOptions {
 	snapshot?: KernelSnapshotConfig;
 	kernelIdleShutdownMinutes?: number | "off";
 	onIdleRestore?: (result: RestoreResult | null, idleSaveCrashed: boolean, reason?: string) => string | undefined;
+	onRestoreSuccess?: () => void;
 	onRestoreFailure?: (reason: string) => void;
 	onSnapshotNotice?: (text: string, kind: SnapshotNoticeKind) => void;
 	/** Runtime bootstrap re-run on a protocol-repaired kernel so live handles (rlm, bash, skills) exist again. */
