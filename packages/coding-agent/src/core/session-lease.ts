@@ -90,13 +90,16 @@ export class SessionLease {
 		);
 	}
 
-	release(): void {
+	release(movedTranscriptPath?: string): void {
 		if (this.released) {
 			return;
 		}
 		this.released = true;
 		if (ownedSessionLeases.get(this.directory) === this) ownedSessionLeases.delete(this.directory);
-		if (this.transcriptClaim) releaseClaim(this.transcriptClaim);
+		if (this.transcriptClaim) {
+			const { directory, token } = this.transcriptClaim;
+			releaseClaim({ directory: movedTranscriptPath ? `${movedTranscriptPath}.lock` : directory, token });
+		}
 		releaseClaim({ directory: this.directory, token: this.token });
 	}
 }
