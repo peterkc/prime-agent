@@ -493,8 +493,8 @@ describe("IpythonKernelProvisioner", () => {
 		expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
 	});
 
-	it.each(["old notice", "new notice", "replacement error"] as const)(
-		"lets the user restart a busy kernel with one restore report: %s",
+	it.each(["replacement restores", "replacement fails to restore"] as const)(
+		"reports only the replacement's restore failure after a busy kernel restarts: %s",
 		async (mode) => {
 			const oldNotice = "The previous kernel failed to restore.";
 			const newNotice = "The replacement kernel failed to restore.";
@@ -503,11 +503,10 @@ describe("IpythonKernelProvisioner", () => {
 				takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(oldNotice),
 			} as unknown as KernelClient;
 			const freshManager = {
-				execute:
-					mode === "replacement error"
-						? vi.fn<KernelClient["execute"]>().mockRejectedValueOnce(new Error("replacement threw"))
-						: vi.fn<KernelClient["execute"]>().mockResolvedValueOnce(okExecuteResult()),
-				takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(mode === "new notice" ? newNotice : undefined),
+				execute: vi.fn<KernelClient["execute"]>().mockResolvedValueOnce(okExecuteResult()),
+				takeIdleRestoreNotice: vi
+					.fn()
+					.mockReturnValueOnce(mode === "replacement fails to restore" ? newNotice : undefined),
 			} as unknown as KernelClient;
 			const ensure = vi.fn(async () => {
 				return ensure.mock.calls.length === 1 ? busyManager : freshManager;
@@ -527,18 +526,13 @@ describe("IpythonKernelProvisioner", () => {
 			const result = await tool.execute("tool-call", { code: "x = 1" }, undefined, undefined, ctx);
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 
-			if (mode === "replacement error") {
-				expect(result.details.status).toBe("error");
-				expect(text).toContain("replacement threw");
-			} else {
-				expect(result.details.status).toBe("ok");
-				expect(result.details.kernelRestarted).toBe(true);
-				expect(text).toContain("<ipython_kernel_reset>");
-				expect(text).toContain("Variables, imports, async tasks, and open resources");
-			}
-			const expected = mode === "new notice" ? newNotice : oldNotice;
-			expect(text.split(expected)).toHaveLength(2);
-			expect(text).not.toContain(mode === "new notice" ? oldNotice : newNotice);
+			expect(result.details.status).toBe("ok");
+			expect(result.details.kernelRestarted).toBe(true);
+			expect(text).toContain("<ipython_kernel_reset>");
+			expect(text).toContain("Variables, imports, async tasks, and open resources");
+			expect(text).toContain("ok");
+			expect(text).not.toContain(oldNotice);
+			expect(text.split(newNotice)).toHaveLength(mode === "replacement restores" ? 1 : 2);
 			expect(ensure).toHaveBeenCalledTimes(2);
 			expect(kill).toHaveBeenCalledTimes(1);
 			expect(freshManager.execute).toHaveBeenCalledWith("x = 1", expect.objectContaining({ signal: undefined }));

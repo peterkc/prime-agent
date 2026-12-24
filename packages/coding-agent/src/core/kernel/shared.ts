@@ -332,7 +332,6 @@ export interface KernelClient {
 	readonly isParkedForIdle: boolean;
 	waitForIdleShutdown(): Promise<void> | undefined;
 	takeIdleRestoreNotice(): string | undefined;
-	retainIdleRestoreNotice(notice: string): void;
 	readonly hasBackgroundWork: boolean;
 	readonly backgroundBashPid: number | undefined;
 	/** Terminal: the kernel died or was torn down; only a fresh manager can serve again. */

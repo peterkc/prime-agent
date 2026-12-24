@@ -2401,10 +2401,6 @@ export class ReplKernelManager {
 		return notice;
 	}
 
-	retainIdleRestoreNotice(notice: string): void {
-		this.idleRestoreNotice ??= notice;
-	}
-
 	get isParkedForIdle(): boolean {
 		return this.state === "idle" && this.idleParkReason !== undefined;
 	}

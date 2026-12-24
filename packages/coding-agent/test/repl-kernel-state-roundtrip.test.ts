@@ -784,6 +784,29 @@ kept = _SavedValue()`;
 		},
 	);
 
+	it("drops the pending failure notice when a later restore succeeds before the first tool result", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-supersedes-failure-"));
+		const { payload } = openSnapshot(snapshotDir);
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, { python: python(), snapshotDir });
+		try {
+			await seedSnapshot(snapshotDir, "kept = 41");
+			const saved = readFileSync(payload);
+			writeFileSync(payload, "invalid payload");
+			const manager = (await provisioner.ensure()) as ReplKernelManager;
+			expect(manager.lastRestoreFailure).toBeDefined();
+			writeFileSync(payload, saved);
+			const recovered = await manager.restoreState();
+			expect(recovered?.restored).toEqual(["kept"]);
+			manager.completeRestore(recovered);
+			const tool = createIpythonTool(snapshotDir, { provisioner });
+			const first = await tool.execute("first", { code: "print(kept)" });
+			expect(first.content).toEqual([{ type: "text", text: "41\n" }]);
+		} finally {
+			await provisioner.dispose({ snapshot: false });
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps the previous pair after a replacement kernel fails restore during protocol repair", async () => {
 		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-repair-"));
 		const { read } = openSnapshot(snapshotDir);

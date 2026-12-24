@@ -700,7 +700,6 @@ async function executeWithBusyKernelChoice(
 	onLateSentAgentMessage: ((toolCallId: string, message: KernelSentAgentMessage) => void) | undefined,
 	ctx: ExtensionContext | undefined,
 	captureFullOutput: true | undefined,
-	retainNotice: (notice: string | undefined) => void,
 ): Promise<{ result: ExecuteResult; kernelRestarted: boolean }> {
 	let kernelRestarted = false;
 	while (true) {
@@ -722,14 +721,13 @@ async function executeWithBusyKernelChoice(
 			if (!(error instanceof KernelBusyAfterInterruptError) || signal?.aborted) {
 				throw error;
 			}
-			const action = await raceWithAbort(chooseBusyKernelAction(ctx, signal), signal);
+			const action = await chooseBusyKernelAction(ctx, signal);
 			if (action === "wait") {
 				onWorkingMessage("Waiting for Python kernel...");
 				continue;
 			}
 			if (action === "kill") {
 				onWorkingMessage("Restarting Python kernel...");
-				retainNotice(m.takeIdleRestoreNotice());
 				await provisioner.kill();
 				kernelRestarted = true;
 				continue;
@@ -972,16 +970,9 @@ export function createIpythonToolDefinition(
 			};
 			if (signal?.aborted) abortDeadline = Date.now();
 			else signal?.addEventListener("abort", onAbort, { once: true });
-			let retainedNotice: string | undefined;
-			const takeNotice = () => {
-				const manager = provisioner.manager;
-				// The agent loop has already stopped accepting the result after this deadline.
-				if (Date.now() >= abortDeadline) {
-					if (retainedNotice) manager?.retainIdleRestoreNotice(retainedNotice);
-					return undefined;
-				}
-				return manager?.takeIdleRestoreNotice() ?? retainedNotice;
-			};
+			// Do not consume a notice into a result the agent loop will no longer accept.
+			const takeNotice = () =>
+				Date.now() < abortDeadline ? provisioner.manager?.takeIdleRestoreNotice() : undefined;
 			let hasWorkingMessage = false;
 			const setToolWorkingMessage = (message?: string) => {
 				setWorkingMessage(ctx, message);
@@ -1014,9 +1005,6 @@ export function createIpythonToolDefinition(
 					options?.onLateSentAgentMessage,
 					ctx,
 					spill ? true : undefined,
-					(notice) => {
-						retainedNotice = notice ?? retainedNotice;
-					},
 				);
 
 				const notice = takeNotice();
