@@ -313,7 +313,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		if (sessionPath && this._sessionLease?.sessionPath === canonicalSessionPath(sessionPath)) {
 			return this._sessionLease;
 		}
-		return acquireSessionLease(sessionPath, this.services.agentDir);
+		return acquireSessionLease(sessionPath, this.services.agentDir, process.env, "create-folder");
 	}
 
 	private releaseUncommittedLease(lease: SessionLease | undefined): void {
@@ -898,7 +898,13 @@ export async function createAgentSessionRuntime(
 ): Promise<AgentSessionRuntime> {
 	const { sessionLease, ...runtimeOptions } = options;
 	const lease =
-		sessionLease ?? acquireSessionLease(runtimeOptions.sessionManager.getSessionFile(), runtimeOptions.agentDir);
+		sessionLease ??
+		acquireSessionLease(
+			runtimeOptions.sessionManager.getSessionFile(),
+			runtimeOptions.agentDir,
+			process.env,
+			"create-folder",
+		);
 	try {
 		assertSessionCwdExists(runtimeOptions.sessionManager, runtimeOptions.cwd);
 		const result = await createRuntime(runtimeOptions);

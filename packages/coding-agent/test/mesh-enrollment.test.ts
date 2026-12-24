@@ -1134,6 +1134,14 @@ describe("mesh enrollment", () => {
 		try {
 			ensureEnrollmentRecord(meshRoot, sessionId, sessionFile);
 			expect(() => claimEnrollment(meshRoot, sessionId, sessionFile)).toThrow("already active");
+			// Claims live under the mesh root only: nothing is locked beside the records.
+			expect(readdirSync(join(meshRoot, "enrollments")).filter((name) => name.includes(".lock"))).toEqual([]);
+			const watcher = enrollment.claimGateWatcher(meshRoot);
+			try {
+				expect(readdirSync(join(meshRoot, "senders")).filter((name) => name.includes(".lock"))).toEqual([]);
+			} finally {
+				watcher.release();
+			}
 		} finally {
 			claim.release();
 		}
