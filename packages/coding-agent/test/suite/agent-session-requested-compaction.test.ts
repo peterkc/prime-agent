@@ -209,6 +209,42 @@ describe("requested compaction", () => {
 		},
 	);
 
+	it("drops a requested compaction after a provider abort and answers queued input", async () => {
+		const harness = await setup({
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", () => ({ cancel: true }));
+				},
+			],
+		});
+		seed(harness);
+		const unsubscribe = harness.session.subscribe((event) => {
+			if (event.type !== "agent_end") return;
+			unsubscribe();
+			harness.session.agent.steer({ role: "user", content: "Queued after provider abort", timestamp: Date.now() });
+		});
+		let scheduled: boolean | undefined;
+		let nextContext = "";
+		harness.setResponses([
+			() => {
+				scheduled = harness.session.requestCompaction("Discard this request").scheduled;
+				return fauxAssistantMessage("", { stopReason: "aborted" });
+			},
+			(context) => {
+				nextContext = JSON.stringify(context.messages);
+				return fauxAssistantMessage("Queued answer");
+			},
+		]);
+		await prompt(harness, "Start the aborted response");
+		expect(scheduled).toBe(true);
+		expect(harness.eventsOfType("compaction_start")).toEqual([]);
+		expect(compactions(harness)).toEqual([]);
+		expect(harness.session.compactionRequested).toBe(false);
+		expect(nextContext).toContain("Queued after provider abort");
+		expect(harness.session.getLastAssistantText()).toBe("Queued answer");
+		expect(harness.faux.state.callCount).toBe(2);
+	});
+
 	it("refuses idle, short active and settling sessions without scheduling", async () => {
 		let settling: ReturnType<Harness["session"]["requestCompaction"]> | undefined;
 		const harness = await setup({

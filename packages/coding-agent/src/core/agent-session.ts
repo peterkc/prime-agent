@@ -4209,8 +4209,11 @@ export class AgentSession {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled && !this._pendingRequestedCompaction) return false;
 
-		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
-		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") {
+			// The provider can report an abort without going through AgentSession.abort().
+			this._pendingRequestedCompaction = undefined;
+			return false;
+		}
 
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
