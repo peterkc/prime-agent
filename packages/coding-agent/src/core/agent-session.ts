@@ -2893,8 +2893,13 @@ export class AgentSession {
 		if (this._inputController) {
 			const stopEpoch = this._userStopEpoch;
 			const submit = (admitted?: () => void) => this._submitPrompt(text, options, admitted, stopEpoch);
-			if (this._isEmittingAgentSettled && options?.source === "rpc" && options.preflightResult) {
-				// The RPC adapter needs the eventual error. Awaited extension hooks must still return early.
+			if (
+				this._isEmittingAgentSettled &&
+				options?.source &&
+				options.source !== "extension" &&
+				options.preflightResult
+			) {
+				// Client callers passing preflightResult need the eventual error. Awaited extension hooks must return early.
 				const result = Promise.withResolvers<void>();
 				void this._submitOrDefer((admitted) => submit(admitted).then(result.resolve, result.reject), undefined);
 				return result.promise;

@@ -651,12 +651,16 @@ it("appends without joining a complete entry that lost its final newline", () =>
 
 function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	const root: Descriptor = { activeSessionId: "worker-test", cwd: dir, sessionPath };
+	const replies: Reply[] = [];
 	const channel = Object.assign(new EventEmitter(), {
 		connected: true,
 		send(reply: WorkerOutbound, flushed: () => void) {
 			if (reply.type === "session_name_at_open") {
 				channel.emit("message", { type: "family_result", reply: { id: reply.id, success: true } });
-			} else if (reply.type !== "attach_event") channel.emit(reply.id, reply);
+			} else if (reply.type !== "attach_event") {
+				if (reply.type === undefined) replies.push(reply);
+				channel.emit(reply.id, reply);
+			}
 			flushed();
 			return true;
 		},
@@ -686,10 +690,13 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	}
 	return {
 		root,
+		replies,
 		disconnect,
 		open: (mode: OpenMode) =>
 			send({ type: "open", descriptor: root, locations: resolveLocations(), sessionSetting: null, mode }),
-		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
+		attach: (bindingId: string) => send({ type: "attach_snapshot", bindingId }),
+		prompt: (message: string, bindingId?: string) =>
+			send({ type: "prompt", activeSessionId: root.activeSessionId, message, bindingId }),
 		wait: () => send({ type: "wait_for_idle" }),
 		abort: () => send({ type: "abort" }),
 		close: async () => {
@@ -1337,10 +1344,38 @@ it("a stop before the scheduled pump answers a held prompt without starting it (
 	expect(users(worker.root)).toEqual(["saved", "resume"]);
 });
 
-it("returns the stop error to an RPC prompt deferred by agent_settled (#298)", async () => {
+it("keeps attached input interactive through hold and resume without repeating its hook (#505)", async () => {
+	const model = await localModel();
+	const inputs = join(dir, "inputs.log");
+	writeFileSync(
+		join(dir, "a", "extensions", "observe-source.ts"),
+		`import { appendFileSync } from "node:fs";
+		 export default pi => pi.on("input", ({ text, source }) =>
+			 appendFileSync(${JSON.stringify(inputs)}, text + ":" + source + ${JSON.stringify("\n")}));`,
+	);
+	const worker = workerFixture();
+	await openWorkerSession(worker);
+	await worker.prompt("hold");
+	await model.held;
+	const bindingId = "window";
+	expect(await worker.attach(bindingId)).toMatchObject({ success: true });
+	expect(await worker.prompt("saved", bindingId)).toMatchObject({ success: true, data: { disposition: "queued" } });
+	expect(await worker.abort()).toMatchObject({ success: true });
+	expect(await worker.prompt("resume", bindingId)).toMatchObject({ success: true });
+	await worker.wait();
+	expect(readFileSync(inputs, "utf8")).toBe("hold:rpc\nsaved:interactive\nresume:interactive\n");
+	expect(model.requests).toEqual(["hold", "saved", "resume"]);
+	expect(users(worker.root)).toEqual(["hold", "saved", "resume"]);
+});
+
+it.each([
+	["RPC", undefined],
+	["attached window", "window"],
+] as const)("returns the stop error once to a deferred %s prompt (#505)", async (_client, bindingId) => {
 	const model = await localModel();
 	const worker = workerFixture();
 	const session = await openWorkerSession(worker);
+	if (bindingId) expect(await worker.attach(bindingId)).toMatchObject({ success: true });
 	const settling = Promise.withResolvers<void>();
 	const finish = Promise.withResolvers<void>();
 	const emit = session.extensionRunner.emit.bind(session.extensionRunner);
@@ -1351,21 +1386,24 @@ it("returns the stop error to an RPC prompt deferred by agent_settled (#298)", a
 		}
 		return emit(event);
 	});
+	let reply: Promise<Reply | undefined>;
 	try {
-		await worker.prompt("first");
+		await worker.prompt("first", bindingId);
 		await settling.promise;
-		const reply = worker.prompt("late");
+		reply = worker.prompt("late", bindingId).catch(() => undefined);
 		expect(await worker.abort()).toMatchObject({ success: true });
-		finish.resolve();
-		expect(await reply).toMatchObject({ success: false, error: "Input interrupted before delivery" });
-		await worker.wait();
-		expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
-		expect(model.requests).toEqual(["first"]);
-		expect(users(worker.root)).toEqual(["first"]);
 	} finally {
 		finish.resolve();
 		await worker.wait();
 	}
+	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	// Disconnect releases a pending IPC request if the worker never answered it.
+	expect(await worker.close()).toMatchObject({ success: true });
+	const refused = await reply;
+	expect(refused).toMatchObject({ success: false, error: "Input interrupted before delivery" });
+	expect(worker.replies.filter(({ id }) => id === refused?.id)).toEqual([refused]);
+	expect(model.requests).toEqual(["first"]);
+	expect(users(worker.root)).toEqual(["first"]);
 });
 
 it("blocks commands deferred before a user stop but accepts new commands (#298)", async () => {

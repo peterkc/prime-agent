@@ -1,0 +1,1 @@
+- Fixed attached terminal prompts reaching extension input hooks as RPC input instead of interactive input ([#505](https://github.com/peterkc/prime-agent/issues/505)).
