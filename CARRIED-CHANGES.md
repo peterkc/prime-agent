@@ -1110,9 +1110,15 @@ their behavior and when it can be retired.
 - **Files:** `packages/prime/src/network.ts`, `packages/prime/docs/privacy.md`,
   `packages/prime/test/network.test.ts`, `packages/prime/test/privacy-capture/*`.
 - **Reason:** Keep management traffic off by default without disabling chosen
-  providers or MCP servers. Check the boundary with synthetic providers and
-  isolated network and process observations.
+  providers or MCP servers. Warn when fd or ripgrep is missing, because the
+  offline default blocks pi's download of them. Remove pi's identity headers
+  (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`,
+  `X-BILLING-INVOKE-ORIGIN` and `x-opencode-client`) from agent requests unless
+  the user's configuration sets them. Check the boundary with synthetic
+  providers and isolated network and process observations.
 - **Kind:** intentional difference
-- **Removal condition:** Retire the override when the supported startup path
-  has the same default and opt-in. Keep capture coverage until another isolated
-  check distinguishes management traffic from approved connections.
+- **Removal condition:** Retire the offline override and its missing-tool warning
+  when the supported startup path has the same default and opt-in. Remove the
+  header hook only when pi sends none of these headers by default, or has a
+  setting that Prime uses to turn them off. Keep capture coverage until another
+  isolated check distinguishes management traffic from approved connections.
