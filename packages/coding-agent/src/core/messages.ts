@@ -43,7 +43,6 @@ export const STATE_PLACEHOLDER_CUSTOM_TYPE = "compaction_state_placeholder";
 export const BEADS_CONTEXT_CUSTOM_TYPE = "prime-beads-context/v1";
 export const IPYTHON_STATE_CUSTOM_TYPE = "ipython_state";
 export const IPYTHON_STATE_RESTORED_CUSTOM_TYPE = "ipython_state_restored";
-export const IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE = "ipython_snapshot_notice";
 export const PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE = "python_skills_unavailable";
 export const SESSION_SLASH_COMMAND_CUSTOM_TYPE = "session_slash_command";
 export const SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE = "session_slash_command_result";

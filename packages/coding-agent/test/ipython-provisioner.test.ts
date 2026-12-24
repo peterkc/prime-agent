@@ -31,7 +31,7 @@ import {
 	MAX_ATTACHMENT_DATA_CHARS,
 	ReplKernelManager,
 } from "../src/core/kernel/index.js";
-import type * as KernelShared from "../src/core/kernel/shared.js";
+import * as KernelShared from "../src/core/kernel/shared.js";
 import { loadEntriesFromFile } from "../src/core/session-manager.js";
 import type { Settings } from "../src/core/settings-manager.js";
 import { createIpythonToolDefinition, IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
@@ -493,35 +493,94 @@ describe("IpythonKernelProvisioner", () => {
 		expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
 	});
 
-	it("lets the user kill and restart a busy interrupted kernel", async () => {
-		const busyManager = {
-			execute: vi.fn<KernelClient["execute"]>().mockRejectedValueOnce(new KernelBusyAfterInterruptError()),
-		} as unknown as KernelClient;
-		const freshManager = {
-			execute: vi.fn<KernelClient["execute"]>().mockResolvedValueOnce(okExecuteResult()),
-		} as unknown as KernelClient;
-		const ensure = vi.fn(async () => {
-			return ensure.mock.calls.length === 1 ? busyManager : freshManager;
-		});
-		const kill = vi.fn(async () => {});
-		const provisioner = { ensure, kill } as unknown as IpythonKernelProvisioner;
-		const select = vi.fn(async () => "Kill kernel and restart");
-		const { ctx, setWorkingMessage } = createBusyKernelContext(select, { throwWorkingMessage: true });
+	it.each(["old notice", "new notice", "replacement error"] as const)(
+		"lets the user restart a busy kernel with one restore report: %s",
+		async (mode) => {
+			const oldNotice = "The previous kernel failed to restore.";
+			const newNotice = "The replacement kernel failed to restore.";
+			const busyManager = {
+				execute: vi.fn<KernelClient["execute"]>().mockRejectedValueOnce(new KernelBusyAfterInterruptError()),
+				takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(oldNotice),
+			} as unknown as KernelClient;
+			const freshManager = {
+				execute:
+					mode === "replacement error"
+						? vi.fn<KernelClient["execute"]>().mockRejectedValueOnce(new Error("replacement threw"))
+						: vi.fn<KernelClient["execute"]>().mockResolvedValueOnce(okExecuteResult()),
+				takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(mode === "new notice" ? newNotice : undefined),
+			} as unknown as KernelClient;
+			const ensure = vi.fn(async () => {
+				return ensure.mock.calls.length === 1 ? busyManager : freshManager;
+			});
+			const kill = vi.fn(async () => {});
+			const provisioner = {
+				ensure,
+				kill,
+				get manager() {
+					return freshManager;
+				},
+			} as unknown as IpythonKernelProvisioner;
+			const select = vi.fn(async () => "Kill kernel and restart");
+			const { ctx, setWorkingMessage } = createBusyKernelContext(select, { throwWorkingMessage: true });
+			const tool = createIpythonToolDefinition(tempDir, { provisioner });
+
+			const result = await tool.execute("tool-call", { code: "x = 1" }, undefined, undefined, ctx);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+
+			if (mode === "replacement error") {
+				expect(result.details.status).toBe("error");
+				expect(text).toContain("replacement threw");
+			} else {
+				expect(result.details.status).toBe("ok");
+				expect(result.details.kernelRestarted).toBe(true);
+				expect(text).toContain("<ipython_kernel_reset>");
+				expect(text).toContain("Variables, imports, async tasks, and open resources");
+			}
+			const expected = mode === "new notice" ? newNotice : oldNotice;
+			expect(text.split(expected)).toHaveLength(2);
+			expect(text).not.toContain(mode === "new notice" ? oldNotice : newNotice);
+			expect(ensure).toHaveBeenCalledTimes(2);
+			expect(kill).toHaveBeenCalledTimes(1);
+			expect(freshManager.execute).toHaveBeenCalledWith("x = 1", expect.objectContaining({ signal: undefined }));
+			expect(setWorkingMessage).toHaveBeenCalledWith("Restarting Python kernel...");
+			expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+		},
+	);
+
+	it("keeps the restore notice when an aborted ipython result settles after its grace period", async () => {
+		const notice = "The previous Python snapshot was kept.";
+		const controller = new AbortController();
+		const late = KernelShared.createDeferred<ExecuteResult>();
+		const started = KernelShared.createDeferred<void>();
+		const manager = {
+			execute: vi
+				.fn()
+				.mockImplementationOnce(() => {
+					started.resolve();
+					return late.promise;
+				})
+				.mockResolvedValue(okExecuteResult()),
+			takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(notice),
+		};
+		const provisioner = { ensure: async () => manager, manager } as unknown as IpythonKernelProvisioner;
 		const tool = createIpythonToolDefinition(tempDir, { provisioner });
-
-		const result = await tool.execute("tool-call", { code: "x = 1" }, undefined, undefined, ctx);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(result.details.status).toBe("ok");
-		expect(result.details.kernelRestarted).toBe(true);
-		expect(text).toContain("<ipython_kernel_reset>");
-		expect(text).toContain("Variables, imports, async tasks, and open resources");
-		expect(text).toContain("ok");
-		expect(ensure).toHaveBeenCalledTimes(2);
-		expect(kill).toHaveBeenCalledTimes(1);
-		expect(freshManager.execute).toHaveBeenCalledWith("x = 1", expect.objectContaining({ signal: undefined }));
-		expect(setWorkingMessage).toHaveBeenCalledWith("Restarting Python kernel...");
-		expect(setWorkingMessage).toHaveBeenLastCalledWith(undefined);
+		const run = (signal?: AbortSignal) =>
+			tool.execute("call", { code: "pass" }, signal, undefined, {} as ExtensionToolContext);
+		vi.useFakeTimers();
+		try {
+			const first = run(controller.signal);
+			await started.promise;
+			controller.abort();
+			vi.advanceTimersByTime(tool.abortResultGraceMs! + 1);
+			late.resolve({ ...okExecuteResult(), status: "aborted" });
+			await first;
+			const next = await run();
+			expect(next.content).toEqual([{ type: "text", text: expect.stringContaining(notice) }]);
+			const third = await run();
+			expect(third.content).not.toEqual([{ type: "text", text: expect.stringContaining(notice) }]);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("does not delete the on-disk snapshot (the kernel survives compaction)", async () => {

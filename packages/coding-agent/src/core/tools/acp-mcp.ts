@@ -45,12 +45,13 @@ function executionResult(result: ExecuteResult, notice: string | undefined) {
 
 async function executeMcpCode(provisioner: IpythonKernelProvisioner, code: string, signal: AbortSignal | undefined) {
 	const manager = await provisioner.ensure(() => {}, signal);
+	const takeNotice = () => (signal?.aborted ? undefined : manager.takeIdleRestoreNotice());
 	const result = await manager.execute(code, { signal }).catch((error: unknown) => {
-		const notice = manager.takeIdleRestoreNotice();
+		const notice = takeNotice();
 		if (!notice) throw error;
 		throw new Error(`${notice}\n\n${error instanceof Error ? error.message : String(error)}`, { cause: error });
 	});
-	return executionResult(result, manager.takeIdleRestoreNotice());
+	return executionResult(result, takeNotice());
 }
 
 export function createAcpMcpToolDefinitions(

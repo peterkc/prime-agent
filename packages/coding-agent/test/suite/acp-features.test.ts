@@ -1080,6 +1080,33 @@ describe("ACP mode regressions", () => {
 		await expect(list()).rejects.toBe(error);
 	});
 
+	it.each(["success", "rejection"] as const)(
+		"keeps the restore notice when an ACP MCP call is aborted before %s",
+		async (outcome) => {
+			const controller = new AbortController();
+			const ok = { stdout: "[]\n", stderr: "", status: "ok", durationMs: 2 };
+			const notice = "Previous snapshot was kept.";
+			const manager = {
+				execute: vi
+					.fn()
+					.mockImplementationOnce(async () => {
+						controller.abort();
+						if (outcome === "rejection") throw new Error("interrupted");
+						return ok;
+					})
+					.mockResolvedValue(ok),
+				takeIdleRestoreNotice: vi.fn().mockReturnValueOnce(notice),
+			};
+			const provisioner = { ensure: async () => manager } as unknown as IpythonKernelProvisioner;
+			const tool = requireAcpMcpTool(createAcpMcpToolDefinitions([acpMcpHttpServer("task")], provisioner)[0]);
+			const list = (signal?: AbortSignal) => tool.execute("call", {}, signal, undefined, {} as ExtensionToolContext);
+			await Promise.resolve(list(controller.signal)).catch(() => undefined);
+			expect(manager.takeIdleRestoreNotice).not.toHaveBeenCalled();
+			await expect(list()).resolves.toMatchObject({ content: [{ type: "text", text: `${notice}\n\n[]\n` }] });
+			await expect(list()).resolves.toMatchObject({ content: [{ type: "text", text: "[]\n" }] });
+		},
+	);
+
 	it("PR 2002: registers ACP MCP proxies per owner and releases them again", async () => {
 		const harness = await createHarness();
 		acpHarnesses.push(harness);

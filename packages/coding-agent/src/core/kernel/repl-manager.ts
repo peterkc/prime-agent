@@ -15,7 +15,7 @@ import {
 	statSync,
 	writeSync,
 } from "node:fs";
-import { basename, dirname, extname } from "node:path";
+import { dirname, extname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { v4 as uuid } from "uuid";
 import { spawnHidden } from "../../utils/child-process.js";
@@ -63,7 +63,6 @@ import {
 	raceStartupWithAbort,
 	type ScratchIndex,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
-	type SnapshotNoticeKind,
 } from "./shared.js";
 import {
 	DEFAULT_SNAPSHOT_MAX_BYTES,
@@ -260,9 +259,7 @@ export class ReplKernelManager {
 		| "noSetup"
 		| "snapshot"
 		| "onIdleRestore"
-		| "onRestoreSuccess"
 		| "onRestoreFailure"
-		| "onSnapshotNotice"
 		| "bootstrapCode"
 		| "stderrLogPath"
 	>;
@@ -336,7 +333,6 @@ export class ReplKernelManager {
 	private pendingRequests = 0;
 	private idleParkReason?: "idle" | "crash";
 	private idleRestoreNotice?: string;
-	private snapshotNotices: string[] = [];
 
 	constructor(options: KernelManagerOptions) {
 		const minutes = options.kernelIdleShutdownMinutes;
@@ -353,9 +349,7 @@ export class ReplKernelManager {
 			noSetup: options.noSetup,
 			snapshot: options.snapshot,
 			onIdleRestore: options.onIdleRestore,
-			onRestoreSuccess: options.onRestoreSuccess,
 			onRestoreFailure: options.onRestoreFailure,
-			onSnapshotNotice: options.onSnapshotNotice,
 			bootstrapCode: options.bootstrapCode,
 			stderrLogPath: options.stderrLogPath,
 		};
@@ -890,7 +884,6 @@ export class ReplKernelManager {
 
 	/** Publish the restore outcome only once the kernel bootstrap has succeeded. */
 	completeRestore(restored: RestoreResult | null): void {
-		if (restored) this.options.onRestoreSuccess?.();
 		const parkReason = this.idleParkReason;
 		if (parkReason) {
 			this.idleParkReason = undefined;
@@ -900,16 +893,12 @@ export class ReplKernelManager {
 				this.lastRestoreFailure,
 			);
 			if (this.snapshotWrite.kind === "failed") this.snapshotWrite.reported = true;
-		} else if (!restored) {
-			this.reportRestoreFailure();
+		} else if (restored) {
+			this.idleRestoreNotice = undefined;
+		} else if (this.snapshotWrite.kind === "failed" && !this.snapshotWrite.reported) {
+			this.snapshotWrite.reported = true;
+			this.idleRestoreNotice = this.options.onRestoreFailure?.(this.snapshotWrite.reason);
 		}
-	}
-
-	private reportRestoreFailure(): void {
-		const write = this.snapshotWrite;
-		if (write.kind !== "failed" || write.reported) return;
-		write.reported = true;
-		this.options.onRestoreFailure?.(write.reason);
 	}
 
 	private skipRestoreAfterFailedRepair(reason: string): void {
@@ -1972,11 +1961,10 @@ export class ReplKernelManager {
 		const payload = unrestoredPath(cfg.path, id);
 		const manifest = unrestoredPath(cfg.manifestPath, id);
 		let movedPayload = false;
-		let movedManifest = false;
 		try {
 			if (existsSync(payload) || existsSync(manifest)) throw new Error("Recovery destination already exists");
 			movedPayload = moveSnapshotFile(cfg.path, payload);
-			movedManifest = moveSnapshotFile(cfg.manifestPath, manifest);
+			moveSnapshotFile(cfg.manifestPath, manifest);
 		} catch (error) {
 			this.appendKernelDiagnostic(
 				`Could not move the previous Python snapshot aside; not saving: ${errorMessage(error)}`,
@@ -1993,9 +1981,6 @@ export class ReplKernelManager {
 			return false;
 		}
 		this.snapshotWrite = { kind: "ready" };
-		const retained = [movedPayload ? basename(payload) : "", movedManifest ? basename(manifest) : ""].filter(Boolean);
-		if (retained.length)
-			this.reportSnapshotNotice(`Previous Python snapshot kept as ${retained.join(" and ")}.`, "moved");
 		return true;
 	}
 
@@ -2410,17 +2395,14 @@ export class ReplKernelManager {
 		return this.idleShutdown?.promise;
 	}
 
-	reportSnapshotNotice(notice: string, kind: SnapshotNoticeKind): void {
-		if (this.options.onSnapshotNotice) this.options.onSnapshotNotice(notice, kind);
-		else this.snapshotNotices.push(notice);
+	takeIdleRestoreNotice(): string | undefined {
+		const notice = this.idleRestoreNotice;
+		this.idleRestoreNotice = undefined;
+		return notice;
 	}
 
-	takeIdleRestoreNotice(): string | undefined {
-		const notices = this.snapshotNotices;
-		this.snapshotNotices = [];
-		if (this.idleRestoreNotice) notices.unshift(this.idleRestoreNotice);
-		this.idleRestoreNotice = undefined;
-		return notices.length ? notices.join("\n\n") : undefined;
+	retainIdleRestoreNotice(notice: string): void {
+		this.idleRestoreNotice ??= notice;
 	}
 
 	get isParkedForIdle(): boolean {

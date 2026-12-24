@@ -36,7 +36,6 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	HARNESS_DIGEST_CUSTOM_TYPE,
-	IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
 	IPYTHON_STATE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 	STATE_PLACEHOLDER_CUSTOM_TYPE,
@@ -759,11 +758,7 @@ export function buildSessionContext(
 			const entry = path[i];
 			if (entry.type === "custom_message") {
 				const type = entry.customType;
-				if (
-					type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE ||
-					(type === IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE && entry.details === "failure")
-				)
-					continue;
+				if (type === IPYTHON_STATE_RESTORED_CUSTOM_TYPE) continue;
 				if (type === IPYTHON_STATE_CUSTOM_TYPE || seen.has(type)) {
 					const stub =
 						type === GOAL_CONTEXT_CUSTOM_TYPE

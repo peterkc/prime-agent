@@ -257,7 +257,6 @@ import {
 	type HarnessDigestDetails,
 	HEARTBEAT_PROMPT_CUSTOM_TYPE,
 	HEARTBEAT_PROMPT_PREVIEW_LABEL,
-	IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE,
 	IPYTHON_STATE_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 	isSessionSlashCommandMessage,
@@ -374,7 +373,6 @@ import {
 	type WakePolicy,
 } from "./session-action-store.js";
 import { clearUserStop, persistUserStop, readUserStop } from "./session-input-stop.js";
-import { hasLostSessionWriterLease } from "./session-lease.js";
 import type {
 	BranchSummaryEntry,
 	ChildUsageAttributionEntry,
@@ -948,19 +946,11 @@ export interface SessionActionRecoverySnapshot {
 	actions: SessionActionRecoveryAction[];
 }
 
-function isIpythonSnapshotMove(message: Pick<CustomMessage, "customType" | "details">): boolean {
-	return message.customType === IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE && message.details === "moved";
-}
-
 /** Split carried context by whether a new runtime can regenerate it. */
 export function classifyNextTurnContext(messages: readonly CustomMessage[]): NextTurnContext {
 	const ordinary: CustomMessage[] = [];
 	const recovered: CustomMessage[] = [];
 	for (const message of messages) {
-		if (message.customType === IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE && message.details === "failure") {
-			ordinary.push(message);
-			continue;
-		}
 		switch (message.customType) {
 			case IPYTHON_STATE_RESTORED_CUSTOM_TYPE:
 			case PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE:
@@ -2349,7 +2339,7 @@ export class AgentSession {
 				"    raise _prime_mcp_errors[0]",
 				"del _prime_mcp, _prime_importlib, _prime_mcp_names, _prime_mcp_errors, _prime_mcp_name",
 			].join("\n");
-			const result = await manager.execute(code);
+			const result = await manager.execute(code, { internal: true });
 			if (result.status !== "ok") {
 				throw new Error(`Failed to close ACP MCP kernel transports: ${result.stderr || "kernel error"}`);
 			}
@@ -5859,29 +5849,8 @@ export class AgentSession {
 		} catch {
 			// a failed kernel startup already cleaned up after itself
 		}
-		this._persistPendingIpythonMoves();
 		this.dispose();
 		await this._disposeCallbacksPromise;
-	}
-
-	private _persistPendingIpythonMoves(): void {
-		const moves = this.getPendingNextTurnMessageSnapshots().filter(isIpythonSnapshotMove);
-		const seen = new Set<CustomMessage["content"]>();
-		for (const message of this._withoutRecordedIpythonMoves(moves)) {
-			if (hasLostSessionWriterLease(this.sessionManager)) return;
-			if (seen.has(message.content)) continue;
-			try {
-				this.sessionManager.appendCustomMessageEntryWithRollback(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-				);
-				seen.add(message.content);
-			} catch (error) {
-				console.warn(`Warning: Could not persist Python snapshot notice: ${this._asError(error).message}`);
-			}
-		}
 	}
 
 	private _startDisposeCallbacks(): Promise<void> {
@@ -9770,19 +9739,6 @@ export class AgentSession {
 		return classifyNextTurnContext(messages);
 	}
 
-	private _withoutRecordedIpythonMoves(messages: readonly CustomMessage[]): readonly CustomMessage[] {
-		if (!messages.some(isIpythonSnapshotMove)) return messages;
-		// An update checkpoint can carry a filename that the old runtime wrote at close.
-		const recorded = new Set(
-			this.sessionManager
-				.getBranch()
-				.flatMap((entry) =>
-					entry.type === "custom_message" && isIpythonSnapshotMove(entry) ? [entry.content] : [],
-				),
-		);
-		return messages.filter((message) => !isIpythonSnapshotMove(message) || !recorded.has(message.content));
-	}
-
 	stagePendingNextTurnMessages(messages: readonly CustomMessage[], ordinary: readonly CustomMessage[] = []): void {
 		const fingerprint = createHash("sha256")
 			.update(JSON.stringify([messages, ordinary]))
@@ -9794,9 +9750,7 @@ export class AgentSession {
 		}
 		this._nextTurnRecovery = {
 			fingerprint,
-			context: classifyNextTurnContext(
-				this._withoutRecordedIpythonMoves([...ordinary, ...messages]).map(cloneCustomMessage),
-			),
+			context: classifyNextTurnContext([...ordinary, ...messages].map(cloneCustomMessage)),
 		};
 	}
 
@@ -9812,9 +9766,7 @@ export class AgentSession {
 	}
 
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		const { ordinary, recovered } = classifyNextTurnContext(
-			this._withoutRecordedIpythonMoves(messages).map(cloneCustomMessage),
-		);
+		const { ordinary, recovered } = classifyNextTurnContext(messages.map(cloneCustomMessage));
 		this._pendingNextTurnMessages.push(...ordinary);
 		this._recoveredNextTurnMessages.push(...recovered);
 		this._flushDeferredRlmTerminalNotices();
@@ -10403,14 +10355,6 @@ export class AgentSession {
 		this._emit({ type: "message_end", message });
 	}
 
-	private _clearPendingIpythonRestoreFailure(): void {
-		const keep = (message: CustomMessage) =>
-			message.customType !== IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE || message.details !== "failure";
-		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(keep);
-		const staged = this._nextTurnRecovery?.context;
-		if (staged) staged.ordinary = staged.ordinary.filter(keep);
-	}
-
 	private _onIpythonStateRestored(result: RestoreResult, includeSnapshotDiagnostics?: boolean): void {
 		const previouslyLost: string[] = [];
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter((message) => {
@@ -10424,8 +10368,9 @@ export class AgentSession {
 			return false;
 		});
 
+		const emptyRestore = result.restored.length === 0 && result.failed.length === 0;
 		let skippedNames: string[] = [];
-		if (includeSnapshotDiagnostics && this._ipythonKernelSnapshotDir) {
+		if ((includeSnapshotDiagnostics || emptyRestore) && this._ipythonKernelSnapshotDir) {
 			try {
 				skippedNames = readSnapshotManifest(this._ipythonKernelSnapshotDir)
 					.skipped.filter(({ reason }) => reason !== undefined)
@@ -10445,9 +10390,12 @@ export class AgentSession {
 		const lostNames = [
 			...new Set([...result.failed.map(({ name }) => name), ...skippedNames, ...previouslyLost]),
 		].filter((name) => !restoredNames.has(name));
+		if (emptyRestore && lostNames.length === 0) return;
 		const description = result.restored.length
 			? `Your Python kernel state was revived from your previous session. ${result.restored.length} names were restored.`
-			: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
+			: emptyRestore
+				? "No Python names were saved in the snapshot."
+				: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
 		const content = kernelNotice(
 			"[python-state-restored]",
 			description,
@@ -12781,14 +12729,6 @@ export class AgentSession {
 				onRestore: notifyRestore
 					? (result) => this._onIpythonStateRestored(result, options.notifyRestore)
 					: undefined,
-				onRestoreSuccess: () => this._clearPendingIpythonRestoreFailure(),
-				onSnapshotNotice: (content, kind) => {
-					if (kind === "failure") this._clearPendingIpythonRestoreFailure();
-					void this.sendCustomMessage(
-						{ customType: IPYTHON_SNAPSHOT_NOTICE_CUSTOM_TYPE, content, display: true, details: kind },
-						{ deliverAs: "nextTurn" },
-					).catch(() => {});
-				},
 				onUnavailableSkills: (errors) => this._onPythonSkillsUnavailable(errors),
 				onBackgroundWorkSettled: () => {
 					this._notifySessionInputCheckpointChange();

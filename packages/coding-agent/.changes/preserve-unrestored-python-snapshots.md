@@ -1,1 +1,1 @@
-- Fixed Python snapshot loss after a failed restore by keeping the previous files when saving new kernel state (peterkc/prime-agent#557).
+- Fixed Python snapshot loss after a failed restore. The next Python or ACP MCP tool result explains where to find the previous snapshot after a save (peterkc/prime-agent#557).

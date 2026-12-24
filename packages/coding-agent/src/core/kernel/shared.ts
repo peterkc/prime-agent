@@ -68,8 +68,6 @@ export interface KernelSnapshotConfig {
 	debounceMs?: number;
 }
 
-export type SnapshotNoticeKind = "failure" | "moved" | "skipped";
-
 export interface KernelManagerOptions {
 	/** Python interpreter with the kernel runtime available. Defaults to the auto-bootstrapped kernel. */
 	python?: string;
@@ -86,9 +84,7 @@ export interface KernelManagerOptions {
 	snapshot?: KernelSnapshotConfig;
 	kernelIdleShutdownMinutes?: number | "off";
 	onIdleRestore?: (result: RestoreResult | null, idleSaveCrashed: boolean, reason?: string) => string | undefined;
-	onRestoreSuccess?: () => void;
-	onRestoreFailure?: (reason: string) => void;
-	onSnapshotNotice?: (text: string, kind: SnapshotNoticeKind) => void;
+	onRestoreFailure?: (reason: string) => string | undefined;
 	/** Runtime bootstrap re-run on a protocol-repaired kernel so live handles (rlm, bash, skills) exist again. */
 	bootstrapCode?: string;
 	/** File receiving the kernel process's stderr, rotated once at each spawn. */
@@ -336,6 +332,7 @@ export interface KernelClient {
 	readonly isParkedForIdle: boolean;
 	waitForIdleShutdown(): Promise<void> | undefined;
 	takeIdleRestoreNotice(): string | undefined;
+	retainIdleRestoreNotice(notice: string): void;
 	readonly hasBackgroundWork: boolean;
 	readonly backgroundBashPid: number | undefined;
 	/** Terminal: the kernel died or was torn down; only a fresh manager can serve again. */
