@@ -131,6 +131,8 @@ import {
 } from "../../core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
+	findMostRecentSessionForCwd,
+	getDefaultSessionDir,
 	getSessionArtifactPathForFile,
 	loadEntriesFromFileAsync,
 	readSessionInfo,
@@ -2035,6 +2037,11 @@ export class AgentDaemon {
 			? await resolveDaemonSessionPath(command.sessionPath, cwd, config.sessionDir)
 			: undefined;
 		const sessionKey = sessionPath ? resolve(sessionPath) : undefined;
+		if (!sessionPath && command.continueRecent && !command.noSession) {
+			// Open it by path, so that the lease is taken before the manager may repair the file.
+			const recent = findMostRecentSessionForCwd(config.sessionDir ?? getDefaultSessionDir(cwd), cwd);
+			if (recent) return this.createRuntime({ ...command, sessionPath: resolve(recent) }, runtimeOpenGuard);
+		}
 		if (sessionKey && this.findPassivationBySessionFile(sessionKey)) {
 			await this.waitForPassivation(sessionKey);
 			return this.createRuntime(command, runtimeOpenGuard);
@@ -2147,15 +2154,15 @@ export class AgentDaemon {
 		let sessionLease: SessionLease | undefined;
 		let sessionManager: SessionManager;
 		try {
-			sessionLease = acquireSessionLease(sessionPath, agentDir);
+			sessionLease = acquireSessionLease(sessionPath, agentDir, process.env, "create-folder");
 			const openSessionDir = sessionDirectoryOverrideForOpen(config.sessionDir, command.runtimeMetadata);
 			sessionManager = sessionPath
 				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
 				: command.noSession
 					? SessionManager.inMemory(cwd)
-					: command.continueRecent
-						? SessionManager.continueRecent(cwd, config.sessionDir)
-						: SessionManager.create(cwd, config.sessionDir);
+					: // continueRecent reaches here only with no recent session. A second scan could open
+						// another daemon's new file before any lease.
+						SessionManager.create(cwd, config.sessionDir);
 		} catch (error) {
 			sessionLease?.release();
 			releaseOpenReservation();
@@ -3491,7 +3498,12 @@ export class AgentDaemon {
 		let runtime: AgentSessionRuntime | undefined;
 		let sessionLease: SessionLease | undefined;
 		try {
-			sessionLease = acquireSessionLease(entry.sessionFile, parentState.runtime.services.agentDir);
+			sessionLease = acquireSessionLease(
+				entry.sessionFile,
+				parentState.runtime.services.agentDir,
+				process.env,
+				"create-folder",
+			);
 			const sessionManager = await SessionManager.openAsync(entry.sessionFile, entry.sessionDir);
 			const modelRegistry = parentState.runtime.services.modelRegistry;
 			let rehydratedModel: Model<Api> | undefined;

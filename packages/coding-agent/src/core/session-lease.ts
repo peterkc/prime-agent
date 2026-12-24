@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	readdirSync,
 	readFileSync,
@@ -14,7 +15,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { execFileSyncHidden, isProcessAlive } from "../utils/child-process.js";
 import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotation-state.js";
-import { isSessionArchivePath } from "./session-storage-paths.js";
+import { canonicalStoragePath, isSessionArchivePath } from "./session-storage-paths.js";
 
 export const SESSION_LEASES_ENABLED_ENV = "PRIME_AGENT_INTERNAL_SESSION_LEASES";
 export const SESSION_LEASE_OWNER_ID_ENV = "PRIME_AGENT_INTERNAL_SESSION_LEASE_OWNER_ID";
@@ -45,6 +46,19 @@ export class SessionAlreadyActiveError extends Error {
 	}
 }
 
+/** Where to put the lock beside a transcript: create a missing parent folder, or leave it missing. */
+export type TranscriptLock = "create-folder" | "existing-folder";
+
+interface LeaseClaim {
+	readonly directory: string;
+	readonly token: string;
+}
+
+/** `<transcript>.lock` and the guard, candidate and quarantine folders that lockers put beside it. */
+export function isSessionLeaseDirectoryName(name: string): boolean {
+	return /\.jsonl\.lock(\.guard|\.candidate-.*|\.stale-.*)?$/.test(name);
+}
+
 const ownedSessionLeases = new Map<string, SessionLease>();
 const runtimeWriterLeases = new WeakMap<object, SessionLease>();
 
@@ -63,14 +77,17 @@ export class SessionLease {
 		readonly sessionPath: string,
 		private readonly directory: string,
 		private readonly token: string,
+		private readonly transcriptClaim?: LeaseClaim,
 	) {
 		ownedSessionLeases.set(directory, this);
 	}
 
 	isHeld(): boolean {
 		if (this.released) return false;
-		const owner = readLeaseOwner(this.directory);
-		return typeof owner === "object" && owner.token === this.token && owner.pid === process.pid;
+		return (
+			isClaimHeld({ directory: this.directory, token: this.token }) &&
+			(!this.transcriptClaim || isClaimHeld(this.transcriptClaim))
+		);
 	}
 
 	release(): void {
@@ -79,16 +96,27 @@ export class SessionLease {
 		}
 		this.released = true;
 		if (ownedSessionLeases.get(this.directory) === this) ownedSessionLeases.delete(this.directory);
-		try {
-			withLeaseGuard(this.directory, () => {
-				const owner = readLeaseOwner(this.directory);
-				if (typeof owner === "object" && owner.token === this.token) {
-					reclaimStaleLease(this.directory);
-				}
-			});
-		} catch {
-			// Lease cleanup is best-effort. A stale owner is reclaimed by the next process.
-		}
+		if (this.transcriptClaim) releaseClaim(this.transcriptClaim);
+		releaseClaim({ directory: this.directory, token: this.token });
+	}
+}
+
+function isClaimHeld({ directory, token }: LeaseClaim): boolean {
+	const owner = readLeaseOwner(directory);
+	return typeof owner === "object" && owner.token === token && owner.pid === process.pid;
+}
+
+function releaseClaim({ directory, token }: LeaseClaim): void {
+	try {
+		withLeaseGuard(directory, () => {
+			const owner = readLeaseOwner(directory);
+			if (typeof owner === "object" && owner.token === token) {
+				reclaimStaleLease(directory);
+			}
+		});
+	} catch {
+		// Lease cleanup is best-effort. A stale owner is reclaimed by the next process.
+		// A deleted or moved folder took the lock with it; the guard does not recreate it.
 	}
 }
 
@@ -115,6 +143,19 @@ export function canonicalSessionPath(sessionPath: string): string {
 	}
 }
 
+/**
+ * The identity a lease is keyed on: missing folders and dangling links resolve to where the file will be.
+ * A path that cannot be resolved, such as a link loop or a file used as a folder, falls back to
+ * canonicalSessionPath so that those callers keep their results. Acquiring still refuses such a path.
+ */
+export function leaseSessionPath(sessionPath: string): string {
+	try {
+		return canonicalStoragePath(sessionPath);
+	} catch {
+		return canonicalSessionPath(sessionPath);
+	}
+}
+
 /** The runtime binds its existing lease; an unrelated SDK manager cannot borrow it by pathname. */
 export function bindSessionWriterLease(manager: object, lease: SessionLease | undefined): void {
 	if (lease) {
@@ -124,7 +165,7 @@ export function bindSessionWriterLease(manager: object, lease: SessionLease | un
 }
 
 export function ownsSessionLease(manager: object, sessionPath: string, agentDir: string): boolean {
-	const path = canonicalSessionPath(sessionPath);
+	const path = leaseSessionPath(sessionPath);
 	const lease = runtimeWriterLeases.get(manager);
 	return (
 		lease !== undefined &&
@@ -138,7 +179,7 @@ export function ownsSessionLease(manager: object, sessionPath: string, agentDir:
 /** Conservative presence; acquisition decides whether an owner permits the operation. */
 export function hasSessionLease(sessionPath: string, agentDir: string): boolean {
 	try {
-		statSync(leaseDirectory(agentDir, canonicalSessionPath(sessionPath)));
+		statSync(leaseDirectory(agentDir, leaseSessionPath(sessionPath)));
 		return true;
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code !== "ENOENT";
@@ -261,10 +302,17 @@ function isLeaseOwnerAlive(owner: SessionLeaseOwner): boolean {
 		return true;
 	}
 	const currentStartId = getProcessStartId(owner.pid);
-	return currentStartId === undefined || currentStartId === owner.processStartId;
+	// A query of another kind (ps instead of /proc) cannot disprove the recorded identity.
+	return (
+		currentStartId === undefined ||
+		currentStartId.split(":", 1)[0] !== owner.processStartId.split(":", 1)[0] ||
+		currentStartId === owner.processStartId
+	);
 }
 
-function withLeaseGuard<T>(directory: string, action: () => T): T {
+function withLeaseGuard<T>(directory: string, action: () => T): T;
+function withLeaseGuard<T>(directory: string, action: () => T, onUnwritable: () => T): T;
+function withLeaseGuard<T>(directory: string, action: () => T, onUnwritable?: () => T): T {
 	let release: (() => void) | undefined;
 	let guardCompromised = false;
 	for (let attempt = 0; attempt < 100; attempt++) {
@@ -279,7 +327,12 @@ function withLeaseGuard<T>(directory: string, action: () => T): T {
 			});
 			break;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ELOCKED") {
+			const { code, syscall } = error as NodeJS.ErrnoException;
+			// rmdir: proper-lockfile could not remove a stale guard.
+			if (onUnwritable && (syscall === "mkdir" || syscall === "rmdir") && isUnwritableCode(code)) {
+				return onUnwritable();
+			}
+			if (code !== "ELOCKED") {
 				throw error;
 			}
 			if (attempt === 99) {
@@ -416,6 +469,7 @@ export function acquireSessionLease(
 	sessionPath: string | undefined,
 	agentDir: string,
 	environment: NodeJS.ProcessEnv = process.env,
+	transcriptLock?: TranscriptLock,
 ): SessionLease | undefined {
 	if (sessionPath && isSessionArchivePath(sessionPath)) {
 		throw new Error(`Cannot acquire a session archive lease: ${sessionPath}`);
@@ -423,57 +477,110 @@ export function acquireSessionLease(
 	if (!sessionPath || !leasesEnabled(environment)) {
 		return undefined;
 	}
-	const canonicalPath = canonicalSessionPath(sessionPath);
+	const canonicalPath = leaseSessionPath(sessionPath);
 	const root = join(agentDir, "session-leases");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	const directory = leaseDirectory(agentDir, canonicalPath);
+	// The agent folder lease comes first: its refusal names an active session of this daemon's agent folder.
+	const token = withLeaseGuard(directory, () => claimLeaseDirectory(directory, canonicalPath, environment));
+	try {
+		const transcriptClaim = transcriptLock && claimTranscriptLock(canonicalPath, transcriptLock, environment);
+		return new SessionLease(canonicalPath, directory, token, transcriptClaim);
+	} catch (error) {
+		releaseClaim({ directory, token });
+		// The owner of the lock beside the transcript belongs to another agent folder: its ID means nothing here.
+		if (error instanceof SessionAlreadyActiveError) throw new SessionAlreadyActiveError(canonicalPath);
+		throw error;
+	}
+}
 
-	return withLeaseGuard(directory, () => {
-		for (let attempt = 0; attempt < 3; attempt++) {
-			const token = randomUUID();
-			const candidateDirectory = `${directory}.candidate-${process.pid}-${token}`;
-			const owner: SessionLeaseOwner = {
-				version: 1,
-				token,
-				pid: process.pid,
-				processStartId: getCurrentProcessStartId(),
-				activeSessionId: environment[SESSION_LEASE_OWNER_ID_ENV],
-				sessionPath: canonicalPath,
-				createdAt: new Date().toISOString(),
-			};
-			mkdirSync(candidateDirectory, { mode: 0o700 });
+function isUnwritableCode(code: string | undefined): boolean {
+	return code === "EACCES" || code === "EROFS";
+}
+
+/**
+ * The lock beside the transcript, which daemons with other agent folders see too.
+ * Undefined when the folder is missing or cannot be written: nothing is locked there.
+ */
+function claimTranscriptLock(
+	sessionPath: string,
+	mode: TranscriptLock,
+	environment: NodeJS.ProcessEnv,
+): LeaseClaim | undefined {
+	const folder = dirname(sessionPath);
+	if (mode === "existing-folder") {
+		if (!existsSync(folder) || !statSync(folder).isDirectory()) return undefined;
+	} else {
+		try {
+			mkdirSync(folder, { recursive: true });
+		} catch (error) {
+			if (isUnwritableCode((error as NodeJS.ErrnoException).code)) return undefined;
+			throw error;
+		}
+	}
+	const directory = `${sessionPath}.lock`;
+	return withLeaseGuard(
+		directory,
+		() => ({ directory, token: claimLeaseDirectory(directory, sessionPath, environment) }),
+		() => {
+			// The folder cannot be written now, but a daemon may have locked it while it could.
+			if (lstatSync(directory, { throwIfNoEntry: false })) {
+				const owner = readLeaseOwner(directory);
+				if (owner === "unreadable" || (owner !== "absent" && isLeaseOwnerAlive(owner))) {
+					throw new SessionAlreadyActiveError(sessionPath);
+				}
+			}
+			return undefined;
+		},
+	);
+}
+
+/** Publish an owner record at `directory`, reclaiming a dead one. Runs under the directory's guard. */
+function claimLeaseDirectory(directory: string, sessionPath: string, environment: NodeJS.ProcessEnv): string {
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const token = randomUUID();
+		const candidateDirectory = `${directory}.candidate-${process.pid}-${token}`;
+		const owner: SessionLeaseOwner = {
+			version: 1,
+			token,
+			pid: process.pid,
+			processStartId: getCurrentProcessStartId(),
+			activeSessionId: environment[SESSION_LEASE_OWNER_ID_ENV],
+			sessionPath,
+			createdAt: new Date().toISOString(),
+		};
+		mkdirSync(candidateDirectory, { mode: 0o700 });
+		try {
 			writeFileSync(join(candidateDirectory, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, {
 				mode: 0o600,
 			});
-			try {
-				renameSync(candidateDirectory, directory);
-				return new SessionLease(canonicalPath, directory, token);
-			} catch (error) {
-				const err = error as NodeJS.ErrnoException;
-				rmSync(candidateDirectory, { recursive: true, force: true });
-				if (err.code === "ENOENT") {
-					// Candidate vanished - treat as retryable race.
-					continue;
-				}
-				if (isRenameTargetContention(directory, err.code)) {
-					const existingOwner = readLeaseOwner(directory);
-					if (existingOwner === "unreadable") {
-						continue;
-					}
-					if (existingOwner !== "absent" && isLeaseOwnerAlive(existingOwner)) {
-						throw new SessionAlreadyActiveError(canonicalPath, existingOwner.activeSessionId);
-					}
-					reclaimStaleLease(directory);
-					continue;
-				}
-				throw error;
+			renameSync(candidateDirectory, directory);
+			return token;
+		} catch (error) {
+			const err = error as NodeJS.ErrnoException;
+			rmSync(candidateDirectory, { recursive: true, force: true });
+			if (err.code === "ENOENT") {
+				// Candidate vanished - treat as retryable race.
+				continue;
 			}
+			if (isRenameTargetContention(directory, err.code)) {
+				const existingOwner = readLeaseOwner(directory);
+				if (existingOwner === "unreadable") {
+					continue;
+				}
+				if (existingOwner !== "absent" && isLeaseOwnerAlive(existingOwner)) {
+					throw new SessionAlreadyActiveError(sessionPath, existingOwner.activeSessionId);
+				}
+				reclaimStaleLease(directory);
+				continue;
+			}
+			throw error;
 		}
+	}
 
-		const owner = existsSync(directory) ? readLeaseOwner(directory) : undefined;
-		if (typeof owner === "object" && isLeaseOwnerAlive(owner)) {
-			throw new SessionAlreadyActiveError(canonicalPath, owner.activeSessionId);
-		}
-		throw new Error(`Could not acquire session lease: ${canonicalPath}`);
-	});
+	const owner = existsSync(directory) ? readLeaseOwner(directory) : undefined;
+	if (typeof owner === "object" && isLeaseOwnerAlive(owner)) {
+		throw new SessionAlreadyActiveError(sessionPath, owner.activeSessionId);
+	}
+	throw new Error(`Could not acquire session lease: ${sessionPath}`);
 }

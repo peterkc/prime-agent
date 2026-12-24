@@ -1,21 +1,43 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
+import { acquireSessionDeleteLeases } from "../src/core/session-file-actions.js";
 import {
 	acquireSessionLease,
 	bindSessionWriterLease,
 	canonicalSessionPath,
 	findLiveSessionCopy,
+	getProcessStartId,
 	getWindowsProcessStartId,
+	hasSessionLease,
 	isRenameTargetContention,
 	ownsSessionLease,
 	SESSION_LEASE_OWNER_ID_ENV,
 	SESSION_LEASES_ENABLED_ENV,
 	SessionAlreadyActiveError,
 } from "../src/core/session-lease.js";
+import {
+	appendSessionInfoToExistingFile,
+	appendSessionStateToExistingFile,
+	SessionManager,
+} from "../src/core/session-manager.js";
+import { spawnHidden } from "../src/utils/child-process.js";
 
 const tempDirs: string[] = [];
 
@@ -251,7 +273,8 @@ describe("session leases", () => {
 				version: 1,
 				token: "stale",
 				pid: process.pid,
-				processStartId: "different-process",
+				// Same kind of identity as this platform records, with another start time.
+				processStartId: `${getProcessStartId(process.pid)?.split(":", 1)[0]}:another-start`,
 				activeSessionId: "old-owner",
 				sessionPath,
 				createdAt: new Date(0).toISOString(),
@@ -341,5 +364,439 @@ describe("session leases", () => {
 	it("is inert for direct SDK runtimes unless worker isolation enables it", () => {
 		const agentDir = createTempDir();
 		expect(acquireSessionLease(join(agentDir, "session.jsonl"), agentDir, {})).toBeUndefined();
+	});
+});
+
+/** Two daemons with their own agent folders and one session folder between them. */
+function twoDaemons() {
+	const root = canonicalSessionPath(createTempDir());
+	const [agentX, agentY, folder] = ["agent-x", "agent-y", "sessions"].map((name) => join(root, name));
+	mkdirSync(folder);
+	const path = join(folder, "session.jsonl");
+	writeFileSync(path, `${JSON.stringify({ type: "session", version: 3, id: "shared", cwd: root })}\n`);
+	const take = (agentDir: string, file = path, mode: "create-folder" | "existing-folder" = "create-folder") =>
+		acquireSessionLease(file, agentDir, enabledEnvironment(agentDir), mode);
+	return { root, agentX, agentY, folder, path, take };
+}
+
+function writeSharedOwner(path: string, owner: object): void {
+	mkdirSync(`${path}.lock`);
+	writeFileSync(
+		join(`${path}.lock`, "owner.json"),
+		JSON.stringify({ version: 1, token: "other", sessionPath: path, createdAt: "", ...owner }),
+	);
+}
+
+function refusal(action: () => unknown): unknown {
+	try {
+		action();
+	} catch (error) {
+		return error;
+	}
+	return undefined;
+}
+
+// A guard that a killed locker left behind: old enough that the next one removes it.
+function leaveStaleGuard(path: string): void {
+	mkdirSync(`${path}.lock.guard`);
+	utimesSync(`${path}.lock.guard`, new Date(0), new Date(0));
+}
+
+describe("session leases shared by daemons with other agent folders", () => {
+	it("refuses a second agent folder and leaves the session folder unchanged", () => {
+		const { agentX, agentY, folder, path, take } = twoDaemons();
+		const jobs = join(folder, "scheduled-jobs.json");
+		const state = join(folder, "kernel-state.pkl");
+		writeFileSync(jobs, '{"jobs":[]}');
+		writeFileSync(state, "python state");
+		const held = take(agentX);
+		try {
+			const before = [path, jobs, state].map((file) => readFileSync(file));
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+			expect([path, jobs, state].map((file) => readFileSync(file))).toEqual(before);
+		} finally {
+			held?.release();
+		}
+	});
+
+	// The ID names a session of the refusing daemon's peers. Another daemon's ID would send a client to it.
+	it("names the owner's active session only to a daemon with the same agent folder", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		const held = take(agentX);
+		try {
+			expect(refusal(() => take(agentY))).toMatchObject({
+				code: "session_already_active",
+				activeSessionId: undefined,
+			});
+			expect(readdirSync(join(agentY, "session-leases"))).toEqual([]);
+			expect(refusal(() => take(agentX))).toMatchObject({ activeSessionId: agentX });
+			chmodSync(folder, 0o500);
+			expect(refusal(() => take(agentX))).toMatchObject({ activeSessionId: agentX });
+		} finally {
+			chmodSync(folder, 0o700);
+			held?.release();
+		}
+	});
+
+	it("admits the next daemon after release and leaves nothing beside the transcript", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		take(agentX)?.release();
+		const next = take(agentY);
+		expect(next?.isHeld()).toBe(true);
+		next?.release();
+		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+	});
+
+	it("is no longer held once the lock beside the transcript is gone", () => {
+		const { agentX, path, take } = twoDaemons();
+		const held = take(agentX);
+		try {
+			rmSync(`${path}.lock`, { recursive: true });
+			expect(held?.isHeld()).toBe(false);
+		} finally {
+			held?.release();
+		}
+	});
+
+	it.each([
+		["a dead owner", { pid: 2_147_483_647 }],
+		["a reused PID", { pid: process.pid, processStartId: "reused" }],
+	])("reclaims the shared lock of %s", (_name, owner) => {
+		const { agentX, path, take } = twoDaemons();
+		const kind = getProcessStartId(process.pid)?.split(":", 1)[0];
+		writeSharedOwner(path, "processStartId" in owner ? { ...owner, processStartId: `${kind}:earlier` } : owner);
+		const lease = take(agentX);
+		expect(lease?.isHeld()).toBe(true);
+		expect(JSON.parse(readFileSync(join(`${path}.lock`, "owner.json"), "utf8")).token).not.toBe("other");
+		lease?.release();
+	});
+
+	it.each([
+		["has no active session ID", getProcessStartId(process.pid)],
+		["records another kind of start ID", "win:1"],
+	])("refuses a live shared owner that %s", (_name, processStartId) => {
+		const { agentX, path, take } = twoDaemons();
+		writeSharedOwner(path, { pid: process.pid, processStartId });
+		expect(() => take(agentX)).toThrow(SessionAlreadyActiveError);
+		expect(JSON.parse(readFileSync(join(`${path}.lock`, "owner.json"), "utf8")).token).toBe("other");
+	});
+
+	it("does not keep the shared lock when the agent folder lease refuses", () => {
+		const { agentX, folder, path } = twoDaemons();
+		const held = acquireSessionLease(path, agentX, enabledEnvironment("old-build"));
+		try {
+			expect(() => acquireSessionLease(path, agentX, enabledEnvironment("new"), "create-folder")).toThrow(
+				SessionAlreadyActiveError,
+			);
+			expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+		} finally {
+			held?.release();
+		}
+	});
+
+	it("excludes a daemon that reaches the transcript through a symlinked folder", () => {
+		const { root, agentX, agentY, folder, take } = twoDaemons();
+		symlinkSync(folder, join(root, "alias"));
+		const held = take(agentX, join(root, "alias", "session.jsonl"));
+		try {
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+		}
+	});
+
+	it("lets two sessions of one folder open at the same time", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		const first = take(agentX);
+		const second = take(agentY, join(folder, "other.jsonl"));
+		expect([first?.isHeld(), second?.isHeld()]).toEqual([true, true]);
+		first?.release();
+		second?.release();
+	});
+
+	// Root and Windows ignore folder modes; the assertions hold there too, without reaching the fallback.
+	it("opens a session whose folder cannot be written with the agent folder lease only", () => {
+		const { agentX, folder, take } = twoDaemons();
+		chmodSync(folder, 0o500);
+		try {
+			const lease = take(agentX);
+			expect(lease?.isHeld()).toBe(true);
+			expect(() => take(agentX)).toThrow(SessionAlreadyActiveError);
+			lease?.release();
+			expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+		} finally {
+			chmodSync(folder, 0o700);
+		}
+	});
+
+	it("refuses a live lock in a folder that was made read-only afterwards", () => {
+		const { agentX, agentY, folder, take } = twoDaemons();
+		const held = take(agentX);
+		chmodSync(folder, 0o500);
+		try {
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			chmodSync(folder, 0o700);
+			held?.release();
+		}
+	});
+
+	it("opens a session whose unwritable folder holds a stale guard", () => {
+		const { agentX, folder, path, take } = twoDaemons();
+		leaveStaleGuard(path);
+		chmodSync(folder, 0o500);
+		try {
+			const lease = take(agentX);
+			expect(lease?.isHeld()).toBe(true);
+			lease?.release();
+		} finally {
+			chmodSync(folder, 0o700);
+		}
+	});
+
+	it("refuses a live lock behind a stale guard in a folder that cannot be written", () => {
+		const { agentX, agentY, folder, path, take } = twoDaemons();
+		const held = take(agentX);
+		leaveStaleGuard(path);
+		chmodSync(folder, 0o500);
+		try {
+			expect(() => take(agentY)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			chmodSync(folder, 0o700);
+			held?.release();
+		}
+	});
+
+	// A umask without owner write makes the candidate folder unwritable. Root and Windows ignore it.
+	it("leaves no candidate folder when the owner record cannot be written", () => {
+		const { agentX, folder, take } = twoDaemons();
+		take(agentX)?.release();
+		const previous = process.umask(0o200);
+		try {
+			take(agentX)?.release();
+		} catch (error) {
+			expect((error as NodeJS.ErrnoException).code).toBe("EACCES");
+		} finally {
+			process.umask(previous);
+		}
+		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+	});
+
+	it("keeps one identity for a session whose folder is created below a symlinked folder", async () => {
+		const { root, agentX, folder } = twoDaemons();
+		symlinkSync(folder, join(root, "alias"));
+		const path = join(root, "alias", "new", "session.jsonl");
+		const manager = SessionManager.inMemory(root);
+		vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+		const runtime = await createAgentSessionRuntime(
+			async () =>
+				({
+					session: { sessionManager: manager, setSubagentRuntimeHost: () => {} },
+					services: { agentDir: agentX },
+					diagnostics: [],
+				}) as never,
+			{ cwd: root, agentDir: agentX, sessionManager: manager },
+		);
+		const lease = acquireSessionLease(path, agentX, process.env, "create-folder");
+		try {
+			bindSessionWriterLease(manager, lease);
+			expect(ownsSessionLease(manager, path, agentX)).toBe(true);
+			// A replacement by the same session reuses the lease instead of refusing its own lock.
+			Reflect.set(runtime, "_sessionLease", lease);
+			expect(Reflect.get(runtime, "acquireReplacementLease").call(runtime, path)).toBe(lease);
+		} finally {
+			lease?.release();
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("locks the target of a dangling transcript symlink, not the alias", () => {
+		const { root, agentX, agentY, folder, take } = twoDaemons();
+		const target = join(folder, "later.jsonl");
+		const alias = join(root, "alias.jsonl");
+		symlinkSync(target, alias);
+		const held = take(agentX, alias);
+		try {
+			const manager = {};
+			bindSessionWriterLease(manager, held);
+			expect(ownsSessionLease(manager, alias, agentX)).toBe(true);
+			expect(hasSessionLease(alias, agentX)).toBe(true);
+			expect(() => take(agentY, target)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+		}
+	});
+
+	it("refuses a looped transcript link before it locks anything", () => {
+		const { agentX, folder, take } = twoDaemons();
+		const loop = join(folder, "loop.jsonl");
+		symlinkSync(loop, loop);
+		expect(() => take(agentX, loop)).toThrow("ELOOP");
+		expect(hasSessionLease(loop, agentX)).toBe(false);
+		expect(readdirSync(folder).sort()).toEqual(["loop.jsonl", "session.jsonl"]);
+		expect(existsSync(join(agentX, "session-leases"))).toBe(false);
+	});
+
+	it.each(["a looped link", "a dangling link to the missing transcript"])(
+		"deletes past %s in the artifacts",
+		(kind) => {
+			const { agentX, folder, path } = twoDaemons();
+			const artifacts = join(folder, "..", "session-artifacts", "session");
+			mkdirSync(artifacts, { recursive: true });
+			const link = join(artifacts, "link.jsonl");
+			if (kind === "a looped link") symlinkSync(link, link);
+			else {
+				rmSync(path);
+				symlinkSync(path, link);
+			}
+			acquireSessionDeleteLeases(path, agentX).release();
+			expect(readdirSync(artifacts)).toEqual(["link.jsonl"]);
+		},
+	);
+
+	it("refuses a saved rename, archive or delete of a session another daemon holds", () => {
+		const { agentX, agentY, path, take } = twoDaemons();
+		const held = take(agentX);
+		try {
+			const before = readFileSync(path);
+			expect(() => appendSessionInfoToExistingFile(path, "renamed", agentY)).toThrow("open or being moved");
+			expect(() => appendSessionStateToExistingFile(path, { status: "archived" }, agentY)).toThrow(
+				"open or being moved",
+			);
+			expect(() => acquireSessionDeleteLeases(path, agentY)).toThrow(SessionAlreadyActiveError);
+			expect(readFileSync(path)).toEqual(before);
+		} finally {
+			held?.release();
+		}
+		appendSessionInfoToExistingFile(path, "renamed", agentY);
+		expect(SessionManager.open(path).getSessionName()).toBe("renamed");
+	});
+
+	it("refuses to delete a parent while another daemon holds its child, and allows it afterwards", () => {
+		const { agentX, agentY, folder, path, take } = twoDaemons();
+		const child = join(folder, "..", "session-artifacts", "session", "sub-1", "child.jsonl");
+		mkdirSync(join(child, ".."), { recursive: true });
+		writeFileSync(child, `${JSON.stringify({ type: "session", id: "child" })}\n`);
+		const held = take(agentY, child);
+		try {
+			expect(() => acquireSessionDeleteLeases(path, agentX)).toThrow(SessionAlreadyActiveError);
+			expect(() => appendSessionInfoToExistingFile(child, "renamed", agentX)).toThrow("open or being moved");
+			expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+		} finally {
+			held?.release();
+		}
+		acquireSessionDeleteLeases(path, agentX).release();
+		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+		expect(readdirSync(join(child, ".."))).toEqual(["child.jsonl"]);
+	});
+
+	it("refuses a delete whose artifacts link without the suffix to a transcript another daemon holds", () => {
+		const { root, agentX, agentY, folder, path, take } = twoDaemons();
+		const target = join(folder, "linked.jsonl");
+		writeFileSync(target, `${JSON.stringify({ type: "session", id: "linked" })}\n`);
+		const artifacts = join(root, "session-artifacts", "session");
+		mkdirSync(artifacts, { recursive: true });
+		symlinkSync(target, join(artifacts, "link"));
+		const held = take(agentY, target);
+		try {
+			expect(() => acquireSessionDeleteLeases(path, agentX)).toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+		}
+		acquireSessionDeleteLeases(path, agentX).release();
+		expect(readdirSync(folder).sort()).toEqual(["linked.jsonl", "session.jsonl"]);
+	});
+
+	it("keeps the results of a delete or saved edit for a missing file or folder", () => {
+		const { root, agentX, folder } = twoDaemons();
+		for (const missing of [join(folder, "gone.jsonl"), join(root, "gone", "gone.jsonl")]) {
+			expect(() => appendSessionInfoToExistingFile(missing, "name", agentX)).toThrow(
+				"Cannot append to missing session file",
+			);
+			acquireSessionDeleteLeases(missing, agentX).release();
+		}
+		expect(existsSync(join(root, "gone"))).toBe(false);
+		expect(readdirSync(folder)).toEqual(["session.jsonl"]);
+	});
+
+	it("refuses a runtime switch into a session that another daemon holds", async () => {
+		const { root, agentX, agentY, path, take } = twoDaemons();
+		vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+		const manager = SessionManager.create(root, join(root, "own-sessions"));
+		const runtime = await createAgentSessionRuntime(
+			async () =>
+				({
+					session: {
+						sessionManager: manager,
+						setSubagentRuntimeHost: () => {},
+						extensionRunner: { hasHandlers: () => false },
+					},
+					services: { agentDir: agentX },
+					diagnostics: [],
+				}) as never,
+			{ cwd: root, agentDir: agentX, sessionManager: manager },
+		);
+		const held = take(agentY);
+		try {
+			await expect(runtime.switchSession(path)).rejects.toThrow(SessionAlreadyActiveError);
+		} finally {
+			held?.release();
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("locks a new child transcript beside it, as a spawned subagent opens it", async () => {
+		const { root, agentX, agentY, take } = twoDaemons();
+		vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+		const manager = SessionManager.create(root, join(root, "session-artifacts", "parent", "sub-1"));
+		manager.newSession({ parentSession: join(root, "sessions", "session.jsonl"), rlmDepth: 1 });
+		const runtime = await createAgentSessionRuntime(
+			async () =>
+				({
+					session: { sessionManager: manager, setSubagentRuntimeHost: () => {}, sessionFile: undefined },
+					services: { agentDir: agentX },
+					diagnostics: [],
+				}) as never,
+			{ cwd: root, agentDir: agentX, sessionManager: manager },
+		);
+		try {
+			expect(runtime).toBeDefined();
+			expect(() => take(agentY, manager.getSessionFile())).toThrow(SessionAlreadyActiveError);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("gives the lock to exactly one of two processes that start together", async () => {
+		const { agentX, agentY, path } = twoDaemons();
+		const moduleUrl = new URL("../src/core/session-lease.ts", import.meta.url).href;
+		const script = `import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from ${JSON.stringify(moduleUrl)};
+let lease;
+process.on("message", (message) => {
+	if (message === "exit") { lease?.release(); process.exit(0); }
+	try {
+		lease = acquireSessionLease(process.argv[1], process.argv[2], { [SESSION_LEASES_ENABLED_ENV]: "1" }, "create-folder");
+		process.send("held");
+	} catch (error) { process.send(error.code ?? String(error)); }
+});
+process.send("ready");`;
+		const children = [agentX, agentY].map((agentDir) =>
+			spawnHidden(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, path, agentDir], {
+				stdio: ["ignore", "ignore", "inherit", "ipc"],
+			}),
+		);
+		const exits = children.map((child) => once(child, "exit"));
+		try {
+			await Promise.all(children.map((child) => once(child, "message")));
+			const results = children.map((child) => once(child, "message"));
+			for (const child of children) child.send("acquire");
+			expect((await Promise.all(results)).map(([result]) => result).sort()).toEqual([
+				"held",
+				"session_already_active",
+			]);
+		} finally {
+			for (const child of children) if (child.connected) child.send("exit");
+			await Promise.all(exits);
+		}
 	});
 });

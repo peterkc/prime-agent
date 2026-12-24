@@ -37,6 +37,8 @@ import { removeMovedSessionFile, sessionArtifactFiles } from "./session-file-act
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
+	isSessionLeaseDirectoryName,
+	leaseSessionPath,
 	SESSION_LEASES_ENABLED_ENV,
 	SessionAlreadyActiveError,
 	type SessionLease,
@@ -852,11 +854,18 @@ function fileDigest(path: string): string {
 	}
 }
 
+/** A lock folder is held state of this host, not an artifact: never hashed or copied. */
+function artifactEntryNames(path: string): string[] {
+	return readdirSync(path, { withFileTypes: true })
+		.filter((entry) => !(entry.isDirectory() && isSessionLeaseDirectoryName(entry.name)))
+		.map((entry) => entry.name);
+}
+
 function* artifactPaths(root: string, relative = ""): Generator<string> {
 	const path = join(root, relative);
 	const metadata = lstatSync(path);
 	if (metadata.isDirectory()) {
-		for (const name of readdirSync(path).sort()) yield* artifactPaths(root, join(relative, name));
+		for (const name of artifactEntryNames(path).sort()) yield* artifactPaths(root, join(relative, name));
 	} else if (metadata.isFile()) {
 		yield relative;
 	} else {
@@ -882,7 +891,7 @@ function copyArtifacts(source: string, target: string): void {
 	const metadata = lstatSync(source);
 	if (metadata.isDirectory()) {
 		mkdirSync(target, { mode: metadata.mode & 0o777 });
-		for (const name of readdirSync(source)) copyArtifacts(join(source, name), join(target, name));
+		for (const name of artifactEntryNames(source)) copyArtifacts(join(source, name), join(target, name));
 		fsyncPath(target);
 	} else if (metadata.isFile()) {
 		copyFileSync(source, target, constants.COPYFILE_EXCL);
@@ -1312,7 +1321,13 @@ function removeOriginalMoveArtifacts(journal: SessionMoveJournal): void {
 		fsyncPath(dirname(path));
 	}
 	function prune(path: string): void {
-		for (const name of readdirSync(path)) if (lstatSync(join(path, name)).isDirectory()) prune(join(path, name));
+		// The entry types come with the listing: another daemon's guard may vanish at any moment.
+		for (const entry of readdirSync(path, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const child = join(path, entry.name);
+			if (isSessionLeaseDirectoryName(entry.name)) rmSync(child, { recursive: true, force: true });
+			else prune(child);
+		}
 		if (!readdirSync(path).length) {
 			rmdirSync(path);
 			fsyncPath(dirname(path));
@@ -1401,17 +1416,28 @@ export function acquireSessionMoveLeases(paths: SessionMovePaths, agentDir: stri
 			join(paths.artifactTemporary, relative(paths.sourceArtifacts, path)),
 		]),
 	];
-	return acquireMoveLeases(targets, agentDir);
+	return acquireMoveLeases(targets, [paths.sourceFile, paths.targetFile, ...sourceChildren], agentDir);
 }
 
-function acquireMoveLeases(targets: readonly string[], agentDir: string): { release(): void } {
+/** `transcripts` also take the lock beside them; staging names and not yet existing children do not. */
+function acquireMoveLeases(
+	targets: readonly string[],
+	transcripts: readonly string[],
+	agentDir: string,
+): { release(): void } {
+	const locked = new Set(transcripts.map(leaseSessionPath).filter((path) => path.endsWith(".jsonl")));
 	const leases: SessionLease[] = [];
 	function release(): void {
 		for (const lease of leases.reverse()) lease.release();
 	}
 	try {
-		for (const path of [...new Set(targets.map(canonicalSessionPath))].sort()) {
-			const lease = acquireSessionLease(path, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+		for (const path of [...new Set(targets.map(leaseSessionPath))].sort()) {
+			const lease = acquireSessionLease(
+				path,
+				agentDir,
+				{ [SESSION_LEASES_ENABLED_ENV]: "1" },
+				locked.has(path) ? "existing-folder" : undefined,
+			);
 			if (lease) leases.push(lease);
 		}
 		return { release };
@@ -1712,14 +1738,14 @@ export async function recoverSessionMove(options: {
 	let sourceLease: { release(): void } | undefined;
 	try {
 		if (present(journal.targetFile)) {
-			if (journal.archiveMove || journal.children?.length)
+			if (journal.archiveMove || journal.children?.length) {
+				const children = (journal.children ?? []).map((child) => join(journal.sourceArtifacts, child.relative));
 				sourceLease = acquireMoveLeases(
-					[
-						journal.sourceFile,
-						...(journal.children ?? []).map((child) => join(journal.sourceArtifacts, child.relative)),
-					],
+					[journal.sourceFile, ...children],
+					[journal.sourceFile, ...children.filter((path) => present(path))],
 					journal.agentDir,
 				);
+			}
 			let header: unknown;
 			try {
 				header = JSON.parse(readFirstLineSync(journal.targetFile) ?? "null");

@@ -917,6 +917,86 @@ function assertMovedHistory(f: Awaited<ReturnType<typeof historyFixture>>) {
 	expect(readDeletedRlmChildPaths(f.paths.agentDir).has(f.deleted)).toBe(true);
 }
 
+/** Every entry under the test home whose name marks it as part of a session lock. */
+function lockFolders(): string[] {
+	return fs
+		.readdirSync(home, { recursive: true, encoding: "utf8" })
+		.filter((path) => basename(path).includes(".jsonl.lock"));
+}
+
+describe("moving a session that daemons lock beside its transcripts", () => {
+	function withChild() {
+		const f = fixture();
+		const child = join(f.paths.sourceArtifacts, "sub-1", "child.jsonl");
+		mkdirSync(dirname(child), { recursive: true });
+		writeFileSync(child, jsonl([{ ...f.entries[0], id: "child", rlmDepth: 1, parentSession: f.paths.sourceFile }]));
+		return { ...f, child };
+	}
+
+	it.each(["sourceFile", "child"] as const)(
+		"refuses the move while a daemon with another agent folder holds the %s",
+		(held) => {
+			const f = withChild();
+			const path = held === "child" ? f.child : f.paths.sourceFile;
+			const lease = acquireSessionLease(
+				path,
+				join(home, "other-agent"),
+				{ [SESSION_LEASES_ENABLED_ENV]: "1" },
+				"create-folder",
+			);
+			try {
+				const before = [f.paths.sourceFile, f.child].map((file) => readFileSync(file));
+				expect(() => acquireSessionMoveLeases(f.paths, f.paths.agentDir)).toThrow(SessionAlreadyActiveError);
+				// Only the holder's lock is left.
+				expect(lockFolders()).toEqual([expect.stringMatching(/\.jsonl\.lock$/)]);
+				expect([f.paths.sourceFile, f.child].map((file) => readFileSync(file))).toEqual(before);
+				expect(existsSync(f.paths.targetFile)).toBe(false);
+				expect(existsSync(f.paths.targetArtifacts)).toBe(false);
+			} finally {
+				lease?.release();
+			}
+			expect(lockFolders()).toEqual([]);
+		},
+	);
+
+	it("moves past left-over lock folders in the artifacts, copies none of them and removes the old folder", async () => {
+		const f = withChild();
+		noTrash();
+		const gone = join(f.paths.sourceArtifacts, "sub-1", "gone.jsonl.lock");
+		for (const path of [gone, `${gone}.guard`, `${gone}.candidate-1-a`, `${gone}.stale-1-b`]) {
+			mkdirSync(path);
+			writeFileSync(join(path, "owner.json"), "{}");
+		}
+		expect((await move(f)).status).toBe("moved");
+		expect(existsSync(f.paths.sourceArtifacts)).toBe(false);
+		expect(lockFolders()).toEqual([]);
+		expect(readdirSync(join(f.paths.targetArtifacts, "sub-1"))).toEqual(["child.jsonl"]);
+	});
+
+	it("moves retained child history and leaves no lock folder behind", async () => {
+		const f = await historyFixture();
+		noTrash();
+		// The old folder keeps relocation stubs, so a left-over lock folder has to be removed by name.
+		const gone = join(dirname(f.completed), "gone.jsonl.lock");
+		mkdirSync(gone);
+		writeFileSync(join(gone, "owner.json"), "{}");
+		expect((await move(f)).status).toBe("moved");
+		assertMovedHistory(f);
+		expect(lockFolders()).toEqual([]);
+	});
+
+	it("deletes a session with retained children and leaves no lock folder behind", () => {
+		const f = withChild();
+		const leases = acquireSessionDeleteLeases(f.paths.sourceFile, f.paths.agentDir);
+		expect(existsSync(`${f.child}.lock`)).toBe(true);
+		// The delete removes the artifact tree, locks and all; the release must not put it back.
+		rmSync(f.paths.sourceArtifacts, { recursive: true });
+		leases.release();
+		expect(existsSync(f.paths.sourceArtifacts)).toBe(false);
+		expect(lockFolders()).toEqual([]);
+	});
+});
+
 describe("moving retained child history", () => {
 	it("keeps the source when an enrolled child's archive evidence conflicts", async () => {
 		const f = await historyFixture();

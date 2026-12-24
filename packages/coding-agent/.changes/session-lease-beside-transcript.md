@@ -1,0 +1,1 @@
+- Fixed daemons with different agent folders opening the same saved session, which could change its transcript and run its reminders twice ([#510](https://github.com/peterkc/prime-agent/issues/510)).

@@ -59,6 +59,7 @@ import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../sr
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
 import { canonicalSessionPath } from "../src/core/session-lease.js";
 import {
+	appendSessionInfoToExistingFile,
 	getSessionArtifactPathForFile,
 	readSessionInfo,
 	type SessionInfo,
@@ -514,6 +515,96 @@ describe("daemon mode helpers", () => {
 			expect(internals.cronStore.list().find((candidate) => candidate.id === job.id)?.status).toBe("cancelled");
 		} finally {
 			releaseDispose();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["by path", "as the most recent session"])(
+		"refuses to open %s a session that a daemon with another agent folder holds",
+		async (route) => {
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-shared-lease-"));
+			try {
+				const fixture = makePersistedRlmDaemonFixture(tempDir);
+				const sessionDir = join(tempDir, "sessions");
+				const otherAgentDir = join(tempDir, "other-agent");
+				const otherRuntime = vi.fn(async () => {
+					throw new Error("unexpected runtime creation");
+				});
+				const other = new AgentDaemon(join(tempDir, "other.sock"), {
+					defaultSessionConfig: { agentDir: otherAgentDir, cwd: tempDir, sessionDir },
+					createRuntime: otherRuntime,
+				}) as unknown as {
+					createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				};
+				type Internals = {
+					createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+					closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+				};
+				const holder = fixture.daemon as unknown as Internals;
+				const state = await holder.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+				const jobs = join(fixture.parentArtifactDir, "scheduled-jobs.json");
+				writeFileSync(
+					jobs,
+					JSON.stringify({ jobs: [{ id: "due", status: "active", nextRunAt: "2026-01-01T00:00:00.000Z" }] }),
+				);
+				// A damaged tail that an open repairs, so an open before the lease would change the file.
+				appendFileSync(fixture.parentSessionFile, '{"type":"mess');
+				const before = [fixture.parentSessionFile, jobs].map((file) => readFileSync(file));
+				try {
+					await expect(
+						other.createRuntime(
+							route === "by path"
+								? { type: "create", sessionPath: fixture.parentSessionFile }
+								: { type: "create", continueRecent: true },
+						),
+					).rejects.toThrow("Session is already active");
+					expect(otherRuntime).not.toHaveBeenCalled();
+					expect([fixture.parentSessionFile, jobs].map((file) => readFileSync(file))).toEqual(before);
+				} finally {
+					await holder.closeSession(state, "shutdown");
+				}
+				expect(existsSync(`${fixture.parentSessionFile}.lock`)).toBe(false);
+			} finally {
+				vi.unstubAllEnvs();
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("refuses a direct open or edit of a hydrated child by a daemon with another agent folder", async () => {
+		vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-shared-child-lease-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const otherAgentDir = join(tempDir, "other-agent");
+			const other = new AgentDaemon(join(tempDir, "other.sock"), {
+				defaultSessionConfig: { agentDir: otherAgentDir, cwd: tempDir },
+				createRuntime: async () => {
+					throw new Error("unexpected runtime creation");
+				},
+			}) as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+			};
+			const holder = fixture.daemon as unknown as {
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			};
+			const parent = await holder.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			await holder.createRuntime({ type: "create", sessionPath: fixture.childSessionFile });
+			try {
+				await expect(
+					other.createRuntime({ type: "create", sessionPath: fixture.childSessionFile }),
+				).rejects.toThrow("Session is already active");
+				expect(() => appendSessionInfoToExistingFile(fixture.childSessionFile, "x", otherAgentDir)).toThrow(
+					"open or being moved",
+				);
+			} finally {
+				await holder.closeSession(parent, "shutdown");
+			}
+			expect(existsSync(`${fixture.childSessionFile}.lock`)).toBe(false);
+		} finally {
+			vi.unstubAllEnvs();
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});

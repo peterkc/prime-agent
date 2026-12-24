@@ -1191,7 +1191,7 @@ function appendEntryToExistingFile(
 	requireNormalSessionPath(sessionFile);
 	let lease: ReturnType<typeof acquireSessionLease>;
 	try {
-		lease = acquireSessionLease(sessionFile, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+		lease = acquireSessionLease(sessionFile, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" }, "existing-folder");
 	} catch (error) {
 		if (error instanceof SessionAlreadyActiveError) {
 			throw new Error(`Session is open or being moved: ${sessionFile}`, { cause: error });

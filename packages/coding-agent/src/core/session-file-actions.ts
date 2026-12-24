@@ -4,8 +4,9 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { spawnSyncHidden } from "../utils/child-process.js";
 import {
 	acquireSessionLease,
-	canonicalSessionPath,
 	hasSessionLease,
+	isSessionLeaseDirectoryName,
+	leaseSessionPath,
 	SESSION_LEASES_ENABLED_ENV,
 	type SessionLease,
 } from "./session-lease.js";
@@ -52,7 +53,8 @@ export function* sessionArtifactFiles(
 		for (const entry of entries) {
 			const path = join(directory, entry.name);
 			if (entry.isDirectory()) {
-				if (entry.name !== IPYTHON_OUTPUT_DIRECTORY) directories.push(path);
+				if (entry.name !== IPYTHON_OUTPUT_DIRECTORY && !isSessionLeaseDirectoryName(entry.name))
+					directories.push(path);
 				continue;
 			}
 			if (!agentDir || !hasSessionLease(path, agentDir)) {
@@ -84,18 +86,24 @@ export function acquireSessionDeleteLeases(sessionPath: string, agentDir: string
 	const release = () => {
 		for (const lease of leases.reverse()) lease.release();
 	};
-	const acquire = (path: string) => {
-		if (paths.has(canonicalSessionPath(path))) return;
-		const lease = acquireSessionLease(path, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+	const acquire = (path: string, transcript: boolean) => {
+		if (paths.has(leaseSessionPath(path))) return;
+		const lease = acquireSessionLease(
+			path,
+			agentDir,
+			{ [SESSION_LEASES_ENABLED_ENV]: "1" },
+			transcript ? "existing-folder" : undefined,
+		);
 		if (lease) {
 			leases.push(lease);
 			paths.add(lease.sessionPath);
 		}
 	};
 	try {
-		acquire(sessionPath);
+		acquire(sessionPath, true);
 		if (basename(sessionPath).replace(/\.jsonl$/, "")) {
-			for (const path of sessionArtifactFiles(getSessionArtifactPathForFile(sessionPath), agentDir)) acquire(path);
+			for (const path of sessionArtifactFiles(getSessionArtifactPathForFile(sessionPath), agentDir))
+				acquire(path, leaseSessionPath(path).endsWith(".jsonl"));
 		}
 		return { release };
 	} catch (error) {
