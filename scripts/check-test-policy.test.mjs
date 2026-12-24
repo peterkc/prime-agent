@@ -149,13 +149,14 @@ async function setupForkBase(t, baselineContent) {
 	const forkMain = baselineContent ? await commitTestFile(root, baselineContent, "Fork baseline") : base;
 	git(root, "update-ref", "refs/remotes/fork/main", forkMain);
 	git(root, "commit", "--allow-empty", "-m", "Branch work");
-	return { root, forkMain };
+	return root;
 }
 
 test("rejects added literal test titles with a private tracker ID and redacts the ID", async (t) => {
-	const { root } = await setupForkBase(t);
+	const root = await setupForkBase(t);
 	const cases = [
 		['it("pi-0a1b: keeps the row selected", () => {});', "pi-0a1b", 2],
+		['it("PI-0A1B: uppercase tracker ID", () => {});', "PI-0A1B", 2],
 		["test('pi-9z8y7.2: handles empty list', () => {});", "pi-9z8y7", 2],
 		['it("pi-qwert: digit-free five-letter ID", () => {});', "pi-qwert", 2],
 		['test("pa-zxyw.1: digit-free four-letter ID", () => {});', "pa-zxyw", 2],
@@ -164,12 +165,14 @@ test("rejects added literal test titles with a private tracker ID and redacts th
 		['describe(`pa-3c4d: suite title`, () => {});', "pa-3c4d", 2],
 		['it.concurrent("pi-2b3c: runs concurrently", () => {});', "pi-2b3c", 2],
 		['test.skipIf(false)("pi-4d5e: conditional variant", () => {});', "pi-4d5e", 2],
-		['it.each([1, 2])("pi-5e6f: case %i", () => {});', "pi-5e6f", 2],
 		['it.each([1, 2].map((n) => [n]))("pi-5e6f: nested each %i", () => {});', "pi-5e6f", 2],
 		['it.each<number>([1, 2])("pi-3d4e: generic each %i", () => {});', "pi-3d4e", 2],
+		['it.each<[string, () => void]>([])("pi-3d4e: arrow generic", () => {});', "pi-3d4e", 2],
+		['it.each<Array<[string, number]>>([])("pi-3d4e: nested generic", () => {});', "pi-3d4e", 2],
 		['describe.each`a | b\n1 | 2`("pi-6f7g: table suite", () => {});', "pi-6f7g", 3],
 		['test.for([1])("pi-7g8h: vitest for", () => {});', "pi-7g8h", 2],
 		['it(\n\t"pi-8h9i: multiline call",\n\t() => {},\n);', "pi-8h9i", 3],
+		['it(`first line\npi-8h9i: second line`, () => {});', "pi-8h9i", 3],
 	];
 	for (const [snippet, id, expectedLine] of cases) {
 		await writeFile(join(root, testFile), `it("existing test", () => {});\n${snippet}\n`);
@@ -182,14 +185,14 @@ test("rejects added literal test titles with a private tracker ID and redacts th
 
 test("allows an unchanged existing test title with a private tracker ID", async (t) => {
 	const existing = 'it("pi-0a1b: legacy title", () => {});\n';
-	const { root } = await setupForkBase(t, existing);
+	const root = await setupForkBase(t, existing);
 	await writeFile(join(root, testFile), `it("added above", () => {});\n${existing}`);
 	const result = check(root);
 	assert.equal(result.status, 0, result.stderr);
 });
 
 test("rejects changing an existing test title while keeping its private tracker ID", async (t) => {
-	const { root } = await setupForkBase(t, 'it("pi-0a1b: old wording", () => {});\n');
+	const root = await setupForkBase(t, 'it("pi-0a1b: old wording", () => {});\n');
 	await writeFile(join(root, testFile), 'it("pi-0a1b: updated wording", () => {});\n');
 	const result = check(root);
 	assert.equal(result.status, 1, "expected edited title keeping tracker ID to fail");
@@ -198,13 +201,13 @@ test("rejects changing an existing test title while keeping its private tracker 
 });
 
 test("allows public GitHub issue references and known public pi-* words in test titles", async (t) => {
-	const { root } = await setupForkBase(t);
+	const root = await setupForkBase(t);
 	await writeFile(
 		join(root, testFile),
 		[
 			'it("keeps the row selected (#123)", () => {});',
 			'test("handles peterkc/prime-agent#492 cleanly", () => {});',
-			'describe("pi-agent and pi-mono with pi-tui and pi-env", () => {});',
+			'describe("pi-agent, PI-AGENT, pi-coding-agent, pi-mono, pi-tui, and pi-env", () => {});',
 			"",
 		].join("\n"),
 	);
@@ -213,7 +216,7 @@ test("allows public GitHub issue references and known public pi-* words in test 
 });
 
 test("allows tracker-shaped strings outside test titles", async (t) => {
-	const { root } = await setupForkBase(t);
+	const root = await setupForkBase(t);
 	await writeFile(
 		join(root, testFile),
 		[
@@ -237,7 +240,7 @@ test("allows tracker-shaped strings outside test titles", async (t) => {
 });
 
 test("allows an explicit test-policy suppression comment above a private-tracker-id title", async (t) => {
-	const { root } = await setupForkBase(t);
+	const root = await setupForkBase(t);
 	await writeFile(
 		join(root, testFile),
 		[
@@ -252,7 +255,7 @@ test("allows an explicit test-policy suppression comment above a private-tracker
 });
 
 test("redacts private tracker IDs in other test-policy violation details", async (t) => {
-	const { root } = await setupForkBase(t);
+	const root = await setupForkBase(t);
 	const pyFile = "prime-agent-runtime/test/policy_test.py";
 	await writeFile(
 		join(root, pyFile),

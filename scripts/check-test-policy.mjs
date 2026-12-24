@@ -10,7 +10,7 @@ const privateTrackerIdPattern =
 	/(?<![A-Za-z0-9_-])(?:pi|pa)-(?:[a-z0-9]{4,5}|(?=[a-z0-9]{0,2}[0-9])[a-z0-9]{3})(?:\.[0-9]+)*(?![A-Za-z0-9_-])/gi;
 const allowedPublicTrackerWords = new Set(["pi-agent", "pi-mono"]);
 const testCalleePattern = /(?<![\w$.])(?:describe|it|test|suite|x(?:it|test|describe)|f(?:it|test|describe))\b/g;
-const testModifierPattern = /^\s*\.\s*\w+(?:<[^>]*>)?/;
+const testModifierPattern = /^\s*\.\s*\w+(?:<(?:=>|[^<>]|<(?:=>|[^<>]|<[^<>]*>)*>)*>)?/;
 const tableOrSpacePattern = /^\s*(?:`(?:\\[\s\S]|[^\\`])*`\s*)?/;
 const literalTitleArgPattern = /^\s*(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1(?=\s*(?:[,)]|\/[/*]))/;
 
