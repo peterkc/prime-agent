@@ -230,13 +230,14 @@ describe("FooterDataProvider reftable branch detection", () => {
 
 		const provider = new FooterDataProvider(worktreeDir);
 		try {
+			// Ignore late HEAD events from fixture setup so only reftable changes can refresh.
+			(provider as unknown as { headWatcher: FSWatcher | null }).headWatcher?.close();
 			expect(provider.getGitBranch()).toBe("main");
 			resolvedBranch = "foo";
 			const onBranchChange = vi.fn();
 			provider.onBranchChange(onBranchChange);
 
 			writeFileSync(join(reftableDir, "tables.list"), "1\n");
-			// Real fs watcher events can arrive late under full-suite load.
 			await waitFor(() => vi.mocked(execFile).mock.calls.length === 1, 10_000);
 			await waitFor(() => provider.getGitBranch() === "foo", 10_000);
 
