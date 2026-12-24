@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type ImageContent, registerSessionResourceCleanup, type TextContent } from "@earendil-works/pi-ai";
 import {
@@ -34,6 +35,28 @@ const schema = Type.Object({
 	code: Type.String({ description: "Python code to execute in the persistent Python REPL." }),
 });
 const baseBootstrapCode = "import asyncio\nfrom rlm import bash\nimport rlm";
+// Existing private environments need not be reprovisioned to use unrelated Python tools.
+const compactBootstrapCode = `def _prime_load_compact():
+    import sys
+    from importlib.machinery import PathFinder
+    from importlib.util import module_from_spec
+    from pathlib import Path
+
+    # Older runtimes must not fall through to a workspace module.
+    spec = PathFinder.find_spec("compact", [str(Path(rlm.__file__).parents[1])])
+    if spec is not None and spec.loader is not None:
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules["compact"] = module
+        globals()["compact"] = module
+    else:
+        globals().pop("compact", None)
+
+try:
+    _prime_load_compact()
+finally:
+    del _prime_load_compact`;
+const harnessDigestType = "harness_digest";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 const excludedKernelTools = new Set(["ipython", "codemode"]);
@@ -86,11 +109,7 @@ class IpythonKernelProvisioner {
 			...this.toolHostHandlers(),
 		};
 		this.sessionId = ctx.sessionManager.getSessionId();
-		// Session headers are loaded from disk; reject path-like IDs before joining.
-		this.snapshotDir =
-			ctx.sessionManager.getSessionFile() && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(this.sessionId)
-				? join(this.locations.sessionArtifacts, this.sessionId)
-				: undefined;
+		this.snapshotDir = sessionArtifactDir(ctx, this.locations);
 		this.unregisterCleanup = registerSessionResourceCleanup((sessionId) => {
 			if (this.stopping) return;
 			if (sessionId === undefined) {
@@ -178,15 +197,16 @@ class IpythonKernelProvisioner {
 			? discoveredSkills.filter((skill) => skill.scope === "project").map((skill) => skill.packageRoot)
 			: [];
 		const setupHint = pythonSkillSetupHint(this.locations);
-		const bootstrapCode =
-			skillNames.length === 0
-				? baseBootstrapCode
-				: [
-						baseBootstrapCode,
-						"from rlm.skill import prepare_skills as _prime_prepare_skills",
-						`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)})`,
-						"del _prime_prepare_skills",
-					].join("\n");
+		const bootstrap = [baseBootstrapCode];
+		if (this.hostHandlers["compact.run"]) bootstrap.push(compactBootstrapCode);
+		if (skillNames.length > 0) {
+			bootstrap.push(
+				"from rlm.skill import prepare_skills as _prime_prepare_skills",
+				`_prime_prepare_skills(${JSON.stringify(skillNames)}, ${JSON.stringify(setupHint)})`,
+				"del _prime_prepare_skills",
+			);
+		}
+		const bootstrapCode = bootstrap.join("\n");
 		// Reap process journals only from this product's private state. Persisted snapshots stay shared.
 		const manager = new ReplKernelManager({
 			orphanJournalParent: this.locations.kernelJournals,
@@ -367,6 +387,74 @@ class IpythonKernelProvisioner {
 	}
 }
 
+function sessionArtifactDir(ctx: ExtensionContext, locations: ResolvedLocations): string | undefined {
+	const sessionId = ctx.sessionManager.getSessionId();
+	// Session headers are loaded from disk; reject path-like IDs before joining.
+	return ctx.sessionManager.getSessionFile() && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)
+		? join(locations.sessionArtifacts, sessionId)
+		: undefined;
+}
+
+function digestExcerpt(value: string): string {
+	const text = value.trim().replace(/\s+/g, " ");
+	return text.length > 180 ? `${text.slice(0, 177)}...` : text;
+}
+
+// Read the JSON already written atomically by rlm.harness, without booting a kernel.
+async function readHarnessDigest(path: string, scope: "local" | "global"): Promise<string[]> {
+	let data: string;
+	try {
+		data = await readFile(path, "utf8");
+	} catch (error) {
+		if (isRecord(error) && error.code === "ENOENT") return [];
+		throw error;
+	}
+	let state: unknown;
+	try {
+		state = JSON.parse(data);
+	} catch (error) {
+		throw new Error(`Invalid ${scope} harness state JSON`, { cause: error });
+	}
+	if (!isRecord(state) || state.schema !== 1 || !isRecord(state.entries) || !Array.isArray(state.refinements)) {
+		throw new Error(`Invalid ${scope} harness state`);
+	}
+	const lines: string[] = [];
+	for (const kind of ["prompt", "memory", "skill", "subagent"]) {
+		const records = state.entries[kind];
+		if (!isRecord(records)) continue;
+		const entries = Object.entries(records);
+		const shown = entries
+			.flatMap(([id, entry]) => {
+				if (!isRecord(entry) || typeof entry.title !== "string" || typeof entry.content !== "string") return [];
+				const updatedAt = typeof entry.updated_at === "string" ? Date.parse(entry.updated_at) : NaN;
+				return [
+					{
+						id,
+						title: entry.title,
+						content: entry.content,
+						updatedAt: Number.isFinite(updatedAt) ? updatedAt : -Infinity,
+					},
+				];
+			})
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.slice(0, 6);
+		if (entries.length > 0) lines.push(`${scope} ${kind}: ${shown.length} of ${entries.length} shown`);
+		for (const { id, title, content } of shown) {
+			lines.push(`- [${scope}:${id}] ${digestExcerpt(title)} — ${digestExcerpt(content)}`);
+		}
+	}
+	const refinements = state.refinements
+		.flatMap((event) => {
+			if (!isRecord(event) || typeof event.trigger !== "string" || typeof event.outcome !== "string") return [];
+			return [`- ${digestExcerpt(event.trigger)} — ${digestExcerpt(event.outcome)}`];
+		})
+		.slice(-5);
+	if (state.refinements.length > 0) {
+		lines.push(`${scope} refinements: ${refinements.length} of ${state.refinements.length} shown`, ...refinements);
+	}
+	return lines;
+}
+
 function readNotSavedNames(path: string): string[] {
 	if (!existsSync(path)) return [];
 	const manifest: unknown = JSON.parse(readFileSync(path, "utf8"));
@@ -414,7 +502,7 @@ function createIpythonToolDefinition(
 		description:
 			"Execute Python in a persistent REPL with top-level await and streamed output. Variables survive calls and are restored best-effort from saved sessions; the first result reports lost names. bash() runs shell commands. Use await rlm.tools.list() and await rlm.tools.call(name, args) to call registered tools. Project imports, tests and CLIs must use the project's own environment. Use rlm.mcp.list_tools and rlm.mcp.call_tool for configured MCP servers. " +
 			(hostHandlers
-				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send. Use await rlm_heartbeat.list() and rlm_heartbeat.create(instruction, interval=...) to manage recurring checks."
+				? "Use await rlm.spawn(prompt, name=...) to admit a child, list_subagents and collect to read results, delete_subagent to clean up, and find_models for model selectors. A child can use progress_note; a depth-0 daemon session can create_session to start an independent root. Use await agent_observe.list_agents() for the family roster and await agent_message.send(message, receiver_role=..., receiver_name=...) to send. Use await rlm_heartbeat.list() and rlm_heartbeat.create(instruction, interval=...) to manage recurring checks. Use await compact.status() for context usage and pending status, and await compact.run(instructions=None) to request compaction. If compact is missing, run kernel setup."
 				: "Daemon host services such as subagents are unavailable."),
 		execute: async (_id, params, signal, onUpdate, ctx) => {
 			const provisioner = getProvisioner(ctx);
@@ -518,6 +606,61 @@ export default function ipython(
 		return provisioner;
 	}
 	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));
+	if (hostHandlers) {
+		// Keep the provider prefix stable until a successful compaction changes the context.
+		let harnessDigest: Promise<{ digest: string; complete: boolean }> | undefined;
+		async function loadHarnessDigest(ctx: ExtensionContext): Promise<{ digest: string; complete: boolean }> {
+			const locations = resolveLocations();
+			const sessionDir = sessionArtifactDir(ctx, locations);
+			const results = await Promise.allSettled([
+				readHarnessDigest(join(locations.harness, "harness_state.json"), "global"),
+				sessionDir ? readHarnessDigest(join(sessionDir, "harness", "harness_state.json"), "local") : [],
+			]);
+			let complete = true;
+			const lines = results.flatMap((result, index) => {
+				if (result.status === "fulfilled") return result.value;
+				const scope = index === 0 ? "global" : "local";
+				complete = false;
+				console.error(`Could not read ${scope} harness notes: ${errorMessage(result.reason)}`);
+				return [`- ${scope} notes could not be read; they are missing here.`];
+			});
+			const digest =
+				lines.length > 0 ? `[harness-digest]\n\n<harness_state>\n${lines.join("\n")}\n</harness_state>` : "";
+			return { digest, complete };
+		}
+		pi.on("session_compact", () => {
+			harnessDigest = undefined;
+		});
+		pi.on("context_with_system", async ({ messages }, ctx) => {
+			harnessDigest ??= loadHarnessDigest(ctx);
+			const pending = harnessDigest;
+			let digest: string;
+			try {
+				const result = await pending;
+				digest = result.digest;
+				if (!result.complete && harnessDigest === pending) harnessDigest = undefined;
+			} catch (error) {
+				if (harnessDigest === pending) harnessDigest = undefined;
+				throw error;
+			}
+			// Replace older model-visible copies without altering the saved branch or Pi's system history.
+			const projected = messages.filter(
+				(message) => message.role !== "custom" || message.customType !== harnessDigestType,
+			);
+			if (digest.length === 0 && projected.length === messages.length) return;
+			if (digest.length > 0) {
+				const firstConversationMessage = projected.findIndex((message) => message.role !== "system");
+				projected.splice(firstConversationMessage === -1 ? projected.length : firstConversationMessage, 0, {
+					role: "custom",
+					customType: harnessDigestType,
+					content: digest,
+					display: false,
+					timestamp: 0,
+				});
+			}
+			return { messages: projected };
+		});
+	}
 	pi.on("session_shutdown", async (event, ctx) => {
 		stopped = true;
 		try {

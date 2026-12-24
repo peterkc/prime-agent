@@ -120,6 +120,43 @@ export function directoryEntries(root: string): DirectoryEntry[] {
 		});
 }
 
+/** Directory addresses are discoverable only while their private enrollment agrees. */
+export function enrolledPeer(root: string, entry: DirectoryEntry): Enrollment {
+	const record = readEnrollment(root, entry.sessionId);
+	if (!record || entry.principal !== `local.${record.identity.id}` || !existsSync(record.sessionFile)) {
+		throw new Error("Mesh peer does not match its enrollment");
+	}
+	return record;
+}
+
+export function listMeshPeers(root: string, self: string) {
+	return directoryEntries(root).flatMap((entry) => {
+		if (entry.sessionId === self) return [];
+		try {
+			if (entry.homeSocket === "external:agy") assertExternalAgyPeer(root, entry);
+			else enrolledPeer(root, entry);
+			return [
+				{
+					sessionId: entry.sessionId,
+					sessionName: entry.idOnly ? entry.sessionId : entry.name,
+					homeSocket: entry.homeSocket,
+				},
+			];
+		} catch {
+			return [];
+		}
+	});
+}
+
+/** Only an explicitly external recipient may prove its address with a bridge marker instead of a Pi header. */
+export function assertExternalAgyPeer(root: string, entry: DirectoryEntry): void {
+	const record = enrolledPeer(root, entry);
+	const marker = json(record.sessionFile, true);
+	if (entry.sessionId !== entry.name || marker?.kind !== "external-agy" || marker.peer !== entry.name) {
+		throw new Error("External agy marker does not match its directory entry");
+	}
+}
+
 export function readSessionHeader(
 	file: string,
 	sessionId?: string,

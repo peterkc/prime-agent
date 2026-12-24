@@ -18,6 +18,7 @@ import {
 } from "@cotal-ai/core";
 import { getMeshDir, getSettingsPath } from "@earendil-works/pi-coding-agent";
 import {
+	assertExternalAgyPeer,
 	type DirectoryEntry,
 	directoryEntries,
 	directoryPath,
@@ -163,6 +164,7 @@ interface RootEnrollment {
 	readonly path: string;
 	readonly principal: string;
 	readonly lifecycleUid: string;
+	readonly publishedName: string | undefined;
 }
 
 /** One identity, lease and resident connection per session, all owned by the supervisor. */
@@ -463,7 +465,8 @@ export class CotalMesh {
 			throw new DaemonError("session_not_owned", "The shared mesh does not prove ownership of this session");
 		try {
 			const lifecycleUid = assertLifecycleToken(record.lifecycleUid);
-			return { sessionId, path, principal: record.identity.id, lifecycleUid };
+			const publishedName = row.idOnly !== true && typeof row.name === "string" ? row.name : undefined;
+			return { sessionId, path, principal: record.identity.id, lifecycleUid, publishedName };
 		} catch {
 			throw new DaemonError("session_not_owned", "Invalid shared mesh lifecycle UID");
 		}
@@ -539,12 +542,30 @@ export class CotalMesh {
 		await deprovisionAgent({ servers: config.server, space: config.space, targetId: principal, lifecycleUid, creds });
 	}
 
+	/** Check an existing named root sender without opening a worker or enrolling it. */
+	ownsNamedEnrolledRoot(sessionId: string, owner: object, path: string, name: string): boolean {
+		const row = this.sessions.get(sessionId);
+		if (!row || row.owner !== owner || row.startup || row.failure || row.abort.signal.aborted || !row.endpoint)
+			return false;
+		try {
+			const proof = this.rootEnrollment(sessionId, canonicalSessionPath(path));
+			return (
+				row.endpoint.card.id === `local.${proof.principal}` &&
+				row.session.endpoint.sessionName?.toLowerCase() === name &&
+				proof.publishedName?.toLowerCase() === name
+			);
+		} catch {
+			return false;
+		}
+	}
+
 	async send(
 		sessionId: string,
 		owner: object,
 		target: string,
 		message: string,
 		scheduling: AgentMessageSchedulingOptions,
+		assertSender?: () => void,
 	): Promise<AgentMessageReceipt> {
 		const deadline = Date.now() + SEND_MS;
 		const row = this.sessions.get(sessionId);
@@ -560,19 +581,27 @@ export class CotalMesh {
 		const endpoint = row.endpoint;
 		if (!endpoint) throw notStored(row.failure ?? "sender is not enrolled");
 		let recipient: DirectoryEntry;
-		let targetInfo: ReturnType<CotalMesh["peerInfo"]>;
+		let runtimeKind: AgentSessionMessageEndpoint["runtimeKind"];
 		try {
 			if (!row.connected) await untilConnected(row, endpoint, deadline);
 			row.abort.signal.throwIfAborted();
 			const rows = directoryEntries(meshRoot);
+			const resolveRecipient = (entry: DirectoryEntry) => {
+				if (entry.homeSocket === "external:agy") {
+					assertExternalAgyPeer(meshRoot, entry);
+					return { entry, kind: "top-level" as const };
+				}
+				const { header } = this.peerInfo(entry);
+				return { entry, kind: header.depth > 0 ? ("subagent" as const) : ("top-level" as const) };
+			};
 			const find = (selector: string) => {
 				const exact = rows.find((entry) => entry.sessionId === selector);
-				if (exact) return [{ entry: exact, info: this.peerInfo(exact) }];
+				if (exact) return [resolveRecipient(exact)];
 				const key = selector.toLowerCase();
 				return rows.flatMap((entry) => {
 					if (entry.idOnly || entry.name.toLowerCase() !== key) return [];
 					try {
-						return [{ entry, info: this.peerInfo(entry) }];
+						return [resolveRecipient(entry)];
 					} catch {
 						return [];
 					}
@@ -590,11 +619,14 @@ export class CotalMesh {
 						? `Ambiguous mesh target: ${matches.map(({ entry }) => entry.sessionId).join(", ")}`
 						: `Unknown mesh target ${JSON.stringify(target)}`,
 				);
-			({ entry: recipient, info: targetInfo } = matches[0]!);
+			({ entry: recipient, kind: runtimeKind } = matches[0]!);
 			if (Date.now() >= deadline) throw new Error("Mesh deadline elapsed before publish");
 		} catch (error) {
 			throw notStored(meshError(error));
 		}
+		// Reconnect yields to renames and removal before the send can publish.
+		assertSender?.();
+		const sender = row.session.endpoint;
 		const marked = followUp && scheduling.canWait === true;
 		const replyTo = scheduling.replyTo?.replace(/^agentmsg_/, "");
 		try {
@@ -617,12 +649,12 @@ export class CotalMesh {
 				cotalId: msg.id,
 				sequence: ack.seq,
 				source: AGENT_MESSAGE_CUSTOM_TYPE,
-				from: row.session.endpoint,
+				from: sender,
 				target: {
 					sessionId: recipient.sessionId,
 					activeSessionId: recipient.sessionId,
 					sessionName: recipient.idOnly ? recipient.sessionId : recipient.name,
-					runtimeKind: targetInfo.header.depth > 0 ? "subagent" : "top-level",
+					runtimeKind,
 				},
 				message,
 				deliveryStatus: "stored",

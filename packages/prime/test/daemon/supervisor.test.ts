@@ -16,14 +16,16 @@ import {
 } from "node:fs";
 import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as cotal from "../../src/daemon/cotal.ts";
+import { readSessionHeader } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
+	type Descriptor,
 	failure,
 	protocol,
 	request,
@@ -35,7 +37,7 @@ import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
-import { wire } from "./wire.ts";
+import { whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
@@ -132,6 +134,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"list",
 				"create",
 				"prompt",
+				"notify",
 				"attach",
 				"extension_ui_response",
 				"move",
@@ -394,6 +397,252 @@ it("refuses a second rename while the disconnected window's rename is pending", 
 	} finally {
 		first.close();
 		second.close();
+	}
+});
+
+function snapshotChild(receive?: Receive) {
+	let activeSessionId: string, sessionId: string;
+	return childFor((child, frame) => {
+		if (receive?.(child, frame)) return true;
+		const { id, command } = frame;
+		if (command.type === "open") {
+			({ activeSessionId } = command.descriptor);
+			try {
+				({ sessionId } = readSessionHeader(command.descriptor.sessionPath));
+			} catch (error) {
+				child.emit("message", failure(id, error));
+				return true;
+			}
+			child.emit("message", { id, success: true, data: { opened: true, endpoint: { activeSessionId, sessionId } } });
+			return true;
+		}
+		if (command.type === "attach_snapshot") {
+			child.emit("message", {
+				id,
+				success: true,
+				data: {
+					bindingId: command.bindingId,
+					activeSessionId,
+					sessionId,
+					history: [],
+					runActive: false,
+					dialogs: [],
+				},
+			});
+			return true;
+		}
+	});
+}
+
+function transcript(name: string) {
+	const sessionPath = join(dir, `${name}.jsonl`);
+	writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id: name, cwd: dir })}\n`);
+	return sessionPath;
+}
+
+async function openTranscript(sessionPath: string) {
+	return (await request({ type: "create", cwd: dir, sessionPath })) as Descriptor;
+}
+
+async function bind(client: Awaited<ReturnType<typeof wire>>, root: Descriptor, sessionId: string) {
+	client.send(
+		"attach",
+		{ type: "attach", activeSessionId: root.activeSessionId },
+		["attach"],
+		workerLocationFrame(resolveLocations()),
+	);
+	const frame = await client.read();
+	expect(frame).toMatchObject({
+		id: "attach",
+		success: true,
+		data: { activeSessionId: root.activeSessionId, sessionId },
+	});
+	return (frame as { data: { bindingId: string } }).data.bindingId;
+}
+
+it.each(
+	(["direct", "symlink", "relative"] as const).flatMap((spelling) =>
+		(["import", "create"] as const).map((command) => ({ spelling, command })),
+	),
+)("refuses $command for a stopped transcript via $spelling path", async ({ spelling, command }) => {
+	const launch = vi.fn(() => snapshotChild());
+	await start(launch);
+	const source = await openTranscript(transcript("source"));
+	const owned = await openTranscript(transcript("owned"));
+	const owner = launch.mock.results[1].value;
+	Object.assign(owner, { connected: false, signalCode: "SIGKILL" });
+	owner.emit("exit", null, "SIGKILL");
+	const before = await request({ type: "list" });
+	expect(before).toMatchObject({
+		sessions: [
+			{ activeSessionId: source.activeSessionId, state: "running" },
+			{ activeSessionId: owned.activeSessionId, state: "stopped" },
+		],
+	});
+	const link = join(dir, "alias.jsonl");
+	if (spelling === "symlink") symlinkSync(owned.sessionPath, link);
+	const path =
+		spelling === "relative" ? relative(dir, owned.sessionPath) : spelling === "symlink" ? link : owned.sessionPath;
+	const client = await wire(socketPath());
+	const sourceCalls = vi.spyOn(launch.mock.results[0].value, "send");
+	try {
+		const bindingId = await bind(client, source, "source");
+		const locations = workerLocationFrame(resolveLocations());
+		const importPath = () =>
+			client.send(
+				"import",
+				{
+					type: "move",
+					activeSessionId: source.activeSessionId,
+					bindingId,
+					operation: { type: "import", path },
+				},
+				["attach"],
+				locations,
+			);
+		const code = "session_already_active";
+		const message = expect.stringContaining(owned.activeSessionId);
+		if (command === "import") {
+			importPath();
+			expect(await client.read()).toMatchObject({ id: "import", success: false, code, error: message });
+			expect(sourceCalls.mock.calls.map(([frame]) => frame)).not.toContainEqual(
+				expect.objectContaining({ command: expect.objectContaining({ type: "before_switch" }) }),
+			);
+		} else {
+			await expect(openTranscript(path)).rejects.toMatchObject({ code, message });
+		}
+		expect(launch).toHaveBeenCalledTimes(2);
+		expect(await request({ type: "list" })).toEqual(before);
+		client.send(
+			"prompt",
+			{ type: "prompt", activeSessionId: source.activeSessionId, bindingId, message: "still bound" },
+			undefined,
+			locations,
+		);
+		expect(await client.read()).toMatchObject({ id: "prompt", success: true });
+		await request({ type: "kill", activeSessionId: owned.activeSessionId });
+		importPath();
+		expect(await client.read()).toMatchObject({ id: "import", success: true, data: { sessionId: "owned" } });
+	} finally {
+		sourceCalls.mockRestore();
+		client.close();
+	}
+});
+
+it.each(["import", "create"] as const)(
+	"allows %s despite an unrelated hosted transcript's cyclic path",
+	async (command) => {
+		const launch = vi.fn(() => snapshotChild());
+		await start(launch);
+		const source = await openTranscript(transcript("source"));
+		const damaged = await openTranscript(transcript("damaged"));
+		rmSync(damaged.sessionPath);
+		symlinkSync(damaged.sessionPath, damaged.sessionPath);
+		const target = transcript("target");
+		const alias = join(dir, "alias.jsonl");
+		symlinkSync(source.sessionPath, alias);
+		const code = "session_already_active";
+		const message = expect.stringContaining(source.activeSessionId);
+		if (command === "create") {
+			await expect(openTranscript(damaged.sessionPath)).rejects.toThrow("ELOOP");
+			await expect(openTranscript(alias)).rejects.toMatchObject({ code, message });
+			expect(await openTranscript(target)).toMatchObject({ sessionPath: target });
+		} else {
+			const client = await wire(socketPath());
+			try {
+				const bindingId = await bind(client, source, "source");
+				const locations = workerLocationFrame(resolveLocations());
+				const importFrom = (path: string) => {
+					client.send(
+						"import",
+						{
+							type: "move",
+							activeSessionId: source.activeSessionId,
+							bindingId,
+							operation: { type: "import", path },
+						},
+						["attach"],
+						locations,
+					);
+					return client.read();
+				};
+				expect(await importFrom(damaged.sessionPath)).toMatchObject({
+					id: "import",
+					success: false,
+					error: expect.stringContaining("ELOOP"),
+				});
+				expect(await importFrom(alias)).toMatchObject({ id: "import", success: false, code, error: message });
+				expect(await importFrom(target)).toMatchObject({
+					id: "import",
+					success: true,
+					data: { sessionId: "target" },
+				});
+			} finally {
+				client.close();
+			}
+		}
+		expect(launch).toHaveBeenCalledTimes(3);
+	},
+);
+
+it("preserves independent custody when the window disconnects before the provisional snapshot", async () => {
+	const snapshot = Promise.withResolvers<() => void>();
+	const sourceWorker = snapshotChild();
+	let held = false;
+	const targetWorker = snapshotChild((child, { id, command }) => {
+		if (command.type !== "attach_snapshot" || held) return;
+		held = true;
+		snapshot.resolve(() => child.emit("message", { id, success: true, data: {} }));
+		return true;
+	});
+	const launch = vi.fn().mockReturnValueOnce(sourceWorker).mockReturnValueOnce(targetWorker);
+	await start(launch);
+	const source = await openTranscript(transcript("source"));
+	const target = await openTranscript(transcript("target"));
+	const client = await wire(socketPath());
+	let finish: (() => void) | undefined;
+	try {
+		const bindingId = await bind(client, source, "source");
+		client.send(
+			"move",
+			{
+				type: "move",
+				activeSessionId: source.activeSessionId,
+				bindingId,
+				operation: { type: "switch", targetId: target.activeSessionId },
+			},
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		finish = await whileWorkersLive(
+			Promise.race([
+				snapshot.promise,
+				client.read().then((frame) => {
+					throw new Error(`Move replied before provisional snapshot: ${JSON.stringify(frame)}`);
+				}),
+			]),
+			"Provisional snapshot",
+			sourceWorker,
+			targetWorker,
+		);
+		await client.end();
+		// Keep the snapshot held: neither new bind can rely on the move's finally block.
+		const targetClient = await wire(socketPath());
+		try {
+			await bind(targetClient, target, "target");
+			const sourceClient = await wire(socketPath());
+			try {
+				await bind(sourceClient, source, "source");
+			} finally {
+				sourceClient.close();
+			}
+		} finally {
+			targetClient.close();
+		}
+		expect(launch).toHaveBeenCalledTimes(2);
+	} finally {
+		client.close();
+		finish?.();
 	}
 });
 

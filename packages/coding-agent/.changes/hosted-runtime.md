@@ -1,0 +1,1 @@
+- Added support for hosted agents to request compaction at a turn boundary without interrupting a tool or provider call. Cancelled turns drop pending requests.

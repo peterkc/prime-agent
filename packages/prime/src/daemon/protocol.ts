@@ -18,6 +18,7 @@ export const capabilities = [
 	"list",
 	"create",
 	"prompt",
+	"notify",
 	"attach",
 	"extension_ui_response",
 	"move",
@@ -70,6 +71,7 @@ const commandSchema = Type.Union([
 		message: text,
 		bindingId: Type.Optional(text),
 	}),
+	Type.Object({ type: Type.Literal("notify"), target: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
 	Type.Object({
 		type: Type.Literal("extension_ui_response"),

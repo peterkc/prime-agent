@@ -24,7 +24,12 @@ import { Check } from "typebox/value";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { readSessionHeader } from "./cotal-names.ts";
 import { acquireSessionLease, canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "./lease.ts";
-import type { AgentMessageDelivery, AgentSessionMessageEndpoint, PeerRoot } from "./messages.ts";
+import {
+	type AgentMessageDelivery,
+	type AgentSessionMessageEndpoint,
+	normalizeAgentSessionMessage,
+	type PeerRoot,
+} from "./messages.ts";
 import {
 	type AttachEventFrame,
 	type AttachmentSnapshot,
@@ -1089,6 +1094,39 @@ export async function supervise(
 		}
 		// Every other command changes a session, and only the state folder's owner may.
 		lease.assertHeld();
+		if (command.type === "notify") {
+			const watcherName = "gate-watcher";
+			const isWatcher = (name?: string) => normalizeStoredSessionName(name)?.toLowerCase() === watcherName;
+			const candidates = [...roots.values()].filter((root) => isWatcher(root.descriptor.name));
+			if (candidates.length > 1) {
+				throw new DaemonError("mesh_not_stored", "This daemon has more than one session named gate-watcher");
+			}
+			const root = candidates[0];
+			const sessionId = root?.wakeMeshId ?? root?.endpoint?.sessionId;
+			const owner = root?.wakeMeshId ? root : root?.worker;
+			const missingWatcher = () =>
+				new DaemonError("mesh_not_stored", "This daemon has no enrolled session named gate-watcher");
+			if (!root || !mesh || !sessionId || !owner) throw missingWatcher();
+			const assertWatcher = () => {
+				if (
+					root.closing ||
+					root.removing ||
+					!isWatcher(root.descriptor.name) ||
+					!mesh.ownsNamedEnrolledRoot(sessionId, owner, root.descriptor.sessionPath, watcherName)
+				)
+					throw missingWatcher();
+			};
+			assertWatcher();
+			let message: string;
+			const target = command.target.trim();
+			try {
+				if (!target) throw new Error("Agent message target cannot be empty");
+				message = normalizeAgentSessionMessage(command.message);
+			} catch (error) {
+				throw new DaemonError("mesh_not_stored", String(error));
+			}
+			return mesh.send(sessionId, owner, target, message, {}, assertWatcher);
+		}
 		if (command.type === "create") {
 			const { root, worker } = await createRoot(command);
 

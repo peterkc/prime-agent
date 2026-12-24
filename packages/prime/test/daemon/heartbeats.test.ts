@@ -295,6 +295,59 @@ it("rejects one-shot jobs and cannot mutate another session's job", async () => 
 	expect(disk(host.path)).toEqual(first);
 });
 
+it("completes one turn for a due heartbeat in an idle hosted session", async () => {
+	const host = await open();
+	const id = await createJob(host);
+	const instruction = "[heartbeat: every 10s run#0]\n\ncheck progress";
+	const received: unknown[] = [];
+	const completed = vi.fn();
+	cleanup.push(
+		host.session.subscribe((event) => {
+			if (event.type === "turn_end") completed(event.message);
+		}),
+	);
+	host.faux.setResponses([
+		(context) => {
+			received.push(context.messages.findLast((message) => message.role === "user"));
+			return fauxAssistantMessage("heartbeat handled");
+		},
+	]);
+
+	expect(host.session.isIdle).toBe(true);
+	now = start + 10_000;
+	await host.heartbeats.runDue();
+	await host.inputController.waitForIdle();
+
+	expect(host.faux.state.callCount).toBe(1);
+	expect(received).toMatchObject([{ role: "user", content: [{ type: "text", text: instruction }] }]);
+	expect(completed.mock.calls).toMatchObject([
+		[{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "heartbeat handled" }] }],
+	]);
+	expect(prompts(host.path)).toMatchObject([{ content: instruction, details: { jobId: id, runCount: 0 } }]);
+});
+
+it("does not turn or append a heartbeat cancelled before its original due time", async () => {
+	const host = await open();
+	const id = await createJob(host);
+	const completed = vi.fn();
+	cleanup.push(
+		host.session.subscribe((event) => {
+			if (event.type === "turn_end") completed();
+		}),
+	);
+	host.faux.setResponses([fauxAssistantMessage("unexpected heartbeat")]);
+	const cancelled = await host.request("delete", { id });
+
+	now = start + 10_000;
+	await host.heartbeats.runDue();
+	await host.inputController.waitForIdle();
+
+	expect(host.faux.state.callCount).toBe(0);
+	expect(completed).not.toHaveBeenCalled();
+	expect(prompts(host.path)).toEqual([]);
+	expect(cancelled).toMatchObject({ heartbeat: { id, status: "cancelled", next_run_at: null } });
+});
+
 it("submits one heartbeat_prompt for a scheduled time, including duplicate ticks", async () => {
 	const host = await open();
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

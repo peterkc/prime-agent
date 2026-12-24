@@ -14,8 +14,12 @@ import {
 	setSessionWriteGuard,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { Check } from "typebox/value";
 import { attachWindow } from "./daemon/attach.ts";
+import { meshError } from "./daemon/cotal-names.ts";
 import { withPlainSessionWrite } from "./daemon/lease.ts";
+import { normalizeAgentSessionMessage } from "./daemon/messages.ts";
 import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
@@ -139,6 +143,65 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 	throw new DaemonError("usage", DAEMON_USAGE);
 }
 
+const notifyReceipt = Type.Object({
+	id: Type.String(),
+	cotalId: Type.String({ minLength: 1 }),
+	sequence: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+	source: Type.Literal("agent_message"),
+	deliveryStatus: Type.Literal("stored"),
+	message: Type.String(),
+	from: Type.Object({ sessionName: Type.String() }),
+	target: Type.Object({ sessionId: Type.String({ minLength: 1 }) }),
+});
+
+async function notify(args: string[]): Promise<void> {
+	let receipt: unknown;
+	try {
+		const separator = args.indexOf("--");
+		const usage = "Usage: pi-agent notify --daemon-socket SOCKET --json RECIPIENT -- TEXT";
+		if (separator === -1 || separator !== args.length - 2) throw new Error(usage);
+		const { values, positionals, tokens } = parseArgs({
+			args: args.slice(0, separator),
+			allowPositionals: true,
+			tokens: true,
+			options: { "daemon-socket": { type: "string" }, json: { type: "boolean" } },
+		});
+		const target = positionals[0]?.trim();
+		const socket = values["daemon-socket"];
+		if (
+			positionals.length !== 1 ||
+			!target ||
+			!values.json ||
+			!socket?.trim() ||
+			socket.startsWith("-") ||
+			tokens.filter((token) => token.kind === "option").length !== 2
+		)
+			throw new Error(usage);
+		const path = getDaemonSocket(socket);
+		const message = normalizeAgentSessionMessage(args[separator + 1]!);
+		receipt = await request({ type: "notify", target, message }, undefined, path);
+		if (
+			!Check(notifyReceipt, receipt) ||
+			receipt.id !== `agentmsg_${receipt.cotalId}` ||
+			receipt.message !== message ||
+			receipt.from.sessionName.toLowerCase() !== "gate-watcher"
+		) {
+			throw new DaemonError("command_result_uncertain", "Daemon did not confirm a stored notification");
+		}
+	} catch (error) {
+		// request() only rethrows raw errors before sending the command.
+		const failed =
+			!(error instanceof DaemonError) ||
+			["mesh_not_stored", "command_not_dispatched", "unsupported_capability", "invalid_envelope"].includes(
+				error.code,
+			);
+		process.exitCode = failed ? 1 : 2;
+		console.log(JSON.stringify({ outcome: failed ? "failed" : "unknown", error: meshError(error) }));
+		return;
+	}
+	console.log(JSON.stringify({ outcome: "stored", receipt }));
+}
+
 export async function run(
 	argv: string[],
 	entry: (args: string[], options: MainOptions) => Promise<void>,
@@ -163,6 +226,10 @@ export async function run(
 				: undefined;
 		if (setupExitCode !== undefined) {
 			process.exitCode = setupExitCode;
+			return;
+		}
+		if (args[0] === "notify") {
+			await notify(args.slice(1));
 			return;
 		}
 		applyNetworkDefault(args);

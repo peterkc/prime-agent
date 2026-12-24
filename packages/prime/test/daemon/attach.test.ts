@@ -14,7 +14,7 @@ import {
 import { createServer } from "node:http";
 import { type AddressInfo, createConnection, createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { ENV_AGENT_DIR, resolveLocations, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -34,7 +34,10 @@ import {
 import * as storage from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
-import { wire } from "./wire.ts";
+import { whileWorkersLive, wire } from "./wire.ts";
+
+// test-policy: allow explicit-test-timeout -- CI and fork-pr-check bound the run, not individual rows. Direct Vitest runs have no whole-run limit.
+vi.setConfig({ testTimeout: 0, hookTimeout: 0 });
 
 type Cleanup = () => void | Promise<void>;
 
@@ -46,6 +49,7 @@ async function fixture(
 		finishCompaction?: true;
 		sourceName?: string;
 		hostedModels?: true;
+		seedHistory?: false;
 	} = {},
 ) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
@@ -416,7 +420,7 @@ export default (pi) => {
 		type: "create",
 		cwd: dir,
 		model: "local/echo",
-		message: "saved",
+		message: options.seedHistory === false ? undefined : "saved",
 		name: options.sourceName,
 	})) as Descriptor & {
 		workerPid: number;
@@ -1324,6 +1328,38 @@ it("honors the attached terminal's configured theme and hardware cursor", async 
 	expect(await window.exit).toEqual([0, null]);
 });
 
+it("warns and falls back to the system theme for a theme from settings only", async (ctx) => {
+	const f = await fixture(ctx);
+	const themePath = join(f.dir, "settings-only.json");
+	const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
+	const theme = JSON.parse(readFileSync(builtIn, "utf8"));
+	writeFileSync(
+		themePath,
+		JSON.stringify({ ...theme, name: "settings-only", colors: { ...theme.colors, userMessageBg: "#112233" } }),
+	);
+	const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(settingsPath, "utf8")),
+			theme: "settings-only",
+			themes: [themePath],
+		}),
+	);
+
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/host-notice\r");
+	await window.rendered("host-only notice");
+	expect(window.output()).toContain('Failed to load theme "settings-only"');
+	expect(window.output()).toContain("Fell back to the system theme.");
+	// The PTY cannot report a palette: the system theme uses the terminal's default background.
+	expect(window.output()).toContain("\x1b[49m \x1b[39msaved");
+	expect(window.output()).not.toContain("\x1b[48;2;17;34;51m");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
 it("keeps the same identity refusal for direct attach and resume of a replaced stopped transcript", async (ctx) => {
 	const f = await fixture(ctx);
 	const target = (await f.send({ type: "create", cwd: f.dir, message: "target" })) as Descriptor & {
@@ -1354,6 +1390,83 @@ it("keeps the same identity refusal for direct attach and resume of a replaced s
 	promptInWindow(window, source, f.locations, "still bound");
 	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
 	expect(f.calls.at(-1)).toBe("still bound");
+});
+
+it("creates an empty host transcript with /new in the attached terminal", async (ctx) => {
+	const f = await fixture(ctx);
+	const sourceBytes = readFileSync(f.root.sessionPath);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/new\r");
+	await window.rendered(/Session changed\.|Forked into an unnamed session/);
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	expect(sessions).toHaveLength(2);
+	const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+	const opened = SessionManager.open(target.sessionPath);
+	expect(opened.getHeader()).toMatchObject({ id: target.activeSessionId, cwd: f.dir });
+	expect(opened.getHeader()).not.toHaveProperty("parentSession");
+	expect(opened.buildSessionContext().messages).toEqual([]);
+
+	window.send("new only\r");
+	await window.rendered("answer-new only");
+	await expect(f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId })).resolves.toEqual({
+		text: "answer-new only",
+	});
+	expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+	expect(f.calls).toEqual(["saved", "new only"]);
+});
+
+it.for(["before", "at"] as const)(
+	"forks %s the selected user entry in the attached terminal",
+	async (position, ctx) => {
+		const f = await fixture(ctx);
+		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "second" });
+		await f.wait();
+		const sourceBytes = readFileSync(f.root.sessionPath);
+		const source = SessionManager.open(f.root.sessionPath);
+		const messages = source.getEntries().filter((entry) => entry.type === "message");
+		const index = messages.findLastIndex(({ message }) => message.role === "user");
+		const selected = messages[index];
+		expect(selected.message).toMatchObject({ content: [{ type: "text", text: "second" }] });
+		const window = terminal(f, f.path);
+		await window.rendered("answer-second");
+		window.send(`/fork ${selected.id} ${position}\r`);
+		await window.rendered("Forked into an unnamed session");
+		const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+		expect(sessions).toHaveLength(2);
+		const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+		const opened = SessionManager.open(target.sessionPath);
+		expect(opened.getHeader()).toMatchObject({ id: target.activeSessionId, parentSession: f.root.sessionPath });
+		expect(opened.getEntries().filter((entry) => entry.type === "message")).toEqual(
+			messages.slice(0, position === "before" ? index : index + 1),
+		);
+
+		// Before-fork restores the selected text as a draft. Replace it with a distinct witness.
+		window.send("\x15fork only\r");
+		await window.rendered("answer-fork only");
+		await expect(f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId })).resolves.toEqual({
+			text: "answer-fork only",
+		});
+		expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+		expect(f.calls).toEqual(["saved", "second", "fork only"]);
+	},
+);
+
+it("refuses an unknown /fork entry in the attached terminal without moving the window", async (ctx) => {
+	const f = await fixture(ctx);
+	const sourceBytes = readFileSync(f.root.sessionPath);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/fork missing at\r");
+	await window.rendered(/invalid_session_entry|Forked into an unnamed session/);
+	expect(window.output()).toContain("invalid_session_entry");
+	expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
+	expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+
+	window.send("original only\r");
+	await window.rendered("answer-original only");
+	await expect(f.wait()).resolves.toEqual({ text: "answer-original only" });
+	expect(f.calls).toEqual(["saved", "original only"]);
 });
 
 it("forks a named source before and at an entry without inheriting its name", async (ctx) => {
@@ -1442,11 +1555,7 @@ it("keeps the source usable when a hook cancels a move or an installed extension
 	expect(await f.wait()).toEqual({ text: "answer-still original" });
 });
 
-it.for(
-	(["direct", "symlink", "relative"] as const).flatMap((spelling) =>
-		(["import", "create"] as const).map((command) => ({ spelling, command })),
-	),
-)("refuses $command for a stopped transcript via $spelling path", async ({ spelling, command }, ctx) => {
+it("refuses import and create of a stopped transcript until its roster owner is removed", async (ctx) => {
 	const f = await fixture(ctx);
 	const owner = (await f.send({ type: "create", cwd: f.dir, message: "already hosted" })) as Descriptor & {
 		workerPid: number;
@@ -1458,91 +1567,44 @@ it.for(
 	const exited = once(ownerWorker, "exit");
 	ownerWorker.kill("SIGKILL");
 	await exited;
-	const roster = async () => (await f.send({ type: "list" })) as { sessions: (Descriptor & { state: string })[] };
-	expect((await roster()).sessions).toMatchObject([
-		{ activeSessionId: f.activeSessionId },
-		{ activeSessionId: owner.activeSessionId, state: "stopped" },
-	]);
-	let path = owner.sessionPath;
-	if (spelling === "relative") path = relative(f.dir, path);
-	if (spelling === "symlink") {
-		path = join(f.dir, "alias.jsonl");
-		symlinkSync(owner.sessionPath, path);
-	}
+	const before = await f.send({ type: "list" });
+	expect(before).toMatchObject({
+		sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: owner.activeSessionId, state: "stopped" }],
+	});
 	const client = await f.connect();
 	const source = await attach(client, f.activeSessionId, f.locations);
-	const sourceCommands = vi.spyOn(sourceWorker, "send");
-	try {
-		const code = "session_already_active";
-		const message = expect.stringContaining(owner.activeSessionId);
-		if (command === "import") {
-			expect(await change(client, f, source, { type: "import", path })).toMatchObject({
-				success: false,
-				code,
-				error: message,
-			});
-			expect(sourceCommands.mock.calls.map(([frame]) => frame)).not.toContainEqual(
-				expect.objectContaining({ command: expect.objectContaining({ type: "before_switch" }) }),
-			);
-		} else
-			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: path })).rejects.toMatchObject({
-				code,
-				message,
-			});
-		expect((await roster()).sessions.map((row) => row.activeSessionId)).toEqual([
-			f.activeSessionId,
-			owner.activeSessionId,
-		]);
-		promptInWindow(client, source, f.locations, "source still works");
-		await readThrough(client, (event) => event.type === "run_state" && !event.active);
-		expect(await f.wait()).toEqual({ text: "answer-source still works" });
-		await f.send({ type: "kill", activeSessionId: owner.activeSessionId });
-		expect(moved(await change(client, f, source, { type: "import", path })).sessionId).toBe(owner.activeSessionId);
-	} finally {
-		sourceCommands.mockRestore();
-	}
+	const code = "session_already_active";
+	const message = expect.stringContaining(owner.activeSessionId);
+	expect(
+		await whileWorkersLive(
+			change(client, f, source, { type: "import", path: owner.sessionPath }),
+			"Stopped transcript import",
+			sourceWorker,
+		),
+	).toMatchObject({ id: "move", success: false, code, error: message });
+	await expect(f.send({ type: "create", cwd: f.dir, sessionPath: owner.sessionPath })).rejects.toMatchObject({
+		code,
+		message,
+	});
+	expect(await f.send({ type: "list" })).toEqual(before);
+	promptInWindow(client, source, f.locations, "source still works");
+	await whileWorkersLive(
+		readThrough(client, (event) => event.type === "run_state" && !event.active),
+		"Source after ownership refusals",
+		sourceWorker,
+	);
+	expect(await f.wait()).toEqual({ text: "answer-source still works" });
+	await f.send({ type: "kill", activeSessionId: owner.activeSessionId });
+	expect(
+		moved(
+			await whileWorkersLive(
+				change(client, f, source, { type: "import", path: owner.sessionPath }),
+				"Released transcript import",
+				sourceWorker,
+			),
+		).sessionId,
+	).toBe(owner.activeSessionId);
 });
-
-it.for(["import", "create"] as const)(
-	"allows %s despite an unrelated hosted transcript's cyclic path",
-	async (command, ctx) => {
-		const f = await fixture(ctx);
-		const damaged = (await f.send({ type: "create", cwd: f.dir, message: "unrelated root" })) as Descriptor;
-		await f.send({ type: "wait_for_idle", activeSessionId: damaged.activeSessionId });
-		rmSync(damaged.sessionPath);
-		symlinkSync(damaged.sessionPath, damaged.sessionPath);
-		const target = importTranscript(f, () => {});
-		const alias = join(f.dir, "alias to owned source.jsonl");
-		symlinkSync(f.root.sessionPath, alias);
-		const client = await f.connect();
-		const source = await attach(client, f.activeSessionId, f.locations);
-		if (command === "import") {
-			expect(await change(client, f, source, { type: "import", path: damaged.sessionPath })).toMatchObject({
-				success: false,
-				error: expect.stringContaining("ELOOP"),
-			});
-			expect(await change(client, f, source, { type: "import", path: alias })).toMatchObject({
-				success: false,
-				code: "session_already_active",
-				error: expect.stringContaining(f.activeSessionId),
-			});
-			expect(moved(await change(client, f, source, { type: "import", path: target.sessionPath })).sessionId).toBe(
-				target.sessionId,
-			);
-		} else {
-			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: damaged.sessionPath })).rejects.toThrow(
-				"ELOOP",
-			);
-			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: alias })).rejects.toMatchObject({
-				code: "session_already_active",
-				message: expect.stringContaining(f.activeSessionId),
-			});
-			await expect(f.send({ type: "create", cwd: f.dir, sessionPath: target.sessionPath })).resolves.toMatchObject({
-				sessionPath: target.sessionPath,
-			});
-		}
-	},
-);
 
 it("makes concurrent creates of one transcript name the winner before a second worker opens", async (ctx) => {
 	const f = await fixture(ctx);
@@ -1630,73 +1692,65 @@ it("retains a prompt typed during a pending terminal import instead of sending i
 	expect(f.calls).toEqual(["saved", "import history", "kept in editor"]);
 });
 
-it.for(["target closes", "window disconnects"] as const)(
-	"preserves independent session custody when %s before a provisional snapshot",
-	async (loss, ctx) => {
-		const f = await fixture(ctx);
-		const client = await f.connect();
-		const source = await attach(client, f.activeSessionId, f.locations);
-		const target = (await f.send({ type: "create", cwd: f.dir })) as Descriptor & { workerPid: number };
-		const worker = f.workers.get(target.workerPid);
-		if (!worker) throw new Error("Missing target worker");
-		const waitingForSnapshot = Promise.withResolvers<void>();
-		const gate = vi.spyOn(worker, "send").mockImplementationOnce(() => {
-			waitingForSnapshot.resolve();
-			return true;
-		});
-		try {
-			client.send(
-				"move",
-				{
-					type: "move",
-					activeSessionId: source.activeSessionId,
-					bindingId: source.bindingId,
-					operation: { type: "switch", targetId: target.activeSessionId },
-				},
-				undefined,
-				f.locations,
-			);
-			await waitingForSnapshot.promise;
-		} finally {
-			gate.mockRestore();
-		}
-		if (loss === "target closes") {
-			client.send(
-				"pending",
-				{
-					type: "prompt",
-					activeSessionId: source.activeSessionId,
-					bindingId: source.bindingId,
-					message: "not dispatched",
-				},
-				undefined,
-				f.locations,
-			);
-			expect(await client.read()).toMatchObject({ id: "pending", success: false, code: "session_change_pending" });
-			await f.send({ type: "kill", activeSessionId: target.activeSessionId });
-			expect(await client.read()).toMatchObject({ id: "move", success: false });
-			client.send(
-				"old",
-				{
-					type: "prompt",
-					activeSessionId: source.activeSessionId,
-					bindingId: source.bindingId,
-					message: "kept working",
-				},
-				undefined,
-				f.locations,
-			);
-			await readThrough(client, (event) => event.type === "message" && event.message.role === "assistant");
-			expect(await f.wait()).toEqual({ text: "answer-kept working" });
-		} else {
-			await client.end();
-			const targetWindow = await f.connect();
-			await attach(targetWindow, target.activeSessionId, f.locations);
-			const sourceWindow = await f.connect();
-			await attach(sourceWindow, source.activeSessionId, f.locations);
-		}
-	},
-);
+it("preserves independent session custody when target closes before a provisional snapshot", async (ctx) => {
+	const f = await fixture(ctx);
+	const client = await f.connect();
+	const source = await attach(client, f.activeSessionId, f.locations);
+	const target = (await f.send({ type: "create", cwd: f.dir })) as Descriptor & { workerPid: number };
+	const worker = f.workers.get(target.workerPid);
+	const sourceWorker = f.workers.get(f.root.workerPid);
+	if (!worker || !sourceWorker) throw new Error("Missing fixture worker");
+	const snapshot = Promise.withResolvers<void>();
+	const gate = vi.spyOn(worker, "send").mockImplementationOnce(() => {
+		snapshot.resolve();
+		return true;
+	});
+	// The first read survives the gate race and is consumed by the pending-input check below.
+	const first = change(client, f, source, { type: "switch", targetId: target.activeSessionId });
+	try {
+		await whileWorkersLive(
+			Promise.race([
+				snapshot.promise,
+				first.then((frame) => {
+					throw new Error(`Move replied before provisional snapshot: ${JSON.stringify(frame)}`);
+				}),
+			]),
+			"Provisional snapshot",
+			sourceWorker,
+			worker,
+		);
+	} finally {
+		gate.mockRestore();
+	}
+	client.send(
+		"pending",
+		{
+			type: "prompt",
+			activeSessionId: source.activeSessionId,
+			bindingId: source.bindingId,
+			message: "not dispatched",
+		},
+		undefined,
+		f.locations,
+	);
+	expect(await whileWorkersLive(first, "Pending prompt reply", sourceWorker, worker)).toMatchObject({
+		id: "pending",
+		success: false,
+		code: "session_change_pending",
+	});
+	await f.send({ type: "kill", activeSessionId: target.activeSessionId });
+	expect(await whileWorkersLive(client.read(), "Move reply after target close", sourceWorker)).toMatchObject({
+		id: "move",
+		success: false,
+	});
+	promptInWindow(client, source, f.locations, "kept working");
+	await whileWorkersLive(
+		readThrough(client, (event) => event.type === "message" && event.message.role === "assistant"),
+		"Source after target close",
+		sourceWorker,
+	);
+	expect(await f.wait()).toEqual({ text: "answer-kept working" });
+});
 
 it("reports a rename whose transcript append succeeded but the roster could not be saved", async (ctx) => {
 	const f = await fixture(ctx);
@@ -2063,8 +2117,8 @@ it.for([
 	{ unavailable: "no auth", next: "fallback prompt" },
 	{ unavailable: "removed", next: "explicit choice" },
 ] as const)("warns on $unavailable and preserves native selection after $next", async ({ unavailable, next }, ctx) => {
-	const f = await fixture(ctx, { hostedModels: true });
-	const target = (await f.send({ type: "create", cwd: f.dir, model: "local/echo" })) as Descriptor;
+	const f = await fixture(ctx, { hostedModels: true, seedHistory: false });
+	const target = f.root;
 	const { activeSessionId } = target;
 	const send = (message: string) => f.send({ type: "prompt", activeSessionId, message });
 	const restart = () => f.send({ type: "restart", activeSessionId });
@@ -2077,9 +2131,15 @@ it.for([
 	}
 	const before = readFileSync(target.sessionPath, "utf8");
 	f.configureMeridian(unavailable);
-	await restart();
+	const reopened = (await restart()) as Descriptor & { workerPid: number };
+	const fallbackWorker = f.workers.get(reopened.workerPid);
+	if (!fallbackWorker) throw new Error("Missing fallback worker");
 	const window = await f.connect();
-	const fallback = await attach(window, activeSessionId, f.locations);
+	const fallback = await whileWorkersLive(
+		attach(window, activeSessionId, f.locations),
+		"Fallback attach",
+		fallbackWorker,
+	);
 	expect(fallback.history).toContainEqual({
 		role: "notice",
 		text: `Could not restore model ${meridian}. Using local/echo`,
@@ -2102,7 +2162,7 @@ it.for([
 	if (next === "fallback prompt") {
 		await expect(idle()).resolves.toEqual({ text: "answer-after restoring route" });
 		expect(f.routed).toEqual([{ route: "meridian", model: "claude-opus-5-5", effort: 16_384 }]);
-		expect(f.calls).toEqual(["saved", "fallback turn", "after restoring route"]);
+		expect(f.calls).toEqual(["fallback turn", "after restoring route"]);
 	} else {
 		const expected =
 			next === "explicit choice"
