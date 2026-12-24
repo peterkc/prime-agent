@@ -511,6 +511,7 @@ export class AgentSession {
 	private _pendingCustomMessages: (CustomMessage | UserMessage)[] = [];
 
 	// Compaction state
+	private _pendingRequestedCompaction?: { readonly instructions?: string };
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
@@ -1094,7 +1095,11 @@ export class AgentSession {
 		const projection = this.sessionManager.buildSessionProjection();
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		const model = this.model;
-		if (!model || isVirtualModel(model) || !this._exceedsCompactionThreshold(model, projection)) {
+		if (
+			!model ||
+			isVirtualModel(model) ||
+			(!this._pendingRequestedCompaction && !this._exceedsCompactionThreshold(model, projection))
+		) {
 			return { ...context, messages: projection.messages };
 		}
 		await this._runAutoCompaction("threshold", false);
@@ -1176,7 +1181,7 @@ export class AgentSession {
 			}
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
+			if (this._pendingRequestedCompaction || this._exceedsCompactionThreshold(route.model, projection)) {
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context, projection } = await prepare());
 			}
@@ -1806,6 +1811,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._pendingRequestedCompaction = undefined;
 		try {
 			this._inputController?.suspend("dispose");
 		} catch (error) {
@@ -2398,6 +2404,7 @@ export class AgentSession {
 			this._eligibleCompactionStart = false;
 			this._compactionRunHeld = this._compactionRefusalRecorded;
 			this._failedResponse = undefined;
+			this._pendingRequestedCompaction = undefined;
 			this._requestInputs.clear();
 			this._runSystemPromptOptions = undefined;
 			try {
@@ -3637,6 +3644,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(options?: { reason: "user-stop" | "restart" | "abort" }): Promise<void> {
+		this._pendingRequestedCompaction = undefined;
 		if (this._inputController && options?.reason === "user-stop") {
 			this._userStopEpoch++;
 			this.agent.clearSteeringQueue();
@@ -3923,6 +3931,44 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/** Queue a hosted request without interrupting the tool or provider executing it. */
+	requestCompaction(instructions?: unknown) {
+		if (instructions !== undefined && typeof instructions !== "string") {
+			throw new Error("compact.run instructions must be a string when provided");
+		}
+		if (
+			!this.agent.state.isStreaming ||
+			!this._isAgentRunActive ||
+			this._agentRunAbortRequested ||
+			this._runHandlingFailed ||
+			this._compactionRunHeld ||
+			this.isCompacting
+		) {
+			return {
+				scheduled: false,
+				reason: "no active turn; compaction can only be requested while a turn is running",
+			};
+		}
+		const branch = this.sessionManager.getBranch();
+		const settings = this.settingsManager.getCompactionSettings(this.model);
+		const keepFrom = branch.find((entry) => this._requestInputs.has(entry.id));
+		if (!prepareCompaction(branch, settings, keepFrom?.id)) {
+			return {
+				scheduled: false,
+				reason: branch.at(-1)?.type === "compaction" ? "already compacted" : "session is too short to compact",
+			};
+		}
+		this._pendingRequestedCompaction = { instructions };
+		return {
+			scheduled: true,
+			note: "Compaction runs when the current turn ends; you resume automatically afterwards. Continue working normally.",
+		};
+	}
+
+	get compactionRequested(): boolean {
+		return this._pendingRequestedCompaction !== undefined;
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -4161,7 +4207,7 @@ export class AgentSession {
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
-		if (!settings.enabled) return false;
+		if (!settings.enabled && !this._pendingRequestedCompaction) return false;
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
@@ -4182,7 +4228,7 @@ export class AgentSession {
 		const assistantIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
 		if (assistantIsFromBeforeCompaction) {
-			return false;
+			return this._pendingRequestedCompaction ? await this._runAutoCompaction("threshold", false) : false;
 		}
 
 		// Automatic cases 1 and 2: context overflow.
@@ -4228,6 +4274,7 @@ export class AgentSession {
 			}
 
 			if (this._overflowRecoveryAttempted) {
+				this._pendingRequestedCompaction = undefined;
 				const errorMessage = contextOverflow
 					? "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
 					: "Truncated response recovery failed after one compact-and-retry attempt.";
@@ -4256,6 +4303,9 @@ export class AgentSession {
 			if (retry) this._failedResponse = assistantMessage;
 			return retry;
 		}
+
+		// Use overflow recovery if applicable; otherwise the explicit request takes the threshold path.
+		if (this._pendingRequestedCompaction) return await this._runAutoCompaction("threshold", false);
 
 		// Case 3: threshold compaction without retry.
 		// For error messages or all-zero usage messages, estimate from the last valid response.
@@ -4306,6 +4356,8 @@ export class AgentSession {
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
 	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		const instructions = this._pendingRequestedCompaction?.instructions;
+		this._pendingRequestedCompaction = undefined;
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -4338,7 +4390,7 @@ export class AgentSession {
 					type: "session_before_compact",
 					preparation,
 					branchEntries: pathEntries,
-					customInstructions: undefined,
+					customInstructions: instructions,
 					reason,
 					willRetry,
 					signal: abortController.signal,
@@ -4378,7 +4430,7 @@ export class AgentSession {
 				const compactResult = await this._runDefaultCompaction(
 					preparation,
 					model,
-					undefined,
+					instructions,
 					abortController.signal,
 					reason,
 				);

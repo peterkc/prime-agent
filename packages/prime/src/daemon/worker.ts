@@ -545,6 +545,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		);
 		heartbeats = scheduled;
 		Object.assign(handlers, rlm.handlers, familyHandlers, scheduled.handlers);
+		handlers["compact.run"] = async ({ instructions }) => {
+			if (closing) throw new Error("Session is closing");
+			return session.requestCompaction(instructions);
+		};
+		handlers["compact.status"] = async () => {
+			const usage = session.getContextUsage();
+			return {
+				tokens: usage?.tokens ?? null,
+				context_window: usage?.contextWindow ?? null,
+				percent: usage?.percent ?? null,
+				scheduled: session.compactionRequested,
+			};
+		};
 		inputController.loadPause(lease);
 		await session.bindExtensions({
 			mode: "rpc",
