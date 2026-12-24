@@ -744,6 +744,16 @@ New fork-only files are not changes to pi-owned files.
 - **Removal condition:** Remove when `next` moves to a pi release whose Chord
   tests replace these rows, as upstream `main` did in `9f793c0398`.
 
+## Footer reftable test isolation (peterkc/prime-agent#319)
+
+- **Files:** `packages/coding-agent/test/footer-data-provider.test.ts`
+- **Reason:** Close the test's `HEAD` watcher before the reftable write. A late `HEAD` event from
+  setup could satisfy the test without a reftable change, and macOS sometimes dropped the event
+  for that write.
+- **Kind:** intentional difference
+- **Removal condition:** Drop this carry when pi's test fails with its reftable callbacks disabled
+  and no longer misses that event on macOS.
+
 ## Automatic compaction cutoff (#372)
 
 - **Files:**
