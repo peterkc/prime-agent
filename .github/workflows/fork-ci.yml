@@ -64,6 +64,11 @@ jobs:
       - name: Fork PR check
         run: node scripts/fork-pr-check.mjs --base ${{ steps.policy-base.outputs.base || 'origin/next' }} --no-run
 
+      - name: Check CARRIED-CHANGES.md
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: node scripts/check-carried-changes.mjs --base origin/next
+
       - name: No formatting changes
         run: git diff --exit-code
 
