@@ -7,6 +7,13 @@ import { resolvePolicyBase } from "./fork-policy-base.mjs";
 const root = resolve(import.meta.dirname, "..");
 const testFilePattern =
 	/(?:^|\/)(?:test|tests|__tests__)(?:\/|$)|\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)vitest\.config\.[cm]?[jt]s$|^prime-agent-runtime\/test\/.*\.py$/;
+const privateTrackerIdPattern =
+	/(?<![A-Za-z0-9_-])(?:pi|pa)-(?:[a-z0-9]{4,5}|(?=[a-z0-9]{0,2}[0-9])[a-z0-9]{3})(?:\.[0-9]+)*(?![A-Za-z0-9_-])/gi;
+const allowedPublicTrackerWords = new Set(["pi-agent", "pi-mono"]);
+const testCalleePattern = /(?<![\w$.])(?:describe|it|test|suite|x(?:it|test|describe)|f(?:it|test|describe))\b/g;
+const testModifierPattern = /^\s*\.\s*\w+(?:<(?:=>|[^<>]|<(?:=>|[^<>]|<[^<>]*>)*>)*>)?/;
+const tableOrSpacePattern = /^\s*(?:`(?:\\[\s\S]|[^\\`])*`\s*)?/;
+const literalTitleArgPattern = /^\s*(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1(?=\s*(?:[,)]|\/[/*]))/;
 
 function git(args, allowFailure = false) {
 	try {
@@ -296,12 +303,54 @@ const knownRules = new Set([
 	"explicit-test-timeout",
 	"fixed-resource",
 	"optional-assertion",
+	"private-tracker-id",
 	"test-retry",
 	"vacuous-assertion",
 	"wall-clock-poll",
 	"wall-clock-sleep",
 	"wall-clock-timer",
 ]);
+
+function redactPrivateTrackerIds(text) {
+	return text.replace(privateTrackerIdPattern, (match) =>
+		allowedPublicTrackerWords.has(match.toLowerCase()) ? match : "<redacted>",
+	);
+}
+
+function skipBalancedParens(masked, openIndex) {
+	let depth = 0;
+	for (let cursor = openIndex; cursor < masked.length; cursor += 1) {
+		if (masked[cursor] === "(") depth += 1;
+		else if (masked[cursor] === ")" && --depth === 0) return cursor + 1;
+	}
+	return -1;
+}
+
+function trackerIdTitleLines(content, masked) {
+	const found = [];
+	for (const match of masked.matchAll(testCalleePattern)) {
+		if (masked.slice(0, match.index).trimEnd().endsWith(".")) continue;
+		let cursor = match.index + match[0].length;
+		while (cursor >= 0) {
+			const modifier = masked.slice(cursor).match(testModifierPattern)?.[0] ?? "";
+			cursor += modifier.length;
+			cursor += content.slice(cursor).match(tableOrSpacePattern)[0].length;
+			if (masked[cursor] === "(") {
+				const title = content.slice(cursor + 1).match(literalTitleArgPattern);
+				if (title) {
+					const text = title[2];
+					const startLine = content.slice(0, cursor + title[0].length - text.length).split("\n").length;
+					for (const [offset, line] of text.split("\n").entries()) {
+						if (redactPrivateTrackerIds(line) !== line) found.push({ text, offset, line: startLine + offset });
+					}
+					break;
+				}
+				cursor = skipBalancedParens(masked, cursor);
+			} else if (!modifier) break;
+		}
+	}
+	return found;
+}
 
 function scan(content, path = "") {
 	const lines = content.split("\n");
@@ -310,15 +359,21 @@ function scan(content, path = "") {
 	const violations = [];
 	const isVitestConfig = /(?:^|\/)vitest\.config\.[cm]?[jt]s$/.test(path);
 	let title = "<module>";
-	const add = (category, line, detail, explicitTitle = title) => {
+	const add = (category, line, detail, explicitTitle = title, identity = `${category}\0${explicitTitle}\0${detail}`) => {
 		const previous = lines[line - 2]?.trim() ?? "";
 		const suppression = previous.match(/^(?:\/\/|#) test-policy: allow ([a-z-]+(?:,\s*[a-z-]+)*) -- (.+)$/);
 		if (suppression && suppression[2].trim().length >= 12) {
 			const rules = suppression[1].split(/,\s*/);
 			if (rules.every((rule) => knownRules.has(rule)) && rules.includes(category)) return;
 		}
-		violations.push({ category, detail, identity: `${category}\0${explicitTitle}\0${detail}`, line, title: explicitTitle });
+		violations.push({ category, detail, identity, line, title: explicitTitle });
 	};
+
+	if (!path.endsWith(".py") && !isVitestConfig) {
+		for (const { text, offset, line } of trackerIdTitleLines(content, maskedContent)) {
+			add("private-tracker-id", line, "private tracker ID in test title", "", `private-tracker-id\0${text}\0${offset}`);
+		}
+	}
 
 	for (let index = 0; index < lines.length; index += 1) {
 		const line = lines[index];
@@ -587,8 +642,18 @@ for (const path of changedTestFiles(base)) {
 
 if (failures.length > 0) {
 	console.error("New test-policy violations:\n");
-	for (const failure of failures) console.error(`${failure.path}:${failure.line} [${failure.category}] ${failure.title}: ${failure.detail}`);
-	console.error("\nUse a deterministic signal, deferred promise, fake timer, or unconditional local fixture instead.");
+	for (const failure of failures) {
+		const target = failure.title ? ` ${failure.title}: ${failure.detail}` : `: ${failure.detail}`;
+		console.error(`${failure.path}:${failure.line} [${failure.category}]${redactPrivateTrackerIds(target)}`);
+	}
+	const hasOther = failures.some((failure) => failure.category !== "private-tracker-id");
+	const hasTrackerId = failures.some((failure) => failure.category === "private-tracker-id");
+	if (hasOther) {
+		console.error("\nUse a deterministic signal, deferred promise, fake timer, or unconditional local fixture instead.");
+	}
+	if (hasTrackerId) {
+		console.error("\nRemove private tracker IDs from test titles (describe the behavior or link a public GitHub issue instead).");
+	}
 	process.exit(1);
 }
 console.log(`Test policy check passed against ${base}.`);
