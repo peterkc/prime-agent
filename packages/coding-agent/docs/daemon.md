@@ -271,6 +271,10 @@ The full launch environment remains in supervisor memory and is not written to t
 ## Session Ownership and Leases
 
 Every persisted session is protected by a process-safe lease keyed by canonical JSONL path.
+The lease has two parts: a lock folder beside the transcript (`<session>.jsonl.lock`), which every
+daemon that uses the session file sees, and a record under the daemon's agent directory.
+If the session folder cannot be written, only the record in the agent directory is taken, unless
+another live process already holds the lock beside the transcript.
 
 - A worker acquires a target lease before opening a session.
 - Runtime replacement acquires the new lease before releasing the old one.
@@ -583,8 +587,10 @@ target's lease; symlinked directories are not traversed. Same-ID copies at diffe
 canonical paths stay independent. Other artifact files without a lease or a first-line
 session header are skipped, without creating lease records.
 The artifact scan is a point-in-time snapshot. Files created after the scan are not reserved.
-Deletes check leases only in the daemon's agent directory, so leases under a different
-agent directory are not seen.
+A `.jsonl` transcript also has a lock beside it, so deletes see leases of daemons with a
+different agent directory too. They still miss such leases for files without the `.jsonl`
+name, for child transcripts that are missing, empty or damaged, and in folders where the
+other daemon could not write its lock.
 
 After a successful forwarded delete, the worker releases its lease before the
 supervisor's unchanged mesh cleanup. That cleanup still checks the exact file's absence.
