@@ -852,6 +852,48 @@ describe("mesh endpoints", () => {
 			expect(meshMessagePayload({ ...message, replyTo: 7 })).toEqual({ text: texts.join("\n"), canWait: false });
 	});
 
+	it.each([
+		["plain", ["x".repeat(20_000)], false],
+		["surrogate pairs", ["\u{1f600}".repeat(10_000)], false],
+		["odd-offset surrogate pairs", [`y${"\u{1f600}".repeat(10_000)}`], false],
+		["can-wait", [header, "x".repeat(20_000)], true],
+	] as const)("cuts oversized %s text behind a resend notice within the limit", (_name, texts, canWait) => {
+		const message = { ...delivery("long").message, parts: texts.map((text) => ({ kind: "text", text })) };
+		const sent = texts.at(-1)!;
+		const parsed = meshMessagePayload({ ...message, replyTo: "original" });
+		const [notice, kept] = parsed.text.split("\n\n") as [string, string];
+		expect(notice).toContain(`${sent.length} characters`);
+		expect(notice).toContain("limit is 16384");
+		expect(notice).toContain("resend");
+		expect(sent.startsWith(kept)).toBe(true);
+		expect(parsed.text.length).toBeLessThanOrEqual(16_384);
+		expect(parsed.text.length).toBeGreaterThanOrEqual(16_383);
+		expect(parsed.text).not.toMatch(/[\ud800-\udfff]/u);
+		expect(parsed.canWait).toBe(canWait);
+		expect(parsed.replyTo).toBe("original");
+	});
+
+	it.each([
+		["at the limit", ["x".repeat(16_384)], "x".repeat(16_384)],
+		["whose can-wait body fits although the header does not", [header, "x".repeat(16_384)], "x".repeat(16_384)],
+	] as const)("leaves text %s unchanged", (_name, texts, text) => {
+		const message = { ...delivery("full").message, parts: texts.map((text) => ({ kind: "text", text })) };
+		expect(meshMessagePayload({ ...message, replyTo: "original" }).text).toBe(text);
+	});
+
+	it("#503 hands off an oversized message and acknowledges it only after persistence", async () => {
+		const { mesh, target, handoff } = await fixture();
+		const item = delivery("long");
+		item.message.parts = [{ kind: "text", text: "x".repeat(20_000) }];
+		target.emit("message", item.message, item.delivery, { kind: "dm" });
+		expect(handoff).toHaveBeenCalledTimes(1);
+		expect(meshMessagePayload(handoff.mock.calls[0]![1]).text).toContain("20000 characters");
+		expect(item.ack).not.toHaveBeenCalled();
+		mesh.confirmPersisted("long", recipient, attempt(mesh, "long"));
+		await settled(mesh, "b");
+		expect(item.ack).toHaveBeenCalledTimes(1);
+	});
+
 	it.each([true, false, undefined])(
 		"carries can_wait=%s and a canonical reply link without parsing body text",
 		async (canWait) => {
@@ -1321,7 +1363,7 @@ describe("mesh endpoints", () => {
 		expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("dropped cleared"));
 	});
 
-	it.each(["malformed", "unknown", "empty", "overlong", "nontext", "wrong-text"])(
+	it.each(["malformed", "unknown", "empty", "nontext", "wrong-text"])(
 		"acknowledges and logs only permanent payload validation failures (%s)",
 		async (failure) => {
 			vi.useFakeTimers();
@@ -1340,8 +1382,7 @@ describe("mesh endpoints", () => {
 										: [
 												{
 													kind: "text",
-													text:
-														failure === "empty" ? " " : failure === "overlong" ? "x".repeat(16385) : 42,
+													text: failure === "empty" ? " " : 42,
 												},
 											],
 						};

@@ -1,0 +1,1 @@
+- Fixed mesh messages over 16,384 characters being dropped silently; the session now receives a notice and the start of the text ([#503](https://github.com/peterkc/prime-agent/issues/503)).
