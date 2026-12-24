@@ -1,0 +1,1 @@
+- Fixed `/goal` drafting and branch summaries sending disabled thinking to Claude models that always think, such as Opus 5.6 and Sonnet 5.6.
