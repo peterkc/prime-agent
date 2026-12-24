@@ -1,0 +1,1 @@
+- Fixed recovery of interrupted session moves so it skips open child transcripts at the destination and keeps changed artifacts in a backup.

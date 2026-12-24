@@ -134,6 +134,7 @@ export interface SessionMoveJournal extends SessionMovePaths {
 	readonly phase: SessionMovePhase;
 	readonly artifactsPresent: boolean;
 	readonly artifactSha256?: string;
+	readonly targetArtifactSha256?: string;
 	readonly artifactIdentity?: string;
 	readonly createdDirectories: readonly string[];
 	readonly fileBytes?: number;
@@ -173,9 +174,14 @@ export interface SessionMoveCallbacks {
 	readonly releaseLeases: () => void | Promise<void>;
 }
 
+interface SessionMoveLeases {
+	release(): void;
+	readonly onRename?: (from: string, to: string) => void;
+}
+
 export interface SessionMoveRecoveryCallbacks {
 	readonly resume?: SessionMoveCallbacks["resume"];
-	readonly acquireLeases: (journal: SessionMoveJournal) => { release(): void };
+	readonly acquireLeases: (journal: SessionMoveJournal) => SessionMoveLeases;
 	readonly readEnrollmentPath: (journal: SessionMoveJournal) => string | undefined | Promise<string | undefined>;
 	readonly readDirectorySocket: (journal: SessionMoveJournal) => string | undefined | Promise<string | undefined>;
 	readonly acquireClaim: (journal: SessionMoveJournal) => boolean | Promise<boolean>;
@@ -877,9 +883,13 @@ function artifactFiles(root: string): Map<string, string> {
 	return new Map([...artifactPaths(root)].map((file) => [file, fileDigest(join(root, file))]));
 }
 
+function artifactFilesDigest(files: ReadonlyMap<string, string>): string {
+	return digest(Buffer.from(JSON.stringify([...files])));
+}
+
 /** The session-file lease does not fence artifact writers. */
 function artifactDigest(path: string): string | undefined {
-	return present(path) ? digest(Buffer.from(JSON.stringify([...artifactFiles(path)]))) : undefined;
+	return present(path) ? artifactFilesDigest(artifactFiles(path)) : undefined;
 }
 
 function artifactIdentity(path: string): string {
@@ -1060,7 +1070,7 @@ export function verifySessionMoveCopy(
 	journal: SessionMoveJournal,
 	sourceEntries: readonly FileEntry[],
 	git: GitContext | undefined,
-): SessionMoveResult<null> {
+): SessionMoveResult<string | undefined> {
 	try {
 		const expected = transformSessionMoveEntries(moveEntries(journal, sourceEntries), journal.targetCwd, git);
 		const actual = readMoveEntries(journal.fileTemporary);
@@ -1081,6 +1091,7 @@ export function verifySessionMoveCopy(
 		const expectedLeaf = expected.length > 1 ? expected.at(-1)?.id : null;
 		const actualLeaf = actual.length > 1 ? actual.at(-1)?.id : null;
 		if (actualLeaf !== expectedLeaf) return failure("Session leaf differs");
+		let targetArtifactSha256: string | undefined;
 		if (journal.artifactsPresent) {
 			const source = artifactFiles(journal.sourceArtifacts);
 			for (const [path, bytes] of moveArtifactRewrites(journal, git)) source.set(path, digest(bytes));
@@ -1088,6 +1099,7 @@ export function verifySessionMoveCopy(
 			for (const path of new Set([...source.keys(), ...target.keys()])) {
 				if (source.get(path) !== target.get(path)) return failure(`Artifact differs: ${path}`);
 			}
+			targetArtifactSha256 = artifactFilesDigest(target);
 			for (const child of journal.children ?? []) {
 				if (!child.archives?.length) continue;
 				const temporary = join(journal.artifactTemporary, child.relative);
@@ -1110,7 +1122,7 @@ export function verifySessionMoveCopy(
 				return failure("Copied session archives differ");
 			SessionManager.assertMoveArchiveEvidence(journal.targetFile, actual, journal.archiveMove.temporary);
 		}
-		return { ok: true, value: null };
+		return { ok: true, value: targetArtifactSha256 };
 	} catch (error) {
 		return failure(errorMessage(error));
 	}
@@ -1120,9 +1132,10 @@ function writeJournal(journal: SessionMoveJournal): void {
 	writeFileAtomicSync(journal.journalPath, `${JSON.stringify(journal, null, 2)}\n`, { fsync: true, fsyncDir: true });
 }
 
-function renameAbsent(source: string, target: string): void {
+function renameAbsent(source: string, target: string, onRename?: SessionMoveLeases["onRename"]): void {
 	if (present(target)) throw new Error(`Rename destination already exists: ${target}`);
 	renameSync(source, target);
+	onRename?.(source, target);
 	fsyncPath(dirname(source));
 	if (dirname(target) !== dirname(source)) fsyncPath(dirname(target));
 }
@@ -1167,16 +1180,31 @@ function report(
 	};
 }
 
+function destinationBackupReason(journal: SessionMoveJournal): string | undefined {
+	if (!journal.targetArtifactSha256) return "Move journal has no digest for the destination artifacts";
+	try {
+		if (artifactDigest(journal.targetArtifacts) !== journal.targetArtifactSha256)
+			return "Destination artifacts changed after copying";
+	} catch (error) {
+		return `Could not verify destination artifacts: ${errorMessage(error)}`;
+	}
+	return undefined;
+}
+
 /** Roll back only the paths reserved by this journal; a failed undo keeps it for recovery. */
 export async function rollbackSessionMove(
 	journal: SessionMoveJournal,
 	resume?: SessionMoveCallbacks["resume"],
+	onRename?: SessionMoveLeases["onRename"],
 ): Promise<SessionMoveReport> {
 	const valid = validateSessionMoveJournal(journal, journal.agentDir, journal.sourceSessionDir, journal.journalPath);
 	if (!valid.ok) return report(journal, "pending", [valid.reason]);
 	if (present(journal.targetFile))
 		return report(journal, "pending", ["Target exists; recovery must inspect it before any rollback"]);
+	if (!present(journal.sourceFile) && !present(journal.sourceBackup))
+		return report(journal, "pending", ["Cannot roll back: the source transcript and its backup are missing"]);
 	const errors: string[] = [];
+	const backups: SessionMoveBackup[] = [];
 	const staging = `${journal.journalPath}.ledger-moving`;
 	try {
 		if (present(staging)) {
@@ -1210,18 +1238,30 @@ export async function rollbackSessionMove(
 	for (const path of [journal.targetArtifacts, journal.fileTemporary, journal.artifactTemporary]) {
 		try {
 			if (path !== journal.fileTemporary && !journal.artifactsPresent) continue;
-			// Promotion is only attempted after the committing journal is durable.
-			if (path === journal.targetArtifacts && journal.phase !== "committing" && journal.phase !== "committed")
-				continue;
-			if (present(path)) {
-				if (path === journal.targetArtifacts && artifactIdentity(path) !== journal.artifactIdentity) {
-					if (!journal.artifactIdentity)
-						throw new Error("Artifact ownership is unknown; keep the journal for recovery");
+			if (path === journal.targetArtifacts) {
+				// Promotion is only attempted after the committing journal is durable.
+				if (journal.phase !== "committing" && journal.phase !== "committed") continue;
+				const identity = journal.artifactIdentity;
+				const kept = identity && `${path}.kept-${identity.replace(":", "-")}`;
+				// A previous rollback may have renamed the folder before it could report the backup.
+				if (kept && present(kept)) {
+					if (artifactIdentity(kept) !== identity)
+						throw new Error(`Kept artifact folder ownership changed: ${kept}`);
+					backups.push({ path: kept, reason: "Destination artifacts kept during an earlier rollback" });
 					continue;
 				}
-				rmSync(path, { recursive: true });
-				fsyncPath(dirname(path));
-			}
+				if (!present(path)) continue;
+				if (!kept) throw new Error("Artifact ownership is unknown; keep the journal for recovery");
+				if (artifactIdentity(path) !== identity) continue;
+				const reason = destinationBackupReason(journal);
+				if (reason) {
+					renameAbsent(path, kept, onRename);
+					backups.push({ path: kept, reason });
+					continue;
+				}
+			} else if (!present(path)) continue;
+			rmSync(path, { recursive: true });
+			fsyncPath(dirname(path));
 		} catch (error) {
 			errors.push(`${path}: ${errorMessage(error)}`);
 		}
@@ -1245,14 +1285,15 @@ export async function rollbackSessionMove(
 			errors.push(`Journal cleanup: ${errorMessage(error)}`);
 		}
 	}
-	return errors.length > 0
-		? report(journal, "pending", ["Move failed; recovery is pending", ...errors])
-		: report(journal, "rolled_back", [
-				"Nothing moved",
-				...(journal.children?.length
-					? ["Any published target ledger and imported tombstones remain; target transcripts were not published"]
-					: []),
-			]);
+	const kept = backups.map(({ path, reason }) => `Kept ${path}: ${reason}`);
+	if (errors.length > 0)
+		return report(journal, "pending", ["Move failed; recovery is pending", ...errors, ...kept], backups);
+	const messages = kept.length ? kept : ["Nothing moved"];
+	if (journal.children?.length)
+		messages.push(
+			"Any published target ledger and imported tombstones remain; target transcripts were not published",
+		);
+	return report(journal, "rolled_back", messages, backups);
 }
 
 /** Verify the moved prefix, not entries appended after publication. */
@@ -1398,25 +1439,31 @@ export async function deleteSessionMoveOriginal(
 }
 
 /** Canonical ordering matches other session file actions; all four leases are enabled. */
-export function acquireSessionMoveLeases(paths: SessionMovePaths, agentDir: string): { release(): void } {
+export function acquireSessionMoveLeases(paths: SessionMovePaths, agentDir: string): SessionMoveLeases {
 	const checked = sessionMovePaths(paths);
 	if (!checked.ok) throw new Error(checked.reason);
 	for (const key of Object.keys(checked.value) as (keyof SessionMovePaths)[]) {
 		if (paths[key] !== checked.value[key]) throw new Error(`Invalid move path: ${key}`);
 	}
 	const sourceChildren = [...sessionArtifactFiles(paths.sourceArtifacts, agentDir)];
+	const targetChildren = [...sessionArtifactFiles(paths.targetArtifacts, agentDir)];
 	const targets = [
 		paths.sourceFile,
 		paths.targetFile,
 		paths.fileTemporary,
 		paths.artifactTemporary,
+		...targetChildren,
 		...sourceChildren.flatMap((path) => [
 			path,
 			join(paths.targetArtifacts, relative(paths.sourceArtifacts, path)),
 			join(paths.artifactTemporary, relative(paths.sourceArtifacts, path)),
 		]),
 	];
-	return acquireMoveLeases(targets, [paths.sourceFile, paths.targetFile, ...sourceChildren], agentDir);
+	return acquireMoveLeases(
+		targets,
+		[paths.sourceFile, paths.targetFile, ...sourceChildren, ...targetChildren],
+		agentDir,
+	);
 }
 
 /** `transcripts` also take the lock beside them; staging names and not yet existing children do not. */
@@ -1424,11 +1471,21 @@ function acquireMoveLeases(
 	targets: readonly string[],
 	transcripts: readonly string[],
 	agentDir: string,
-): { release(): void } {
+): SessionMoveLeases {
 	const locked = new Set(transcripts.map(leaseSessionPath).filter((path) => path.endsWith(".jsonl")));
 	const leases: SessionLease[] = [];
+	let moved: { from: string; to: string } | undefined;
+
+	function onRename(from: string, to: string): void {
+		moved = { from, to };
+	}
+
 	function release(): void {
-		for (const lease of leases.reverse()) lease.release();
+		for (const lease of leases.reverse()) {
+			const path = lease.sessionPath;
+			if (moved && path.startsWith(`${moved.from}${sep}`)) lease.release(join(moved.to, relative(moved.from, path)));
+			else lease.release();
+		}
 	}
 	try {
 		for (const path of [...new Set(targets.map(leaseSessionPath))].sort()) {
@@ -1440,7 +1497,7 @@ function acquireMoveLeases(
 			);
 			if (lease) leases.push(lease);
 		}
-		return { release };
+		return { release, onRename };
 	} catch (error) {
 		release();
 		throw error;
@@ -1583,7 +1640,7 @@ export async function relocateSession(options: {
 		if (archiveMove && digest(readFileSync(paths.sourceFile)) !== archiveMove.sourceFileSha256)
 			throw new Error("Source transcript changed during archive move");
 		await prepareMoveDeletions(journal);
-		journal = { ...journal, phase: "committing" };
+		journal = { ...journal, phase: "committing", targetArtifactSha256: verified.value };
 		writeJournal(journal);
 		renameAbsent(paths.sourceFile, paths.sourceBackup);
 		if (artifactsPresent) renameAbsent(paths.artifactTemporary, paths.targetArtifacts);
@@ -1692,7 +1749,9 @@ function parseJournal(path: string): SessionMoveJournal {
 			(typeof raw.fileBytes !== "number" || !Number.isSafeInteger(raw.fileBytes) || raw.fileBytes < 0)) ||
 		("fileSha256" in raw && (typeof raw.fileSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.fileSha256))) ||
 		("artifactSha256" in raw &&
-			(typeof raw.artifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifactSha256)))
+			(typeof raw.artifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.artifactSha256))) ||
+		("targetArtifactSha256" in raw &&
+			(typeof raw.targetArtifactSha256 !== "string" || !/^[a-f0-9]{64}$/.test(raw.targetArtifactSha256)))
 	) {
 		throw new Error("Invalid verified file length or SHA-256");
 	}
@@ -1814,7 +1873,7 @@ export async function recoverSessionMove(options: {
 				backups,
 			);
 		}
-		let leases: { release(): void };
+		let leases: SessionMoveLeases;
 		try {
 			leases = callbacks.acquireLeases(journal);
 		} catch (error) {
@@ -1824,7 +1883,7 @@ export async function recoverSessionMove(options: {
 			throw error;
 		}
 		try {
-			return await rollbackSessionMove(journal, callbacks.resume);
+			return await rollbackSessionMove(journal, callbacks.resume, leases.onRename);
 		} finally {
 			leases.release();
 		}

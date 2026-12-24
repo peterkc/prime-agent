@@ -31,8 +31,10 @@ import {
 import {
 	acquireSessionLease,
 	bindSessionWriterLease,
+	hasSessionLease,
 	SESSION_LEASES_ENABLED_ENV,
 	SessionAlreadyActiveError,
+	type SessionLease,
 } from "../../src/core/session-lease.js";
 import {
 	appendCustomMessageToExistingFile,
@@ -648,6 +650,7 @@ describe("session relocation", () => {
 	const escapedFields = [
 		"sessionId",
 		"artifactIdentity",
+		"targetArtifactSha256",
 		"sourceArtifacts",
 		"targetFile",
 		"fileTemporary",
@@ -764,7 +767,7 @@ function segmentedFixture(gitEdge?: "direct" | "cut") {
 async function moveCrash(f: ReturnType<typeof segmentedFixture>, point: string) {
 	const moveUrl = new URL("../../src/core/session-move.ts", import.meta.url).href;
 	const script = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
-import {relocateSession,acquireSessionMoveLeases} from ${JSON.stringify(moveUrl)};
+import {relocateSession,acquireSessionMoveLeases,recoverSessionMove} from ${JSON.stringify(moveUrl)};
 const [paths,cwd,point]=JSON.parse(process.argv[1]); const rename=fs.renameSync;
 fs.renameSync=(from,to)=>{ const archive=to.endsWith('/archive/'+paths.sessionId);
 const active=to===paths.targetFile; const redirect=to===paths.sourceFile+'.relocated';
@@ -781,6 +784,10 @@ if(point==='ledger-eexist-before-cleanup')fs.copyFileSync(from,to);
 link(from,to);if(point==='ledger-link-after')process.exit(73);};
 const rm=fs.rmSync;fs.rmSync=(path,...args)=>{if(point==='ledger-eexist-before-cleanup'&&path===paths.journalPath+'.ledger-moving')process.exit(73);return rm(path,...args);};
 syncBuiltinESMExports(); const leases=acquireSessionMoveLeases(paths,paths.agentDir);
+if(point==='kept-after') {
+  await recoverSessionMove({...paths,callbacks:{acquireLeases:()=>({...leases,onRename:()=>process.exit(73)})}});
+  process.exit(74);
+}
 await relocateSession({paths,targetCwd:cwd,targetSocket:'new.sock',callbacks:{suspend:async()=>true,resume:async()=>{},writeMeshRecords:async()=>{if(point==='mesh-after')process.exit(73);},releaseClaim:()=>{},releaseLeases:()=>leases.release()}}); process.exit(74);`;
 	const child = spawnHidden(
 		process.execPath,
@@ -923,6 +930,273 @@ function lockFolders(): string[] {
 		.readdirSync(home, { recursive: true, encoding: "utf8" })
 		.filter((path) => basename(path).includes(".jsonl.lock"));
 }
+
+describe("uncommitted move recovery (peterkc/prime-agent#625)", () => {
+	async function interruptedMove() {
+		const f = await historyFixture();
+		const { paths } = f;
+		const sourceParent = readFileSync(paths.sourceFile);
+		const sourceChild = readFileSync(f.deleted);
+		await preflightSessionMove(paths);
+		await moveCrash(f, "artifacts-after");
+
+		const copied = f.target(f.deleted);
+		const journal = readFileSync(paths.journalPath);
+		const record = JSON.parse(journal.toString()) as SessionMoveJournal;
+		expect(record.phase).toBe("committing");
+		expect(record.children?.some((child) => child.deletion?.child === f.deleted)).toBe(true);
+		expect(readDeletedRlmChildPaths(paths.agentDir).has(copied)).toBe(true);
+		expect(existsSync(paths.sourceFile)).toBe(false);
+		expect(readFileSync(paths.sourceBackup)).toEqual(sourceParent);
+		expect(existsSync(paths.targetFile)).toBe(false);
+		return { f, copied, sourceParent, sourceChild, journal };
+	}
+
+	async function recoverWithBackup({ f, sourceParent, sourceChild }: Awaited<ReturnType<typeof interruptedMove>>) {
+		const result = await recover(f);
+		expect(result.status, result.messages.join("; ")).toBe("rolled_back");
+		expect(readFileSync(f.paths.sourceFile)).toEqual(sourceParent);
+		expect(readFileSync(f.deleted)).toEqual(sourceChild);
+		for (const path of [f.paths.journalPath, f.paths.sourceBackup, f.paths.targetArtifacts, f.paths.targetFile])
+			expect(existsSync(path)).toBe(false);
+		expect(result.backups).toHaveLength(1);
+		const kept = result.backups[0].path;
+		expect(kept.startsWith(`${f.paths.targetArtifacts}.kept-`)).toBe(true);
+		expect(dirname(kept)).toBe(f.paths.targetArtifactRoot);
+		expect(result.messages.join(" ")).toContain(kept);
+		return kept;
+	}
+
+	it.each([
+		["copied", "same agent folder"],
+		["copied", "different agent folder"],
+		["destination-only", "same agent folder"],
+		["destination-only", "different agent folder"],
+		["copied", "closed after append"],
+		["destination-only", "closed after append"],
+	])("protects a %s child (%s)", async (child, writer) => {
+		const state = await interruptedMove();
+		const { f, copied, sourceParent, journal } = state;
+		const { paths } = f;
+		const nested =
+			child === "destination-only"
+				? SessionManager.create(f.targetCwd, join(getSessionArtifactPathForFile(copied), "sub-new"))
+				: undefined;
+		const target = nested?.newSession({ parentSession: copied, rlmDepth: 2 }) ?? copied;
+		const agentDir = writer === "different agent folder" ? join(home, "other-agent") : paths.agentDir;
+		const lease = acquireSessionLease(target, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" }, "create-folder");
+		let bytes: Buffer;
+		try {
+			const manager = nested ?? (await SessionManager.openAsync(target));
+			bindSessionWriterLease(manager, lease);
+			manager.appendSessionInfo("only at destination after crash");
+			bytes = readFileSync(target);
+			expect(bytes.toString()).toContain("only at destination after crash");
+			if (writer !== "closed after append") {
+				const owner = join(`${target}.lock`, "owner.json");
+				const ownerBytes = readFileSync(owner);
+				expect((await recover(f)).status).toBe("skipped");
+				expect(readFileSync(paths.journalPath)).toEqual(journal);
+				expect(readFileSync(paths.sourceBackup)).toEqual(sourceParent);
+				expect(readFileSync(target)).toEqual(bytes);
+				expect(readFileSync(owner)).toEqual(ownerBytes);
+				expect(lease?.isHeld()).toBe(true);
+			}
+		} finally {
+			lease?.release();
+		}
+		const kept = await recoverWithBackup(state);
+		const keptChild = target.replace(paths.targetArtifacts, kept);
+		expect(readFileSync(keptChild)).toEqual(bytes);
+		const reopened = acquireSessionLease(
+			keptChild,
+			agentDir,
+			{ [SESSION_LEASES_ENABLED_ENV]: "1" },
+			"existing-folder",
+		);
+		try {
+			expect(reopened?.isHeld()).toBe(true);
+			expect(existsSync(`${keptChild}.lock`)).toBe(true);
+			const manager = await SessionManager.openAsync(keptChild);
+			expect(manager.getSessionName()).toBe("only at destination after crash");
+		} finally {
+			reopened?.release();
+		}
+	});
+
+	it.each(["changed", "added", "removed", "unverifiable", "old journal"])("keeps artifacts: %s", async (kind) => {
+		const state = await interruptedMove();
+		const { paths } = state.f;
+		const name = kind === "added" ? "extra.bin" : "rlm-subagents.jsonl";
+		const path = join(paths.targetArtifacts, name);
+		if (kind === "old journal") {
+			const record = JSON.parse(state.journal.toString());
+			delete record.targetArtifactSha256;
+			writeFileSync(paths.journalPath, JSON.stringify(record));
+		} else if (kind === "removed") rmSync(path);
+		else if (kind === "unverifiable") symlinkSync(name, join(paths.targetArtifacts, "link"));
+		else writeFileSync(path, Buffer.from([4, 3, 2, 1]));
+		const bytes = kind === "removed" ? undefined : readFileSync(path);
+		const copiedBytes = readFileSync(state.copied);
+		const kept = await recoverWithBackup(state);
+		expect(readFileSync(state.copied.replace(paths.targetArtifacts, kept))).toEqual(copiedBytes);
+		if (bytes) expect(readFileSync(join(kept, name))).toEqual(bytes);
+		else expect(existsSync(join(kept, name))).toBe(false);
+		if (kind === "unverifiable") expect(fs.readlinkSync(join(kept, "link"))).toBe(name);
+	});
+
+	it.each([false, true])("removes the unchanged copy (dead writer lock: %s)", async (stale) => {
+		const { f, copied, sourceParent } = await interruptedMove();
+		if (stale) cpSync(`${f.deleted}.lock`, `${copied}.lock`, { recursive: true });
+		const result = await recover(f);
+		expect(result.status).toBe("rolled_back");
+		expect(result.backups).toEqual([]);
+		expect(readFileSync(f.paths.sourceFile)).toEqual(sourceParent);
+		expect(existsSync(f.paths.targetArtifactRoot)).toBe(false);
+	});
+
+	it.each(["fsync failure", "process exit"])("reports the kept folder after a post-rename %s", async (failure) => {
+		const state = await interruptedMove();
+		const { f, journal } = state;
+		const { paths } = f;
+		writeFileSync(join(paths.targetArtifacts, "new"), "keep");
+		const { dev, ino } = lstatSync(paths.targetArtifacts, { bigint: true });
+		if (failure === "process exit") {
+			await moveCrash(f, "kept-after");
+			expect(existsSync(paths.sourceFile)).toBe(false);
+		} else {
+			const root = lstatSync(paths.targetArtifactRoot, { bigint: true });
+			const sync = fs.fsyncSync;
+			vi.spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+				if (fs.fstatSync(fd, { bigint: true }).ino === root.ino) throw new Error("directory sync failed");
+				sync(fd);
+			});
+			syncBuiltinESMExports();
+			const failed = await recover(f);
+			expect(failed.status).toBe("pending");
+			expect(failed.messages.join(" ")).toContain("directory sync failed");
+		}
+		expect(readFileSync(paths.journalPath)).toEqual(journal);
+		expect(existsSync(paths.targetArtifacts)).toBe(false);
+		const kept = await recoverWithBackup(state);
+		expect(kept).toBe(`${paths.targetArtifacts}.kept-${dev}-${ino}`);
+		expect(readdirSync(paths.targetArtifactRoot)).toEqual([basename(kept)]);
+		expect(readFileSync(join(kept, "new"), "utf8")).toBe("keep");
+	});
+
+	it("stays pending if the kept folder was replaced before retry", async () => {
+		const f = fixture();
+		const j = journalState(f, "committing", "promoted");
+		const journal = readFileSync(j.journalPath);
+		const { dev, ino } = lstatSync(j.targetArtifacts, { bigint: true });
+		const kept = `${j.targetArtifacts}.kept-${dev}-${ino}`;
+		renameSync(j.targetArtifacts, join(home, "moved-away"));
+		mkdirSync(kept);
+		writeFileSync(join(kept, "other"), "foreign");
+		const result = await recover(f);
+		expect(result.status).toBe("pending");
+		expect(result.backups).toEqual([]);
+		expect(result.messages.join(" ")).toContain(kept);
+		expect(readFileSync(join(kept, "other"), "utf8")).toBe("foreign");
+		expect(readFileSync(j.journalPath)).toEqual(journal);
+	});
+
+	it("keeps the last copies when a committed move loses its target transcript", async () => {
+		const f = segmentedFixture();
+		const { paths } = f;
+		mkdirSync(paths.sourceArtifacts);
+		writeFileSync(join(paths.sourceArtifacts, "only.bin"), "keep");
+		await moveCrash(f, "journal-committed-after");
+		rmSync(paths.sourceBackup);
+		rmSync(paths.sourceArtifacts, { recursive: true });
+		rmSync(dirname(f.archive), { recursive: true });
+		rmSync(paths.targetFile);
+		const archive = sessionArchivePath(paths.targetFile, paths.sessionId, 0);
+		const files = [join(paths.targetArtifacts, "only.bin"), archive, paths.journalPath];
+		const bytes = files.map((file) => readFileSync(file));
+		const result = await recover(f);
+		expect(result.status).toBe("pending");
+		expect(result.messages.join(" ")).toContain("source transcript and its backup");
+		expect(files.map((file) => readFileSync(file))).toEqual(bytes);
+	});
+
+	it("keeps the journal and changed folder when the backup rename fails", async () => {
+		const { f, copied, journal, sourceParent } = await interruptedMove();
+		const extra = join(f.paths.targetArtifacts, "new");
+		writeFileSync(extra, "keep");
+		const rename = fs.renameSync;
+		vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (from === f.paths.targetArtifacts) {
+				mkdirSync(to);
+				writeFileSync(join(String(to), "occupied"), "foreign");
+			}
+			return rename(from, to);
+		});
+		syncBuiltinESMExports();
+		expect((await recover(f)).status).toBe("pending");
+		expect(readFileSync(f.paths.journalPath)).toEqual(journal);
+		expect(readFileSync(extra, "utf8")).toBe("keep");
+		expect(existsSync(`${copied}.lock`)).toBe(false);
+		expect(hasSessionLease(copied, f.paths.agentDir)).toBe(false);
+		expect(readFileSync(f.paths.sourceFile)).toEqual(sourceParent);
+	});
+
+	it("leaves a new owner's locks at the old and kept paths alone", async () => {
+		const { f, copied } = await interruptedMove();
+		const { paths } = f;
+		writeFileSync(join(paths.targetArtifacts, "extra"), "keep");
+		const replacements: SessionLease[] = [];
+		f.recovery.resume = async () => {
+			const kept = readdirSync(paths.targetArtifactRoot).find((name) => name.startsWith(`${paths.sessionId}.kept-`));
+			if (!kept) throw new Error("Missing kept folder");
+			const moved = copied.replace(paths.targetArtifacts, join(paths.targetArtifactRoot, kept));
+			rmSync(`${moved}.lock`, { recursive: true });
+			for (const path of [copied, moved]) {
+				const lease = acquireSessionLease(
+					path,
+					join(home, "other"),
+					{ [SESSION_LEASES_ENABLED_ENV]: "1" },
+					"create-folder",
+				);
+				if (!lease) throw new Error("Missing replacement lease");
+				replacements.push(lease);
+			}
+		};
+		try {
+			expect((await recover(f)).status).toBe("rolled_back");
+			expect(replacements).toHaveLength(2);
+			for (const lease of replacements) expect(lease.isHeld()).toBe(true);
+			expect(hasSessionLease(copied, paths.agentDir)).toBe(false);
+		} finally {
+			for (const lease of replacements) lease.release();
+		}
+	});
+
+	it("a second worker can open the copied child by path before source recovery", async () => {
+		const { f, copied, sourceChild } = await interruptedMove();
+		const agentDir = join(home, "other-agent");
+		const stop = new Error("stop at the runtime factory");
+		vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+		const worker = new AgentDaemon(join(home, "unused.sock"), {
+			worker: { authenticationToken: "unused" },
+			defaultSessionConfig: { agentDir, cwd: f.targetCwd, sessionDir: f.paths.targetSessionDir },
+			createRuntime: async ({ sessionManager }) => {
+				expect(sessionManager.getSessionFile()).toBe(copied);
+				const owner = join(`${copied}.lock`, "owner.json");
+				expect(JSON.parse(readFileSync(owner, "utf8"))).toMatchObject({ sessionPath: copied, pid: process.pid });
+				sessionManager.appendSessionInfo("worker append");
+				expect(readFileSync(copied, "utf8")).toContain("worker append");
+				expect((await recover(f)).status).toBe("skipped");
+				expect(readFileSync(copied, "utf8")).toContain("worker append");
+				expect(existsSync(owner)).toBe(true);
+				expect(readFileSync(f.deleted)).toEqual(sourceChild);
+				throw stop;
+			},
+		});
+		const command = { type: "create", sessionPath: copied };
+		await expect(Reflect.get(worker, "handleCommand").call(worker, {}, command)).rejects.toBe(stop);
+	});
+});
 
 describe("moving a session that daemons lock beside its transcripts", () => {
 	function withChild() {
