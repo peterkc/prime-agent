@@ -2,7 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
-	normalizeAgentSessionMessage,
+	DEFAULT_AGENT_MESSAGE_MAX_CHARS,
 	parseAgentMessageScheduling,
 } from "../../../core/agent-messages.js";
 
@@ -143,6 +143,21 @@ export class MeshTransferRecordError extends Error {
 /** Only payload-validation failures are permanent; residency and I/O failures may recover. */
 export class InvalidMeshPayloadError extends Error {}
 
+/** Oversized text is cut, not refused: an acknowledged message is never redelivered, so a refusal would lose it. */
+function inboundMeshText(parts: readonly { readonly text: string }[]): string {
+	const text = parts
+		.map((part) => part.text)
+		.join("\n")
+		.trim();
+	if (!text) throw new InvalidMeshPayloadError("Mesh text is empty");
+	if (text.length <= DEFAULT_AGENT_MESSAGE_MAX_CHARS) return text;
+	const notice = `[This message was cut: it was ${text.length} characters and the limit is ${DEFAULT_AGENT_MESSAGE_MAX_CHARS}. Ask the sender to resend it in smaller messages before you act on it.]\n\n`;
+	let end = DEFAULT_AGENT_MESSAGE_MAX_CHARS - notice.length;
+	const last = text.charCodeAt(end - 1);
+	if (last >= 0xd800 && last <= 0xdbff) end--;
+	return notice + text.slice(0, end);
+}
+
 export function meshMessagePayload(message: unknown): { text: string; canWait: boolean; replyTo?: string } {
 	if (!message || typeof message !== "object") throw new InvalidMeshPayloadError("Malformed mesh payload");
 	const value = message as Record<string, unknown>;
@@ -167,12 +182,7 @@ export function meshMessagePayload(message: unknown): { text: string; canWait: b
 	)
 		throw new InvalidMeshPayloadError("Unsupported mesh payload shape");
 	const parts = value.parts as { kind: "text"; text: string }[];
-	let text: string;
-	try {
-		text = normalizeAgentSessionMessage(parts.map((part) => part.text).join("\n"));
-	} catch {
-		throw new InvalidMeshPayloadError("Mesh text is empty or exceeds the agent message limit");
-	}
+	const text = inboundMeshText(parts);
 	let replyTo: string | undefined;
 	try {
 		replyTo = parseAgentMessageScheduling({ replyTo: value.replyTo }).replyTo;
@@ -180,19 +190,7 @@ export function meshMessagePayload(message: unknown): { text: string; canWait: b
 		return { text, canWait: false };
 	}
 	const marked = parts.length >= 2 && parts[0]?.text === AGENT_MESSAGE_CAN_WAIT_HEADER;
-	let body = text;
-	if (marked) {
-		try {
-			body = normalizeAgentSessionMessage(
-				parts
-					.slice(1)
-					.map((part) => part.text)
-					.join("\n"),
-			);
-		} catch {
-			throw new InvalidMeshPayloadError("Mesh text is empty or exceeds the agent message limit");
-		}
-	}
+	const body = marked ? inboundMeshText(parts.slice(1)) : text;
 	return {
 		text: body,
 		canWait: marked,
