@@ -154,13 +154,21 @@ describe("Anthropic thinking disable payload", () => {
 	// Opus 5.5 ships via the catalog and the snapshot's Opus 5 entry is an
 	// openai-completions variant: use the release id over an Anthropic surface.
 	it("omits thinking disabled and temperature for Claude Opus 5.5", async () => {
-		const base = getModel("anthropic", "claude-fable-5")!;
+		const base = getFixtureModel<"anthropic-messages">("anthropic", "claude-opus-4-7")!;
 		const opus55: Model<"anthropic-messages"> = { ...base, id: "claude-opus-5-5" };
 		const payload = await capturePayload(opus55, { temperature: 0.5 });
 		expect(payload.thinking).toBeUndefined();
 		expect(payload.temperature).toBeUndefined();
 		const adaptive = await capturePayload(opus55, { reasoning: "xhigh" });
 		expect(adaptive.output_config).toEqual({ effort: "xhigh" });
+	});
+
+	it("#501: omits thinking disabled and temperature for a model marked off: null", async () => {
+		const base = getFixtureModel<"anthropic-messages">("anthropic", "claude-opus-4-7")!;
+		const model = { ...base, id: "claude-opus-5-6", thinkingLevelMap: { ...base.thinkingLevelMap, off: null } };
+		const payload = await capturePayload(model, { temperature: 0.5 });
+		expect(payload.thinking).toBeUndefined();
+		expect(payload.temperature).toBeUndefined();
 	});
 });
 

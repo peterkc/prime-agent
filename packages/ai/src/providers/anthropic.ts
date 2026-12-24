@@ -758,11 +758,14 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 };
 
 /**
- * Fable/Mythos models — and Claude Opus 5.5 — think every turn and reject an
- * explicit `thinking: {type: "disabled"}` (and any sampling params) with a 400.
+ * Some models think every turn and reject an explicit `thinking: {type: "disabled"}`
+ * (and any sampling params) with a 400. Model metadata marks them with `off: null`;
+ * the ids cover Fable/Mythos models and Claude Opus 5.5 where that mark is missing.
  */
-function isAlwaysOnAdaptiveThinkingModel(modelId: string): boolean {
+function isAlwaysOnThinkingModel(model: Model<"anthropic-messages">): boolean {
+	const modelId = model.id;
 	return (
+		model.thinkingLevelMap?.off === null ||
 		modelId.includes("fable-5") ||
 		modelId.includes("mythos-5") ||
 		modelId.includes("mythos-preview") ||
@@ -1026,7 +1029,7 @@ function buildParams(
 
 	// Temperature is incompatible with extended thinking (adaptive or budget-based),
 	// and always-on models reject sampling params outright.
-	if (options?.temperature !== undefined && !options?.thinkingEnabled && !isAlwaysOnAdaptiveThinkingModel(model.id)) {
+	if (options?.temperature !== undefined && !options?.thinkingEnabled && !isAlwaysOnThinkingModel(model)) {
 		params.temperature = options.temperature;
 	}
 
@@ -1065,7 +1068,7 @@ function buildParams(
 					display,
 				};
 			}
-		} else if (options?.thinkingEnabled === false && !isAlwaysOnAdaptiveThinkingModel(model.id)) {
+		} else if (options?.thinkingEnabled === false && !isAlwaysOnThinkingModel(model)) {
 			params.thinking = { type: "disabled" };
 		}
 	}
