@@ -736,11 +736,12 @@ New fork-only files are not changes to pi-owned files.
 - **Removal condition:** Remove when Prime no longer uses the Cotal client or test broker.
 - **Delivery renewal:** `packages/prime/src/daemon/cotal.ts` catches and reports renewal errors while Cotal reconnects. `packages/prime/test/daemon/cotal.test.ts` checks that only persistence confirmation triggers acknowledgment. Remove the catch when Cotal guarantees that `working()` cannot throw during a connection loss or consumer rebind.
 - **Prime runtime:** The Python peer list reports enrolled addresses, not
-  liveness. Outbound messages to external agy recipients require matching
-  directory, enrollment, principal and private marker records. `notify` needs
-  an enrolled session named `gate-watcher` in the chosen daemon. The daemon
-  roster and mesh sender names must still agree when it publishes. It reports
-  storage, not delivery, and does not resend when storage is uncertain. Retire
+  liveness. Discovery and sending both require matching directory, enrollment,
+  principal and private marker records for external agy peers. `notify` needs
+  an owned and enrolled root in the chosen daemon. The roster, mesh session and
+  published address must agree on `gate-watcher` before sending and again before
+  publication. An ID-only row does not qualify. `notify` reports storage, not
+  delivery, and does not resend when storage is uncertain. Retire
   these fork-only paths when the daemon and Cotal provide equivalent discovery,
   recipient verification and notification receipts without borrowing a sender.
 
@@ -817,11 +818,13 @@ New fork-only files are not changes to pi-owned files.
   response, run settlement, or disposal. Keep ordinary automatic compaction and
   overflow recovery behavior for callers that do not request compaction.
 - **Prime runtime:** Hosted Python loads `compact.run()` and `compact.status()`
-  only from its installed runtime. `compact` is a reserved name and is not
-  saved or restored with Python variables. The host keeps one model-visible
-  harness digest. Once loaded, it refreshes
-  only after a successful compaction or session reopen. Updating the digest does
-  not alter the saved transcript or reset Python variables.
+  only from its installed runtime. Hosted startup reserves `compact`: it
+  replaces any saved value with the installed module or removes the name if the
+  module is absent. Native sessions keep user variables named `compact`. The
+  host keeps one model-visible harness digest. A complete digest stays cached
+  until successful compaction or session reopen. A read failure leaves the
+  other scope visible and the host reads both scopes again on the next request.
+  Updating the digest does not alter the saved transcript or reset Python variables.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when pi exposes an equivalent hosted request and
   pending status, processes the request at a safe turn boundary, and clears it

@@ -661,6 +661,29 @@ describe("authenticated standalone broker", () => {
 		expect(unrelated).not.toHaveBeenCalled();
 	});
 
+	it("refuses notify from an ID-only watcher without blocking deletion", async () => {
+		const daemon = await startDeleteDaemon();
+		const watcher = await daemon.create("gate-watcher");
+		await createMesh("notify-id-only-target").register(session("recipient"), {}, receiveNothing);
+		const directory = rootMeshFiles(watcher.activeSessionId)[1];
+		writeFileSync(directory, JSON.stringify({ ...JSON.parse(readFileSync(directory, "utf8")), idOnly: true }));
+		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
+		await expect(
+			runCli(["notify", "--daemon-socket", socketPath(), "--json", "recipient", "--", "do not publish"], {
+				cwd: root,
+				env: process.env,
+			}),
+		).rejects.toMatchObject({
+			code: 1,
+			stdout: expect.stringContaining('"outcome":"failed","error":"mesh_not_stored:'),
+		});
+		expect(publish).not.toHaveBeenCalled();
+		expect(await daemon.deleteRoot(watcher.activeSessionId)).toMatchObject({
+			success: true,
+			data: { deleted: true },
+		});
+	});
+
 	it("refuses notify until the roster and mesh agree on the watcher name", async () => {
 		const daemon = await startDeleteDaemon();
 		const { activeSessionId, workerPid } = await daemon.create("original-name");
@@ -730,6 +753,71 @@ describe("authenticated standalone broker", () => {
 			expect(await received.promise).toMatchObject({ message: "send only after the rename" });
 			await refuseDuringRename("new-name");
 			expect(publish).toHaveBeenCalledTimes(1);
+		} finally {
+			window.close();
+		}
+	});
+
+	it("refuses notify when the watcher root is renamed while waiting for reconnect", async () => {
+		const start = CotalEndpoint.prototype.start;
+		let sender: CotalEndpoint | undefined;
+		vi.spyOn(CotalEndpoint.prototype, "start").mockImplementation(function (this: CotalEndpoint) {
+			if (this.card.name === "gate-watcher") sender = this;
+			return start.call(this);
+		});
+		const daemon = await startDeleteDaemon();
+		const { activeSessionId, workerPid } = await daemon.create("gate-watcher");
+		const worker = daemon.workers.get(workerPid);
+		if (!worker || !sender) throw new Error("Missing watcher worker or endpoint");
+		await createMesh("notify-reconnect-target").register(session("recipient"), {}, receiveNothing);
+		const waiting = Promise.withResolvers<void>();
+		const on = sender.on;
+		vi.spyOn(sender, "on").mockImplementation(function (this: CotalEndpoint, event, listener) {
+			const result = on.call(this, event, listener);
+			if (event === "transport") waiting.resolve();
+			return result;
+		});
+		const publish = vi.spyOn(sender, "unicastAttributed");
+		const window = await wire(socketPath());
+		try {
+			window.send("attach", { type: "attach", activeSessionId }, ["attach"], daemon.locations);
+			const attached = (await whileWorkersLive(window.read(), "watcher attachment", worker)) as {
+				data: { bindingId: string };
+			};
+			expect(attached).toMatchObject({ success: true });
+			sender.emit("connection", { connected: false });
+			const pending = request({ type: "notify", target: "recipient", message: "do not publish" });
+			try {
+				expect(await Promise.race([waiting.promise.then(() => "waiting"), pending.then(() => "settled")])).toBe(
+					"waiting",
+				);
+				const name = "renamed-watcher";
+				window.send(
+					"rename",
+					{
+						type: "move",
+						activeSessionId,
+						bindingId: attached.data.bindingId,
+						operation: { type: "rename", name },
+					},
+					["attach"],
+					daemon.locations,
+				);
+				expect(await whileWorkersLive(window.read(), "watcher rename event", worker)).toMatchObject({
+					type: "attach_event",
+					event: { type: "name", name },
+				});
+				expect(await whileWorkersLive(window.read(), "watcher rename reply", worker)).toMatchObject({
+					id: "rename",
+					success: true,
+				});
+				sender.emit("connection", { connected: true });
+				await expect(pending).rejects.toMatchObject({ code: "mesh_not_stored" });
+				expect(publish).not.toHaveBeenCalled();
+			} finally {
+				sender.emit("connection", { connected: true });
+				await pending.catch(() => {});
+			}
 		} finally {
 			window.close();
 		}

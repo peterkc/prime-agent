@@ -133,7 +133,8 @@ export function listMeshPeers(root: string, self: string) {
 	return directoryEntries(root).flatMap((entry) => {
 		if (entry.sessionId === self) return [];
 		try {
-			enrolledPeer(root, entry);
+			if (entry.homeSocket === "external:agy") assertExternalAgyPeer(root, entry);
+			else enrolledPeer(root, entry);
 			return [
 				{
 					sessionId: entry.sessionId,

@@ -164,29 +164,31 @@ it("refuses malformed notify selectors without contacting the default daemon", a
 	expect(send).not.toHaveBeenCalled();
 });
 
-it.for(["not stored", "lost reply", "invalid receipt"] as const)(
-	"prints one notify receipt for %s",
-	async (outcome) => {
-		const send = vi.spyOn(daemonProtocol, "request");
-		if (outcome === "not stored")
-			send.mockRejectedValueOnce(new daemonProtocol.DaemonError("mesh_not_stored", "No recipient"));
-		else if (outcome === "lost reply")
-			send.mockRejectedValueOnce(new daemonProtocol.DaemonError("command_result_uncertain", "Lost broker reply"));
-		else send.mockResolvedValueOnce({ deliveryStatus: "stored" });
-		const output = vi.spyOn(console, "log").mockImplementation(() => {});
-		const socket = join(dir, "selected.sock");
-		await run(["notify", "--daemon-socket", socket, "--json", "recipient", "--", "--daemon-socket is text"], main);
-		expect(send).toHaveBeenCalledExactlyOnceWith(
-			{ type: "notify", target: "recipient", message: "--daemon-socket is text" },
-			undefined,
-			socket,
-		);
-		const failed = outcome === "not stored";
-		expect(process.exitCode).toBe(failed ? 1 : 2);
-		expect(output).toHaveBeenCalledTimes(1);
-		expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({ outcome: failed ? "failed" : "unknown" });
-	},
-);
+it.each([
+	["not stored", new daemonProtocol.DaemonError("mesh_not_stored", "No recipient"), 1],
+	["unsupported capability", new daemonProtocol.DaemonError("unsupported_capability", "Not advertised: notify"), 1],
+	["connection failure", Object.assign(new Error("Socket path is not a directory"), { code: "ENOTDIR" }), 1],
+	["lost reply", new daemonProtocol.DaemonError("command_result_uncertain", "Lost broker reply"), 2],
+	["invalid receipt", undefined, 2],
+] as const)("prints one notify receipt for %s", async (outcome, failure, exitCode) => {
+	const send = vi.spyOn(daemonProtocol, "request");
+	if (failure) send.mockRejectedValueOnce(failure);
+	else send.mockResolvedValueOnce({ deliveryStatus: "stored" });
+	const output = vi.spyOn(console, "log").mockImplementation(() => {});
+	const socket = join(dir, "selected.sock");
+	await run(["notify", "--daemon-socket", socket, "--json", "recipient", "--", "--daemon-socket is text"], main);
+	expect(send).toHaveBeenCalledExactlyOnceWith(
+		{ type: "notify", target: "recipient", message: "--daemon-socket is text" },
+		undefined,
+		socket,
+	);
+	expect(process.exitCode).toBe(exitCode);
+	expect(output).toHaveBeenCalledTimes(1);
+	expect(JSON.parse(output.mock.calls[0]![0])).toMatchObject({
+		outcome: exitCode === 1 ? "failed" : "unknown",
+		...(outcome === "invalid receipt" && { error: expect.stringMatching(/^command_result_uncertain:/) }),
+	});
+});
 
 it("runs later fixture cleanups even if an earlier cleanup throws", async () => {
 	const ran: string[] = [];

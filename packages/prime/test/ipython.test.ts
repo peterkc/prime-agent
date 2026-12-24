@@ -1018,6 +1018,21 @@ finally:
 		expect(text(await cell("42")).trim()).toBe("42");
 	});
 
+	it("saves, lists and restores a user variable named compact in a native kernel", async () => {
+		const { cell } = await host();
+		const starts = vi.spyOn(ReplKernelManager.prototype, "start");
+		expect((await cell("compact = 41")).isError).toBe(false);
+		const manager = starts.mock.contexts[0] as ReplKernelManager;
+		const names = await manager.listNamespaceNames();
+		const saved = await manager.snapshotState();
+		expect((await cell("import os\nos._exit(7)")).isError).toBe(true);
+		const restored = await cell("print(compact)");
+		expect.soft(names).toContain("compact");
+		expect.soft(saved?.saved).toContain("compact");
+		expect.soft(restored.isError).toBe(false);
+		expect(text(restored)).toMatch(/\n41\n?$/);
+	});
+
 	it("pi-n5ryg.7: reports when a persisted idle kernel already exited before the final flush", async () => {
 		const { runtime, cell } = await host();
 		const spawns = vi.spyOn(childProcess, "spawn");

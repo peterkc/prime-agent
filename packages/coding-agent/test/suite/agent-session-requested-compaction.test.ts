@@ -411,6 +411,36 @@ describe("requested compaction", () => {
 		expect(harness.session.getLastAssistantText()).toBe("Recovered");
 	});
 
+	it("drops a pending compaction request when the session is disposed", async () => {
+		const admitted = deferred();
+		const release = deferred();
+		const harness = await setup({
+			tools: [
+				requestTool(async () => {
+					harness.session.requestCompaction("Do not carry across disposal");
+					admitted.resolve();
+					await release.promise;
+					return toolResult;
+				}),
+			],
+		});
+		seed(harness);
+		harness.setResponses([toolCall]);
+		const run = prompt(harness, "Hold the owning tool call");
+		try {
+			expect(await Promise.race([admitted.promise.then(() => "pending"), run.then(() => "settled")])).toBe(
+				"pending",
+			);
+			expect(harness.session.compactionRequested).toBe(true);
+			harness.session.dispose();
+			expect(harness.session.compactionRequested).toBe(false);
+		} finally {
+			release.resolve();
+			await run;
+		}
+		expect(compactions(harness)).toEqual([]);
+	});
+
 	it.each(["pending stop", "running stop", "manual failure", "failed run"] as const)(
 		"does not replay a request after %s",
 		async (cut) => {

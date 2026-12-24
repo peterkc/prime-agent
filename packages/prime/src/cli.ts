@@ -155,7 +155,7 @@ const notifyReceipt = Type.Object({
 });
 
 async function notify(args: string[]): Promise<void> {
-	let dispatched = false;
+	let receipt: unknown;
 	try {
 		const separator = args.indexOf("--");
 		const usage = "Usage: pi-agent notify --daemon-socket SOCKET --json RECIPIENT -- TEXT";
@@ -179,30 +179,27 @@ async function notify(args: string[]): Promise<void> {
 			throw new Error(usage);
 		const path = getDaemonSocket(socket);
 		const message = normalizeAgentSessionMessage(args[separator + 1]!);
-		dispatched = true;
-		const receipt = await request({ type: "notify", target, message }, undefined, path);
+		receipt = await request({ type: "notify", target, message }, undefined, path);
 		if (
 			!Check(notifyReceipt, receipt) ||
 			receipt.id !== `agentmsg_${receipt.cotalId}` ||
 			receipt.message !== message ||
 			receipt.from.sessionName.toLowerCase() !== "gate-watcher"
 		) {
-			throw new Error("Daemon did not confirm a stored notification");
+			throw new DaemonError("command_result_uncertain", "Daemon did not confirm a stored notification");
 		}
-		console.log(JSON.stringify({ outcome: "stored", receipt }));
 	} catch (error) {
-		const refused =
-			error instanceof DaemonError &&
+		// request() only rethrows raw errors before sending the command.
+		const failed =
+			!(error instanceof DaemonError) ||
 			["mesh_not_stored", "command_not_dispatched", "unsupported_capability", "invalid_envelope"].includes(
 				error.code,
 			);
-		const notConnected =
-			error instanceof Error && "code" in error && ["ENOENT", "ECONNREFUSED", "EACCES"].includes(String(error.code));
-		// request() already classifies a disconnect after sending as uncertain.
-		const failed = !dispatched || refused || notConnected;
 		process.exitCode = failed ? 1 : 2;
 		console.log(JSON.stringify({ outcome: failed ? "failed" : "unknown", error: meshError(error) }));
+		return;
 	}
+	console.log(JSON.stringify({ outcome: "stored", receipt }));
 }
 
 export async function run(

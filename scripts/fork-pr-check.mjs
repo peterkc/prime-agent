@@ -120,7 +120,9 @@ function runShuffled(files) {
 				timeout: shuffledRunTimeoutMs,
 			});
 			if (result.error?.code === "ETIMEDOUT") {
-				console.error(`${pkg}, seed ${seed}: shuffled test run hit the time limit (${shuffledRunTimeoutMs / 1000}s).`);
+				console.error(
+					`${pkg}, seed ${seed}: shuffled test run hit the time limit (${shuffledRunTimeoutMs / 1000}s). Test processes may still be running and must be stopped by hand.`,
+				);
 				return false;
 			}
 			if (result.status !== 0) return false;

@@ -164,6 +164,7 @@ interface RootEnrollment {
 	readonly path: string;
 	readonly principal: string;
 	readonly lifecycleUid: string;
+	readonly publishedName: string | undefined;
 }
 
 /** One identity, lease and resident connection per session, all owned by the supervisor. */
@@ -464,7 +465,8 @@ export class CotalMesh {
 			throw new DaemonError("session_not_owned", "The shared mesh does not prove ownership of this session");
 		try {
 			const lifecycleUid = assertLifecycleToken(record.lifecycleUid);
-			return { sessionId, path, principal: record.identity.id, lifecycleUid };
+			const publishedName = row.idOnly !== true && typeof row.name === "string" ? row.name : undefined;
+			return { sessionId, path, principal: record.identity.id, lifecycleUid, publishedName };
 		} catch {
 			throw new DaemonError("session_not_owned", "Invalid shared mesh lifecycle UID");
 		}
@@ -540,13 +542,17 @@ export class CotalMesh {
 		await deprovisionAgent({ servers: config.server, space: config.space, targetId: principal, lifecycleUid, creds });
 	}
 
-	/** Check an existing root sender without opening a worker or enrolling it. */
-	ownsEnrolledRoot(sessionId: string, owner: object, path: string): boolean {
+	/** Check an existing named root sender without opening a worker or enrolling it. */
+	ownsNamedEnrolledRoot(sessionId: string, owner: object, path: string, name: string): boolean {
 		const row = this.sessions.get(sessionId);
 		if (!row || row.owner !== owner || row.failure || row.abort.signal.aborted || !row.endpoint) return false;
 		try {
 			const proof = this.rootEnrollment(sessionId, canonicalSessionPath(path));
-			return row.endpoint.card.id === `local.${proof.principal}`;
+			return (
+				row.endpoint.card.id === `local.${proof.principal}` &&
+				row.session.endpoint.sessionName?.toLowerCase() === name &&
+				proof.publishedName?.toLowerCase() === name
+			);
 		} catch {
 			return false;
 		}
@@ -558,7 +564,7 @@ export class CotalMesh {
 		target: string,
 		message: string,
 		scheduling: AgentMessageSchedulingOptions,
-		assertSender?: (sender: AgentSessionMessageEndpoint) => void,
+		assertSender?: () => void,
 	): Promise<AgentMessageReceipt> {
 		const deadline = Date.now() + SEND_MS;
 		const row = this.sessions.get(sessionId);
@@ -617,9 +623,9 @@ export class CotalMesh {
 		} catch (error) {
 			throw notStored(meshError(error));
 		}
-		// A reconnect may have let the sender rename since the supervisor first selected it.
+		// Reconnect yields to renames and removal before the send can publish.
+		assertSender?.();
 		const sender = row.session.endpoint;
-		assertSender?.(sender);
 		const marked = followUp && scheduling.canWait === true;
 		const replyTo = scheduling.replyTo?.replace(/^agentmsg_/, "");
 		try {

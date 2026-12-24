@@ -348,7 +348,7 @@ Path(${JSON.stringify(trace)}).touch()
 `,
 	);
 	mkdirSync(sessionDir, { recursive: true });
-	// Hand-written v2 records model a snapshot saved before compact became reserved.
+	// Hand-written v2 records model a snapshot saved with a user variable named compact.
 	const records = [Buffer.from("PRIME-AGENT-KERNEL-SNAPSHOT-V2\n")];
 	for (const [name, pickle] of [
 		["compact", "Vold user value\n."],
@@ -412,27 +412,86 @@ it("replaces stale saved digest messages in the model projection without persist
 	).toEqual([stale]);
 });
 
-it("reports a harness read error without retaining it as the digest", async (ctx) => {
+it("shows the newest harness edits, stable ties, counts, and marked excerpts", async (ctx) => {
 	const { session, inputController, faux, globalState } = await fixture(ctx);
 	mkdirSync(dirname(globalState), { recursive: true });
-	writeFileSync(globalState, "not JSON");
-	const report = vi.spyOn(console, "error").mockImplementation(() => {});
-	ctx.onTestFinished(() => report.mockRestore());
-	faux.setResponses([fauxAssistantMessage("Continued without a digest")]);
-	await session.prompt("Read invalid harness state");
-	await inputController.waitForIdle();
-	expect(report).toHaveBeenCalledWith(expect.stringContaining("Invalid global harness state JSON"));
-	expect(session.getLastAssistantText()).toBe("Continued without a digest");
-
-	seedHarness(globalState, "Repaired global fixture");
+	const notes = Object.fromEntries(
+		[9, 2, 3, 4, 5, 5, 7, undefined].map((day, index) => [
+			`note-${index}`,
+			{
+				title: `Note ${index}`,
+				content: index === 0 ? "x".repeat(181) : "Fixture text",
+				created_at: `2026-01-0${index + 1}T00:00:00+00:00`,
+				updated_at: day && `2026-02-0${day}T00:00:00+00:00`,
+			},
+		]),
+	);
+	const refinements = Array.from({ length: 6 }, (_, index) => ({
+		trigger: `Edit ${index}`,
+		outcome: index === 5 ? "y".repeat(181) : "reviewed",
+	}));
+	writeFileSync(globalState, JSON.stringify({ schema: 1, entries: { memory: notes }, refinements }));
 	let messages: string[] = [];
 	faux.setResponses([
 		(context) => {
 			messages = modelText(context);
-			return fauxAssistantMessage("Read valid state");
+			return fauxAssistantMessage("Read digest");
 		},
 	]);
-	await session.prompt("Read repaired harness state");
+	await session.prompt("Read the saved notes");
 	await inputController.waitForIdle();
-	expect(projectedDigest(messages).text).toContain("Repaired global fixture");
+	const { text } = projectedDigest(messages);
+	expect.soft(text.match(/\[global:note-\d]/g)).toEqual([0, 6, 4, 5, 3, 2].map((id) => `[global:note-${id}]`));
+	expect.soft(text.match(/global memory: .* shown/g)).toEqual(["global memory: 6 of 8 shown"]);
+	expect.soft(text.match(/global refinements: .* shown/g)).toEqual(["global refinements: 5 of 6 shown"]);
+	expect.soft(text).toContain(`${"x".repeat(177)}...`);
+	expect.soft(text).not.toContain("Edit 0");
+	expect(text).toContain(`Edit 5 — ${"y".repeat(177)}...`);
+});
+
+it("projects readable harness notes and re-reads failed scopes until repaired", async (ctx) => {
+	const { session, inputController, faux, globalState, sessionDir } = await fixture(ctx);
+	const localState = join(sessionDir, "harness", "harness_state.json");
+	seedHarness(localState, "Kept local fixture");
+	mkdirSync(dirname(globalState), { recursive: true });
+	writeFileSync(globalState, "not JSON");
+	const report = vi.spyOn(console, "error").mockImplementation(() => {});
+	ctx.onTestFinished(() => report.mockRestore());
+	async function readDigest(prompt: string) {
+		let messages: string[] = [];
+		faux.setResponses([
+			(context) => {
+				messages = modelText(context);
+				return fauxAssistantMessage("Continued");
+			},
+		]);
+		await session.prompt(prompt);
+		await inputController.waitForIdle();
+		return projectedDigest(messages).text;
+	}
+	const partial = await readDigest("Read with one broken scope");
+	expect(partial).toContain("Kept local fixture");
+	expect(partial).toContain("- global notes could not be read; they are missing here.");
+	expect(partial).not.toContain(globalState);
+	const globalError = expect.stringContaining("Invalid global harness state JSON");
+	expect(report).toHaveBeenCalledExactlyOnceWith(globalError);
+
+	writeFileSync(localState, "not JSON");
+	const missing = await readDigest("Read with both scopes broken");
+	expect(missing.split("\n").filter((line) => line.startsWith("- "))).toEqual([
+		"- global notes could not be read; they are missing here.",
+		"- local notes could not be read; they are missing here.",
+	]);
+	expect(report.mock.calls).toEqual([
+		[globalError],
+		[globalError],
+		[expect.stringContaining("Invalid local harness state JSON")],
+	]);
+
+	seedHarness(globalState, "Repaired global fixture");
+	seedHarness(localState, "Repaired local fixture");
+	const repaired = await readDigest("Read repaired scopes");
+	expect(repaired).toContain("Repaired global fixture");
+	expect(repaired).toContain("Repaired local fixture");
+	expect(repaired).not.toContain("could not be read");
 });

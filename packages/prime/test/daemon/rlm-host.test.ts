@@ -213,7 +213,7 @@ it("lists current enrolled mesh peer addresses from Python without sending", asy
 	const identity = `U${"A".repeat(55)}`;
 	function peer(id: string, name: string, homeSocket: string, agrees = true) {
 		const sessionFile = join(meshRoot, `${id}.fixture`);
-		writeFileSync(sessionFile, "fixture");
+		writeFileSync(sessionFile, "fixture", { mode: 0o600 });
 		writeFileSync(
 			join(enrolled, `${id}.json`),
 			JSON.stringify({
@@ -237,6 +237,9 @@ it("lists current enrolled mesh peer addresses from Python without sending", asy
 		return { sessionId: id, sessionName: name, homeSocket };
 	}
 	const external = peer("agy", "agy", "external:agy");
+	peer("agy-refused", "agy-refused", "external:agy");
+	writeFileSync(join(meshRoot, "agy.fixture"), JSON.stringify({ kind: "external-agy", peer: "agy" }));
+	writeFileSync(join(meshRoot, "agy-refused.fixture"), JSON.stringify({ kind: "external-agy", peer: "agy" }));
 	const ordinary = peer("ordinary", "ordinary", "/fixture.sock");
 	peer(f.session.sessionId, "self", "/fixture.sock");
 	peer("stale", "stale", "/fixture.sock", false);

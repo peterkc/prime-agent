@@ -49,6 +49,8 @@ const compactBootstrapCode = `def _prime_load_compact():
         spec.loader.exec_module(module)
         sys.modules["compact"] = module
         globals()["compact"] = module
+    else:
+        globals().pop("compact", None)
 
 try:
     _prime_load_compact()
@@ -394,7 +396,8 @@ function sessionArtifactDir(ctx: ExtensionContext, locations: ResolvedLocations)
 }
 
 function digestExcerpt(value: string): string {
-	return value.trim().replace(/\s+/g, " ").slice(0, 180);
+	const text = value.trim().replace(/\s+/g, " ");
+	return text.length > 180 ? `${text.slice(0, 177)}...` : text;
 }
 
 // Read the JSON already written atomically by rlm.harness, without booting a kernel.
@@ -419,14 +422,35 @@ async function readHarnessDigest(path: string, scope: "local" | "global"): Promi
 	for (const kind of ["prompt", "memory", "skill", "subagent"]) {
 		const records = state.entries[kind];
 		if (!isRecord(records)) continue;
-		for (const entry of Object.values(records).slice(-6)) {
-			if (!isRecord(entry) || typeof entry.title !== "string" || typeof entry.content !== "string") continue;
-			lines.push(`- ${scope} ${kind}: ${digestExcerpt(entry.title)} — ${digestExcerpt(entry.content)}`);
+		const entries = Object.entries(records);
+		const shown = entries
+			.flatMap(([id, entry]) => {
+				if (!isRecord(entry) || typeof entry.title !== "string" || typeof entry.content !== "string") return [];
+				const updatedAt = typeof entry.updated_at === "string" ? Date.parse(entry.updated_at) : NaN;
+				return [
+					{
+						id,
+						title: entry.title,
+						content: entry.content,
+						updatedAt: Number.isFinite(updatedAt) ? updatedAt : -Infinity,
+					},
+				];
+			})
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.slice(0, 6);
+		if (entries.length > 0) lines.push(`${scope} ${kind}: ${shown.length} of ${entries.length} shown`);
+		for (const { id, title, content } of shown) {
+			lines.push(`- [${scope}:${id}] ${digestExcerpt(title)} — ${digestExcerpt(content)}`);
 		}
 	}
-	for (const event of state.refinements.slice(-5)) {
-		if (!isRecord(event) || typeof event.trigger !== "string" || typeof event.outcome !== "string") continue;
-		lines.push(`- ${scope} refinement: ${digestExcerpt(event.trigger)} — ${digestExcerpt(event.outcome)}`);
+	const refinements = state.refinements
+		.flatMap((event) => {
+			if (!isRecord(event) || typeof event.trigger !== "string" || typeof event.outcome !== "string") return [];
+			return [`- ${digestExcerpt(event.trigger)} — ${digestExcerpt(event.outcome)}`];
+		})
+		.slice(-5);
+	if (state.refinements.length > 0) {
+		lines.push(`${scope} refinements: ${refinements.length} of ${state.refinements.length} shown`, ...refinements);
 	}
 	return lines;
 }
@@ -584,16 +608,25 @@ export default function ipython(
 	pi.registerTool(createIpythonToolDefinition(getProvisioner, hostHandlers));
 	if (hostHandlers) {
 		// Keep the provider prefix stable until a successful compaction changes the context.
-		let harnessDigest: Promise<string> | undefined;
-		async function loadHarnessDigest(ctx: ExtensionContext): Promise<string> {
+		let harnessDigest: Promise<{ digest: string; complete: boolean }> | undefined;
+		async function loadHarnessDigest(ctx: ExtensionContext): Promise<{ digest: string; complete: boolean }> {
 			const locations = resolveLocations();
 			const sessionDir = sessionArtifactDir(ctx, locations);
-			const [global, local] = await Promise.all([
+			const results = await Promise.allSettled([
 				readHarnessDigest(join(locations.harness, "harness_state.json"), "global"),
 				sessionDir ? readHarnessDigest(join(sessionDir, "harness", "harness_state.json"), "local") : [],
 			]);
-			const lines = [...global, ...local];
-			return lines.length > 0 ? `[harness-digest]\n\n<harness_state>\n${lines.join("\n")}\n</harness_state>` : "";
+			let complete = true;
+			const lines = results.flatMap((result, index) => {
+				if (result.status === "fulfilled") return result.value;
+				const scope = index === 0 ? "global" : "local";
+				complete = false;
+				console.error(`Could not read ${scope} harness notes: ${errorMessage(result.reason)}`);
+				return [`- ${scope} notes could not be read; they are missing here.`];
+			});
+			const digest =
+				lines.length > 0 ? `[harness-digest]\n\n<harness_state>\n${lines.join("\n")}\n</harness_state>` : "";
+			return { digest, complete };
 		}
 		pi.on("session_compact", () => {
 			harnessDigest = undefined;
@@ -603,7 +636,9 @@ export default function ipython(
 			const pending = harnessDigest;
 			let digest: string;
 			try {
-				digest = await pending;
+				const result = await pending;
+				digest = result.digest;
+				if (!result.complete && harnessDigest === pending) harnessDigest = undefined;
 			} catch (error) {
 				if (harnessDigest === pending) harnessDigest = undefined;
 				throw error;

@@ -25,6 +25,7 @@ import traceback
 import types
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from .bash import _kill_live_handles
@@ -72,7 +73,6 @@ _ALWAYS_SKIP = {
     "open",
     "agent_message",
     "agent_observe",
-    "compact",
     "rlm_heartbeat",
 }
 # IPython-injected names that may appear in a snapshot payload; never restored.
@@ -82,9 +82,18 @@ _RESTORE_SKIP = {
     "get_ipython",
     "agent_message",
     "agent_observe",
-    "compact",
     "rlm_heartbeat",
 }
+_COMPACT_MODULE_FILE = str(Path(__file__).parents[1] / "compact" / "__init__.py")
+
+
+def _is_runtime_compact(name: str, value: object) -> bool:
+    return (
+        name == "compact"
+        and isinstance(value, types.ModuleType)
+        and getattr(value, "__file__", None) == _COMPACT_MODULE_FILE
+    )
+
 
 _protocol_fd: int = -1
 _write_lock = threading.Lock()
@@ -902,6 +911,8 @@ def _snapshot_state(
                         # A background thread deleted the name after the key listing.
                         skipped.append({"name": name, "reason": "deleted during snapshot"})
                         continue
+                    if _is_runtime_compact(name, value):
+                        continue
                     # Record header: 4-byte name length + 8-byte blob length, plus the name itself.
                     budget = max_bytes - total - 12 - len(encoded)
                     # Prune mode measures at the full per-variable cap: only that cap decides
@@ -1235,7 +1246,12 @@ def _list_names(ns: dict[str, Any]) -> list[str]:
     """User-defined top-level names, filtered like the snapshot."""
     # Non-string keys (globals()[1] = 1) are not user-listable names.
     return sorted(
-        name for name in ns if isinstance(name, str) and not name.startswith("_") and name not in _ALWAYS_SKIP
+        name
+        for name, value in ns.items()
+        if isinstance(name, str)
+        and not name.startswith("_")
+        and name not in _ALWAYS_SKIP
+        and not _is_runtime_compact(name, value)
     )
 
 
