@@ -1324,6 +1324,38 @@ it("honors the attached terminal's configured theme and hardware cursor", async 
 	expect(await window.exit).toEqual([0, null]);
 });
 
+it("warns and falls back to the system theme for a theme from settings only", async (ctx) => {
+	const f = await fixture(ctx);
+	const themePath = join(f.dir, "settings-only.json");
+	const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
+	const theme = JSON.parse(readFileSync(builtIn, "utf8"));
+	writeFileSync(
+		themePath,
+		JSON.stringify({ ...theme, name: "settings-only", colors: { ...theme.colors, userMessageBg: "#112233" } }),
+	);
+	const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
+	writeFileSync(
+		settingsPath,
+		JSON.stringify({
+			...JSON.parse(readFileSync(settingsPath, "utf8")),
+			theme: "settings-only",
+			themes: [themePath],
+		}),
+	);
+
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/host-notice\r");
+	await window.rendered("host-only notice");
+	expect(window.output()).toContain('Failed to load theme "settings-only"');
+	expect(window.output()).toContain("Fell back to the system theme.");
+	// The PTY cannot report a palette: the system theme uses the terminal's default background.
+	expect(window.output()).toContain("\x1b[49m \x1b[39msaved");
+	expect(window.output()).not.toContain("\x1b[48;2;17;34;51m");
+	window.send("\x04");
+	expect(await window.exit).toEqual([0, null]);
+});
+
 it("keeps the same identity refusal for direct attach and resume of a replaced stopped transcript", async (ctx) => {
 	const f = await fixture(ctx);
 	const target = (await f.send({ type: "create", cwd: f.dir, message: "target" })) as Descriptor & {
@@ -1354,6 +1386,83 @@ it("keeps the same identity refusal for direct attach and resume of a replaced s
 	promptInWindow(window, source, f.locations, "still bound");
 	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
 	expect(f.calls.at(-1)).toBe("still bound");
+});
+
+it("creates an empty host transcript with /new in the attached terminal", async (ctx) => {
+	const f = await fixture(ctx);
+	const sourceBytes = readFileSync(f.root.sessionPath);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/new\r");
+	await window.rendered(/Session changed\.|Forked into an unnamed session/);
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	expect(sessions).toHaveLength(2);
+	const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+	const opened = SessionManager.open(target.sessionPath);
+	expect(opened.getHeader()).toMatchObject({ id: target.activeSessionId, cwd: f.dir });
+	expect(opened.getHeader()).not.toHaveProperty("parentSession");
+	expect(opened.buildSessionContext().messages).toEqual([]);
+
+	window.send("new only\r");
+	await window.rendered("answer-new only");
+	await expect(f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId })).resolves.toEqual({
+		text: "answer-new only",
+	});
+	expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+	expect(f.calls).toEqual(["saved", "new only"]);
+});
+
+it.for(["before", "at"] as const)(
+	"forks %s the selected user entry in the attached terminal",
+	async (position, ctx) => {
+		const f = await fixture(ctx);
+		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "second" });
+		await f.wait();
+		const sourceBytes = readFileSync(f.root.sessionPath);
+		const source = SessionManager.open(f.root.sessionPath);
+		const messages = source.getEntries().filter((entry) => entry.type === "message");
+		const index = messages.findLastIndex(({ message }) => message.role === "user");
+		const selected = messages[index];
+		expect(selected.message).toMatchObject({ content: [{ type: "text", text: "second" }] });
+		const window = terminal(f, f.path);
+		await window.rendered("answer-second");
+		window.send(`/fork ${selected.id} ${position}\r`);
+		await window.rendered("Forked into an unnamed session");
+		const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+		expect(sessions).toHaveLength(2);
+		const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+		const opened = SessionManager.open(target.sessionPath);
+		expect(opened.getHeader()).toMatchObject({ id: target.activeSessionId, parentSession: f.root.sessionPath });
+		expect(opened.getEntries().filter((entry) => entry.type === "message")).toEqual(
+			messages.slice(0, position === "before" ? index : index + 1),
+		);
+
+		// Before-fork restores the selected text as a draft. Replace it with a distinct witness.
+		window.send("\x15fork only\r");
+		await window.rendered("answer-fork only");
+		await expect(f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId })).resolves.toEqual({
+			text: "answer-fork only",
+		});
+		expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+		expect(f.calls).toEqual(["saved", "second", "fork only"]);
+	},
+);
+
+it("refuses an unknown /fork entry in the attached terminal without moving the window", async (ctx) => {
+	const f = await fixture(ctx);
+	const sourceBytes = readFileSync(f.root.sessionPath);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/fork missing at\r");
+	await window.rendered(/invalid_session_entry|Forked into an unnamed session/);
+	expect(window.output()).toContain("invalid_session_entry");
+	expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
+	expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
+
+	window.send("original only\r");
+	await window.rendered("answer-original only");
+	await expect(f.wait()).resolves.toEqual({ text: "answer-original only" });
+	expect(f.calls).toEqual(["saved", "original only"]);
 });
 
 it("forks a named source before and at an entry without inheriting its name", async (ctx) => {
