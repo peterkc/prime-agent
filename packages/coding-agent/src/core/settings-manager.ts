@@ -5,7 +5,14 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { getAgentDir, getChangelogVersionsPath, getProjectConfigDir, getSettingsPath } from "../config.ts";
+import {
+	getAgentDir,
+	getChangelogVersionsPath,
+	getProjectConfigDir,
+	getSettingsPath,
+	LocationError,
+	noProjectFolderMessage,
+} from "../config.ts";
 import { writeFileAtomicSync } from "../utils/atomic-file.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
@@ -170,6 +177,8 @@ export interface SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
 	/** Read when access is omitted; serialize writes against other writers when it is "write". */
 	withChangelogLock?(fn: (current: string | undefined) => string | undefined, access?: "write"): void;
+	/** Throw when there is no project scope to write to. */
+	assertProjectWritable?(): void;
 }
 
 export interface SettingsError {
@@ -212,16 +221,23 @@ function parseChangelogVersions(content: string | undefined): ChangelogVersions 
 	};
 }
 
+function projectSettingsFile(cwd: string): string | undefined {
+	const dir = getProjectConfigDir(cwd);
+	return dir === undefined ? undefined : join(dir, "settings.json");
+}
+
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
-	private projectSettingsPath: string;
+	private projectSettingsPath: string | undefined;
+	private cwd: string;
 	private changelogPath: string;
 
 	constructor(cwd: string, agentDir: string) {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
 		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
-		this.projectSettingsPath = join(getProjectConfigDir(resolvedCwd), "settings.json");
+		this.cwd = resolvedCwd;
+		this.projectSettingsPath = projectSettingsFile(resolvedCwd);
 		this.changelogPath = getChangelogVersionsPath();
 	}
 
@@ -268,7 +284,13 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		this.withPathLock(scope === "global" ? this.globalSettingsPath : this.projectSettingsPath, fn);
+		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
+		if (path !== undefined) this.withPathLock(path, fn);
+		else if (fn(undefined) !== undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
+	}
+
+	assertProjectWritable(): void {
+		if (this.projectSettingsPath === undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
 	}
 
 	private withPathLock(
@@ -388,7 +410,7 @@ export class SettingsManager {
 		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
 		return SettingsManager.fromStorageWithPaths(storage, options, {
 			global: getSettingsPath(resolvedAgentDir),
-			project: join(getProjectConfigDir(resolvedCwd), "settings.json"),
+			project: projectSettingsFile(resolvedCwd),
 		});
 	}
 
@@ -644,6 +666,7 @@ export class SettingsManager {
 	}
 
 	private assertProjectTrustedForWrite(): void {
+		this.storage.assertProjectWritable?.();
 		if (!this.projectTrusted) {
 			throw new Error("Project is not trusted; refusing to write project settings");
 		}

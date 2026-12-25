@@ -824,8 +824,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			...overridden.map((line) => `overridden: ${line}`),
 		];
 
-		const emptyConfigHint = (cwd: string) =>
-			`No MCP servers configured. Add them to ${getMcpConfigPath()} or ${join(getProjectConfigDir(cwd), "mcp.json")}.`;
+		const emptyConfigHint = (cwd: string) => {
+			const projectDir = getProjectConfigDir(cwd);
+			const project = projectDir === undefined ? "" : ` or ${join(projectDir, "mcp.json")}`;
+			return `No MCP servers configured. Add them to ${getMcpConfigPath()}${project}.`;
+		};
 
 		const serversMenu = (cwd: string): McpMenu => ({
 			title: "MCP servers",

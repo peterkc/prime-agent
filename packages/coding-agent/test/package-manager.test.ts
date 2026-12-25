@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { DefaultPackageManager, type ProgressEvent, type ResolvedResource } from "../src/core/package-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { handleConfigCommand, handlePackageCommand } from "../src/package-manager-cli.ts";
 import type { GitSource } from "../src/utils/git.ts";
 
 function runFixtureGit(cwd: string, args: string[]): string {
@@ -134,6 +135,69 @@ describe("DefaultPackageManager", () => {
 		rmSync(tempDir, { recursive: true, force: true });
 	});
 
+	describe("at HOME, where there is no project folder", () => {
+		let main: string;
+		let bytes: string;
+		const snapshot = () => readdirSync(join(tempDir, ".prime"), { recursive: true }).sort();
+
+		beforeEach(() => {
+			tempDir = realpathSync(tempDir);
+			agentDir = join(tempDir, "agent");
+			main = join(tempDir, CONFIG_DIR_NAME, "settings.json");
+			mkdirSync(dirname(main), { recursive: true });
+			mkdirSync(join(tempDir, "pkg"));
+			bytes = JSON.stringify({ packages: ["../../pkg"] });
+			writeFileSync(main, bytes);
+			vi.stubEnv("HOME", tempDir);
+			vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
+			vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", agentDir);
+			settingsManager = SettingsManager.create(tempDir, agentDir);
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+		});
+
+		it("refuses local package changes before writing and keeps user ones", async () => {
+			const before = snapshot();
+			await expect(packageManager.installAndPersist("./pkg", { local: true })).rejects.toThrow("home folder");
+			await expect(packageManager.removeAndPersist("./pkg", { local: true })).rejects.toThrow("home folder");
+			expect(() => packageManager.addSourceToSettings("./pkg", { local: true })).toThrow("home folder");
+			expect(() => settingsManager.setProjectPackages(["./pkg"])).toThrow("home folder");
+			expect(packageManager.listConfiguredPackages()).toEqual([]);
+
+			await packageManager.installAndPersist("./pkg");
+			await settingsManager.flush();
+			expect(settingsManager.drainErrors()).toEqual([]);
+			expect(readFileSync(join(agentDir, "settings.json"), "utf8")).toContain("pkg");
+			expect(snapshot()).toEqual(before);
+			expect(readFileSync(main, "utf8")).toBe(bytes);
+		});
+
+		it.each([
+			["install", "./pkg", "-l"],
+			["remove", "./pkg", "-l"],
+			["install", "./pkg", "-l", "--no-approve"],
+			["config", "-l"],
+		])("refuses the %s command with -l", async (...args) => {
+			vi.spyOn(process, "cwd").mockReturnValue(tempDir);
+			const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				throw new Error(`process.exit(${code})`);
+			}) as typeof process.exit);
+			const before = snapshot();
+			const previousExitCode = process.exitCode;
+			try {
+				const handle = args[0] === "config" ? handleConfigCommand : handlePackageCommand;
+				expect(await handle(args)).toBe(true);
+				expect(process.exitCode).toBe(1);
+			} finally {
+				process.exitCode = previousExitCode;
+			}
+			expect(errors.mock.calls.map(([message]) => String(message)).join("\n")).toContain("home folder");
+			expect(snapshot()).toEqual(before);
+			expect(readFileSync(main, "utf8")).toBe(bytes);
+		});
+	});
+
 	describe("resolve", () => {
 		it("should return no package-sourced paths when no sources configured", async () => {
 			const result = await packageManager.resolve();
@@ -247,7 +311,8 @@ Content`,
 
 		it("should resolve symlinked user and project resources once", async () => {
 			const previousHome = process.env.HOME;
-			process.env.HOME = tempDir;
+			// HOME is not the project: it has no project folder.
+			process.env.HOME = join(tempDir, "home");
 
 			try {
 				const sharedDir = join(tempDir, "shared-resources");
@@ -2591,7 +2656,7 @@ Content`,
 		});
 
 		it("should resolve autoload-disabled package entries as positive-only without a global package", async () => {
-			vi.stubEnv("HOME", tempDir);
+			vi.stubEnv("HOME", join(tempDir, "home"));
 			const pkgDir = join(tempDir, "positive-only-pkg");
 			mkdirSync(join(pkgDir, "extensions"), { recursive: true });
 			mkdirSync(join(pkgDir, "skills", "foo"), { recursive: true });

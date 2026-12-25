@@ -460,18 +460,20 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 		}
 	}
 
+	const projectDir = getProjectConfigDir(resolvedCwd);
+	const projectSkillsDir = projectDir && join(projectDir, "skills");
+
 	if (includeDefaults) {
 		addSkills(loadSkillsFromDirInternal(getSkillsDir(resolvedAgentDir), "user", true));
-		addSkills(loadSkillsFromDirInternal(join(getProjectConfigDir(resolvedCwd), "skills"), "project", true));
+		if (projectSkillsDir) addSkills(loadSkillsFromDirInternal(projectSkillsDir, "project", true));
 	}
 
 	const userSkillsDir = getSkillsDir(resolvedAgentDir);
-	const projectSkillsDir = join(getProjectConfigDir(resolvedCwd), "skills");
 
 	const getSource = (resolvedPath: string): "user" | "project" | "path" => {
 		if (!includeDefaults) {
 			if (isPathWithin(userSkillsDir, resolvedPath)) return "user";
-			if (isPathWithin(projectSkillsDir, resolvedPath)) return "project";
+			if (projectSkillsDir && isPathWithin(projectSkillsDir, resolvedPath)) return "project";
 		}
 		return "path";
 	};

@@ -1,0 +1,3 @@
+- Changed the default user agent folder to `<product home>/agent`, so it moves with `PI_AGENT_HOME`; `--agent-dir` and `PI_AGENT_CODING_AGENT_DIR` still take precedence. Settings and sign-ins in the old default folder are not moved, so the first start looks like a fresh profile.
+- Changed default project lookup to find no project folder where it would be `~/.prime/agent` (at HOME or through a link), and local project writes there are refused.
+- Added depth zero to the header of new saved sessions; forks keep the depth of their source.

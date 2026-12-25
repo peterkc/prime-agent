@@ -8,6 +8,7 @@ import {
 	realpathSync,
 	renameSync,
 	rmSync,
+	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -237,5 +238,72 @@ describe("--session-id", () => {
 				SettingsManager.inMemory(),
 			),
 		).rejects.toThrow("exit:1");
+	});
+});
+
+describe("plain session depth", () => {
+	function setup() {
+		const root = createTempDir();
+		const projectDir = join(root, "project");
+		const sessionDir = join(root, "sessions");
+		mkdirSync(projectDir, { recursive: true });
+		const start = (overrides: Partial<Args>) =>
+			createSessionManager(args(overrides), projectDir, sessionDir, SettingsManager.inMemory());
+		const source = (name: string, depth?: number) => {
+			const path = join(root, `${name}.jsonl`);
+			const header = {
+				type: "session",
+				version: 3,
+				id: name,
+				timestamp: new Date(0).toISOString(),
+				cwd: projectDir,
+			};
+			writeFileSync(path, `${JSON.stringify({ ...header, rlmDepth: depth })}\n`);
+			return path;
+		};
+		return { projectDir, sessionDir, start, source };
+	}
+	const savedHeader = (session: SessionManager) => {
+		persistSession(session, "saved");
+		return JSON.parse(readFileSync(session.getSessionFile()!, "utf8").split("\n", 1)[0]!) as { rlmDepth?: number };
+	};
+
+	it.each([
+		["a new session", {}],
+		["a new session with an ID", { sessionId: "chosen-id" }],
+		["--continue with no recent session", { continue: true }],
+	])("saves depth zero for %s", async (_name, overrides) => {
+		expect(savedHeader(await setup().start(overrides)).rlmDepth).toBe(0);
+	});
+
+	it("creates neither a transcript nor a root with --no-session", async () => {
+		const { sessionDir, start } = setup();
+		const session = await start({ noSession: true });
+		persistSession(session, "not saved");
+		expect(session.getSessionFile()).toBeUndefined();
+		expect(session.getHeader()?.rlmDepth).toBeUndefined();
+		expect(existsSync(sessionDir)).toBe(false);
+	});
+
+	it.each([
+		["root", 0],
+		["child", 2],
+		["depthless", undefined],
+	])("keeps the depth of a %s source through --fork and --session", async (name, depth) => {
+		const { start, source } = setup();
+		const path = source(name, depth);
+		const bytes = readFileSync(path, "utf8");
+		expect((await start({ session: path })).getHeader()?.rlmDepth).toBe(depth);
+		expect(savedHeader(await start({ fork: path })).rlmDepth).toBe(depth);
+		expect(readFileSync(path, "utf8")).toBe(bytes);
+	});
+
+	it("does not mark the existing session that --continue opens", async () => {
+		const { sessionDir, start, source } = setup();
+		mkdirSync(sessionDir);
+		renameSync(source("old"), join(sessionDir, "old.jsonl"));
+		const session = await start({ continue: true });
+		expect(session.getSessionId()).toBe("old");
+		expect(session.getHeader()?.rlmDepth).toBeUndefined();
 	});
 });

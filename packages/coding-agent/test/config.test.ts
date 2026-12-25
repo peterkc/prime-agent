@@ -1,8 +1,19 @@
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "fs";
 import { homedir, tmpdir } from "os";
-import { delimiter, join, resolve } from "path";
+import { basename, delimiter, dirname, join, resolve } from "path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { applyAgentDirArg } from "../src/cli/agent-dir-arg.ts";
 import * as config from "../src/config.ts";
@@ -16,6 +27,12 @@ import {
 	getUpdateInstruction,
 	makeConfiguredSelfUpdateCommand,
 } from "../src/config.ts";
+import { discoverAndLoadExtensions } from "../src/core/extensions/loader.ts";
+import { resolveProjectTrusted } from "../src/core/project-trust.ts";
+import { loadPromptTemplates } from "../src/core/prompt-templates.ts";
+import { loadSkills } from "../src/core/skills.ts";
+import { ProjectTrustStore } from "../src/core/trust-manager.ts";
+import { loadMcpConfig } from "../src/extensions/mcp/config.ts";
 import * as publicApi from "../src/index.ts";
 import { withCliResolvedLocations } from "../src/locations.ts";
 
@@ -572,18 +589,19 @@ describe("pi-agent identity", () => {
 	});
 
 	test.each([
-		["unset overrides", undefined, undefined, ".prime/agent"],
+		["unset overrides", undefined, undefined, ".pi-agent/agent"],
 		["Prime override", "~/custom-agent", undefined, "custom-agent"],
-		["legacy override ignored", undefined, "~/legacy-agent", ".prime/agent"],
+		["legacy override ignored", undefined, "~/legacy-agent", ".pi-agent/agent"],
 		["Prime override wins", "~/custom-agent", "~/legacy-agent", "custom-agent"],
 	] as const)("resolves the agent folder with %s", (_name, prime, legacy, expected) => {
 		vi.stubEnv("HOME", identityDir);
+		vi.stubEnv("PI_AGENT_HOME", undefined);
 		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", prime);
 		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", legacy);
 		expect(config.getAgentDir()).toBe(join(homedir(), expected));
 		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", undefined);
 		vi.stubEnv("PRIME_AGENT_CODING_AGENT_DIR", undefined);
-		expect(config.getAgentDir()).toBe(join(homedir(), ".prime", "agent"));
+		expect(config.getAgentDir()).toBe(join(homedir(), ".pi-agent", "agent"));
 	});
 
 	test.each(["", " "])("refuses a blank agent folder instead of selecting the default (%j)", (value) => {
@@ -738,11 +756,23 @@ describe("the location resolver", () => {
 		}
 	});
 
+	test("moves the implicit user folder with the product home, below an explicit folder", () => {
+		const product = join(tempDir!, "product");
+		const flag = join(tempDir!, "flag-agent");
+		vi.stubEnv("PI_AGENT_HOME", product);
+		expect(config.getAgentDir()).toBe(join(product, "agent"));
+		expect(config.resolveLocations().agent).toEqual({ path: join(product, "agent"), source: "default" });
+		expect(config.resolveLocations().files.auth.path).toBe(join(product, "agent", "auth.json"));
+		expect(config.resolveLocations({ agentDir: flag, agentSource: "flag" }).agent.path).toBe(flag);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", join(tempDir!, "env-agent"));
+		expect(config.resolveLocations().agent.path).toBe(join(tempDir!, "env-agent"));
+	});
+
 	test("keeps shared and private defaults apart and ignores the other build", () => {
 		for (const [suffix] of overrides) vi.stubEnv(`PRIME_AGENT_${suffix}`, join(tempDir!, "foreign"));
 		vi.stubEnv("RLM_AGENT_DIR", join(tempDir!, "foreign"));
-		const agent = join(tempDir!, ".prime", "agent");
 		const home = join(tempDir!, ".pi-agent");
+		const agent = join(home, "agent");
 		const result = config.resolveLocations();
 		for (const [suffix, , get] of overrides) expect(get(result).source, suffix).toBe("default");
 		expect(result).toMatchObject({
@@ -834,7 +864,7 @@ describe("the location resolver", () => {
 		["selected settings", undefined, undefined, "chosen", "selected settings"],
 	] as const)("uses the correct session source for %s", (_label, env, project, selected, source) => {
 		const cwd = join(tempDir!, "project");
-		const shared = join(tempDir!, ".prime", "agent");
+		const shared = join(tempDir!, ".pi-agent", "agent");
 		mkdirSync(shared, { recursive: true });
 		writeFileSync(join(shared, "settings.json"), '{"sessionDir":"shared"}');
 		if (selected !== undefined) {
@@ -901,5 +931,171 @@ describe("the location resolver", () => {
 		expect(() => config.resolveSessionLocation(locations, tempDir!)).toThrow("Selected settings sessionDir");
 		expect(() => config.resolveSessionLocation(locations, tempDir!, "./file")).toThrow("Project sessionDir");
 		expect(config.resolveSessionLocation(locations, tempDir!, "./usable").path).toBe(join(tempDir!, "usable"));
+	});
+});
+
+describe("project lookup at HOME", () => {
+	const kinds = ["skills", "prompts", "themes", "extensions", "package"] as const;
+	let root: string;
+	let home: string;
+
+	// One sentinel of every native project resource, named after the folder that holds it.
+	function seed(folder: string, mark: string): void {
+		const write = (path: string, text: string) => {
+			mkdirSync(dirname(join(folder, path)), { recursive: true });
+			writeFileSync(join(folder, path), text);
+		};
+		const theme = JSON.parse(
+			readFileSync(resolve(__dirname, "../src/modes/interactive/theme/dark.json"), "utf8"),
+		) as object;
+		write("settings.json", JSON.stringify({ quietStartup: true, theme: mark, packages: ["./pkg"] }));
+		write("mcp.json", JSON.stringify({ mcpServers: { [mark]: { command: "node" } } }));
+		write("SYSTEM.md", `${mark} system`);
+		write("APPEND_SYSTEM.md", `${mark} append`);
+		write(`themes/${mark}.json`, JSON.stringify({ ...theme, name: `${mark}-themes` }));
+		write(`skills/${mark}-skills/SKILL.md`, `---\nname: ${mark}-skills\ndescription: fixture\n---\n`);
+		write(`prompts/${mark}-prompts.md`, "fixture");
+		write(`extensions/${mark}-extensions.ts`, "export default function () {}");
+		write(`pkg/extensions/${mark}-package.ts`, "export default function () {}");
+	}
+
+	async function loaded(cwd: string) {
+		const agentDir = config.getAgentDir();
+		new ProjectTrustStore(agentDir).set(join(root, "elsewhere"), true);
+		const trust = readFileSync(join(agentDir, "trust.json"), "utf8");
+		const trusted = await resolveProjectTrusted({
+			cwd,
+			trustStore: new ProjectTrustStore(agentDir),
+			defaultProjectTrust: "always",
+			projectTrustContext: { cwd, mode: "print", hasUI: false, ui: {} as never },
+		});
+		expect(trusted).toBe(true);
+		expect(readFileSync(join(agentDir, "trust.json"), "utf8")).toBe(trust);
+		const settingsManager = publicApi.SettingsManager.create(cwd, agentDir);
+		const loader = new publicApi.DefaultResourceLoader({ cwd, agentDir, settingsManager });
+		await loader.reload();
+		const names = [
+			...loader.getSkills().skills.map((skill) => skill.name),
+			...loader.getPrompts().prompts.map((prompt) => prompt.name),
+			...loader.getThemes().themes.map((theme) => theme.name ?? ""),
+			...loader.getExtensions().extensions.map((extension) => basename(extension.path, ".ts")),
+			...loadSkills({ cwd, agentDir, skillPaths: [], includeDefaults: true }).skills.map((skill) => skill.name),
+			...loadPromptTemplates({ cwd, agentDir, promptPaths: [], includeDefaults: true }).templates.map(
+				(prompt) => prompt.name,
+			),
+			...(await discoverAndLoadExtensions([], cwd, agentDir)).extensions.map((extension) =>
+				basename(extension.path, ".ts"),
+			),
+		];
+		return {
+			resources: [...new Set(names.filter((name) => /^(main|private|project)-/.test(name)))].sort(),
+			theme: settingsManager.getTheme(),
+			projectSettings: settingsManager.getProjectSettings(),
+			system: loader.getSystemPrompt(),
+			append: loader.getAppendSystemPrompt(),
+			mcp: loadMcpConfig({ agentDir, cwd, projectTrusted: true }).servers.map((server) => server.name),
+		};
+	}
+
+	beforeEach(() => {
+		root = realpathSync(mkdtempSync(join(tmpdir(), "pi-home-project-")));
+		tempDir = root;
+		home = join(root, "home");
+		seed(join(home, ".prime", "agent"), "main");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_AGENT_HOME", undefined);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_DIR", undefined);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
+		seed(join(home, ".pi-agent", "agent"), "private");
+	});
+	afterEach(() => vi.unstubAllEnvs());
+
+	const resources = (mark: string) => kinds.map((kind) => `${mark}-${kind}`);
+
+	test.each(["home", "alias"] as const)("loads only the user folder from %s", async (start) => {
+		let cwd = home;
+		if (start === "alias") {
+			cwd = join(root, "home-alias");
+			symlinkSync(home, cwd, "dir");
+		}
+		expect(await loaded(cwd)).toEqual({
+			resources: resources("private").sort(),
+			theme: "private",
+			projectSettings: {},
+			system: "private system",
+			append: ["private append"],
+			mcp: ["private"],
+		});
+	});
+
+	// project/.prime links to HOME/.prime, so the default project folder is another build's user folder.
+	function linkedProject(agent: "present" | "missing"): string {
+		const other = join(home, ".prime", "agent");
+		if (agent === "missing") rmSync(other, { recursive: true });
+		const project = join(root, "project");
+		mkdirSync(project);
+		symlinkSync(join(home, ".prime"), join(project, ".prime"), "dir");
+		return project;
+	}
+
+	const snapshot = () => (readdirSync(join(home, ".prime"), { recursive: true }) as string[]).sort();
+
+	test.each(["present", "missing"] as const)("treats a link to HOME as no project folder (%s)", async (agent) => {
+		const cwd = linkedProject(agent);
+		const before = snapshot();
+		expect(await loaded(cwd)).toEqual({
+			resources: resources("private").sort(),
+			theme: "private",
+			projectSettings: {},
+			system: "private system",
+			append: ["private append"],
+			mcp: ["private"],
+		});
+		expect(snapshot()).toEqual(before);
+	});
+
+	test.each(["present", "missing"] as const)("refuses local writes through a link to HOME (%s)", async (agent) => {
+		const cwd = linkedProject(agent);
+		const agentDir = config.getAgentDir();
+		const settingsManager = publicApi.SettingsManager.create(cwd, agentDir);
+		const packageManager = new publicApi.DefaultPackageManager({ cwd, agentDir, settingsManager });
+		const settingsFile = join(home, ".prime", "agent", "settings.json");
+		const bytes = agent === "present" ? readFileSync(settingsFile, "utf8") : undefined;
+		const before = snapshot();
+		expect(() => settingsManager.setProjectPackages(["./pkg"])).toThrow("another build's user folder");
+		mkdirSync(join(cwd, "local-pkg"));
+		await expect(packageManager.installAndPersist("./local-pkg", { local: true })).rejects.toThrow(
+			"another build's user folder",
+		);
+		expect(snapshot()).toEqual(before);
+		if (bytes !== undefined) expect(readFileSync(settingsFile, "utf8")).toBe(bytes);
+	});
+
+	test("loads a project whose .prime links to another folder", async () => {
+		const cwd = join(root, "project");
+		mkdirSync(cwd);
+		seed(join(root, "elsewhere-prime", "agent"), "project");
+		symlinkSync(join(root, "elsewhere-prime"), join(cwd, ".prime"), "dir");
+		expect(await loaded(cwd)).toMatchObject({ theme: "project", system: "project system" });
+	});
+
+	test("treats a differently cased HOME as HOME", (context) => {
+		// test-policy: allow conditional-or-disabled-test -- Case-only aliases do not exist on case-sensitive filesystems.
+		if (!existsSync(home.toUpperCase())) context.skip();
+		expect(config.getProjectConfigDir(home.toUpperCase())).toBeUndefined();
+	});
+
+	test.each(["project below home", "explicit folder"] as const)("loads the %s", async (selection) => {
+		const cwd = selection === "explicit folder" ? home : join(home, "work");
+		const folder = selection === "explicit folder" ? join(root, "chosen") : join(cwd, ".prime", "agent");
+		if (selection === "explicit folder") vi.stubEnv("PI_AGENT_PROJECT_DIR", folder);
+		seed(folder, "project");
+		expect(await loaded(cwd)).toMatchObject({
+			resources: [...resources("private"), ...resources("project")].sort(),
+			theme: "project",
+			system: "project system",
+			append: ["project append"],
+			mcp: ["private", "project"],
+		});
 	});
 });

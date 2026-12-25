@@ -33,7 +33,7 @@ Hosted sessions load global resources, including Prime’s built-in Python exten
 
 A hosted extension cannot replace its session through the ordinary extension new, fork or switch callbacks. The daemon refuses before disturbing the current session.
 
-A daemon worker holds the writer lease for its transcript. After a supervisor crash, startup waits briefly for the old worker to release its lease. If the lease stays held, the session reports `session_already_active`. A later request reopens the session after the release. With Cotal, a stored message can also reopen the root on the broker’s next delivery attempt. If the old worker still holds the lease after the delivery attempt’s short wait, the message waits for another broker attempt, which can take up to the broker’s ack wait. A CLI session outside the daemon takes no lease and creates no `rlmDepth` header. The ordinary Prime CLI refuses to open a transcript for writing while the worker holds it.
+A daemon worker holds the writer lease for its transcript. After a supervisor crash, startup waits briefly for the old worker to release its lease. If the lease stays held, the session reports `session_already_active`. A later request reopens the session after the release. With Cotal, a stored message can also reopen the root on the broker’s next delivery attempt. If the old worker still holds the lease after the delivery attempt’s short wait, the message waits for another broker attempt, which can take up to the broker’s ack wait. A CLI session outside the daemon takes no lease; a new saved one records `rlmDepth: 0` in its header. The ordinary Prime CLI refuses to open a transcript for writing while the worker holds it.
 
 ### Attach a terminal window
 

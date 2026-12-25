@@ -46,7 +46,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } from "../../src/daemon/cotal.ts";
-import { readSessionHeader } from "../../src/daemon/cotal-names.ts";
+import { assertMeshNameAvailable, readSessionHeader } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
@@ -353,6 +353,13 @@ describe("authenticated standalone broker", () => {
 			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "foreign-session", cwd: root, timestamp: new Date().toISOString() })}\n`,
 		);
 		const imported = await daemon.create("imported", foreignPath);
+		// A plain root's depth mark names no daemon custody.
+		const markedPath = join(root, "marked.jsonl");
+		writeFileSync(
+			markedPath,
+			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "marked-session", cwd: root, rlmDepth: 0, timestamp: new Date().toISOString() })}\n`,
+		);
+		const marked = await daemon.create("marked", markedPath);
 		const attached = await daemon.create("attached", undefined, "forkable root");
 		await request({ type: "wait_for_idle", activeSessionId: attached.activeSessionId });
 		const c = await wire(socketPath());
@@ -388,6 +395,7 @@ describe("authenticated standalone broker", () => {
 		if (!fork) throw new Error("Fork not found");
 		for (const [row, sessionId] of [
 			[imported, "foreign-session"],
+			[marked, "marked-session"],
 			[fork, fork.activeSessionId],
 		] as const) {
 			const files = [row.sessionPath, ...rootMeshFiles(sessionId)];
@@ -3469,6 +3477,19 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 				["to legacy child", { relationship: "parent", mode: "steer" }],
 			]),
 		);
+	});
+
+	it.each([
+		["root", 0, true],
+		["child", 1, false],
+	])("scopes the name of a plain fork of a %s by the depth it keeps", async (_kind, depth, refused) => {
+		const mesh = createMesh("plain-fork-names");
+		await mesh.register(session("holder", "shared", join(root, "other-parent.jsonl")), {}, receiveNothing);
+		const source = session("source", "source", depth ? join(root, "parent.jsonl") : undefined);
+		const fork = SessionManager.forkFrom(source.path, root, root, { id: "forked" }).getSessionFile()!;
+		const claim = () => assertMeshNameAvailable(meshRoot, readSessionHeader(fork, "forked"), "Shared");
+		if (refused) expect(claim).toThrow("already used");
+		else expect(claim).not.toThrow();
 	});
 
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {

@@ -22,6 +22,8 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any, Literal, Never, overload
 
+from .agent_dir import agent_dir as _agent_dir
+
 HarnessKind = Literal["prompt", "memory", "skill", "subagent"]
 HarnessScope = Literal["local", "global"]
 
@@ -109,11 +111,6 @@ def _harness_query_terms(query: str) -> list[str]:
                 seen.add(term)
                 terms.append(term)
     return terms
-
-
-def _agent_dir() -> Path:
-    raw = os.environ.get("PI_AGENT_CODING_AGENT_DIR")
-    return Path(raw or Path.home() / ".prime" / "agent").expanduser().resolve()
 
 
 def _resolve_global_flag(global_: bool = False, extra: dict[str, Any] | None = None) -> bool:

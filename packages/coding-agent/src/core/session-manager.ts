@@ -69,11 +69,14 @@ export interface SessionHeader {
 	timestamp: string;
 	cwd: string;
 	parentSession?: string;
+	/** Delegation depth: 0 is a root. Absent when the creator did not record it. */
+	rlmDepth?: number;
 }
 
 export interface NewSessionOptions {
 	id?: string;
 	parentSession?: string;
+	rlmDepth?: number;
 	storage?: SessionStorageBackend;
 }
 
@@ -1181,6 +1184,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
+			rlmDepth: options?.rlmDepth,
 		};
 		this.fileEntries = [header];
 		this.byId.clear();
@@ -1887,6 +1891,7 @@ export class SessionManager {
 			timestamp,
 			cwd: this.cwd,
 			parentSession: this.persist ? previousSessionFile : undefined,
+			rlmDepth: this.getHeader()?.rlmDepth,
 		};
 
 		// Collect labels for entries in the path
@@ -1960,7 +1965,7 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory. If omitted, uses default (<product home>/sessions/<encoded-cwd>/).
 	 */
 	static create(cwd: string, sessionDir?: string, options?: NewSessionOptions): SessionManager {
-		return new SessionManager(cwd, sessionDir, undefined, true, options);
+		return new SessionManager(cwd, sessionDir, undefined, true, { rlmDepth: 0, ...options });
 	}
 
 	/**
@@ -2021,10 +2026,10 @@ export class SessionManager {
 		const { path: dir, layout } = sessionLocation(cwd, sessionDir);
 		if (storage) {
 			const recent = sortSessionInfos(storage.list(dir)).find((info) => pathsEqual(info.cwd, resolvePath(cwd)));
-			return new SessionManager(cwd, sessionDir, recent?.path, true, undefined, undefined, storage);
+			return new SessionManager(cwd, sessionDir, recent?.path, true, { rlmDepth: 0 }, undefined, storage);
 		}
 		const mostRecent = findMostRecentSession(dir, layout === "flat" ? cwd : undefined);
-		if (!mostRecent) return new SessionManager(cwd, sessionDir, undefined, true);
+		if (!mostRecent) return new SessionManager(cwd, sessionDir, undefined, true, { rlmDepth: 0 });
 		return withNativeSessionWrite(
 			sessionWriteGuard,
 			mostRecent,
@@ -2088,6 +2093,7 @@ export class SessionManager {
 			timestamp,
 			cwd: resolvedTargetCwd,
 			parentSession: resolvedSourcePath,
+			rlmDepth: sourceHeader.rlmDepth,
 		};
 		if (options?.storage) {
 			options.storage.rewrite(

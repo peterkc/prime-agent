@@ -73,7 +73,7 @@ Pi selects the first applicable location in this order:
 4. `sessionDir` in a settings file explicitly selected by `PI_AGENT_SETTINGS_FILE`.
 5. The per-project default.
 
-Ordinary shared settings, such as `~/.prime/agent/settings.json`, do not move pi-agent transcripts.
+Ordinary user settings, such as `<agent-dir>/settings.json`, do not move pi-agent transcripts.
 
 Without one of these, a session opened by path or with another working directory still saves new sessions (`/new`, `/fork`, `/clone`) in the default folder of its working directory, not in the folder the opened file is in.
 

@@ -287,7 +287,8 @@ export class AgentSessionRuntime {
 			? SessionManager.create(this.cwd, sessionDir)
 			: SessionManager.inMemory(this.cwd);
 		if (options?.parentSession) {
-			sessionManager.newSession({ parentSession: options.parentSession });
+			const rlmDepth = sessionManager.getHeader()?.rlmDepth;
+			sessionManager.newSession({ parentSession: options.parentSession, rlmDepth });
 		}
 
 		await this.teardownCurrent("new", sessionManager.getSessionFile());
@@ -336,6 +337,8 @@ export class AgentSessionRuntime {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
+		// A fork keeps the depth of its source, including the absence of one.
+		const rlmDepth = this.session.sessionManager.getHeader()?.rlmDepth;
 		if (this.session.sessionManager.isPersisted()) {
 			const currentSessionFile = this.session.sessionFile;
 			if (!currentSessionFile) {
@@ -344,7 +347,7 @@ export class AgentSessionRuntime {
 			const sessionDir = this.session.sessionManager.getCustomSessionDir();
 			if (!targetLeafId) {
 				const sessionManager = SessionManager.create(this.cwd, sessionDir);
-				sessionManager.newSession({ parentSession: currentSessionFile });
+				sessionManager.newSession({ parentSession: currentSessionFile, rlmDepth });
 				await this.teardownCurrent("fork", sessionManager.getSessionFile());
 				this.apply(
 					await this.createRuntime({
@@ -383,7 +386,7 @@ export class AgentSessionRuntime {
 		const sessionManager = this.session.sessionManager;
 		await this.teardownCurrent("fork", sessionManager.getSessionFile());
 		if (!targetLeafId) {
-			sessionManager.newSession({ parentSession: previousSessionFile });
+			sessionManager.newSession({ parentSession: previousSessionFile, rlmDepth });
 		} else {
 			sessionManager.createBranchedSession(targetLeafId);
 		}

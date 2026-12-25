@@ -67,7 +67,7 @@ A command-line `--approve` or `--no-approve` override applies first. When protec
 Saved decisions use canonical directory paths and live in:
 
 ```text
-~/.prime/agent/trust.json
+<agent-dir>/trust.json
 ```
 
 Use `/trust` to save a decision for future Pi processes.

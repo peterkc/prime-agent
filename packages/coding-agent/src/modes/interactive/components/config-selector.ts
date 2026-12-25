@@ -14,7 +14,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { getProjectConfigDir, getSettingsPath } from "../../../config.ts";
+import { getProjectConfigDir, getSettingsPath, requireProjectConfigDir } from "../../../config.ts";
 import type { PathMetadata, ResolvedPaths, ResolvedResource } from "../../../core/package-manager.ts";
 import type { PackageSource, SettingsManager } from "../../../core/settings-manager.ts";
 import { BUILTIN_PATH_PREFIX, getResourcePathKey } from "../../../core/source-info.ts";
@@ -68,7 +68,7 @@ function formatBaseDir(baseDir: string): string {
 	return displayPath.endsWith("/") ? displayPath : `${displayPath}/`;
 }
 
-function getGroupLabel(metadata: PathMetadata, agentDir: string, projectDir: string): string {
+function getGroupLabel(metadata: PathMetadata, agentDir: string, projectDir: string | undefined): string {
 	if (metadata.origin === "package") {
 		return `${metadata.source} (${metadata.scope})`;
 	}
@@ -79,12 +79,12 @@ function getGroupLabel(metadata: PathMetadata, agentDir: string, projectDir: str
 	if (metadata.source === "auto") {
 		return metadata.scope === "user"
 			? `User (${formatBaseDir(metadata.baseDir ?? agentDir)})`
-			: `Project (${formatBaseDir(metadata.baseDir ?? projectDir)})`;
+			: `Project (${formatBaseDir(metadata.baseDir ?? projectDir ?? "")})`;
 	}
 	return metadata.scope === "user" ? "User settings" : "Project settings";
 }
 
-function buildGroups(resolved: ResolvedPaths, agentDir: string, projectDir: string): ResourceGroup[] {
+function buildGroups(resolved: ResolvedPaths, agentDir: string, projectDir: string | undefined): ResourceGroup[] {
 	const groupMap = new Map<string, ResourceGroup>();
 
 	const addToGroup = (resources: ResolvedResource[], resourceType: ResourceType) => {
@@ -849,7 +849,7 @@ class ResourceList implements Component, Focusable {
 	}
 
 	private getTopLevelBaseDir(scope: "user" | "project"): string {
-		return scope === "project" ? getProjectConfigDir(this.cwd) : this.agentDir;
+		return scope === "project" ? requireProjectConfigDir(this.cwd) : this.agentDir;
 	}
 
 	private getResourcePattern(item: ResourceItem): string {
@@ -893,8 +893,10 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 	) {
 		super();
 
-		this.writeScope = writeScope;
 		const projectDir = getProjectConfigDir(cwd);
+		const hasProject = projectDir !== undefined;
+		this.writeScope = hasProject ? writeScope : "global";
+		const canSwitchScope = hasProject && projectModeAvailable;
 		const groupsByScope = {
 			global: buildGroups(resolvedPaths.global, agentDir, projectDir),
 			project: buildGroups(resolvedPaths.project, agentDir, projectDir),
@@ -904,9 +906,10 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.header = new ConfigSelectorHeader(this.writeScope, projectModeAvailable, {
+		this.header = new ConfigSelectorHeader(this.writeScope, canSwitchScope, {
 			global: getSettingsPath(agentDir),
-			project: join(projectDir, "settings.json"),
+			// Never shown without a project folder: the project scope cannot be selected.
+			project: projectDir === undefined ? "" : join(projectDir, "settings.json"),
 		});
 		this.addChild(this.header);
 		this.addChild(new Spacer(1));
@@ -923,7 +926,7 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this.resourceList.onCancel = onClose;
 		this.resourceList.onExit = onExit;
 		this.resourceList.onToggle = () => requestRender();
-		if (projectModeAvailable) {
+		if (canSwitchScope) {
 			this.resourceList.onSwitchMode = () => {
 				this.switchWriteScope();
 				requestRender();

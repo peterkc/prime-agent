@@ -1,6 +1,6 @@
 # Configuration
 
-Pi supports user-level and project configuration. The shared agent directory defaults to `~/.prime/agent`. The project configuration directory defaults to `.prime/agent` under the working directory. Protected project settings, including the [session directory](sessions.md#control-session-storage), apply only after the final [project trust decision](security.md#understand-project-trust) allows them.
+Pi supports user-level and project configuration. The user agent directory defaults to `agent` under the product home (`PI_AGENT_HOME`, `~/.pi-agent` when unset). The project configuration directory defaults to `.prime/agent` under the working directory. At your home folder, or where `.prime` links there, there is no default project directory: `~/.prime/agent` is not read as project configuration, and local project changes are refused. Settings and sign-ins in the old default user folder, `~/.prime/agent`, are not moved, so the first start looks like a fresh profile. Protected project settings, including the [session directory](sessions.md#control-session-storage), apply only after the final [project trust decision](security.md#understand-project-trust) allows them.
 
 In interactive mode, use `/settings` to change common preferences. For other options, ask Pi to update the configuration or edit the relevant files directly. Run `/reload` after manually changing settings, keybindings, instructions, or resources.
 

@@ -65,61 +65,94 @@ describe("startup with the project and user configuration in the same folder", (
 		"case-only agent alias",
 		"realpath failure",
 	] as const;
-	for (const override of ["cleared", "explicit"] as const) {
-		test.for(cases)(`refuses %s with ${override} agent override before settings`, async (name, ctx) => {
-			const root = mkdtempSync(join(tmpdir(), "pi-config-collision-"));
-			try {
-				const home = join(root, "home");
-				const agentDir = join(home, CONFIG_DIR_NAME);
-				mkdirSync(join(home, ".prime"), { recursive: true });
-				if (name !== "missing agent under project alias") mkdirSync(agentDir, { recursive: true });
-				writeFileSync(join(home, "sentinel"), "unchanged");
-				// test-policy: allow conditional-or-disabled-test -- Case-only aliases do not exist on case-sensitive filesystems.
-				if (name === "case-only agent alias" && !existsSync(home.toUpperCase())) ctx.skip();
-				let cwd = name === "case-only agent alias" && override === "cleared" ? home.toUpperCase() : home;
-				if (name === "home alias") {
-					cwd = join(root, "home-alias");
-					symlinkSync(home, cwd, "dir");
-				} else if (name === "missing agent under project alias") {
-					cwd = join(root, "project");
-					mkdirSync(cwd);
-					symlinkSync(join(home, ".prime"), join(cwd, ".prime"), "dir");
-				}
-				const selectedAgentDir =
-					name === "case-only agent alias" && override === "explicit" ? agentDir.toUpperCase() : agentDir;
-				vi.stubEnv("HOME", home);
-				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? selectedAgentDir : undefined);
-				vi.spyOn(process, "cwd").mockReturnValue(cwd);
-				if (name === "realpath failure") {
-					vi.spyOn(realpathSync, "native").mockImplementation(() => {
-						throw new Error("EACCES");
-					});
-				}
-				const settings = vi.spyOn(SettingsManager, "create").mockImplementation(() => {
-					throw new Error("settings created before refusal");
+	// HOME has no default project folder, so only an explicit project selector can name the user folder there.
+	test.for(cases)("refuses %s before settings", async (name, ctx) => {
+		const root = mkdtempSync(join(tmpdir(), "pi-config-collision-"));
+		try {
+			const home = join(root, "home");
+			const agentDir = join(home, CONFIG_DIR_NAME);
+			mkdirSync(join(home, ".prime"), { recursive: true });
+			if (name !== "missing agent under project alias") mkdirSync(agentDir, { recursive: true });
+			writeFileSync(join(home, "sentinel"), "unchanged");
+			// test-policy: allow conditional-or-disabled-test -- Case-only aliases do not exist on case-sensitive filesystems.
+			if (name === "case-only agent alias" && !existsSync(home.toUpperCase())) ctx.skip();
+			let cwd = home;
+			if (name === "home alias") {
+				cwd = join(root, "home-alias");
+				symlinkSync(home, cwd, "dir");
+			} else if (name === "missing agent under project alias") {
+				cwd = join(root, "project");
+				mkdirSync(cwd);
+				symlinkSync(join(home, ".prime"), join(cwd, ".prime"), "dir");
+			}
+			const selectedAgentDir = name === "case-only agent alias" ? agentDir.toUpperCase() : agentDir;
+			vi.stubEnv("HOME", home);
+			vi.stubEnv(ENV_AGENT_DIR, selectedAgentDir);
+			vi.stubEnv("PI_AGENT_PROJECT_DIR", CONFIG_DIR_NAME);
+			vi.spyOn(process, "cwd").mockReturnValue(cwd);
+			if (name === "realpath failure") {
+				vi.spyOn(realpathSync, "native").mockImplementation(() => {
+					throw new Error("EACCES");
 				});
+			}
+			const settings = vi.spyOn(SettingsManager, "create").mockImplementation(() => {
+				throw new Error("settings created before refusal");
+			});
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				throw new Error(`process.exit(${code})`);
+			}) as typeof process.exit);
+			const before = readdirSync(root, { recursive: true }).sort();
+			await expect(main(name === "home auth help" ? ["auth", "--help"] : [])).rejects.toThrow("process.exit(1)");
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(selectedAgentDir);
+			expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(
+				"Start in a project folder",
+			);
+			expect(settings).not.toHaveBeenCalled();
+			expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
+			expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
+		} finally {
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test.each(["cleared", "explicit", "linked project"] as const)(
+		"starts with the default project lookup where HOME's folder would be the project's (%s)",
+		async (override) => {
+			const root = mkdtempSync(join(tmpdir(), "pi-config-home-"));
+			try {
+				const agentDir = join(root, CONFIG_DIR_NAME);
+				let cwd = root;
+				if (override === "linked project") {
+					// The agent folder is missing, and startup must not create it.
+					cwd = join(root, "project");
+					mkdirSync(join(root, ".prime"));
+					mkdirSync(cwd);
+					symlinkSync(join(root, ".prime"), join(cwd, ".prime"), "dir");
+				} else mkdirSync(agentDir, { recursive: true });
+				vi.stubEnv("HOME", root);
+				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? agentDir : undefined);
+				vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
+				vi.spyOn(process, "cwd").mockReturnValue(cwd);
 				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 				vi.spyOn(console, "log").mockImplementation(() => {});
-				const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 					throw new Error(`process.exit(${code})`);
 				}) as typeof process.exit);
-				const before = readdirSync(root, { recursive: true }).sort();
-				await expect(main(name === "home auth help" ? ["auth", "--help"] : [])).rejects.toThrow("process.exit(1)");
-				expect(exit).toHaveBeenCalledWith(1);
-				expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(selectedAgentDir);
-				expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(
-					"Start in a project folder",
-				);
-				expect(settings).not.toHaveBeenCalled();
-				expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
-				expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
+				await expect(main(["--version"])).rejects.toThrow("process.exit(0)");
+				expect(stderr).not.toHaveBeenCalled();
+				expect(existsSync(agentDir)).toBe(override !== "linked project");
 			} finally {
 				vi.restoreAllMocks();
 				vi.unstubAllEnvs();
 				rmSync(root, { recursive: true, force: true });
 			}
-		});
-	}
+		},
+	);
 
 	test("refuses auth help when --agent-dir selects the project configuration folder", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-config-collision-"));
@@ -150,53 +183,51 @@ describe("startup with the project and user configuration in the same folder", (
 		}
 	});
 
-	test.each(["cleared", "explicit"] as const)(
-		"refuses a HOME session resumed from a project with %s agent override before HOME settings",
-		async (override) => {
-			const root = mkdtempSync(join(tmpdir(), "pi-config-resume-"));
-			try {
-				const home = join(root, "home");
-				const project = join(home, "project");
-				const agentDir = join(home, CONFIG_DIR_NAME);
-				mkdirSync(project, { recursive: true });
-				mkdirSync(agentDir, { recursive: true });
-				writeFileSync(join(home, "sentinel"), "unchanged");
-				const session = SessionManager.create(home, join(root, "sessions"));
-				session.appendMessage({ role: "user", content: "existing message", timestamp: Date.now() });
-				const sessionFile = session.getSessionFile()!;
-				const sourceSession = readFileSync(sessionFile, "utf8");
-				vi.stubEnv("HOME", home);
-				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? agentDir : undefined);
-				vi.stubEnv("PI_OFFLINE", "1");
-				vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
-				vi.spyOn(process, "cwd").mockReturnValue(project);
-				const settings = vi.spyOn(SettingsManager, "create").mockImplementation((cwd) => {
-					if (cwd === home) throw new Error("HOME settings created before refusal");
-					return SettingsManager.inMemory();
-				});
-				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
-				const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-					throw new Error(`process.exit(${code})`);
-				}) as typeof process.exit);
-				const before = readdirSync(home, { recursive: true }).sort();
-				await expect(main(["--no-extensions", "--session", sessionFile, "--print", "not sent"])).rejects.toThrow(
-					"process.exit(1)",
-				);
-				expect(exit).toHaveBeenCalledWith(1);
-				expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(agentDir);
-				expect(settings).toHaveBeenCalledWith(project, agentDir, { projectTrusted: false });
-				expect(settings.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
-				expect(readdirSync(home, { recursive: true }).sort()).toEqual(before);
-				expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
-				expect(readFileSync(sessionFile, "utf8")).toBe(sourceSession);
-			} finally {
-				restoreStdout();
-				vi.restoreAllMocks();
-				vi.unstubAllEnvs();
-				rmSync(root, { recursive: true, force: true });
-			}
-		},
-	);
+	test("refuses a HOME session resumed from a project before HOME settings", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-config-resume-"));
+		try {
+			const home = join(root, "home");
+			const project = join(home, "project");
+			const agentDir = join(home, CONFIG_DIR_NAME);
+			mkdirSync(project, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(join(home, "sentinel"), "unchanged");
+			const session = SessionManager.create(home, join(root, "sessions"));
+			session.appendMessage({ role: "user", content: "existing message", timestamp: Date.now() });
+			const sessionFile = session.getSessionFile()!;
+			const sourceSession = readFileSync(sessionFile, "utf8");
+			vi.stubEnv("HOME", home);
+			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv("PI_AGENT_PROJECT_DIR", CONFIG_DIR_NAME);
+			vi.stubEnv("PI_OFFLINE", "1");
+			vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
+			vi.spyOn(process, "cwd").mockReturnValue(project);
+			const settings = vi.spyOn(SettingsManager, "create").mockImplementation((cwd) => {
+				if (cwd === home) throw new Error("HOME settings created before refusal");
+				return SettingsManager.inMemory();
+			});
+			const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+			const exit = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+				throw new Error(`process.exit(${code})`);
+			}) as typeof process.exit);
+			const before = readdirSync(home, { recursive: true }).sort();
+			await expect(main(["--no-extensions", "--session", sessionFile, "--print", "not sent"])).rejects.toThrow(
+				"process.exit(1)",
+			);
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(stderr.mock.calls.map(([message]) => String(message)).join("\n")).toContain(agentDir);
+			expect(settings).toHaveBeenCalledWith(project, agentDir, { projectTrusted: false });
+			expect(settings.mock.calls.filter(([cwd]) => cwd === home)).toEqual([]);
+			expect(readdirSync(home, { recursive: true }).sort()).toEqual(before);
+			expect(readFileSync(join(home, "sentinel"), "utf8")).toBe("unchanged");
+			expect(readFileSync(sessionFile, "utf8")).toBe(sourceSession);
+		} finally {
+			restoreStdout();
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 
 	test("refuses a print command switching into the user agent folder at the real runtime factory", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-config-runtime-"));
@@ -217,6 +248,7 @@ describe("startup with the project and user configuration in the same folder", (
 			const sourceSession = readFileSync(sessionFile, "utf8");
 			vi.stubEnv("HOME", home);
 			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv("PI_AGENT_PROJECT_DIR", CONFIG_DIR_NAME);
 			vi.stubEnv("PI_OFFLINE", "1");
 			vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
 			vi.spyOn(process, "cwd").mockReturnValue(project);
@@ -312,6 +344,7 @@ describe("startup with the project and user configuration in the same folder", (
 						HOME: home,
 						TMPDIR: root,
 						[ENV_AGENT_DIR]: agentDir,
+						PI_AGENT_PROJECT_DIR: CONFIG_DIR_NAME,
 					},
 					encoding: "utf8",
 					timeout: 10_000,
@@ -336,6 +369,7 @@ describe("startup with the project and user configuration in the same folder", (
 				const project = join(root, "project");
 				mkdirSync(project);
 				vi.stubEnv("HOME", root);
+				vi.stubEnv("PI_AGENT_HOME", undefined);
 				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? join(root, CONFIG_DIR_NAME) : undefined);
 				vi.spyOn(process, "cwd").mockReturnValue(project);
 				const settings = vi.spyOn(SettingsManager, "create").mockReturnValue(SettingsManager.inMemory());
@@ -344,7 +378,8 @@ describe("startup with the project and user configuration in the same folder", (
 					throw new Error(`process.exit(${code})`);
 				}) as typeof process.exit);
 				await expect(main(["--version"])).rejects.toThrow("process.exit(0)");
-				expect(settings).toHaveBeenCalledWith(project, join(root, CONFIG_DIR_NAME), { projectTrusted: false });
+				const userDir = override === "explicit" ? join(root, CONFIG_DIR_NAME) : join(root, ".pi-agent", "agent");
+				expect(settings).toHaveBeenCalledWith(project, userDir, { projectTrusted: false });
 				expect(log).toHaveBeenCalled();
 			} finally {
 				vi.restoreAllMocks();

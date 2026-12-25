@@ -4,7 +4,7 @@
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import chalk from "chalk";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSION_DIR } from "../config.ts";
+import { APP_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
 import { getToolListError, type TuiMode } from "../core/settings-manager.ts";
 
@@ -512,7 +512,7 @@ ${chalk.bold("Environment Variables:")}
   AWS_SECRET_ACCESS_KEY            - AWS secret key for Amazon Bedrock
   AWS_BEARER_TOKEN_BEDROCK         - Bedrock API key (bearer token)
   AWS_REGION                       - AWS region for Amazon Bedrock (e.g., us-east-1)
-  ${ENV_AGENT_DIR.padEnd(32)} - Shared agent directory (default: ~/${CONFIG_DIR_NAME}, overridden by --agent-dir)
+  ${ENV_AGENT_DIR.padEnd(32)} - User agent directory (default: <product home>/agent, overridden by --agent-dir)
   ${ENV_PRODUCT_HOME.padEnd(32)} - Private product home (default: ~/.pi-agent)
   ${ENV_SESSION_DIR.padEnd(32)} - Session storage directory (overridden by --session-dir)
   ${`${ENV_PREFIX}_KERNEL_VENV`.padEnd(32)} - Kernel virtual environment

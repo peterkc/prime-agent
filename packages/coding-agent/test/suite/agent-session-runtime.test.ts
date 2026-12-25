@@ -233,6 +233,40 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(parse(runtime.session.sessionFile!).dir).toBe(sessionDir);
 	});
 
+	it.each([
+		["root", 0],
+		["child", 2],
+		["depthless", undefined],
+	])("marks /new as a root and keeps a %s source's depth through fork and import", async (_name, depth) => {
+		const { runtime, tempDir } = await createRuntimeForTest(() => {});
+		const headerDepth = () => runtime.session.sessionManager.getHeader()?.rlmDepth;
+		expect(headerDepth()).toBe(0);
+		await runtime.newSession();
+		expect(headerDepth()).toBe(0);
+		await runtime.newSession({ parentSession: "parent.jsonl" });
+		expect(headerDepth()).toBe(0);
+
+		const source = join(tempDir, "source.jsonl");
+		const header = { type: "session", version: 3, id: "source", timestamp: new Date(0).toISOString(), cwd: tempDir };
+		const entry = {
+			type: "message",
+			id: "a",
+			parentId: null,
+			timestamp: header.timestamp,
+			message: { role: "user", content: "hi", timestamp: 0 },
+		};
+		writeFileSync(source, `${JSON.stringify({ ...header, rlmDepth: depth })}\n${JSON.stringify(entry)}\n`);
+		await runtime.importFromJsonl(source);
+		const imported = runtime.session.sessionFile!;
+		expect(headerDepth()).toBe(depth);
+		// Before the first message, the fork starts an empty transcript.
+		await runtime.fork("a");
+		expect(headerDepth()).toBe(depth);
+		await runtime.switchSession(imported);
+		await runtime.fork("a", { position: "at" });
+		expect(headerDepth()).toBe(depth);
+	});
+
 	it("clones a session continued in another cwd into that cwd", async () => {
 		const cwd = join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const sessionDir = join(cwd, "custom-sessions");

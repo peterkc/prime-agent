@@ -8,7 +8,14 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
-import { APP_NAME, getAuthPath, getMcpConfigPath, getModelsPath, getProjectConfigDir } from "../../config.ts";
+import {
+	APP_NAME,
+	getAuthPath,
+	getMcpConfigPath,
+	getModelsPath,
+	getProjectConfigDir,
+	noProjectFolderMessage,
+} from "../../config.ts";
 import { validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { ModelRuntime } from "../../core/model-runtime.ts";
 import { ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -31,7 +38,7 @@ import {
 	signInMcpServer,
 } from "./runtime.ts";
 
-const mcpHelp = (globalConfig: string, projectConfig: string) => `${chalk.bold("Usage:")}
+const mcpHelp = (globalConfig: string, projectConfig = "a project mcp.json") => `${chalk.bold("Usage:")}
   ${APP_NAME} mcp add <server> [options] -- <command> [args...]
   ${APP_NAME} mcp add <server> [options] --url <url>
   ${APP_NAME} mcp remove <server> [-l]
@@ -226,7 +233,8 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 	const log = options.log ?? ((line: string) => console.log(line));
 	const error = options.error ?? ((line: string) => console.error(line));
 	const [command, ...rest] = args;
-	const projectConfig = join(getProjectConfigDir(options.cwd), "mcp.json");
+	const projectDir = getProjectConfigDir(options.cwd);
+	const projectConfig = projectDir && join(projectDir, "mcp.json");
 	if (command === undefined || command === "help" || args.includes("--help") || args.includes("-h")) {
 		log(mcpHelp(getMcpConfigPath(options.agentDir), projectConfig));
 		return 0;
@@ -240,7 +248,7 @@ export async function runMcpCommand(args: string[], options: McpCommandOptions):
 	const projectTrusted = new ProjectTrustStore(options.agentDir).get(options.cwd) === true;
 	const loaded = loadMcpConfig({ agentDir: options.agentDir, cwd: options.cwd, projectTrusted });
 	const untrustedNote =
-		!projectTrusted && existsSync(projectConfig)
+		!projectTrusted && projectConfig && existsSync(projectConfig)
 			? `${projectConfig} is ignored because the project is not trusted. Start ${APP_NAME} in the project to trust it.`
 			: undefined;
 	const credentials = options.credentials ?? new McpOAuthCredentialStore();
@@ -356,7 +364,7 @@ function parsePairs(option: string, pairs: string[] | undefined, error: (line: s
 
 function add(
 	args: string[],
-	projectConfig: string,
+	projectConfig: string | undefined,
 	options: McpCommandOptions,
 	log: (line: string) => void,
 	error: (line: string) => void,
@@ -456,6 +464,10 @@ function add(
 
 	const project = values.has("local");
 	const path = project ? projectConfig : getMcpConfigPath(options.agentDir);
+	if (path === undefined) {
+		error(noProjectFolderMessage(options.cwd));
+		return 1;
+	}
 	const scope = project ? "project" : "global";
 	let replaced: boolean;
 	try {
@@ -480,7 +492,7 @@ function add(
 
 function remove(
 	args: string[],
-	projectConfig: string,
+	projectConfig: string | undefined,
 	options: McpCommandOptions,
 	log: (line: string) => void,
 	error: (line: string) => void,
@@ -495,6 +507,10 @@ function remove(
 	const project = parsed.values.has("local");
 	const globalConfig = getMcpConfigPath(options.agentDir);
 	const path = project ? projectConfig : globalConfig;
+	if (path === undefined) {
+		error(noProjectFolderMessage(options.cwd));
+		return 1;
+	}
 	const scope = project ? "project" : "global";
 	let removed: boolean;
 	try {
@@ -520,7 +536,7 @@ async function list(
 	loaded: LoadedMcpConfig,
 	json: boolean,
 	untrustedNote: string | undefined,
-	projectConfig: string,
+	projectConfig: string | undefined,
 	options: McpCommandOptions,
 	credentials: McpOAuthCredentialStore,
 	providerToken: (provider: string) => Promise<string | undefined>,
@@ -574,7 +590,8 @@ async function list(
 		return failed ? 1 : 0;
 	}
 	if (reports.length === 0 && loaded.errors.length === 0) {
-		log(`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)} or ${projectConfig}.`);
+		const project = projectConfig ? ` or ${projectConfig}` : "";
+		log(`No MCP servers configured. Add them to ${getMcpConfigPath(options.agentDir)}${project}.`);
 	}
 	for (const report of reports) {
 		const state =
