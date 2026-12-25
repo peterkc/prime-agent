@@ -12737,6 +12737,10 @@ export class AgentSession {
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				},
 			});
+			// Reload still rebinds shared providers during close, but the replacement must never start.
+			if (this._disposed || this._disposing) {
+				void this._ipythonKernelProvisioner.dispose().catch(() => undefined);
+			}
 			configuredBaseToolDefinitions = createAllToolDefinitions(this._cwd, {
 				questionnaire: {
 					entries: () => this.sessionManager.getBranch(),
@@ -13208,6 +13212,7 @@ export class AgentSession {
 			}
 			// Lifecycle sends must wait for the fence, not inherit its owner.
 			await this._sessionActionCommitContext.exit(() => this._reloadRuntime(options ? "auto" : "manual"));
+			if (this._disposed || this._disposing) return "skipped";
 			if (options) {
 				const errors = this._resourceLoader.getExtensions().errors;
 				await this.sendCustomMessage({
@@ -13223,6 +13228,7 @@ export class AgentSession {
 			this._commitLoadRecord();
 			return "reloaded";
 		} catch (error) {
+			if (this._disposed || this._disposing) return "skipped";
 			if (options && started) {
 				await this.sendCustomMessage({
 					customType: "runtime-auto-reload",

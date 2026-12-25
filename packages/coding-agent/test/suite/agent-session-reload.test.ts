@@ -1,17 +1,22 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, getApiProvider, registerApiProvider } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionBusyError } from "../../src/core/agent-session.js";
+import { createAgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
-import { createDeferred, type HostRequestHandlers } from "../../src/core/kernel/index.js";
+import { createDeferred, type HostRequestHandlers, ReplKernelManager } from "../../src/core/kernel/index.js";
 import { collectReloadInputs, digestReloadInputs, type ReloadLoadRecord } from "../../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.js";
+import { SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
-import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { useKernelPython } from "../helpers/kernel-bootstrap-timeout.js";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.js";
 
@@ -342,8 +347,279 @@ describe("AgentSession guarded reload", () => {
 			await reload;
 		}
 	});
+	it.each(["manual", "automatic", "failing automatic"] as const)(
+		"settles %s resource reload during close without reporting success (peterkc/prime-agent#634)",
+		async (mode) => {
+			const root = mkdtempSync(join(tmpdir(), "close-resource-reload-"));
+			roots.push(root);
+			const other = await createHarness();
+			harnesses.push(other);
+			const { api, streamSimple } = getApiProvider(other.faux.api)!;
+			const loader = makeLoader(root, (pi) => {
+				pi.registerProvider(other.getModel().provider, { api, streamSimple });
+			});
+			await loader.reload();
+			const h = await createHarness({ resourceLoader: loader });
+			harnesses.push(h);
+			const session = h.session as unknown as KernelSession;
+			const original = session._ipythonKernelProvisioner;
+			const originalReload = loader.reload.bind(loader);
+			const loading = createDeferred<void>();
+			const finishLoad = createDeferred<void>();
+			vi.spyOn(loader, "reload").mockImplementation(async () => {
+				loading.resolve();
+				await finishLoad.promise;
+				if (mode === "failing automatic") throw new Error("resource reload failed");
+				await originalReload();
+			});
+			const saving = createDeferred<void>();
+			const finishSave = createDeferred<void>();
+			const shutdown = vi.fn(async () => {
+				saving.resolve();
+				await finishSave.promise;
+			});
+			Reflect.set(original, "managerPromise", Promise.resolve({ shutdown }));
+			const reload =
+				mode === "manual"
+					? h.session.reload()
+					: h.session.autoReload({ changedAreas: ["skills"], isIdle: () => true });
+			void reload.catch(() => undefined);
+			let closing: Promise<void> | undefined;
+			let closed = false;
+			try {
+				await loading.promise;
+				closing = h.session.disposeAsync().then(() => {
+					closed = true;
+				});
+				await saving.promise;
+				finishLoad.resolve();
+				await expect(reload).resolves.toBe(mode === "manual" ? undefined : "skipped");
+				expect(
+					h.session.messages.some(
+						(message) => message.role === "custom" && message.customType === "runtime-auto-reload",
+					),
+				).toBe(false);
+				expect(closed).toBe(false);
+			} finally {
+				finishLoad.resolve();
+				finishSave.resolve();
+				await Promise.allSettled([reload, closing]);
+			}
+			await expect(closing).resolves.toBeUndefined();
+			expect(shutdown).toHaveBeenCalledOnce();
+			if (mode !== "failing automatic") {
+				expect(getApiProvider(api)).toBeDefined();
+				other.setResponses([fauxAssistantMessage("other session still works")]);
+				await other.session.prompt("after close");
+				expect(getMessageText(other.session.messages.at(-1))).toBe("other session still works");
+			}
+		},
+	);
+
+	it.each(["snapshot prewarm", "nested ipython"] as const)(
+		"prevents a replacement kernel start from %s during close (peterkc/prime-agent#634)",
+		async (startup) => {
+			const h = await createHarness({ persistSession: true });
+			harnesses.push(h);
+			if (startup === "snapshot prewarm") {
+				const artifacts = h.sessionManager.getSessionArtifactDir();
+				if (!artifacts) throw new Error("Expected a persistent session");
+				mkdirSync(artifacts, { recursive: true });
+				writeFileSync(join(artifacts, "kernel-state.dill"), "snapshot present");
+			} else {
+				h.setResponses([fauxAssistantMessage("ready")]);
+				await h.session.prompt("ready");
+			}
+			const loader = h.session.resourceLoader;
+			const loading = createDeferred<void>();
+			const finishLoad = createDeferred<void>();
+			vi.spyOn(loader, "reload").mockImplementation(async () => {
+				loading.resolve();
+				await finishLoad.promise;
+			});
+			const saving = createDeferred<void>();
+			const finishSave = createDeferred<void>();
+			const { _ipythonKernelProvisioner: original } = h.session as unknown as KernelSession;
+			const shutdown = () => {
+				saving.resolve();
+				return finishSave.promise;
+			};
+			Reflect.set(original, "managerPromise", Promise.resolve({ shutdown }));
+			const start = vi
+				.spyOn(ReplKernelManager.prototype, "start")
+				.mockRejectedValue(new Error("Unexpected kernel start"));
+			const ensure = vi.spyOn(IpythonKernelProvisioner.prototype, "ensure");
+			const reload = h.session.reload();
+			void reload.catch(() => undefined);
+			let closing: Promise<void> | undefined;
+			let closed = false;
+			let nested: ReturnType<Harness["session"]["runNestedToolCall"]> | undefined;
+			try {
+				await loading.promise;
+				closing = h.session.disposeAsync().then(() => {
+					closed = true;
+				});
+				await saving.promise;
+				finishLoad.resolve();
+				await reload;
+				if (startup === "nested ipython") {
+					const executing = createDeferred<void>();
+					nested = h.session.runNestedToolCall(
+						"closing-python",
+						"ipython",
+						{ code: "print(42)" },
+						undefined,
+						[],
+						() => {
+							executing.resolve();
+						},
+					);
+					await Promise.race([executing.promise, nested]);
+				}
+				expect(closed).toBe(false);
+			} finally {
+				finishLoad.resolve();
+				finishSave.resolve();
+				await Promise.allSettled([reload, closing, nested]);
+				await Promise.allSettled(ensure.mock.results.map(({ value }) => value));
+			}
+			await expect(closing).resolves.toBeUndefined();
+			if (nested) await expect(nested).resolves.toMatchObject({ isError: true });
+			expect(ensure).toHaveBeenCalledOnce();
+			expect(start).not.toHaveBeenCalled();
+		},
+	);
+
+	it("waits for the first kernel when closing after two reloads (peterkc/prime-agent#634)", async () => {
+		const h = await createHarness();
+		harnesses.push(h);
+		const firstShutdown = createDeferred<void>();
+		const first = (h.session as unknown as KernelSession)._ipythonKernelProvisioner;
+		vi.spyOn(first, "dispose").mockReturnValue(firstShutdown.promise);
+		await h.session.reload();
+		await h.session.reload();
+
+		vi.useFakeTimers();
+		let closed = false;
+		const closing = h.session.disposeAsync().then(() => {
+			closed = true;
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(closed).toBe(false);
+		} finally {
+			firstShutdown.resolve();
+			await closing;
+		}
+	});
+
 	describe("real kernel", () => {
 		useKernelPython();
+
+		async function createLeasedRuntime(h: Harness, agentDir: string) {
+			const services = await createAgentSessionServices({
+				cwd: h.sessionManager.getCwd(),
+				agentDir,
+				authStorage: h.authStorage,
+				modelRegistry: h.session.modelRegistry,
+				resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+			});
+			return createAgentSessionRuntime(
+				async () => ({
+					session: h.session,
+					services,
+					diagnostics: services.diagnostics,
+					extensionsResult: services.resourceLoader.getExtensions(),
+				}),
+				{ cwd: services.cwd, agentDir, sessionManager: h.sessionManager },
+			);
+		}
+
+		it("keeps the transcript lease through the pre-reload Python save and exit (peterkc/prime-agent#634)", async () => {
+			vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+			vi.stubEnv("PI_OFFLINE", "1");
+			const h = await createHarness({ persistSession: true });
+			harnesses.push(h);
+			h.sessionManager.flushNow();
+			const sessionFile = h.sessionManager.getSessionFile();
+			const artifacts = h.sessionManager.getSessionArtifactDir();
+			if (!sessionFile || !artifacts) throw new Error("Expected a persistent session");
+			const lock = `${sessionFile}.lock`;
+			const payload = join(artifacts, "kernel-state.dill");
+			const owner = await createLeasedRuntime(h, h.tempDir);
+			const server = createServer();
+			let gate: Socket | undefined;
+			let oldChild: ChildProcess | undefined;
+			let reopened: Awaited<ReturnType<typeof createLeasedRuntime>> | undefined;
+			try {
+				expect(existsSync(lock)).toBe(true);
+				vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+				const writer = await (owner.session as unknown as KernelSession)._ipythonKernelProvisioner.ensure();
+				oldChild = (writer as unknown as { child: ChildProcess }).child;
+				expect(await writer.execute("value = 41")).toMatchObject({ status: "ok" });
+				expect(await writer.snapshotState()).toMatchObject({ saved: expect.arrayContaining(["value"]) });
+				const priorPayload = readFileSync(payload);
+				const atExit = once(oldChild, "exit", { signal: AbortSignal.timeout(10_000) }).then(([code, signal]) => ({
+					code,
+					signal,
+					lockHeld: existsSync(lock),
+					snapshotPublished: !readFileSync(payload).equals(priorPayload),
+				}));
+				void atExit.catch(() => undefined);
+				const listening = once(server, "listening");
+				server.listen(0, "127.0.0.1");
+				await listening;
+				const address = server.address();
+				if (!address || typeof address === "string") throw new Error("Expected a TCP listening address");
+				const installBarrier = `import os as _os
+import socket as _socket
+_replace = _os.replace
+
+def _gated_replace(src, dst):
+    if dst == ${JSON.stringify(payload)}:
+        with _socket.create_connection(('127.0.0.1', ${address.port})) as stream:
+            if stream.recv(1) != b'!':
+                raise OSError('snapshot barrier closed')
+    return _replace(src, dst)
+
+_os.replace = _gated_replace
+value = 42`;
+				expect(await writer.execute(installBarrier)).toMatchObject({ status: "ok" });
+				const connected = once(server, "connection", { signal: AbortSignal.timeout(10_000) });
+				void connected.catch(() => undefined);
+				await owner.session.reload();
+				const closing = owner.dispose();
+				void closing.catch(() => undefined);
+				[gate] = (await connected) as [Socket];
+				expect(readFileSync(payload)).toEqual(priorPayload);
+				expect(existsSync(lock)).toBe(true);
+				gate.end("!");
+				await closing;
+				expect(oldChild.exitCode).toBe(0);
+				await expect(atExit).resolves.toEqual({ code: 0, signal: null, lockHeld: true, snapshotPublished: true });
+				expect(existsSync(lock)).toBe(false);
+
+				const resume = await createHarness({ existingSessionFile: sessionFile });
+				harnesses.push(resume);
+				reopened = await createLeasedRuntime(resume, h.tempDir);
+				const reader = await (reopened.session as unknown as KernelSession)._ipythonKernelProvisioner.ensure();
+				expect(await reader.execute("print(value)")).toMatchObject({ status: "ok", stdout: "42\n" });
+			} finally {
+				gate?.destroy();
+				try {
+					if (oldChild && oldChild.exitCode === null && oldChild.signalCode === null) {
+						const exited = once(oldChild, "exit");
+						oldChild.kill("SIGKILL");
+						await exited;
+					}
+					await reopened?.dispose();
+					await owner.dispose();
+				} finally {
+					if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+					vi.useRealTimers();
+				}
+			}
+		});
 
 		it("TM-04 reports automatic reload, extension errors, and an unsaveable kernel value", async () => {
 			const root = mkdtempSync(join(tmpdir(), "reload-notice-"));

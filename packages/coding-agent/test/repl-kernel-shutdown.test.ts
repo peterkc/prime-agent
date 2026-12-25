@@ -8,6 +8,7 @@ import {
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "../src/core/kernel/shared.js";
+import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 
 type ShutdownInternals = {
 	state: "starting" | "running";
@@ -98,6 +99,74 @@ describe("ReplKernelManager graceful shutdown", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it.each(["unresponsive shutdown", "snapshot failure"] as const)(
+		"joins a predecessor with %s before close resolves (peterkc/prime-agent#634)",
+		async (outcome) => {
+			const snapshotStarted = createDeferred<void>();
+			const releaseSnapshot = createDeferred<void>();
+			const shutdownStarted = createDeferred<void>();
+			const hangs = outcome === "unresponsive shutdown";
+			vi.useFakeTimers();
+			try {
+				const { manager, internals } = configuredManager(
+					async (request, state) => {
+						if (request.type === "snapshot") {
+							snapshotStarted.resolve();
+							await releaseSnapshot.promise;
+							state.handleEvent(
+								hangs
+									? { event: "done", id: request.id, status: "ok", saved: ["value"] }
+									: { event: "done", id: request.id, status: "error", reason: "snapshot write failed" },
+							);
+						} else if (request.type === "shutdown") {
+							shutdownStarted.resolve();
+							if (!hangs) {
+								state.child.exitCode = 0;
+								state.child.emit("exit", 0, null);
+							}
+						}
+					},
+					undefined,
+					true,
+				);
+				const child = internals.child;
+				const writer = new IpythonKernelProvisioner(process.cwd());
+				Reflect.set(writer, "managerPromise", Promise.resolve(manager));
+				const previousDispose = writer.dispose();
+				const replacement = new IpythonKernelProvisioner(process.cwd(), { readyGate: previousDispose });
+				let closed = false;
+				const closing = replacement.dispose().then(() => {
+					closed = true;
+				});
+				try {
+					await snapshotStarted.promise;
+					await vi.advanceTimersByTimeAsync(0);
+					const closedBeforeSnapshot = closed;
+					releaseSnapshot.resolve();
+					await shutdownStarted.promise;
+					if (hangs) {
+						await vi.advanceTimersByTimeAsync(KERNEL_SHUTDOWN_TIMEOUT_MS - 1);
+						expect(closed).toBe(false);
+						expect(child.kill).not.toHaveBeenCalled();
+						await vi.advanceTimersByTimeAsync(1);
+						expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+						expect(closed).toBe(true);
+					} else {
+						await closing;
+						expect(internals.kernelStderr).toContain("state snapshot failed: snapshot write failed");
+					}
+					expect(closedBeforeSnapshot).toBe(false);
+				} finally {
+					releaseSnapshot.resolve();
+					await vi.advanceTimersByTimeAsync(KERNEL_SHUTDOWN_TIMEOUT_MS);
+					await Promise.all([closing, previousDispose]);
+				}
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("refuses internal cells during the final flush and still saves the snapshot", async () => {
 		vi.useFakeTimers();

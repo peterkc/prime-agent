@@ -24,6 +24,7 @@ import type { ExtensionFactory, ExtensionToolContext } from "../src/core/extensi
 import type { KernelBootstrapProgressHandler } from "../src/core/kernel/bootstrap.js";
 import {
 	ATTACHMENT_DISPLAY_MIME,
+	createDeferred,
 	type ExecuteResult,
 	isRecord,
 	KernelBusyAfterInterruptError,
@@ -237,6 +238,35 @@ describe("IpythonKernelProvisioner", () => {
 		expect(provisioner.manager).toBeUndefined();
 	});
 
+	it.each([false, true])(
+		"rejects ensure and silently ignores prewarm after disposal (pending gate: %s)",
+		async (pending) => {
+			const gate = pending ? createDeferred<void>() : undefined;
+			const start = vi
+				.spyOn(ReplKernelManager.prototype, "start")
+				.mockRejectedValue(new Error("Unexpected kernel start"));
+			const warn = vi.spyOn(console, "warn");
+			const error = vi.spyOn(console, "error");
+			const provisioner = new IpythonKernelProvisioner(tempDir, { readyGate: gate?.promise });
+			const disposal = provisioner.dispose();
+			try {
+				await expect(provisioner.ensure()).rejects.toThrow(/aborted/i);
+				provisioner.prewarm();
+				// Drain the fire-and-forget rejection without attaching a test handler to it.
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(start).not.toHaveBeenCalled();
+				expect(warn).not.toHaveBeenCalled();
+				expect(error).not.toHaveBeenCalled();
+			} finally {
+				gate?.resolve();
+				start.mockRestore();
+				warn.mockRestore();
+				error.mockRestore();
+				await disposal;
+			}
+		},
+	);
+
 	it("skips the snapshot when dispose({ snapshot: false }) aborts a startup in flight", async () => {
 		const marker = join(tempDir, "snapshot-flushed");
 		const executeStarted = join(tempDir, "execute-started");
@@ -279,6 +309,67 @@ describe("IpythonKernelProvisioner", () => {
 		release();
 		await Promise.all([started, disposed]);
 		expect(countRuns()).toBe(0); // disposed boot must never spawn a kernel
+	});
+
+	it("aborts pending startup immediately and still waits for a rejected predecessor (peterkc/prime-agent#634)", async () => {
+		const previousDispose = createDeferred<void>();
+		const provisioner = new IpythonKernelProvisioner(tempDir, { readyGate: previousDispose.promise });
+		let startupError: unknown;
+		const starting = provisioner.ensure().catch((error: unknown) => {
+			startupError = error;
+		});
+		let closed = false;
+		const closing = provisioner.dispose().then(() => {
+			closed = true;
+		});
+		vi.useFakeTimers();
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(startupError).toEqual(new Error("Python execution aborted"));
+			expect(closed).toBe(false);
+		} finally {
+			previousDispose.reject(new Error("old kernel teardown failed"));
+			try {
+				await Promise.all([starting, closing]);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+	});
+
+	it("joins a second dispose to the first shutdown and keeps its snapshot option (peterkc/prime-agent#634)", async () => {
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		const saving = createDeferred<void>();
+		const finishSave = createDeferred<void>();
+		const shutdown = vi.fn(async () => {
+			saving.resolve();
+			await finishSave.promise;
+		});
+		Reflect.set(provisioner, "managerPromise", Promise.resolve({ shutdown }));
+		const first = provisioner.dispose();
+		let secondDone = false;
+		const second = provisioner.dispose({ snapshot: false }).then(() => {
+			secondDone = true;
+		});
+		try {
+			await saving.promise;
+			expect(secondDone).toBe(false);
+			expect(shutdown).toHaveBeenCalledExactlyOnceWith({ snapshot: true, drainHostRequests: true });
+		} finally {
+			finishSave.resolve();
+			await Promise.all([first, second]);
+		}
+	});
+
+	it("disposes an unused provisioner immediately without a predecessor (peterkc/prime-agent#634)", async () => {
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		let closed = false;
+		const closing = provisioner.dispose().then(() => {
+			closed = true;
+		});
+		await Promise.resolve();
+		expect(closed).toBe(true);
+		await closing;
 	});
 
 	it("aborting the startup owner before the boot slot prevents the kernel from spawning", async () => {

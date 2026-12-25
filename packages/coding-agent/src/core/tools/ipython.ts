@@ -395,6 +395,7 @@ export interface IpythonToolOptions {
  */
 export class IpythonKernelProvisioner {
 	private managerPromise?: Promise<KernelClient>;
+	private disposePromise?: Promise<void>;
 	/** One per startup. Not requested while only an offline prewarm waits, which then must not set up Python. */
 	private startupIntent = { requested: false };
 	private startedManager?: KernelClient;
@@ -452,8 +453,13 @@ export class IpythonKernelProvisioner {
 	}
 
 	/** Dispose the kernel owned by this provisioner, including one still starting up. */
-	async dispose(options?: { snapshot?: boolean }): Promise<void> {
-		this.disposeSnapshot = options?.snapshot ?? true;
+	dispose(options?: { snapshot?: boolean }): Promise<void> {
+		this.disposePromise ??= this.disposeOnce(options?.snapshot ?? true);
+		return this.disposePromise;
+	}
+
+	private async disposeOnce(snapshot: boolean): Promise<void> {
+		this.disposeSnapshot = snapshot;
 		// Drops a still-queued boot out of the semaphore and short-circuits an
 		// in-flight startKernel before it spawns, so a disposed session's boot
 		// doesn't waste a slot during a fan-out.
@@ -461,6 +467,11 @@ export class IpythonKernelProvisioner {
 		const pending = this.managerPromise;
 		this.managerPromise = undefined;
 		this.startedManager = undefined;
+		// Startup can abort before the previous kernel's final save finishes.
+		// Keep that shutdown in the chain even if this kernel never starts.
+		if (this.options?.readyGate) {
+			await this.options.readyGate.catch(() => undefined);
+		}
 		if (!pending) return;
 		try {
 			const m = await pending;
