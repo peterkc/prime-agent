@@ -6,7 +6,8 @@
 # Labels report state only. They do not block a merge.
 # The review-gate commit status reflects the latest decision for the event head,
 # not the conclusions of separate workflow runs. PRs with the same head commit
-# share that status, so the gate fails while another open PR has the head.
+# share that status, so only PRs into main set it. Reviews from before the last
+# base change do not count: they may have covered a smaller diff.
 name: review-labels
 
 on:
@@ -39,9 +40,10 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          pr=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,labels,isDraft)
+          pr=$(gh pr view "$PR" --repo "$REPO" --json state,headRefOid,labels,isDraft,baseRefName)
           state=$(jq -r .state <<<"$pr")
           head=$(jq -r .headRefOid <<<"$pr")
+          base=$(jq -r .baseRefName <<<"$pr")
           draft=$(jq -r .isDraft <<<"$pr")
           labels=$(jq -c "[.labels[].name]" <<<"$pr")
 
@@ -60,7 +62,11 @@ jobs:
           both_approved=false
           # The gate needs reviews regardless of state. Closed PR labels do not.
           if [ "$GITHUB_JOB" = review-gate ] || [ "$state" = OPEN ]; then
-            reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]')
+            base_changed=$(gh api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" \
+              --jq '.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded") | .created_at' |
+              sort | tail -n 1)
+            reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]' |
+              jq -c --arg since "$base_changed" 'select(.submitted_at > $since)')
             if approved 'orbit-axr[bot]' latest && approved 'orbit-agy[bot]' latest; then
               both_approved=true
             fi
@@ -74,8 +80,8 @@ jobs:
             fi
           fi
 
-          printf 'head=%s\nboth_approved=%s\nwant=%s\nlabels=%s\n' \
-            "$head" "$both_approved" "$want" "$labels" >> "$GITHUB_OUTPUT"
+          printf 'head=%s\nbase=%s\nboth_approved=%s\nwant=%s\nlabels=%s\n' \
+            "$head" "$base" "$both_approved" "$want" "$labels" >> "$GITHUB_OUTPUT"
 
       - name: Set review labels
         env:
@@ -109,7 +115,7 @@ jobs:
 
   review-gate:
     name: review-gate-status
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && github.event.pull_request.base.ref == 'main'
     permissions:
       pull-requests: read
       statuses: write
@@ -136,19 +142,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           REVIEWED_HEAD: ${{ steps.review-state.outputs.head }}
+          LIVE_BASE: ${{ steps.review-state.outputs.base }}
           BOTH_APPROVED: ${{ steps.review-state.outputs.both_approved }}
         run: |
           set -euo pipefail
           state=failure
-          others=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
-            --jq '.[] | select(.head.sha == env.EVENT_HEAD and (.number | tostring) != env.PR) | .number')
           if [ "$REVIEWED_HEAD" != "$EVENT_HEAD" ]; then
             description='The PR head changed after this event.'
-          elif [ -n "$others" ]; then
-            description='Another open PR has this head. Close it, then rerun this gate.'
+          elif [ "$LIVE_BASE" != main ]; then
+            description='This gate passes only for a PR into main.'
           elif [ "$BOTH_APPROVED" = true ]; then
             state=success
             description='Both review bots approved this head.'
