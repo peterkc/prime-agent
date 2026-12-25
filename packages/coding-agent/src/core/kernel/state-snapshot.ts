@@ -49,6 +49,9 @@ export function kernelNotice(
 	}
 }
 
+export const KEPT_SNAPSHOT_NOTICE =
+	"After a new Python cell, the next save keeps the old files as kernel-state.unrestored-<id>.dill and kernel-state.unrestored-<id>.json in the session artifacts, if present.";
+
 /** Default ceiling on a snapshot payload. Over-cap variables are skipped + reported. */
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 /** Default ceiling for one serialized variable. */

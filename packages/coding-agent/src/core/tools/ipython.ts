@@ -24,6 +24,7 @@ import {
 	type ScratchIndex,
 } from "../kernel/index.js";
 import {
+	KEPT_SNAPSHOT_NOTICE,
 	kernelNotice,
 	manifestPathIn,
 	type RestoreResult,
@@ -773,7 +774,7 @@ function formatSnapshotRestoreNotice(
 		? `Saved values were restored for ${result.restored.length} names.`
 		: missingPayload
 			? "No Python snapshot was available; its values are gone."
-			: "The saved state could not be restored. The previous snapshot was kept. After a new Python cell, the next save keeps the old files as kernel-state.unrestored-<id>.dill and kernel-state.unrestored-<id>.json in the session artifacts. Re-create any variables, imports, or loaded data you need.";
+			: `The saved state could not be restored. The previous snapshot was kept. ${KEPT_SNAPSHOT_NOTICE} Re-create any variables, imports, or loaded data you need.`;
 	const failureReason = reason ? ` Reason: ${reason.replace(/[\p{Cc}\u2028\u2029]/gu, " ").slice(0, 300)}` : "";
 	const restart =
 		idleSaveCrashed === undefined
@@ -785,9 +786,10 @@ function formatSnapshotRestoreNotice(
 		idleSaveCrashed === undefined
 			? ""
 			: " Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.";
+	const preservation = result?.failed.length ? ` ${KEPT_SNAPSHOT_NOTICE}` : "";
 	return kernelNotice(
 		"[python-state-restored]",
-		`${restart} ${outcome}${failureReason}${reset}${diagnostics}`,
+		`${restart} ${outcome}${preservation}${failureReason}${reset}${diagnostics}`,
 		"These could not be restored and must be recreated if needed",
 		[...lost],
 	);

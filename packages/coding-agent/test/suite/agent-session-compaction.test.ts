@@ -695,6 +695,8 @@ describe("AgentSession compaction", () => {
 		expect(live).toContain("5000 names are defined.");
 		expect(restored).toMatch(/^\[python-state-restored\]\n\n/);
 		expect(restored).toContain("5000 names were restored.");
+		expect(restored).toContain("kernel-state.unrestored-<id>.dill");
+		expect(restored).toContain("kernel-state.unrestored-<id>.json");
 		for (const text of notices) {
 			expect(text.length).toBeLessThanOrEqual(3000);
 			expect(text).toContain(": line break and control, lost_1,");

@@ -1,0 +1,1 @@
+- Kept saved Python values recoverable when only part of a session snapshot could be restored.

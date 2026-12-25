@@ -328,6 +328,140 @@ kept = _SavedValue()`;
 		}
 	}
 
+	it.each([
+		["close", false],
+		["compaction", false],
+		["idle parking", false],
+		["internal cell", false],
+		["save", true],
+		["close", true],
+		["idle parking", true],
+		["idle wake", true],
+		["missing manifest", true],
+	] as const)("keeps partial state after %s (user cell: %s, peterkc/prime-agent#640)", async (mode, userCell) => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-partial-restore-"));
+		const { payload, manifest } = openSnapshot(snapshotDir);
+		const modulePath = join(snapshotDir, "saved_value.py");
+		const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+			python: python(),
+			snapshotDir,
+			kernelIdleShutdownMinutes: mode.startsWith("idle") ? 1 : undefined,
+		});
+		let verifier: ReplKernelManager | undefined;
+		try {
+			writeFileSync(modulePath, "class Kept:\n    value = 42\n");
+			await seedSnapshot(snapshotDir, "from saved_value import Kept as _Kept\nkept = _Kept()\nplain = 7");
+			if (mode === "missing manifest") rmSync(manifest);
+			if (mode !== "idle wake") fs.renameSync(modulePath, `${modulePath}.away`);
+			vi.useFakeTimers();
+			const manager = await provisioner.ensure();
+			const runIdleTimer = async () => {
+				await vi.advanceTimersByTimeAsync(60_000);
+				await manager.waitForIdleShutdown();
+			};
+			if (mode === "idle wake") {
+				await runIdleTimer();
+				expect(manager.isParkedForIdle).toBe(true);
+			}
+			const originalPayload = readFileSync(payload);
+			const originalManifest = mode === "missing manifest" ? undefined : readFileSync(manifest);
+			if (mode === "idle wake") {
+				fs.renameSync(modulePath, `${modulePath}.away`);
+				const tool = createIpythonTool(snapshotDir, { provisioner });
+				const result = await tool.execute("wake", { code: "fresh = 9\nprint(plain)" });
+				for (const ext of ["dill", "json"]) {
+					expect(result.content).toEqual([
+						{ type: "text", text: expect.stringContaining(`kernel-state.unrestored-<id>.${ext}`) },
+					]);
+				}
+			}
+			expect(provisioner.lastRestore).toMatchObject({
+				restored: ["plain"],
+				failed: [{ name: "kept", reason: expect.stringContaining("ModuleNotFoundError") }],
+			});
+			if (mode !== "idle wake") {
+				// Drain the bootstrap timer. The error cell changes live state without scheduling another snapshot.
+				await vi.advanceTimersByTimeAsync(2_000);
+				await manager.listNamespaceNames();
+				if (userCell)
+					expect((await manager.execute("fresh = 9\nraise ValueError('changed before error')")).status).toBe(
+						"error",
+					);
+			}
+			if (mode === "close") {
+				await provisioner.dispose();
+			} else if (mode === "compaction") {
+				expect(await provisioner.pruneOversizedVariables()).toBeNull();
+			} else if (mode === "idle parking") {
+				await runIdleTimer();
+				expect(manager.isParkedForIdle).toBe(userCell);
+				if (!userCell) expect(manager.isRunning).toBe(true);
+			} else if (mode === "internal cell") {
+				await manager.execute("pass", { internal: true });
+				await vi.advanceTimersByTimeAsync(2_000);
+				await manager.listNamespaceNames(); // Join any write admitted by the internal cell's timer.
+			} else {
+				expect(await manager.snapshotState()).toMatchObject({ saved: ["fresh", "plain"] });
+			}
+			const keptFiles = movedSnapshots(snapshotDir);
+			expect(keptFiles).toHaveLength(userCell ? 1 : 0);
+			const oldPayload = userCell ? join(snapshotDir, keptFiles[0]!) : payload;
+			const oldManifest = oldPayload.replace(/\.dill$/, ".json");
+			expect(readFileSync(oldPayload)).toEqual(originalPayload);
+			if (originalManifest) expect(readFileSync(oldManifest)).toEqual(originalManifest);
+			else expect(existsSync(oldManifest)).toBe(false);
+			expect(JSON.parse(readFileSync(manifest, "utf8")).savedNames).toEqual(
+				userCell ? ["fresh", "plain"] : ["kept", "plain"],
+			);
+			if (mode === "save") {
+				expect((await manager.execute("fresh = 10")).status).toBe("ok");
+				expect(await manager.snapshotState()).toMatchObject({ saved: ["fresh", "plain"] });
+				expect(movedSnapshots(snapshotDir)).toEqual(keptFiles);
+			}
+			fs.renameSync(`${modulePath}.away`, modulePath);
+			await provisioner.dispose({ snapshot: false });
+			verifier = new ReplKernelManager({
+				python: python(),
+				cwd: snapshotDir,
+				snapshot: { path: oldPayload, manifestPath: oldManifest },
+			});
+			expect(await verifier.restoreState()).toMatchObject({ restored: ["kept", "plain"], failed: [] });
+			expect(await verifier.execute("print(kept.value, plain)")).toMatchObject({ status: "ok", stdout: "42 7\n" });
+		} finally {
+			vi.useRealTimers();
+			await verifier?.shutdown();
+			await provisioner.dispose({ snapshot: false });
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves the primary pair restorable if a partial snapshot cannot commit (peterkc/prime-agent#640)", async () => {
+		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-partial-save-failure-"));
+		const { payload, manifest, read } = openSnapshot(snapshotDir);
+		const manager = new ReplKernelManager({
+			python: python(),
+			cwd: snapshotDir,
+			env: { TEST_PARTIAL_PYTHON_RESTORE: "1" },
+			snapshot: { path: payload, manifestPath: manifest, maxBytes: 0 },
+		});
+		try {
+			await seedSnapshot(snapshotDir, `${restorableValue(42)}\nplain = 7`);
+			const original = read();
+			expect(await manager.restoreState()).toMatchObject({ restored: ["plain"], failed: [{ name: "kept" }] });
+			await manager.execute("raise ValueError('do not schedule a debounced snapshot')");
+			expect(await manager.snapshotState()).toBeNull();
+			expect(read()).toEqual(original);
+			const keptFiles = movedSnapshots(snapshotDir);
+			expect(keptFiles).toHaveLength(1);
+			expect(readMovedSnapshot(snapshotDir, keptFiles[0]!)).toEqual(original);
+			await manager.shutdown();
+			await verifyRestored(snapshotDir);
+		} finally {
+			await manager.shutdown();
+			rmSync(snapshotDir, { recursive: true, force: true });
+		}
+	});
+
 	it("preserves the previous snapshot when session startup cannot restore it (peterkc/prime-agent#557)", async () => {
 		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-close-"));
 		const files = openSnapshot(snapshotDir);
@@ -582,7 +716,7 @@ kept = _SavedValue()`;
 				expect(await manager.listNamespaceNames()).toEqual(names);
 				await provisioner.dispose();
 				const manifest = JSON.parse(readFileSync(openSnapshot(snapshotDir).manifest, "utf8"));
-				expect(manifest.savedNames).toEqual(names);
+				expect(manifest.savedNames).toEqual(outcome === "partial" ? ["kept", "plain"] : names);
 				expect(movedSnapshots(snapshotDir)).toEqual([]);
 			}
 		} finally {
