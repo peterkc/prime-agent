@@ -245,19 +245,11 @@ class IpythonKernelProvisioner {
 				}
 				await raceStartupWithAbort(manager.restoreState(), signal);
 			}
-			const result = await manager.execute(bootstrapCode, { signal });
+			const result = await manager.execute(bootstrapCode, { signal, internal: true });
 			if (result.status !== "ok")
 				throw new Error(`Failed to prepare the Python runtime: ${result.error?.evalue ?? result.stderr}`);
 			if (snapshotExisted) {
-				const restored = manager.lastRestoreResult;
-				const failed = restored?.failed.map((entry) => entry.name) ?? [];
-				notices.push(
-					notSaved.length ? `Not saved: ${notSaved.join(", ")}` : "",
-					restored === null
-						? "Kernel snapshot could not be restored; all saved names were lost from the running namespace."
-						: "",
-					failed.length ? `Failed to revive: ${failed.join(", ")}` : "",
-				);
+				if (notSaved.length) notices.push(`Not saved: ${notSaved.join(", ")}`);
 				manager.markRestoredNamespaceFresh();
 			}
 			if (this.replacingKernel) {
@@ -542,7 +534,9 @@ function createIpythonToolDefinition(
 					manager.execute(params.code, { signal, onStream, onExecutionStart }),
 				);
 			} catch (error) {
-				const notice = manager.takeSnapshotPreservationNotice();
+				const notice = [provisioner.takeRestoreNotice(), manager.takeSnapshotPreservationNotice()]
+					.filter(Boolean)
+					.join("\n");
 				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
 				throw error;
 			} finally {

@@ -1,5 +1,6 @@
 import { type ChildProcess, spawnSync } from "node:child_process";
-import {
+import { createHash } from "node:crypto";
+import fs, {
 	chmodSync,
 	existsSync,
 	lstatSync,
@@ -7,14 +8,14 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
-	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
@@ -59,35 +60,65 @@ it.each(["loose mode", "symlink"] as const)("pi-n5ryg.7: does not accept a journ
 	}
 });
 
-it("pi-d9imw: keeps the previous snapshot after a failed retry and bootstrap-only disposal", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "prime-repl-"));
-	const path = join(dir, "kernel-state.dill");
-	const saved = Buffer.from("broken-payload-that-must-not-be-overwritten");
+const oldPayload = Buffer.from("old unreadable snapshot payload");
+const oldManifest = Buffer.from('{"savedNames":["old_value"],"skipped":[]}');
+
+function seedSnapshot(path: string, manifestPath: string): void {
+	writeFileSync(path, oldPayload);
+	writeFileSync(manifestPath, oldManifest);
+}
+
+function expectOldPair(path: string, manifestPath: string): void {
+	expect(readFileSync(path)).toEqual(oldPayload);
+	expect(readFileSync(manifestPath)).toEqual(oldManifest);
+}
+
+function recoveryCopies(path: string): string[] {
+	return readdirSync(dirname(path))
+		.filter((name) => name.startsWith(`${basename(path)}.unrestored-`))
+		.map((name) => join(dirname(path), name));
+}
+
+function expectKeptPair(path: string, manifestPath: string): string {
+	const archives = recoveryCopies(path);
+	expect(archives).toHaveLength(1);
+	const archive = archives[0];
+	expect(readdirSync(archive).sort()).toEqual([basename(path), basename(manifestPath)].sort());
+	expectOldPair(join(archive, basename(path)), join(archive, basename(manifestPath)));
+	return archive;
+}
+
+interface SnapshotWire {
+	child: ChildProcess;
+	executionQueue: Promise<unknown>;
+	protocolRepairPromise: Promise<void>;
+	writeLine(request: Record<string, unknown>): Promise<void>;
+}
+
+it("#639: closes after bootstrap without moving either original, and reopens those files", async () => {
 	const bootstrap = "import rlm";
-	const manager = new ReplKernelManager({
-		python,
-		cwd: dir,
-		orphanJournalParent: dir,
-		bootstrapCode: bootstrap,
-		snapshot: { path, manifestPath: join(dir, "kernel-state.json") },
-	});
-	try {
-		writeFileSync(path, saved);
-		await manager.start();
-		expect(await manager.restoreState()).toBeNull();
-		expect((await manager.execute(bootstrap)).status).toBe("ok");
-		manager.markRestoredNamespaceFresh();
-		await manager.shutdown({ snapshot: true });
-		const retained = readdirSync(dir)
-			.filter((name) => name.startsWith("kernel-state.dill"))
-			.find((name) => readFileSync(join(dir, name)).equals(saved));
-		expect(retained).toMatch(/^kernel-state\.dill\.unrestored-/);
-		const diagnostics = (manager as unknown as { kernelStderr: string }).kernelStderr;
-		expect(diagnostics).toContain(`Previous snapshot retained at ${join(dir, retained!)}.`);
-	} finally {
-		await manager.kill();
-		rmSync(dir, { recursive: true, force: true });
-	}
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		seedSnapshot(path, manifestPath);
+		const reopened = new ReplKernelManager({
+			python,
+			cwd: dirname(path),
+			orphanJournalParent: dirname(path),
+			bootstrapCode: bootstrap,
+			snapshot: { path, manifestPath },
+		});
+		try {
+			for (const attempt of [manager, reopened]) {
+				await attempt.start();
+				expect(await attempt.restoreState()).toBeNull();
+				expect((await attempt.execute(bootstrap, { internal: true })).status).toBe("ok");
+				await attempt.shutdown({ snapshot: true });
+				expectOldPair(path, manifestPath);
+				expect(recoveryCopies(path)).toEqual([]);
+			}
+		} finally {
+			await reopened.kill();
+		}
+	}, bootstrap);
 });
 
 async function withSnapshotKernel(
@@ -114,13 +145,12 @@ async function withSnapshotKernel(
 }
 
 it.each(["timeout", "unsent"] as const)(
-	"pi-d9imw: a restore retry interrupted by %s keeps the snapshot in place",
+	"#639: a restore retry interrupted by %s keeps the snapshot in place",
 	async (mode) => {
-		await withSnapshotKernel(async (manager, path) => {
-			const saved = Buffer.from("previous bytes");
-			writeFileSync(path, saved);
+		await withSnapshotKernel(async (manager, path, manifestPath) => {
+			seedSnapshot(path, manifestPath);
 			expect(await manager.restoreState()).toBeNull();
-			const wire = manager as unknown as { writeLine(request: Record<string, unknown>): Promise<void> };
+			const wire = manager as unknown as SnapshotWire;
 			const write = wire.writeLine;
 			const entered = Promise.withResolvers<void>();
 			const stub = vi.spyOn(wire, "writeLine").mockImplementation(function (this: typeof wire, request) {
@@ -135,37 +165,29 @@ it.each(["timeout", "unsent"] as const)(
 			});
 			if (mode === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 			try {
-				const pending = manager.execute("x = 42");
+				const pending = manager.execute("import rlm", { internal: true });
 				await entered.promise;
 				if (mode === "timeout") await vi.advanceTimersByTimeAsync(RESTORE_EXECUTION_TIMEOUT_MS);
 				expect((await pending).status).toBe("ok");
+				expect(stub.mock.calls.filter(([request]) => request.type === "restore")).toHaveLength(1);
 			} finally {
 				stub.mockRestore();
 				vi.useRealTimers();
 			}
-			// Neither an explicit write nor the final flush may overwrite the file.
-			expect(readFileSync(path)).toEqual(saved);
 			expect(await manager.snapshotState()).toBeNull();
-			await expect(manager.shutdown({ snapshot: true })).rejects.toThrow(`move the previous snapshot at ${path}`);
-			expect(manager.isDefunct).toBe(true);
-			expect(readFileSync(path)).toEqual(saved);
-			// Running the close again finishes.
 			await manager.shutdown({ snapshot: true });
+			expectOldPair(path, manifestPath);
+			expect(recoveryCopies(path)).toEqual([]);
 		});
 	},
 );
 
-it.each(["repair restore times out", "lazy reprovision cannot send restore"] as const)(
-	"pi-d9imw: a queued snapshot keeps the previous bytes when %s",
+it.each(["repair restore times out", "lazy reprovision cannot send restore", "replacement emits corruption"] as const)(
+	"#639: a queued snapshot keeps the previous bytes when %s",
 	async (failure) => {
-		await withSnapshotKernel(async (manager, path) => {
-			const wire = manager as unknown as {
-				child: ChildProcess;
-				executionQueue: Promise<unknown>;
-				writeLine(request: Record<string, unknown>): Promise<void>;
-			};
-			const saved = Buffer.from("previous snapshot at protocol repair");
-			writeFileSync(path, saved);
+		await withSnapshotKernel(async (manager, path, manifestPath) => {
+			const wire = manager as unknown as SnapshotWire;
+			seedSnapshot(path, manifestPath);
 			const cellEntered = Promise.withResolvers<void>();
 			const cell = manager
 				.execute("import asyncio\nprint('ready')\nawait asyncio.Event().wait()", {
@@ -203,13 +225,15 @@ it.each(["repair restore times out", "lazy reprovision cannot send restore"] as 
 					repairStart.reject(new Error("injected repair start failure"));
 				}
 				expect(await Promise.race([restoreEntered.promise.then(() => "restore"), snapshot])).toBe("restore");
-				if (!lazy) {
+				if (failure === "repair restore times out") {
 					await vi.advanceTimersToNextTimerAsync(); // restore deadline
 					await vi.advanceTimersToNextTimerAsync(); // interrupt grace
+				} else if (!lazy) {
+					wire.child.stdout?.emit("data", Buffer.from("invalid-replacement-frame\n"));
 				}
-				const result = await snapshot;
-				expect(readFileSync(path)).toEqual(saved);
-				expect(result).toBeNull();
+				expect(await snapshot).toBeNull();
+				expectOldPair(path, manifestPath);
+				expect(recoveryCopies(path)).toEqual([]);
 			} finally {
 				start.mockRestore();
 				stub.mockRestore();
@@ -217,13 +241,228 @@ it.each(["repair restore times out", "lazy reprovision cannot send restore"] as 
 			}
 
 			expect((await manager.execute("repaired")).result).toBe("True");
-			const backup = `${path}.moved`;
-			renameSync(path, backup);
-			expect((await manager.snapshotState())?.saved).toEqual(["repaired"]);
-			expect(readFileSync(backup)).toEqual(saved);
+			const observed = vi.spyOn(wire, "writeLine").mockImplementation(function (this: SnapshotWire, request) {
+				if (request.type === "snapshot") {
+					expectOldPair(path, manifestPath);
+					expectKeptPair(path, manifestPath);
+				}
+				return write.call(this, request);
+			});
+			try {
+				expect((await manager.snapshotState())?.saved).toEqual(["repaired"]);
+			} finally {
+				observed.mockRestore();
+			}
 		}, "repaired = True");
 	},
 );
+
+it.each(["failed write", "already aborted", "stale write", "written despite abort"] as const)(
+	"#639: a failed restore only unlocks on a current user frame (%s)",
+	async (mode) => {
+		await withSnapshotKernel(async (manager, path, manifestPath) => {
+			seedSnapshot(path, manifestPath);
+			expect(await manager.restoreState()).toBeNull();
+			expect((await manager.execute("import asyncio", { internal: true })).status).toBe("ok");
+			const wire = manager as unknown as SnapshotWire;
+			const write = wire.writeLine;
+			const release = Promise.withResolvers<void>();
+			const accepted = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const onExecutionStart = vi.fn();
+			const abort = new AbortController();
+			const code = "print('entered', flush=True)\nawait asyncio.Event().wait()";
+			const stub = vi.spyOn(wire, "writeLine").mockImplementation(function (this: SnapshotWire, request) {
+				if (request.code !== code) return write.call(this, request);
+				if (mode === "failed write") return Promise.reject(new Error("injected execute write failure"));
+				const sent = write.call(this, request);
+				void sent.then(accepted.resolve, accepted.reject);
+				return sent.then(() => release.promise);
+			});
+			try {
+				if (mode === "already aborted") abort.abort();
+				const cell = manager.execute(code, {
+					signal: abort.signal,
+					onExecutionStart,
+					onStream: () => entered.resolve(),
+				});
+				if (mode === "failed write") {
+					await expect(cell).rejects.toThrow("injected execute write failure");
+					expect(onExecutionStart).toHaveBeenCalledOnce();
+				} else if (mode === "already aborted") {
+					expect((await cell).status).toBe("aborted");
+					expect(onExecutionStart).not.toHaveBeenCalled();
+					expect(stub).not.toHaveBeenCalled();
+				} else {
+					const outcome = cell.catch((error: unknown) => error);
+					await Promise.race([Promise.all([entered.promise, accepted.promise]), outcome]);
+					if (mode === "stale write") {
+						wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+						expect(await outcome).toEqual(
+							expect.objectContaining({ message: expect.stringContaining("Kernel protocol error") }),
+						);
+						await wire.protocolRepairPromise;
+						expect((await manager.execute("import asyncio", { internal: true })).status).toBe("ok");
+					} else {
+						abort.abort();
+						expect(await outcome).toEqual(expect.objectContaining({ status: "aborted" }));
+					}
+					release.resolve();
+				}
+
+				if (mode !== "written despite abort") {
+					expect(await manager.pruneOversizedVariables()).toBeNull();
+					expect(stub.mock.calls.filter(([request]) => request.type === "snapshot")).toEqual([]);
+					expectOldPair(path, manifestPath);
+					expect(recoveryCopies(path)).toEqual([]);
+					expect((await manager.execute("x = 42\nraise ValueError('after write')")).status).toBe("error");
+				}
+				expect(await manager.snapshotState()).not.toBeNull();
+				expectKeptPair(path, manifestPath);
+			} finally {
+				release.resolve();
+				stub.mockRestore();
+			}
+		}, "import asyncio");
+	},
+);
+
+it("#639: publication ENOSPC refuses every queued save and visibly refuses the final save", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		seedSnapshot(path, manifestPath);
+		expect(await manager.restoreState()).toBeNull();
+		expect((await manager.execute("x = 42")).status).toBe("ok");
+		const wire = vi.spyOn(manager as unknown as SnapshotWire, "writeLine");
+		const rename = fs.renameSync;
+		const publish = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
+			if (String(to).startsWith(`${path}.unrestored-`))
+				throw Object.assign(new Error("injected ENOSPC"), { code: "ENOSPC" });
+			rename(from, to);
+		});
+		syncBuiltinESMExports();
+		try {
+			expect(await Promise.all([manager.snapshotState(), manager.pruneOversizedVariables()])).toEqual([null, null]);
+			expect(manager.takeSnapshotPreservationNotice()).toContain("injected ENOSPC");
+			await expect(manager.shutdown({ snapshot: true })).rejects.toThrow("injected ENOSPC");
+			expect(wire.mock.calls.filter(([request]) => request.type === "snapshot")).toEqual([]);
+			expectOldPair(path, manifestPath);
+			expect(readdirSync(dirname(path)).sort()).toEqual([basename(path), basename(manifestPath)].sort());
+		} finally {
+			publish.mockRestore();
+			wire.mockRestore();
+			syncBuiltinESMExports();
+		}
+	});
+});
+
+it("#639: interruption before publication leaves both original digests and no published copy", () => {
+	const dir = mkdtempSync(join(tmpdir(), "prime-recovery-interrupt-"));
+	const path = join(dir, "kernel-state.dill");
+	const manifestPath = join(dir, "kernel-state.json");
+	const module = new URL("../src/kernel/repl-manager.ts", import.meta.url).href;
+	try {
+		seedSnapshot(path, manifestPath);
+		const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
+		const before = [digest(path), digest(manifestPath)];
+		const child = spawnSync(
+			process.execPath,
+			[
+				"--input-type=module",
+				"-e",
+				`
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { ReplKernelManager } from ${JSON.stringify(module)};
+const path = ${JSON.stringify(path)};
+const manifestPath = ${JSON.stringify(manifestPath)};
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+	if (to.startsWith(path + ".unrestored-")) {
+		assert.deepEqual(fs.readdirSync(from).sort(), ["kernel-state.dill", "kernel-state.json"]);
+		process.exit(23);
+	}
+	rename(from, to);
+};
+syncBuiltinESMExports();
+const dir = ${JSON.stringify(dir)};
+const manager = new ReplKernelManager({ python: ${JSON.stringify(python)}, cwd: dir, orphanJournalParent: dir, snapshot: { path, manifestPath } });
+await manager.start();
+assert.equal(await manager.restoreState(), null);
+assert.equal((await manager.execute("x = 42")).status, "ok");
+await manager.shutdown({ snapshot: true });
+`,
+			],
+			{ cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 4_000 },
+		);
+		expect(child.error).toBeUndefined();
+		expect(child.status, child.stderr).toBe(23);
+		expect([digest(path), digest(manifestPath)]).toEqual(before);
+		expect(recoveryCopies(path)).toEqual([]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("#639: preserves once across explicit, debounced and final saves, including copy fallback", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		seedSnapshot(path, manifestPath);
+		expect(await manager.restoreState()).toBeNull();
+		expect((await manager.execute("x = 42")).status).toBe("ok");
+		const link = vi.spyOn(fs, "linkSync").mockImplementation(() => {
+			throw Object.assign(new Error("injected EXDEV"), { code: "EXDEV" });
+		});
+		syncBuiltinESMExports();
+		try {
+			expect((await manager.snapshotState())?.saved).toContain("x");
+		} finally {
+			link.mockRestore();
+			syncBuiltinESMExports();
+		}
+		const recovery = expectKeptPair(path, manifestPath);
+		const snapshotter = manager as unknown as { captureSnapshot(): ReturnType<ReplKernelManager["snapshotState"]> };
+		const capture = snapshotter.captureSnapshot;
+		const finished = Promise.withResolvers<Awaited<ReturnType<ReplKernelManager["snapshotState"]>>>();
+		const debounced = vi.spyOn(snapshotter, "captureSnapshot").mockImplementationOnce(function (
+			this: typeof snapshotter,
+		) {
+			const result = capture.call(this);
+			void result.then(finished.resolve, finished.reject);
+			return result;
+		});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			expect((await manager.execute("y = 43")).status).toBe("ok");
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect((await finished.promise)?.saved).toContain("y");
+			expect(expectKeptPair(path, manifestPath)).toBe(recovery);
+			expect((await manager.execute("z = 44")).status).toBe("ok");
+			await manager.shutdown({ snapshot: true });
+			expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toEqual(["x", "y", "z"]);
+			expect(expectKeptPair(path, manifestPath)).toBe(recovery);
+		} finally {
+			debounced.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+});
+
+it("#639: a healthy restore still replaces the active pair without a recovery directory", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		expect((await manager.execute("x = 41")).status).toBe("ok");
+		expect((await manager.snapshotState())?.saved).toEqual(["x"]);
+		const payload = readFileSync(path);
+		const manifest = readFileSync(manifestPath);
+		await manager.restart();
+		expect((await manager.restoreState())?.restored).toEqual(["x"]);
+		expect((await manager.execute("y = x + 1\ny")).result).toBe("42");
+		await manager.shutdown({ snapshot: true });
+		expect(readFileSync(path)).not.toEqual(payload);
+		expect(readFileSync(manifestPath)).not.toEqual(manifest);
+		expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toEqual(["x", "y"]);
+		expect(recoveryCopies(path)).toEqual([]);
+	});
+});
 
 it("pi-106yx: snapshots valid names and reports skipped namespace keys", async () => {
 	await withSnapshotKernel(async (manager, _path, manifestPath) => {

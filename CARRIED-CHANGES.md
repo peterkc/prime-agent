@@ -1119,6 +1119,38 @@ still needed, including wiring covered by another entry.
   same runtime selection, process custody and tool permissions, and preserves
   saved kernel state and local and global harness data.
 
+## Keep unrevived Python state after a rejected restore (#639)
+
+- **Files:** `packages/prime/src/kernel/repl-manager.ts`,
+  `packages/prime/src/ipython.ts`, `packages/prime/test/repl-manager.test.ts`,
+  `packages/prime/test/ipython.test.ts`.
+- **Reason:** Carry the failed-restore overwrite protection from
+  [fork `main` #632](https://github.com/peterkc/prime-agent/pull/632) into Next's
+  existing startup retry and in-place repair. Closing before a user frame is
+  written leaves the originals where they were. The first post-cell save keeps
+  the previous state before it can dispatch. Unlike Main, Next publishes one
+  staged directory and never moves the originals. The first result names the
+  original paths and planned directory, including when only the payload exists.
+- **Kind:** required integration.
+- **Removal condition:** Remove when the native host preserves the old payload
+  and manifest before a replacement after failed restore, refuses replacement
+  when recovery fails, and reports the recovery location without changing retry.
+
+## Keep unrevived Python state after a partial restore (#644)
+
+- **Files:** `packages/prime/src/kernel/repl-manager.ts`,
+  `packages/prime/src/ipython.ts`, `packages/prime/test/repl-manager.test.ts`,
+  `packages/prime/test/ipython.test.ts`.
+- **Reason:** Carry the successful user-frame requirement from
+  [fork `main` #644](https://github.com/peterkc/prime-agent/pull/644) for partial
+  restores. Next uses the same write check and recovery directory as for a
+  rejected restore. Recovery copies are not deleted automatically. The active
+  payload and manifest still publish separately.
+- **Kind:** required integration.
+- **Removal condition:** Remove when the native host protects partial restores
+  in startup and repair, including queued saves and pruning, and reports the
+  failed values and the exact kept-copy path.
+
 ## Network defaults and privacy capture
 
 - **Files:** `packages/prime/src/network.ts`, `packages/prime/src/ipython.ts`,

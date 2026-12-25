@@ -1,0 +1,1 @@
+- Fixed saving Python variables after a failed or partial restore: `pi-agent` now keeps a copy of the previous saved variables before the first save that would replace them, and the first result says where the copy goes.

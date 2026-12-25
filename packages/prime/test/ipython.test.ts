@@ -5,7 +5,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSy
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
@@ -153,6 +153,15 @@ function positiveProcessId(value: string): number {
 
 function snapshot(runtime: AgentSessionRuntime): string {
 	return join(getAgentDir(), "session-artifacts", runtime.session.sessionId, "kernel-state.dill");
+}
+
+function announcedRecovery(result: ToolResultMessage, path: string, manifestPath: string): string {
+	const output = text(result);
+	expect(output).toContain(path);
+	expect(output).toContain(manifestPath);
+	const planned = output.match(/^Recovery copy planned at (.+)$/m)?.[1];
+	expect(planned).toMatch(`${path}.unrestored-`);
+	return planned!;
 }
 
 interface KernelWire {
@@ -535,27 +544,87 @@ IFS= read -r request
 		}
 	});
 
-	it("pi-d9imw: reports the retained snapshot after a protocol repair rejects it", async () => {
-		const { runtime, cell } = await host();
-		const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
-		expect((await cell("x = 41")).isError).toBe(false);
-		const manager = restores.mock.contexts[0] as ReplKernelManager;
-		const internal = manager as unknown as { child: childProcess.ChildProcess };
-		const path = snapshot(runtime);
-		const saved = Buffer.from("corrupt snapshot at protocol repair");
-		mkdirSync(dirname(path), { recursive: true });
-		writeFileSync(path, saved);
-		internal.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
-		const result = await cell("42");
-		expect(result.isError, text(result)).toBe(false);
-		const dir = dirname(path);
-		const retained = readdirSync(dir).find((name) => name.startsWith("kernel-state.dill.unrestored-"));
-		expect(retained).toBeDefined();
-		const backup = join(dir, retained!);
-		expect(readFileSync(backup)).toEqual(saved);
-		expect(text(result)).toBe(`Previous snapshot retained at ${backup}.\n42`);
-		expect(text(await cell("43"))).toBe("43");
-	});
+	it.each(["partial", "rejected"] as const)(
+		"#639: reports and preserves the %s snapshot after repair",
+		async (mode) => {
+			const { runtime, cell, dir } = await host();
+			const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+			writeFileSync(join(dir, "repair_module.py"), "class Value:\n    pass\n");
+			expect(
+				(await cell("import repair_module as _repair\nx = 41\nfailed_to_revive = _repair.Value()")).isError,
+			).toBe(false);
+			const manager = restores.mock.contexts[0] as ReplKernelManager;
+			const wire = manager as unknown as KernelWire & {
+				child: childProcess.ChildProcess;
+				executionQueue: Promise<unknown>;
+			};
+			const path = snapshot(runtime);
+			const manifestPath = path.replace(/\.dill$/, ".json");
+			expect((await manager.snapshotState())?.saved).toEqual(["failed_to_revive", "x"]);
+			rmSync(join(dir, "repair_module.py"));
+			if (mode === "rejected") writeFileSync(path, "corrupt snapshot at protocol repair");
+			const saved = readFileSync(path);
+			const manifest = readFileSync(manifestPath);
+
+			const entered = Promise.withResolvers<void>();
+			const busy = manager
+				.execute("print('entered', flush=True)\nawait asyncio.Event().wait()", {
+					onStream: () => entered.resolve(),
+				})
+				.catch((error: unknown) => error);
+			await Promise.race([
+				entered.promise,
+				busy.then((error) => {
+					throw error;
+				}),
+			]);
+			const writes = vi.spyOn(wire, "writeLine");
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				const busySlot = wire.executionQueue;
+				const queued = manager.snapshotState();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(wire.executionQueue).not.toBe(busySlot);
+				wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+				expect(await busy).toEqual(
+					expect.objectContaining({ message: expect.stringContaining("Kernel protocol error") }),
+				);
+				expect(await queued).toBeNull();
+				expect(writes.mock.calls.filter(([request]) => request.type === "snapshot")).toEqual([]);
+				expect(readFileSync(path)).toEqual(saved);
+				expect(readFileSync(manifestPath)).toEqual(manifest);
+				expect(readdirSync(dirname(path)).sort()).toEqual([basename(path), basename(manifestPath)].sort());
+
+				const result = await cell("new_value = 42\nnew_value");
+				expect(result.isError, text(result)).toBe(false);
+				expect(text(result)).toContain("Failed to revive: failed_to_revive");
+				const recovery = announcedRecovery(result, path, manifestPath);
+				expect(existsSync(recovery)).toBe(false);
+				// The first snapshot frame must see both originals and the complete archive.
+				writes.mockRestore();
+				const write = wire.writeLine;
+				const observed = vi.spyOn(wire, "writeLine").mockImplementation(function (this: KernelWire, request) {
+					if (request.type === "snapshot") {
+						expect(readFileSync(path)).toEqual(saved);
+						expect(readFileSync(manifestPath)).toEqual(manifest);
+						expect(readFileSync(join(recovery, basename(path)))).toEqual(saved);
+						expect(readFileSync(join(recovery, basename(manifestPath)))).toEqual(manifest);
+					}
+					return write.call(this, request);
+				});
+				try {
+					await runtime.dispose();
+					expect(observed.mock.calls.filter(([request]) => request.type === "snapshot")).toHaveLength(1);
+				} finally {
+					observed.mockRestore();
+				}
+				expect(readFileSync(path)).not.toEqual(saved);
+				expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toContain("new_value");
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it.each(["timeout", "shutdown", "exit"] as const)("W5/pi-n5ryg.7: hung probe stops on %s", async (mode) => {
 		const { runtime, cell, dir } = await host(false);
@@ -836,50 +905,80 @@ finally:
 		expect(text(await cell("42", reopened)).trim()).toBe("42");
 	});
 
-	it.each(["startup failure", "rename failure"] as const)(
-		"pi-d9imw: reports where the previous snapshot stayed after %s",
+	it.each(["bootstrap write failure", "user write succeeds"] as const)(
+		"#639: announces payload-only recovery when the manifest is missing (%s)",
 		async (mode) => {
 			const { runtime, cell } = await host();
 			const path = snapshot(runtime);
-			const dir = dirname(path);
-			mkdirSync(dir, { recursive: true });
-			const saved = Buffer.from("broken snapshot");
+			const manifestPath = path.replace(/\.dill$/, ".json");
+			mkdirSync(dirname(path), { recursive: true });
+			const saved = Buffer.from("broken snapshot without manifest");
 			writeFileSync(path, saved);
-			const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
-			if (mode === "startup failure") {
+			if (mode === "bootstrap write failure") {
 				const wire = ReplKernelManager.prototype as unknown as KernelWire;
 				const write = wire.writeLine;
 				vi.spyOn(wire, "writeLine").mockImplementation(function (this: KernelWire, request) {
 					if (request.type === "execute") return Promise.reject(new Error("injected bootstrap write failure"));
 					return write.call(this, request);
 				});
-				const result = await cell("42");
-				expect(result.isError).toBe(true);
-				expect(text(result)).toContain("injected bootstrap write failure");
-				const retained = readdirSync(dir).find((name) => name.startsWith("kernel-state.dill.unrestored-"));
-				expect(retained).toBeDefined();
-				const backup = join(dir, retained!);
-				expect(readFileSync(backup)).toEqual(saved);
-				expect(text(result)).toContain(`Previous snapshot retained at ${backup}.`);
-			} else {
-				const rename = fs.renameSync;
-				vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-					if (from === path) throw new Error("injected snapshot rename failure");
-					return rename(from, to);
-				});
-				syncBuiltinESMExports();
+			}
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
 				const result = await cell("x = 42");
-				expect(result.isError).toBe(false);
-				const manager = restores.mock.contexts[0] as ReplKernelManager;
-				expect(await manager.snapshotState()).toBeNull();
+				expect(result.isError).toBe(mode === "bootstrap write failure");
+				const recovery = announcedRecovery(result, path, manifestPath);
+				expect(text(result)).toContain("payload-only");
 				expect(readFileSync(path)).toEqual(saved);
+				expect(existsSync(recovery)).toBe(false);
 				await runtime.dispose();
-				expect(readFileSync(path)).toEqual(saved);
-				expect(text(result)).toContain(path);
-				expect(text(result)).toContain("This session will not be saved");
+				if (mode === "bootstrap write failure") {
+					expect(text(result)).toContain("injected bootstrap write failure");
+					expect(readFileSync(path)).toEqual(saved);
+					expect(readdirSync(dirname(path))).toEqual([basename(path)]);
+				} else {
+					expect(readdirSync(recovery)).toEqual([basename(path)]);
+					expect(readFileSync(join(recovery, basename(path)))).toEqual(saved);
+					expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toContain("x");
+				}
+			} finally {
+				vi.useRealTimers();
 			}
 		},
 	);
+
+	it("#639: retries on the next tool call after a child exits during restore", async () => {
+		const { runtime, cell, open } = await host();
+		expect((await cell("x = 41")).isError).toBe(false);
+		const file = runtime.session.sessionFile;
+		if (!file) throw new Error("Expected a saved session file");
+		await runtime.dispose();
+		const path = snapshot(runtime);
+		const manifestPath = path.replace(/\.dill$/, ".json");
+		const payload = readFileSync(path);
+		const manifest = readFileSync(manifestPath);
+		const wire = ReplKernelManager.prototype as unknown as KernelWire & { child: childProcess.ChildProcess };
+		const write = wire.writeLine;
+		let attempts = 0;
+		const transport = vi.spyOn(wire, "writeLine").mockImplementation(function (this: typeof wire, request) {
+			if (request.type === "restore" && ++attempts === 1) {
+				return write
+					.call(this, { ...request, type: "execute", code: "import asyncio\nawait asyncio.Event().wait()" })
+					.then(() => {
+						this.child.kill();
+					});
+			}
+			return write.call(this, request);
+		});
+		const reopened = await open(SessionManager.open(file));
+		expect((await cell("x", reopened)).isError).toBe(true);
+		expect(attempts).toBe(1);
+		expect(transport.mock.calls.filter(([request]) => request.type === "snapshot")).toEqual([]);
+		expect(readFileSync(path)).toEqual(payload);
+		expect(readFileSync(manifestPath)).toEqual(manifest);
+		expect(readdirSync(dirname(path)).sort()).toEqual([basename(path), basename(manifestPath)].sort());
+		expect(text(await cell("x", reopened)).trim()).toBe("41");
+		expect(attempts).toBe(2);
+	});
 
 	it("R2-5: a hanging interpreter probe reports its timeout", async () => {
 		const { cell, dir } = await host(false);
@@ -1085,7 +1184,8 @@ finally:
 		const result = await cell("'x' in globals()", reopened);
 		expect(result.isError).toBe(false);
 		expect(text(result)).toContain("could not be restored; all saved names were lost");
-		expect(text(result)).toContain("Previous snapshot retained at");
+		announcedRecovery(result, path, path.replace(/\.dill$/, ".json"));
+		expect(text(result)).toContain("Failed to revive: x");
 		expect(text(result)).toContain("False");
 		expect(text(await cell("42", reopened)).trim()).toBe("42");
 	});
@@ -1200,13 +1300,22 @@ finally:
 				await runtime.dispose();
 				current = await open(SessionManager.open(file));
 			}
+			const path = snapshot(current);
+			const manifestPath = path.replace(/\.dill$/, ".json");
+			const oldPayload = readFileSync(path);
+			const oldManifest = readFileSync(manifestPath);
 			const restored = await cell("x", current);
 			expect(restored.isError).toBe(false);
 			expect(text(restored)).toContain("41");
 			expect(text(restored)).toContain("Not saved: _lost, unsavable");
 			expect(text(restored)).toContain("Failed to revive: failed_to_revive");
-			const next = await cell("x", current);
+			const recovery = announcedRecovery(restored, path, manifestPath);
+			const next = await cell("replacement_value = 42\nx", current);
 			expect(text(next).trim()).toBe("41");
+			await current.dispose();
+			expect(readFileSync(join(recovery, basename(path)))).toEqual(oldPayload);
+			expect(readFileSync(join(recovery, basename(manifestPath)))).toEqual(oldManifest);
+			expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toContain("replacement_value");
 		},
 	);
 
