@@ -143,17 +143,15 @@ jobs:
         run: |
           set -euo pipefail
           state=failure
+          others=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.head.sha == env.EVENT_HEAD and (.number | tostring) != env.PR) | .number')
           if [ "$REVIEWED_HEAD" != "$EVENT_HEAD" ]; then
             description='The PR head changed after this event.'
+          elif [ -n "$others" ]; then
+            description='Another open PR has this head. Close it, then rerun this gate.'
           elif [ "$BOTH_APPROVED" = true ]; then
-            others=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
-              --jq '.[] | select(.head.sha == env.EVENT_HEAD and (.number | tostring) != env.PR) | .number')
-            if [ -n "$others" ]; then
-              description='Another open PR has this head. Close it, then rerun this gate.'
-            else
-              state=success
-              description='Both review bots approved this head.'
-            fi
+            state=success
+            description='Both review bots approved this head.'
           else
             description='Both review bots must approve this head.'
           fi
