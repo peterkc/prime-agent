@@ -230,7 +230,13 @@ import {
 import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ, guardedOrigins, isGuardedResponse } from "./guarded-turn.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
 import type { HostRequestHandlers, KernelSentAgentMessage, PythonToolCallContext } from "./kernel/index.js";
-import { kernelNotice, type RestoreResult, readSnapshotManifest, snapshotPathIn } from "./kernel/state-snapshot.js";
+import {
+	kernelNotice,
+	PARTIAL_RESTORE_NOTICE,
+	type RestoreResult,
+	readSnapshotManifest,
+	snapshotPathIn,
+} from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
 import {
@@ -10399,7 +10405,7 @@ export class AgentSession {
 				: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
 		const content = kernelNotice(
 			"[python-state-restored]",
-			description,
+			result.failed.length ? `${description} ${PARTIAL_RESTORE_NOTICE}` : description,
 			"These could not be restored and must be recreated if needed",
 			lostNames,
 		);

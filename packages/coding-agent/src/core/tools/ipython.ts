@@ -26,6 +26,7 @@ import {
 import {
 	kernelNotice,
 	manifestPathIn,
+	PARTIAL_RESTORE_NOTICE,
 	type RestoreResult,
 	readSnapshotManifest,
 	snapshotPathIn,
@@ -785,9 +786,10 @@ function formatSnapshotRestoreNotice(
 		idleSaveCrashed === undefined
 			? ""
 			: " Process state was reset: the working directory (cwd), os.environ, sys.path, and module configuration.";
+	const preservation = result?.failed.length ? ` ${PARTIAL_RESTORE_NOTICE}` : "";
 	return kernelNotice(
 		"[python-state-restored]",
-		`${restart} ${outcome}${failureReason}${reset}${diagnostics}`,
+		`${restart} ${outcome}${preservation}${failureReason}${reset}${diagnostics}`,
 		"These could not be restored and must be recreated if needed",
 		[...lost],
 	);

@@ -1,14 +1,19 @@
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import * as fs from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BASH_ACTIVITY_DISPLAY_MIME, type HostRequestHandlers, ReplKernelManager } from "../src/core/kernel/index.js";
 import {
 	createDeferred,
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
+	type KernelManagerOptions,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "../src/core/kernel/shared.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
+
+vi.mock("node:fs", { spy: true });
 
 type ShutdownInternals = {
 	state: "starting" | "running";
@@ -45,7 +50,7 @@ type ShutdownInternals = {
 function configuredManager(
 	onSend: (request: Record<string, unknown>, internals: ShutdownInternals) => void | Promise<void>,
 	hostHandlers?: HostRequestHandlers,
-	withSnapshot = false,
+	withSnapshot: boolean | KernelManagerOptions["snapshot"] = false,
 	kernelIdleShutdownMinutes?: number | "off",
 ): {
 	manager: ReplKernelManager;
@@ -55,7 +60,12 @@ function configuredManager(
 		cwd: process.cwd(),
 		hostHandlers,
 		kernelIdleShutdownMinutes,
-		snapshot: withSnapshot ? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" } : undefined,
+		snapshot:
+			typeof withSnapshot === "boolean"
+				? withSnapshot
+					? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" }
+					: undefined
+				: withSnapshot,
 	});
 	const internals = manager as unknown as ShutdownInternals;
 	const child = Object.assign(new EventEmitter(), {
@@ -487,6 +497,77 @@ function holdIdleRequest(internals: ShutdownInternals) {
 }
 
 describe("ReplKernelManager idle shutdown", () => {
+	it.each(["snapshot", "idle_shutdown"] as const)(
+		"does not send %s after a failed recovery copy and can try again (peterkc/prime-agent#640)",
+		async (writer) => {
+			const dir = mkdtempSync(join(tmpdir(), "prime-agent-preserve-fault-"));
+			const path = join(dir, "kernel-state.dill");
+			const manifestPath = join(dir, "kernel-state.json");
+			const requests: unknown[] = [];
+			const { manager, internals } = configuredManager(
+				(request, kernel) => {
+					requests.push(request.type);
+					kernel.handleEvent({
+						event: "done",
+						id: request.id,
+						status: request.type === "idle_shutdown" || request.type === "execute" ? "error" : "ok",
+						restored: ["plain"],
+						failed: [{ name: "kept", reason: "missing module" }],
+						saved: ["plain"],
+					});
+				},
+				undefined,
+				{ path, manifestPath },
+				1,
+			);
+			const { linkSync, copyFileSync } = await vi.importActual<typeof fs>("node:fs");
+			const link = vi.spyOn(fs, "linkSync").mockImplementation((from, to) => {
+				if (from === manifestPath) throw Object.assign(new Error("test links unsupported"), { code: "ENOTSUP" });
+				linkSync(from, to);
+			});
+			const copy = vi.spyOn(fs, "copyFileSync").mockImplementation((from, to, mode) => {
+				if (from !== manifestPath) return copyFileSync(from, to, mode);
+				writeFileSync(to, "partial copy", { flag: "wx" });
+				throw Object.assign(new Error("test interrupted manifest copy"), { code: "EIO" });
+			});
+			vi.useFakeTimers();
+			try {
+				writeFileSync(path, "old payload");
+				writeFileSync(manifestPath, "old manifest");
+				expect(await manager.restoreState()).toMatchObject({ failed: [{ name: "kept" }] });
+				await manager.execute("pass");
+				internals.idleShutdownSupported = writer === "idle_shutdown";
+				internals.resetIdleShutdownTimer();
+				const save = async () => {
+					if (writer === "snapshot") return manager.snapshotState();
+					await vi.advanceTimersByTimeAsync(60_000);
+					await manager.waitForIdleShutdown();
+				};
+				await save();
+				expect(requests).toEqual(["restore", "execute"]);
+				expect(readdirSync(dir).sort()).toEqual(["kernel-state.dill", "kernel-state.json"]);
+				expect(readFileSync(path, "utf8")).toBe("old payload");
+				expect(readFileSync(manifestPath, "utf8")).toBe("old manifest");
+				expect(internals.kernelStderr).toContain("test interrupted manifest copy");
+				copy.mockRestore();
+				await save();
+				expect(requests).toEqual(["restore", "execute", writer]);
+				const kept = readdirSync(dir).filter((name) => name.startsWith("kernel-state.unrestored-"));
+				expect(kept).toHaveLength(2);
+				const payload = kept.find((name) => name.endsWith(".dill"))!;
+				expect(kept).toContain(payload.replace(/\.dill$/, ".json"));
+				expect(readFileSync(join(dir, payload), "utf8")).toBe("old payload");
+				expect(readFileSync(join(dir, payload.replace(/\.dill$/, ".json")), "utf8")).toBe("old manifest");
+			} finally {
+				copy.mockRestore();
+				link.mockRestore();
+				await manager.kill();
+				vi.useRealTimers();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it.each([
 		["parks a late commit and tells sent and queued cells to retry", true],
 		["reports an ordinary crash when a late cell exits before the idle decline arrives", false],

@@ -5,8 +5,11 @@ import type { ChildProcess } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
+	constants,
+	copyFileSync,
 	existsSync,
 	fchmodSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -131,19 +134,32 @@ interface InternalExecuteResult extends ExecuteResult {
 	snapshotSkipped?: boolean;
 }
 
+// A defined userCellSent means the old snapshot still needs to be kept before writing.
 type SnapshotWriteState =
 	| { readonly kind: "unrestored" }
 	| { readonly kind: "failed"; readonly reason: string; userCellSent: boolean; reported?: true }
-	| { readonly kind: "ready"; readonly restored?: RestoreResult };
+	| { readonly kind: "ready"; readonly restored?: RestoreResult; userCellSent?: boolean };
 
 function unrestoredPath(path: string, id: string): string {
 	const extension = extname(path);
 	return `${path.slice(0, path.length - extension.length)}.unrestored-${id}${extension}`;
 }
 
-function moveSnapshotFile(from: string, to: string): boolean {
+function keepSnapshotFile(from: string, to: string, keepOriginal: boolean): boolean {
 	if (!lstatSync(from, { throwIfNoEntry: false })) return false;
-	renameSync(from, to);
+	if (keepOriginal) {
+		try {
+			linkSync(from, to);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+			try {
+				copyFileSync(from, to, constants.COPYFILE_EXCL);
+			} catch (copyError) {
+				if ((copyError as NodeJS.ErrnoException).code !== "EEXIST") rmSync(to, { force: true });
+				throw copyError;
+			}
+		}
+	} else renameSync(from, to);
 	return true;
 }
 
@@ -1360,7 +1376,8 @@ export class ReplKernelManager {
 							requestFields.type === "execute" &&
 							!opts.internal &&
 							this.snapshotWrite === writeState &&
-							writeState.kind === "failed"
+							writeState.kind !== "unrestored" &&
+							writeState.userCellSent === false
 						) {
 							writeState.userCellSent = true;
 						}
@@ -1953,34 +1970,34 @@ export class ReplKernelManager {
 
 	private prepareSnapshotWrite(): boolean {
 		const cfg = this.options.snapshot;
-		if (!cfg || this.snapshotWrite.kind === "unrestored") return false;
-		if (this.snapshotWrite.kind === "ready") return true;
-		if (!this.snapshotWrite.userCellSent) return false;
+		const state = this.snapshotWrite;
+		if (!cfg || state.kind === "unrestored" || state.userCellSent === false) return false;
+		if (state.userCellSent === undefined) return true;
+		const keepOriginal = state.kind === "ready";
 
 		const id = uuid();
 		const payload = unrestoredPath(cfg.path, id);
 		const manifest = unrestoredPath(cfg.manifestPath, id);
-		let movedPayload = false;
+		let keptPayload = false;
 		try {
 			if (existsSync(payload) || existsSync(manifest)) throw new Error("Recovery destination already exists");
-			movedPayload = moveSnapshotFile(cfg.path, payload);
-			moveSnapshotFile(cfg.manifestPath, manifest);
+			keptPayload = keepSnapshotFile(cfg.path, payload, keepOriginal);
+			keepSnapshotFile(cfg.manifestPath, manifest, keepOriginal);
 		} catch (error) {
-			this.appendKernelDiagnostic(
-				`Could not move the previous Python snapshot aside; not saving: ${errorMessage(error)}`,
-			);
-			if (movedPayload) {
+			const action = keepOriginal ? "keep the previous Python snapshot" : "move the previous Python snapshot aside";
+			this.appendKernelDiagnostic(`Could not ${action}; not saving: ${errorMessage(error)}`);
+			if (keptPayload) {
 				try {
-					renameSync(payload, cfg.path);
+					if (keepOriginal) rmSync(payload);
+					else renameSync(payload, cfg.path);
 				} catch (rollbackError) {
-					this.appendKernelDiagnostic(
-						`Could not move ${payload} back to ${cfg.path}; not saving: ${errorMessage(rollbackError)}`,
-					);
+					const undo = keepOriginal ? `remove ${payload}` : `move ${payload} back to ${cfg.path}`;
+					this.appendKernelDiagnostic(`Could not ${undo}; not saving: ${errorMessage(rollbackError)}`);
 				}
 			}
 			return false;
 		}
-		this.snapshotWrite = { kind: "ready" };
+		this.snapshotWrite = keepOriginal ? { kind: "ready", restored: state.restored } : { kind: "ready" };
 		return true;
 	}
 
@@ -2080,7 +2097,9 @@ export class ReplKernelManager {
 				path: cfg.path,
 			};
 			this.pendingRestore = false;
-			this.snapshotWrite = { kind: "ready", restored };
+			this.snapshotWrite = restored.failed.length
+				? { kind: "ready", restored, userCellSent: false }
+				: { kind: "ready", restored };
 			return restored;
 		} catch (error) {
 			const reason = errorMessage(error);
@@ -2168,6 +2187,7 @@ export class ReplKernelManager {
 				const child = this.child;
 				if (!child || !this.isRunning || this.teardownInFlight > 0) return;
 				if (!this.canParkKernel()) return;
+				if (!this.prepareSnapshotWrite()) return this.resetIdleShutdownTimer();
 				this.clearSnapshotTimer();
 				this.requestIdleShutdown(child);
 			},
@@ -2186,6 +2206,7 @@ export class ReplKernelManager {
 			!this.hasBackgroundWork &&
 			!this.protocolRepairPromise &&
 			this.snapshotWrite.kind === "ready" &&
+			this.snapshotWrite.userCellSent !== false &&
 			!this.pendingRebootstrap
 		);
 	}
