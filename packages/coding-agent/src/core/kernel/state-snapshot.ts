@@ -49,7 +49,7 @@ export function kernelNotice(
 	}
 }
 
-export const PARTIAL_RESTORE_NOTICE =
+export const KEPT_SNAPSHOT_NOTICE =
 	"After a new Python cell, the next save keeps the old files as kernel-state.unrestored-<id>.dill and kernel-state.unrestored-<id>.json in the session artifacts, if present.";
 
 /** Default ceiling on a snapshot payload. Over-cap variables are skipped + reported. */

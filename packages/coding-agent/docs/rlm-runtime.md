@@ -235,7 +235,7 @@ If a restore succeeds with missing values, the kernel keeps what it revived. The
 
 If the whole Python snapshot cannot be restored, the kernel starts fresh. The next Python or ACP MCP tool result that completes tells you that the old files are kept and gives their recovery naming pattern. An aborted ACP MCP call leaves the notice for a later result. If you close before that result, the notice is not recorded. Before a user cell is sent, closing or compacting leaves the unrestored files untouched and the kernel does not park. After a user cell, the next snapshot first moves the previous payload and its manifest, if present, to the same recovery naming pattern. If the move fails, Prime Agent does not write a new snapshot.
 
-Prime Agent keeps recovery files in the session artifacts until the session is deleted. The copy fallback can add up to 256 MiB of payload data per partial restore, plus its manifest.
+Prime Agent keeps recovery files in the session artifacts until the session is deleted. Each kept pair retains the old payload (up to 256 MiB by default) and its manifest, if present, whether the files were linked, copied, or moved.
 
 To recover a retained snapshot, close the session first. Keep a separate copy of any current snapshot you want to keep. Rename the retained files back to `kernel-state.dill` and `kernel-state.json` in the session artifacts, then reopen the session. If the retained snapshot has no manifest, remove or set aside the current manifest so it does not describe the wrong payload. Do not replace the files while the kernel is live: its next save can overwrite them.
 

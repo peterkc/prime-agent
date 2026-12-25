@@ -231,8 +231,8 @@ import { GUARDED_ORIGIN, GUARDED_PROBE, GUARDED_READ, guardedOrigins, isGuardedR
 import { resolveImageModelOverride } from "./image-model-routing.js";
 import type { HostRequestHandlers, KernelSentAgentMessage, PythonToolCallContext } from "./kernel/index.js";
 import {
+	KEPT_SNAPSHOT_NOTICE,
 	kernelNotice,
-	PARTIAL_RESTORE_NOTICE,
 	type RestoreResult,
 	readSnapshotManifest,
 	snapshotPathIn,
@@ -10405,7 +10405,7 @@ export class AgentSession {
 				: "Your previous Python kernel state could not be revived; the kernel is starting fresh, so re-create any variables, imports, or loaded data you need.";
 		const content = kernelNotice(
 			"[python-state-restored]",
-			result.failed.length ? `${description} ${PARTIAL_RESTORE_NOTICE}` : description,
+			result.failed.length ? `${description} ${KEPT_SNAPSHOT_NOTICE}` : description,
 			"These could not be restored and must be recreated if needed",
 			lostNames,
 		);
