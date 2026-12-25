@@ -1171,7 +1171,6 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/trust-manager.test.ts`
   - `packages/prime/docs/privacy.md`
   - `packages/prime/test/cli.test.ts`
-  - `packages/prime/README.md`
   - `packages/prime/test/ipython.test.ts`
   - `packages/prime/runtime/src/rlm/mcp_base.py`
   - `packages/prime/runtime/src/rlm/harness.py`
@@ -1199,6 +1198,8 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/suite/agent-session-runtime.test.ts`
   - `packages/prime/test/daemon/attach.test.ts`
   - `packages/prime/test/daemon/cotal.test.ts`
+  - `packages/prime/test/daemon/rlm-host.test.ts`
+  - `packages/prime/README.md`
 - **Reason:** New saved plain sessions record `rlmDepth: 0`, the header field
   extensions use to tell a root from a child. Forks keep the source value or its
   absence, and opening, importing or resuming never adds one. The mark is not

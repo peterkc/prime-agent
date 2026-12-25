@@ -513,7 +513,6 @@ class ResourceList implements Component, Focusable {
 	}
 
 	private toggleResource(item: ResourceItem): boolean | undefined {
-		if (item.metadata.scope === "project" && getProjectConfigDir(this.cwd) === undefined) return undefined;
 		if (this.writeScope === "project") {
 			const state = this.getNextOverrideState(item);
 			if (!this.setProjectResourceOverride(item, state)) return undefined;

@@ -136,6 +136,7 @@ describe("startup with the project and user configuration in the same folder", (
 				} else mkdirSync(agentDir, { recursive: true });
 				vi.stubEnv("HOME", root);
 				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? agentDir : undefined);
+				vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
 				vi.spyOn(process, "cwd").mockReturnValue(cwd);
 				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 				vi.spyOn(console, "log").mockImplementation(() => {});

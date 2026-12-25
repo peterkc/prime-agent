@@ -663,7 +663,7 @@ try:
 except RuntimeError as e:
     print(e)`;
 
-it("keeps the non-daemon Python tool and no-depth header behavior", async () => {
+it("keeps the non-daemon Python tool and marks the session as a root", async () => {
 	const { faux, runtime } = await modelFixture();
 	const manager = SessionManager.create(dir, join(dir, "inline"));
 	setSettings();
@@ -684,7 +684,7 @@ ${depthProbe}`),
 	await inline.session.prompt("run inline");
 	expect(output(inline.session)).toContain("ordinary Python 42");
 	expect(output(inline.session)).toContain("rlm.run");
-	expect(manager.getHeader()).not.toHaveProperty("rlmDepth");
+	expect(manager.getHeader()).toMatchObject({ rlmDepth: 0 });
 });
 
 const seed = py(`

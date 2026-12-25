@@ -296,6 +296,12 @@ describe("pi mcp", () => {
 			expect(refused.output).toContain("home folder");
 		}
 		expect((await call(["--help"])).output).not.toContain(main);
+		const untrusted = await call(["list"]);
+		expect(untrusted.output).not.toContain("main");
+		expect(untrusted.output).not.toContain("undefined");
+		expect(untrusted.output).not.toContain("not trusted");
+		// Trusting HOME must not make another build's user folder a project layer.
+		new ProjectTrustStore(agentDir).set(home, true);
 		expect((await call(["list"])).output).not.toContain("main");
 		expect((await call(["add", "global", "--", "node", "server.js"])).exitCode).toBe(0);
 		expect((await call(["remove", "global"])).exitCode).toBe(0);

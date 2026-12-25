@@ -12,7 +12,6 @@ import {
 	getSettingsPath,
 	LocationError,
 	noProjectFolderMessage,
-	requireProjectConfigDir,
 } from "../config.ts";
 import { writeFileAtomicSync } from "../utils/atomic-file.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
@@ -291,7 +290,7 @@ export class FileSettingsStorage implements SettingsStorage {
 	}
 
 	assertProjectWritable(): void {
-		requireProjectConfigDir(this.cwd);
+		if (this.projectSettingsPath === undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
 	}
 
 	private withPathLock(

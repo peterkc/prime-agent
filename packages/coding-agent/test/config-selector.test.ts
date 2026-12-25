@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setKeybindings } from "@earendil-works/pi-tui";
@@ -82,6 +82,42 @@ describe("config selector search", () => {
 			prompts: [],
 			themes: [],
 		};
+
+		// An ancestor .agents skill is project scoped, and HOME has nowhere to save its override.
+		const agents = join(home, ".agents");
+		const projectPaths: ResolvedPaths = {
+			extensions: [],
+			skills: [
+				{
+					path: join(agents, "skills", "fixture", "SKILL.md"),
+					enabled: true,
+					metadata: { source: "auto", scope: "project", origin: "top-level", baseDir: agents },
+				},
+			],
+			prompts: [],
+			themes: [],
+		};
+		for (const writeScope of ["global", "project"] as const) {
+			const selector = new ConfigSelectorComponent(
+				{ global: projectPaths, project: projectPaths },
+				settingsManager,
+				home,
+				agentDir,
+				() => {},
+				() => {},
+				() => {},
+				undefined,
+				writeScope,
+			);
+			const shown = selector.render(240);
+			selector.getResourceList().handleInput("\t");
+			expect(() => selector.getResourceList().handleInput(" ")).not.toThrow();
+			expect(selector.render(240)).toEqual(shown);
+		}
+		await settingsManager.flush();
+		expect(settingsManager.drainErrors()).toEqual([]);
+		expect(existsSync(join(agentDir, "settings.json"))).toBe(false);
+		expect(readFileSync(main, "utf8")).toBe("{}");
 
 		for (const writeScope of ["global", "project"] as const) {
 			const selector = new ConfigSelectorComponent(
