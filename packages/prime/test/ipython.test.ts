@@ -1126,36 +1126,77 @@ finally:
 		expect(text(await cell("42")).trim()).toBe("42");
 	});
 
-	it("#639: a failed repair supersedes the replacement kernel's successful restore notice", async () => {
-		const { runtime, cell, dir } = await host();
-		const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
-		expect((await cell("x = 41")).isError).toBe(false);
-		const manager = restores.mock.contexts[0] as ReplKernelManager;
-		expect((await manager.snapshotState())?.saved).toContain("x");
-		await manager.kill();
+	it.each(["restore rejected", "replacement never starts"] as const)(
+		"#639: a failed repair supersedes the replacement kernel's successful restore notice (%s)",
+		async (mode) => {
+			const { runtime, cell, dir } = await host();
+			const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+			expect((await cell("x = 41")).isError).toBe(false);
+			const manager = restores.mock.contexts[0] as ReplKernelManager;
+			expect((await manager.snapshotState())?.saved).toContain("x");
+			await manager.kill();
 
-		const code = "'x' in globals()";
-		const execute = ReplKernelManager.prototype.execute;
-		const path = snapshot(runtime);
-		vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementation(function (
-			this: ReplKernelManager,
-			source,
-			opts,
-		) {
-			if (source === code) {
-				const wire = this as unknown as { child: childProcess.ChildProcess };
-				renameSync(path, join(dir, "restore-fixture.dill"));
-				writeFileSync(path, "corrupted after the replacement kernel restored");
-				wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+			const code = "'x' in globals()";
+			const execute = ReplKernelManager.prototype.execute;
+			const path = snapshot(runtime);
+			vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementation(function (
+				this: ReplKernelManager,
+				source,
+				opts,
+			) {
+				if (source === code) {
+					const wire = this as unknown as { child: childProcess.ChildProcess };
+					if (mode === "restore rejected") {
+						renameSync(path, join(dir, "restore-fixture.dill"));
+						writeFileSync(path, "corrupted after the replacement kernel restored");
+					} else {
+						vi.spyOn(this, "start")
+							.mockRejectedValueOnce(new Error("injected repair start failure"))
+							.mockRejectedValueOnce(new Error("injected lazy start failure"));
+					}
+					wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+				}
+				return execute.call(this, source, opts);
+			});
+			const result = await cell(code);
+			expect(text(result)).toContain("Python kernel exited.");
+			expect(text(result)).not.toContain("Variables were restored from the last saved snapshot");
+			if (mode === "restore rejected") {
+				expect(result.isError, text(result)).toBe(false);
+				expect(text(result)).toContain("all saved names were lost from the running namespace");
+				expect(text(result)).toMatch(/\nFalse$/);
+			} else {
+				expect(result.isError, text(result)).toBe(true);
+				expect(text(result)).toContain("injected lazy start failure");
 			}
-			return execute.call(this, source, opts);
+		},
+	);
+
+	it("#639: the first failed user send includes the pending restore notice once", async () => {
+		const { runtime, cell } = await host();
+		const path = snapshot(runtime);
+		const manifestPath = path.replace(/\.dill$/, ".json");
+		mkdirSync(dirname(path), { recursive: true });
+		const original = Buffer.from("broken snapshot before a user send");
+		writeFileSync(path, original);
+		writeFileSync(manifestPath, '{"savedNames":["old_value"],"skipped":[]}');
+		const code = "new_value = 42";
+		const wire = ReplKernelManager.prototype as unknown as KernelWire;
+		const write = wire.writeLine;
+		vi.spyOn(wire, "writeLine").mockImplementation(function (this: KernelWire, request) {
+			if (request.code === code) return Promise.reject(new Error("injected user write failure"));
+			return write.call(this, request);
 		});
+
 		const result = await cell(code);
-		expect(result.isError, text(result)).toBe(false);
-		expect(text(result)).toContain("Python kernel exited.");
-		expect(text(result)).toContain("all saved names were lost from the running namespace");
-		expect(text(result)).not.toContain("Variables were restored from the last saved snapshot");
-		expect(text(result)).toMatch(/\nFalse$/);
+		expect(result.isError).toBe(true);
+		expect(text(result)).toContain("injected user write failure");
+		expect(text(result)).toContain("Failed to revive: old_value");
+		const recovery = announcedRecovery(result, path, manifestPath);
+		expect(text(result).match(/^Recovery copy planned at /gm)).toHaveLength(1);
+		expect(readFileSync(path)).toEqual(original);
+		expect(existsSync(recovery)).toBe(false);
+		expect(text(await cell("42"))).toBe("42");
 	});
 
 	it("saves, lists and restores a user variable named compact in a native kernel", async () => {

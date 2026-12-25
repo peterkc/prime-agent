@@ -396,6 +396,57 @@ it("#639: an unsuccessful later restore without a payload clears the old recover
 	});
 });
 
+it("#639: a done reply before write completion permits the immediate save", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		seedSnapshot(path, manifestPath);
+		expect(await manager.restoreState()).toBeNull();
+		const wire = manager as unknown as SnapshotWire;
+		const write = wire.writeLine;
+		const completeWrite = Promise.withResolvers<void>();
+		const code = "x = 42";
+		const transport = vi.spyOn(wire, "writeLine").mockImplementation(function (this: SnapshotWire, request) {
+			const sent = write.call(this, request);
+			return request.code === code ? sent.then(() => completeWrite.promise) : sent;
+		});
+		try {
+			expect((await manager.execute(code)).status).toBe("ok");
+			expect((await manager.snapshotState())?.saved).toEqual(["x"]);
+			expectKeptPair(path, manifestPath);
+			expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toEqual(["x"]);
+		} finally {
+			completeWrite.resolve();
+			transport.mockRestore();
+		}
+	});
+});
+
+it("#639: closing after a partial restore and only bootstrap keeps the original pair", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		const module = join(dirname(path), "partial_value.py");
+		writeFileSync(module, "class Value:\n    pass\n");
+		expect((await manager.execute("import partial_value as _partial\nx = 41\ny = _partial.Value()")).status).toBe(
+			"ok",
+		);
+		expect((await manager.snapshotState())?.saved).toEqual(["x", "y"]);
+		const payload = readFileSync(path);
+		const manifest = readFileSync(manifestPath);
+		await manager.restart();
+		rmSync(module);
+		expect(await manager.restoreState()).toMatchObject({ restored: ["x"], failed: [{ name: "y" }] });
+		const wire = vi.spyOn(manager as unknown as SnapshotWire, "writeLine");
+		try {
+			expect((await manager.execute("import rlm", { internal: true })).status).toBe("ok");
+			await manager.shutdown({ snapshot: true });
+			expect(wire.mock.calls.filter(([request]) => request.type === "snapshot")).toEqual([]);
+			expect(readFileSync(path)).toEqual(payload);
+			expect(readFileSync(manifestPath)).toEqual(manifest);
+			expect(recoveryCopies(path)).toEqual([]);
+		} finally {
+			wire.mockRestore();
+		}
+	});
+});
+
 it("#639: publication ENOSPC refuses every queued save and visibly refuses the final save", async () => {
 	await withSnapshotKernel(async (manager, path, manifestPath) => {
 		seedSnapshot(path, manifestPath);
