@@ -7,7 +7,12 @@ difference must update its entry in the same PR.
 Each entry gives its **files**, **reason**, **kind** (`upstreamable hook`,
 `required integration`, `intentional difference` or `upstream backport`) and
 **removal condition**.
-New fork-only files are not changes to pi-owned files.
+New fork-only files are not changes to pi-owned files. Separate entries record
+their behavior and when it can be retired.
+
+Removal conditions name the main behaviors, not every behavior. Before removing
+a fork-only file, read it, its tests and its docs. Keep or move every behavior
+still needed, including wiring covered by another entry.
 
 
 ## Stage 2c: project Python skills on `sys.path` (AC-7)
@@ -228,6 +233,8 @@ New fork-only files are not changes to pi-owned files.
   - `scripts/smoke-test-codemode-binary.mjs`
   - `scripts/profile-coding-agent-node.mjs`
   - `scripts/coding-agent-smoke.mjs`
+  - `scripts/agent-dir-env.mjs`: Select the matching agent-folder variable in
+    smoke and profiling commands.
 - **Reason:** Give the coding agent the Prime name and keep both user and project
   configuration in `.prime/agent`. The Stage 2c rebrand entry above supersedes this
   entry's original product name and `PRIME_AGENT_*` location names. Normalize the product name for environment
@@ -493,7 +500,7 @@ New fork-only files are not changes to pi-owned files.
 
 ## Fork development rules
 
-- **Files:** `AGENTS.md`
+- **Files:** `AGENTS.md`; fork release notes in `packages/*/.changes/*.md`.
 - **Reason:** Keep the fork's Testing Policy, seven-day dependency age with the
   approved exemptions, per-package `.changes` fragments and no-autonomous-merge
   rule alongside pi's current development instructions. Use pi's pinned model
@@ -543,6 +550,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/coding-agent/src/core/provider-composer.ts`
   - `packages/coding-agent/src/core/resolve-config-value.ts`
   - `packages/coding-agent/test/model-runtime-auth-options.test.ts`
+  - `packages/coding-agent/test/provider-composer.test.ts`
   - `packages/coding-agent/docs/custom-provider.md`
   - `packages/coding-agent/docs/extensions.md`
 - **Reason:** Send provider and model header values from extension registrations
@@ -622,8 +630,8 @@ New fork-only files are not changes to pi-owned files.
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/.changes/s2c-attach.md`
-  - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/agent-session.ts` (569 added + 54 deleted = 623): Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error, with the session's own model, without starting a run. A user prompt recovered on reopen is checked at run start, so its refusal is recorded too. After a user stop, do not run commands sent before it, and do not emit `message_end` or `before_agent_start` for stopped input. Preserve upstream #12708 native prompt race guards.
+  - `packages/coding-agent/src/core/agent-session-runtime.ts`: The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
+  - `packages/coding-agent/src/core/agent-session.ts`: Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error, with the session's own model, without starting a run. A user prompt recovered on reopen is checked at run start, so its refusal is recorded too. After a user stop, do not run commands sent before it, and do not emit `message_end` or `before_agent_start` for stopped input. Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
   - `packages/coding-agent/src/index.ts`: Export the host controller and the
     fork-internal `createAttachedWindow`.
@@ -669,14 +677,14 @@ New fork-only files are not changes to pi-owned files.
 ## Host storage backend
 
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
-  - `packages/coding-agent/src/core/agent-session-runtime.ts` (10 added + 2 deleted = 12): The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
-  - `packages/coding-agent/src/core/sdk.ts` (20 added + 2 deleted = 22): Pass host input and storage into the session without creating its session directory.
-  - `packages/coding-agent/src/core/session-manager.ts` (197 added + 39 deleted = 236): Route persistent operations and entry IDs through the optional backend while preserving upstream #12702 lazy native directory creation.
-  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
+  - `packages/coding-agent/src/core/agent-session-runtime.ts`: The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
+  - `packages/coding-agent/src/core/sdk.ts`: Pass host input and storage into the session without creating its session directory.
+  - `packages/coding-agent/src/core/session-manager.ts`: Route persistent operations and entry IDs through the optional backend while preserving upstream #12702 lazy native directory creation.
+  - `packages/coding-agent/src/index.ts`: Export the host storage-backend API.
   - `packages/coding-agent/test/fixtures/host-storage-backend.ts` (358 added + 0 deleted = 358): New fork-only test fixture. Supply file-backed and virtual storage hosts.
   - `packages/coding-agent/test/sdk-host-hooks.test.ts` (94 added + 0 deleted = 94): Check SDK hook routing, directory creation and side-effect-free refusal of replacement.
   - `packages/coding-agent/test/session-manager/header-fields.test.ts` (26 added + 0 deleted = 26): Check host header fields and bytes after open and reopen.
-  - `packages/coding-agent/test/session-manager/storage-backend.test.ts` (560 added + 0 deleted = 560): Exercise ordered state, refusals, crash recovery, ID allocation and the integrated storage trace.
+  - `packages/coding-agent/test/session-manager/storage-backend.test.ts`: Exercise ordered state, refusals, crash recovery, ID allocation and the integrated storage trace.
 - **Reason:** Let a host persist sessions and own crash recovery without copying pi's session manager.
 - **Directory assumptions (plan 2c input):** Upstream v1.9.0 (#12702) separates `customSessionDir` from the cwd's default directory and defers native `mkdirSync` until first write. Hosted `SessionManager.open` retains the session file's parent directory when no explicit `sessionDir` is supplied, and the constructor still calls `storage.prepareDirectory(this.sessionDir)` eagerly for hosted sessions while performing no native `mkdirSync`. Any custom-directory redesign for hosted sessions belongs in plan 2c.
 - **Kind:** upstreamable hook
@@ -687,7 +695,7 @@ New fork-only files are not changes to pi-owned files.
 - **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
   - `packages/coding-agent/docs/subscriptions.md` (1 added + 19 deleted = 20): Remove the Google AI Ultra row from the Supported subscriptions table and replace its sign-in section with a concise note explaining that Prime omits pi's Google AI Ultra provider because pi's Google OAuth client is approved for pi only.
   - `packages/coding-agent/src/cli/auth-login.ts` (3 added + 23 deleted = 26): Allow first-time CLI login by Radius id without changing MCP configuration.
-  - `packages/coding-agent/src/core/model-runtime.ts` (58 added + 10 deleted = 68): Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
+  - `packages/coding-agent/src/core/model-runtime.ts`: Offer Radius only for a credential, an environment key, or a models.json entry; omit pi's `googleAiUltraProvider(PI_GOOGLE_AI_ULTRA_CLIENT)` registration and unused import (D3) while leaving `@earendil-works/pi-ai`'s reusable provider factory unchanged.
   - `packages/coding-agent/test/auth-login.test.ts` (12 added + 57 deleted = 69): Remove tests for the automatic MCP setup that Prime no longer performs and follow `APP_NAME`.
   - `packages/coding-agent/test/auth-logout.test.ts` (4 added + 3 deleted = 7): Use a default provider to test logout without a stored credential and follow `APP_NAME`.
   - `packages/coding-agent/test/radius-hidden.test.ts` (175 added + 0 deleted = 175): New fork-only file. Verify Radius login, visibility, recovery, interactive MCP planning, and Google AI Ultra absence and pre-OAuth login refusal.
@@ -714,8 +722,8 @@ New fork-only files are not changes to pi-owned files.
 
 ## Python MCP SDK exports
 
-- **Files** (line counts against pi `v1.9.0` at `1a6ac0bd`):
-  - `packages/coding-agent/src/index.ts` (9 added + 0 deleted = 9 across all carries in `index.ts`): Export the host controller, storage backend, HTTP dispatcher, identity names, and MCP configuration and OAuth APIs.
+- **Files:**
+  - `packages/coding-agent/src/index.ts`: Export MCP configuration and OAuth APIs.
 - **Reason:** Let Prime resolve MCP configurations and refresh endpoint-bound OAuth through pi's store.
 - **Kind:** upstreamable hook
 - **Removal condition:** Remove when pi exports the same APIs.
@@ -731,6 +739,16 @@ New fork-only files are not changes to pi-owned files.
 - **Reason:** Keep fork policy scripts focused on fork-side changes during upstream integration merges without weakening rules, and keep one permanent record of the upstream pi commit that `next` is based on for the `CARRIED-CHANGES.md` check. Every upstream integration PR must bump `PINNED_UPSTREAM_TAG` to the new pi commit.
 - **Kind:** required integration
 - **Removal condition:** Keep `scripts/fork-policy-base.mjs` and `PINNED_UPSTREAM_TAG` as long as `next` tracks upstream pi and runs `scripts/check-carried-changes.mjs`; only the v1.9.0-specific merge selector in `resolvePolicyBase` may be retired or generalized when no longer needed.
+
+## Private tracker IDs in test titles
+
+- **Files:** `scripts/check-test-policy.mjs`, `scripts/check-test-policy.test.mjs`.
+- **Reason:** Reject private tracker references introduced in test titles before
+  they can enter the public repository. Tests check detection and reporting.
+- **Kind:** intentional difference
+- **Removal condition:** Remove the rule and its tests only when an enforced
+  replacement rejects the same references at or before the repository check.
+  Retiring the upstream comparison-base selector does not retire this rule.
 
 ## Cotal message transport
 
@@ -813,6 +831,7 @@ New fork-only files are not changes to pi-owned files.
   - `packages/agent/test/agent-loop.test.ts`,
     `packages/coding-agent/test/print-mode.test.ts`, and
     `packages/coding-agent/test/suite/agent-session-compaction.test.ts` cover the carry.
+  - `packages/prime/test/daemon/compaction-fixture.ts` supports hosted cutoff tests.
 - **Reason:** Stop an automatic compaction and reread loop without ending the
   user's ability to send a new prompt or deliver already queued input.
 - **Limit:** Extension or SDK code that keeps resending, replays
@@ -825,7 +844,11 @@ New fork-only files are not changes to pi-owned files.
 
 ## Requested compaction in hosted sessions
 
-- **Files:** `packages/coding-agent/src/core/agent-session.ts`
+- **Files:** `packages/coding-agent/src/core/agent-session.ts`,
+  `packages/coding-agent/test/suite/agent-session-requested-compaction.test.ts`,
+  `packages/prime/runtime/src/compact/__init__.py`,
+  `packages/prime/src/ipython.ts` and
+  `packages/prime/test/daemon/hosted-compaction.test.ts`.
 - **Reason:** Let a hosted agent request compaction during an active turn without
   interrupting a tool or provider call. Use pi's native compaction path at a turn
   boundary, preserve the current input, and pass optional instructions to the
@@ -841,10 +864,11 @@ New fork-only files are not changes to pi-owned files.
   other scope visible and the host reads both scopes again on the next request.
   Updating the digest does not alter the saved transcript or reset Python variables.
 - **Kind:** upstreamable hook.
-- **Removal condition:** Remove when pi exposes an equivalent hosted request and
-  pending status, processes the request at a safe turn boundary, and clears it
-  on abort or teardown. Retire the fork-only digest projection when the host
-  supplies the same stable digest and refresh behavior.
+- **Removal condition:** Remove the pi changes when pi exposes an equivalent
+  hosted request and pending status, processes the request at a safe turn
+  boundary, and clears it on abort or teardown. Retire the fork-only runtime
+  wiring and its tests only when the hosted Python runtime provides equivalent
+  compaction control and the same stable digest and refresh behavior.
 
 ## Local session append rollback (fork #303)
 
@@ -975,3 +999,141 @@ New fork-only files are not changes to pi-owned files.
   first-write behavior, merges the first settings write under lock, and
   publishes complete files without losing symlinks, mode bits, or the old
   file on failure. Verify both writer orders before removing the carry.
+
+## Fork PR and review instructions
+
+- **Files:** `.github/PULL_REQUEST_TEMPLATE.md`, `REVIEW.md`.
+- **Reason:** Ask authors for scope and check evidence; give reviewers the fork’s
+  finding, severity and privacy rules.
+- **Kind:** intentional difference
+- **Removal condition:** Remove when repository-wide templates and review rules
+  cover the same requirements for fork PRs.
+
+## Guard GitHub pushes
+
+- **Files:** `.husky/pre-push`, `scripts/pre-push-guard.sh`,
+  `scripts/check-push-guard.mjs`.
+- **Reason:** Reject remote branch deletions and mirror-like pushes to GitHub.
+  Exercise allowed and refused operations using local fixtures.
+- **Kind:** intentional difference
+- **Removal condition:** Remove only when the supported push path enforces
+  equivalent protection for every GitHub remote this hook protects.
+
+## Fork CI and reproducible check inputs
+
+- **Files:** `.github/workflows/fork-ci.yml`, `.node-version`,
+  `scripts/hydrate-pinned-model-data.mjs`,
+  `scripts/hydrate-pinned-model-data.test.mjs`.
+- **Reason:** Run the fork’s checks on `next` with a shared Node pin. Hydrate
+  the content-verified catalog revision before checks instead of using a live
+  model listing.
+- **Kind:** required integration
+- **Removal condition:** Retire the CI workflow when its replacement runs the
+  same fork checks on PRs and landed `next`. Retire each pin or hydrator only
+  when that check path gets the same reproducible input without it.
+
+## Fork test policy and seeded PR checks
+
+- **Files:** `scripts/check-test-policy.mjs`, `scripts/check-test-policy.test.mjs`,
+  `scripts/fork-pr-check.mjs`.
+- **Reason:** Check fork test rules, report the test-to-source line balance and
+  run changed test files with fixed shuffle seeds.
+- **Kind:** intentional difference
+- **Removal condition:** Remove each check only when the fork’s standard
+  validation enforces the same test rule or the fork retires that rule.
+
+## Prime workspace and isolated tests
+
+- **Files:** `packages/prime/.gitignore`, `packages/prime/package.json`,
+  `packages/prime/scripts/build-bundle.mjs`, `packages/prime/tsconfig.build.json`,
+  `packages/prime/vitest.config.ts`, `packages/prime/test/daemon/fixtures.ts`,
+  `packages/coding-agent/test/setup-product-home.ts`.
+- **Reason:** Build and test the separate CLI, supervisor and worker. Give
+  fixtures private service paths and prevent coding-agent tests from using the
+  real product home.
+- **Kind:** required integration
+- **Removal condition:** Retire the workspace wiring when the standard build
+  supplies the same entries and assets. Keep test isolation until the shared
+  fixtures enforce the same boundaries.
+
+## Hosted daemon and attached window
+
+- **Files:** `packages/prime/README.md`, `packages/prime/src/cli.ts`,
+  `packages/prime/src/daemon/{attach,dialogs,input,lease,protocol,storage,supervisor,worker}.ts`,
+  `packages/prime/test/cli.test.ts`,
+  `packages/prime/test/daemon/{attach,exit-trace,hosted-extensions,lease,lifecycle,protocol,restart,supervisor}.test.ts`,
+  `packages/prime/test/daemon/wire.ts`.
+- **Reason:** Own long-lived sessions behind a local socket, fence transcript
+  writers, restore stopped and restarted workers, and bind the remote terminal
+  and its dialogs to one worker. Validate model and credentials at admission
+  and keep stop, failed-create and cleanup effects scoped to their owner.
+  `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.
+- **Kind:** required integration
+- **Removal condition:** Retire each path only when the replacement preserves
+  its socket and transcript custody, stop and recovery behavior, remote input
+  and dialog semantics, fail-closed project trust, and ownership checks before
+  session deletion.
+
+## Native child and Cotal session delivery
+
+- **Files:** `packages/prime/src/daemon/{cotal,cotal-names,messages,rlm-host}.ts`,
+  `packages/prime/runtime/src/{agent_message,agent_observe}/__init__.py`,
+  `packages/prime/test/daemon/{cotal,messages,rlm-host}.test.ts`.
+- **Reason:** Start and observe hosted children, exchange addressed native or
+  Cotal messages, and keep family cleanup, enrollment and wake ownership with
+  the correct session. Confirm storage separately from recipient delivery.
+- **Kind:** required integration
+- **Removal condition:** Retire when the host provides equivalent child custody,
+  addressed delivery, verified receipts and owner-scoped cleanup. Require a
+  loopback broker and private key files. Report startup fallback to native
+  delivery, but never fall back after a failed Cotal send. Acknowledge accepted
+  deliveries only after saving them. Log and acknowledge invalid deliveries.
+
+## Agent-owned heartbeats
+
+- **Files:** `packages/prime/src/daemon/heartbeats.ts`,
+  `packages/prime/runtime/src/rlm_heartbeat/__init__.py`,
+  `packages/prime/test/daemon/heartbeats.test.ts`,
+  `packages/prime/test/daemon/fixtures/heartbeat-claim.ts`.
+- **Reason:** Persist a session’s recurring jobs and wake only their owner.
+  Test due, cancelled and interrupted delivery without waiting for a real interval.
+- **Kind:** required integration
+- **Removal condition:** Retire when the host persists and delivers equivalent
+  session-owned jobs with the same cancellation and recovery behavior.
+
+## Persistent Python kernel and tools
+
+- **Files:** `packages/prime/runtime/{pyproject.toml,uv.lock}`,
+  `packages/prime/runtime/src/rlm/*`,
+  `packages/prime/src/{ipython,kernel-setup,orphan-process-journal}.ts`,
+  `packages/prime/src/kernel/*.ts`, `packages/prime/src/utils/{child-process,semaphore}.ts`,
+  `packages/prime/src/daemon/mcp-host.ts`, `packages/prime/test/daemon/mcp-host.test.ts`,
+  `packages/prime/test/{ipython,kernel-setup,orphan-process-journal,repl-manager}.test.ts`.
+- **Reason:** Run Python with a locked runtime in a private environment. Restore
+  saved state, contain child processes, and route named MCP and typed tools
+  through the host while preserving configuration origin and trust.
+  `rlm/harness.py` saves local and global harness state as user data.
+  `ipython.ts` registers the network hooks and wires hosted compaction.
+- **Kind:** required integration
+- **Removal condition:** Retire each integration when the host supplies the
+  same runtime selection, process custody and tool permissions, and preserves
+  saved kernel state and local and global harness data.
+
+## Network defaults and privacy capture
+
+- **Files:** `packages/prime/src/network.ts`, `packages/prime/src/ipython.ts`,
+  `packages/prime/docs/privacy.md`, `packages/prime/test/network.test.ts`,
+  `packages/prime/test/privacy-capture/*`.
+- **Reason:** Keep management traffic off by default without disabling chosen
+  providers or MCP servers. Warn when fd or ripgrep is missing, because the
+  offline default blocks pi's download of them. Remove pi's identity headers
+  (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`,
+  `X-BILLING-INVOKE-ORIGIN` and `x-opencode-client`) from agent requests unless
+  the user's configuration sets them. Check the boundary with synthetic
+  providers and isolated network and process observations.
+- **Kind:** intentional difference
+- **Removal condition:** Retire the offline override and its missing-tool warning
+  when the supported startup path has the same default and opt-in. Remove the
+  header hook only when pi sends none of these headers by default, or has a
+  setting that Prime uses to turn them off. Keep capture coverage until another
+  isolated check distinguishes management traffic from approved connections.
