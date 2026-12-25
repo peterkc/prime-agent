@@ -414,6 +414,7 @@ kept = _SavedValue()`;
 				userCell ? ["fresh", "plain"] : ["kept", "plain"],
 			);
 			if (mode === "save") {
+				expect((await manager.execute("fresh = 10")).status).toBe("ok");
 				expect(await manager.snapshotState()).toMatchObject({ saved: ["fresh", "plain"] });
 				expect(movedSnapshots(snapshotDir)).toEqual(keptFiles);
 			}
