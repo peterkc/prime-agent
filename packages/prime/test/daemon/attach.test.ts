@@ -378,6 +378,17 @@ export default (pi) => {
 };`,
 	);
 	const workers = new Map<number, ReturnType<typeof fork>>();
+	let stopNotices = 0;
+	function countStopNotice(frame: unknown) {
+		if (
+			Check(attachEventFrame, frame) &&
+			frame.event.type === "message" &&
+			frame.event.message.role === "notice" &&
+			frame.event.message.text === "Run stopped."
+		) {
+			stopNotices++;
+		}
+	}
 	const send = (command: Command) => request(command, agent, path);
 	let daemon: Promise<void> | undefined;
 	async function startDaemon() {
@@ -390,6 +401,7 @@ export default (pi) => {
 					stdio: ["ignore", "ignore", options.hostedModels ? "pipe" : "inherit", "ipc"],
 					execArgv: [],
 				});
+				child.on("message", countStopNotice);
 				const pid = child.pid;
 				if (pid !== undefined) {
 					workers.set(pid, child);
@@ -447,6 +459,7 @@ export default (pi) => {
 		calls,
 		routed,
 		workerErrors,
+		stopNoticeCount: () => stopNotices,
 		configureMeridian,
 		async restartDaemon() {
 			await stopDaemon();
@@ -877,7 +890,8 @@ it("stops a run on Escape while before_agent_start is still pending", async (ctx
 	await f.wait();
 	window.send("/host-notice\r");
 	await window.rendered("host-only notice");
-	expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
+	await window.rendered("Run stopped.");
+	expect(f.stopNoticeCount()).toBe(1);
 	expect(f.calls).toEqual(["saved"]);
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
@@ -938,12 +952,13 @@ it.for(["open queue", "paused queue with held note"] as const)(
 		await window.rendered("Released input hook");
 		await window.rendered(/Input interrupted before delivery|answer-hold input hook/);
 		expect(f.calls).toEqual(["saved"]);
-		expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
+		await window.rendered("Run stopped.");
 		expect(window.output()).toContain("Input interrupted before delivery");
 		window.send("new prompt after stop\r");
 		await window.rendered("answer-new prompt after stop");
 		await f.wait();
 		expect(f.calls).toEqual(["saved", "new prompt after stop"]);
+		expect(f.stopNoticeCount()).toBe(1);
 		expect(f.transcript()).not.toContain('"text":"hold input hook"');
 		if (paused) expect(f.transcript()).toContain("kept held note");
 		window.send("\x04");
@@ -979,7 +994,7 @@ it("can stop a run from a window opened while only a hosted tool is running", as
 	await f.wait();
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
-	expect(window.output().match(/Run stopped\./g)).toHaveLength(1);
+	expect(f.stopNoticeCount()).toBe(1);
 	expect(f.calls).toEqual(["saved", "wait-tool"]);
 });
 
