@@ -765,3 +765,42 @@ describe("public SessionManager location selection", () => {
 		expect(readFileSync(invalid, "utf8")).toBe("marker");
 	});
 });
+
+describe("SessionManager depth", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "session-depth-"));
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	function source(depth: number | undefined): string {
+		const path = join(tempDir, "source.jsonl");
+		const header = { type: "session", version: 3, id: "source", timestamp: new Date(0).toISOString(), cwd: tempDir };
+		const entry = { type: "message", id: "a", parentId: null, timestamp: header.timestamp, message: userMsg("hi") };
+		writeFileSync(path, `${JSON.stringify({ ...header, rlmDepth: depth })}\n${JSON.stringify(entry)}\n`);
+		return path;
+	}
+
+	it.each([0, 1, undefined])("keeps source depth %s through open, fork and branch", (depth) => {
+		const path = source(depth);
+		const bytes = readFileSync(path, "utf8");
+		expect(SessionManager.open(path, tempDir).getHeader()?.rlmDepth).toBe(depth);
+		expect(SessionManager.continueRecent(tempDir, tempDir).getHeader()?.rlmDepth).toBe(depth);
+		expect(SessionManager.forkFrom(path, tempDir, tempDir).getHeader()?.rlmDepth).toBe(depth);
+		const branched = SessionManager.open(path, tempDir);
+		branched.createBranchedSession("a");
+		expect(branched.getHeader()?.rlmDepth).toBe(depth);
+		expect(readFileSync(path, "utf8")).toBe(bytes);
+	});
+
+	it("does not mark a file it has to initialize on open", () => {
+		const empty = join(tempDir, "empty.jsonl");
+		writeFileSync(empty, "");
+		expect(SessionManager.open(empty, tempDir).getHeader()?.rlmDepth).toBeUndefined();
+		expect(SessionManager.open(join(tempDir, "missing.jsonl"), tempDir).getHeader()?.rlmDepth).toBeUndefined();
+	});
+});

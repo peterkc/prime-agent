@@ -4535,13 +4535,14 @@ export class InteractiveMode {
 		if (this.chatContainer.children.length > 0) {
 			this.chatContainer.addChild(new Spacer(1));
 		}
-		const projectDir = shortenHomePath(getProjectConfigDir(cwd));
+		const configDir = getProjectConfigDir(cwd);
+		const projectDir = configDir === undefined ? "" : `${shortenHomePath(configDir)} `;
 		this.chatContainer.addChild(
 			new ThemedText(
 				() =>
 					theme.fg(
 						"warning",
-						`This project is not trusted. Project ${projectDir} resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
+						`This project is not trusted. Project ${projectDir}resources and packages are ignored. Use /trust to save a trust decision, then restart pi.`,
 					),
 				1,
 				0,

@@ -1419,7 +1419,7 @@ export default function (pi) {
 	});
 
 	it.each(["unset", "legacy"])("AC-21/22: uses the product socket and real worker with %s overrides", (mode) => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const product = join(dir, ".pi-agent");
 		const oldSocket = join(shared, "daemon", "sdk-v1.sock");
 		const oldCommand = join(dir, "bin", "prime-agent");
@@ -1473,8 +1473,8 @@ export default function (pi) {
 	it.each(["flag wins", "product home", "session folder"])(
 		"AC-22: independently routes shared and private state via %s",
 		(mode) => {
-			const shared = mode === "flag wins" ? join(dir, "selected-agent") : join(dir, ".prime", "agent");
 			const product = mode === "product home" ? join(dir, "selected-product") : join(dir, ".pi-agent");
+			const shared = mode === "flag wins" ? join(dir, "selected-agent") : join(product, "agent");
 			const decoy = join(dir, "env-agent");
 			const env: NodeJS.ProcessEnv = {};
 			const options: string[] = [];
@@ -1498,7 +1498,7 @@ export default function (pi) {
 	);
 
 	it("routes start, list, status and stop to the daemon selected by socket, never to another", async () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const observed = join(dir, "worker-socket");
 		const requests: (string | undefined)[] = [];
 		const port = await listen(
@@ -1623,7 +1623,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 
 	it("a supervisor that lost its lease exits without removing its successor's socket", async () => {
 		const socket = join(dir, ".pi-agent", "daemon", "sdk-v1.sock");
-		put(join(dir, ".prime", "agent", "settings.json"), '{"agentMessageTransport":"native"}');
+		put(join(dir, ".pi-agent", "agent", "settings.json"), '{"agentMessageTransport":"native"}');
 		const supervisor = async () => {
 			const child = fork(new URL("../dist/daemon/supervisor.js", import.meta.url), [], {
 				env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir },
@@ -1664,7 +1664,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 		const other = join(dir, "other-project");
 		const sessions = join(dir, "flat-sessions");
 		const env = { PI_AGENT_CODING_AGENT_SESSION_DIR: sessions };
-		seedModel(join(dir, ".prime", "agent"));
+		seedModel(join(dir, ".pi-agent", "agent"));
 		for (const folder of [cwd, other]) mkdirSync(folder);
 		const own = SessionManager.create(cwd, sessions);
 		own.appendMessage({ role: "user", content: "own-project", timestamp: 0 });
@@ -1676,7 +1676,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 	});
 
 	it("AC-22: reports an ignored shared sessionDir once and selects the private directory", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const ignored = join(dir, "ignored");
 		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
 		seedModel(shared);
@@ -1723,7 +1723,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 	});
 
 	it("AC-22: a session directory flag wins even when the environment directory is invalid", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const wrong = join(dir, "not-a-directory");
 		const selected = join(dir, "cli-sessions");
 		put(wrong, "marker");
@@ -1740,7 +1740,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 		"AC-22: only direct startup considers project settings before AC-9 (%s)",
 		(mode) => {
 			const cwd = join(dir, "project");
-			const shared = join(dir, ".prime", "agent");
+			const shared = join(dir, ".pi-agent", "agent");
 			const target = join(cwd, "local-sessions");
 			const product = join(dir, ".pi-agent", "sessions");
 			seedModel(shared);
@@ -1763,7 +1763,7 @@ export default function () { writeFileSync(${JSON.stringify(observed)}, String(p
 
 	it("AC-22: the final native refusal defeats a saved approval before a fork writes", () => {
 		const cwd = join(dir, "project");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const target = join(cwd, "project-transcripts");
 		seedModel(shared);
 		put(join(cwd, ".prime", "agent", "settings.json"), JSON.stringify({ sessionDir: target }));
@@ -1790,7 +1790,7 @@ export default (pi) => pi.on("project_trust", () => {
 
 	it("AC-22: rejects an absent session without saving early trust, then shares startup extension events on open", () => {
 		const cwd = join(dir, "project");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const project = join(cwd, ".prime", "agent");
 		const target = join(cwd, "project-sessions");
 		const trustPath = join(shared, "trust.json");
@@ -1848,7 +1848,7 @@ export default (pi) => pi.on("session_start", () => pi.events.emit("rebrand:read
 	it("AC-22: opening a transcript through a project alias keeps the startup trust decision", () => {
 		const cwd = join(dir, "project");
 		const alias = join(dir, "project-alias");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const receipts = join(dir, "trust-decisions");
 		seedModel(shared);
 		mkdirSync(cwd);
@@ -1878,7 +1878,7 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 	it("AC-22: opening a different project does not decide trust in the startup cwd without a sessionDir", () => {
 		const start = join(dir, "project");
 		const other = join(dir, "other-project");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const visits = join(dir, "trust-probed-cwds");
 		seedModel(shared);
 		put(join(start, ".prime", "agent", "settings.json"), '{"theme":"light"}');
@@ -1899,7 +1899,7 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 	});
 
 	it("AC-22: an unselected shared sessionDir cannot move direct or hosted transcripts", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const ignored = join(dir, "shared-transcripts");
 		seedModel(shared);
 		put(join(shared, "settings.json"), JSON.stringify({ sessionDir: ignored }));
@@ -1932,7 +1932,7 @@ export default (pi) => pi.on("project_trust", ({ cwd }) => {
 
 	it("AC-22: the worker keeps the accepted flat layout if selected settings change before it opens", () => {
 		const cwd = join(dir, "project");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const settings = join(dir, "selected-settings.json");
 		const observed = join(dir, "opened-layout.json");
 		vi.stubEnv("PI_AGENT_HOME", join(dir, ".pi-agent"));
@@ -1967,7 +1967,7 @@ export default (pi) => {
 		put(settings, '{"sessionDir":"./selected-transcripts"}');
 		mkdirSync(join(cwd, "resources"), { recursive: true });
 		put(join(alternate, "resources"), "not a directory in the requesting shell");
-		seedModel(join(dir, ".prime", "agent"));
+		seedModel(join(dir, ".pi-agent", "agent"));
 		const env = { PI_AGENT_SETTINGS_FILE: settings, PI_AGENT_PROJECT_DIR: "resources" };
 		const target = join(cwd, "selected-transcripts");
 		expect(rpcData("get_state", [], env).sessionFile).toContain(`${target}/`);
@@ -1994,12 +1994,49 @@ export default (pi) => {
 		expect(existsSync(join(dir, ".prime"))).toBe(false);
 	});
 
+	it.each(["HOME", "an aliased HOME"])("hosted sessions started in %s load no project layer", (spelling) => {
+		const home = realpathSync(dir);
+		const selected = spelling === "HOME" ? home : join(home, "home-alias");
+		if (selected !== home) symlinkSync(home, selected, "dir");
+		const main = join(home, ".prime", "agent");
+		seedProject(main, join(home, "main-sessions"));
+		put(join(main, "SYSTEM.md"), "main system");
+		put(join(main, "APPEND_SYSTEM.md"), "main append");
+		const agent = join(selected, ".pi-agent", "agent");
+		seedModel(agent);
+		put(join(agent, "APPEND_SYSTEM.md"), "private append");
+		extensionAt(join(agent, "extensions"), "private-extension");
+		new ProjectTrustStore(agent).set(home, true);
+		const trust = readFileSync(join(agent, "trust.json"), "utf8");
+		const before = snapshot(main);
+		const observed = join(dir, "home-observation.json");
+		put(
+			join(agent, "extensions", "observe.ts"),
+			`import { writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", (_event, ctx) => writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+	commands: pi.getCommands().map((command) => command.name),
+	prompt: ctx.getSystemPrompt(),
+})));`,
+		);
+		const env = { HOME: selected };
+		startDaemon(env, [], home);
+		const opened = JSON.parse(successful(["daemon", "create", "--model", "fixture-model"], env, undefined, home));
+		const seen = JSON.parse(readFileSync(observed, "utf8"));
+		expect(seen.commands).toContain("private-extension");
+		for (const name of ["project-extension", "project-prompt", "skill:project-skill"])
+			expect(seen.commands).not.toContain(name);
+		expect(seen.prompt).toContain("private append");
+		expect(seen.prompt).not.toMatch(/main (system|append)/);
+		expect(opened.sessionPath).toContain(`${join(selected, ".pi-agent", "sessions")}/`);
+		expect(existsSync(join(home, "main-sessions"))).toBe(false);
+		expect(readFileSync(join(agent, "trust.json"), "utf8")).toBe(trust);
+		expect(snapshot(main)).toEqual(before);
+	});
+
 	it("AC-22: daemon location comparison accepts aliases for the same paths", () => {
-		const shared = join(dir, ".prime", "agent");
 		const product = join(dir, "product");
 		const alias = join(dir, "product-alias");
-		seedModel(shared);
-		mkdirSync(product);
+		seedModel(join(product, "agent"));
 		symlinkSync(product, alias, "dir");
 		startDaemon({ PI_AGENT_HOME: product });
 		const session = JSON.parse(
@@ -2030,7 +2067,7 @@ export default (pi) => {
 	});
 
 	it("AC-22: daemon client sources may differ when the paths and layout match", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const venv = join(dir, ".pi-agent", "kernel-venv");
 		seedModel(shared);
 		startDaemon({});
@@ -2057,7 +2094,7 @@ export default (pi) => {
 	});
 
 	it("AC-22: a daemon refuses mismatched locations before create, prompt or restart", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const other = join(dir, "other-agent");
 		const auth = join(dir, "override-auth.json");
 		seedModel(shared);
@@ -2150,7 +2187,7 @@ export default (pi) => {
 	it.each(["models", "auth", "mcp", "extensions", "skills", "settings"])(
 		"AC-22: native consumer selects the independent %s override instead of the default",
 		(mode) => {
-			const shared = join(dir, ".prime", "agent");
+			const shared = join(dir, ".pi-agent", "agent");
 			const alternate = join(dir, "override");
 			const file = join(alternate, `${mode}.json`);
 			seedModel(shared);
@@ -2222,7 +2259,7 @@ export default (pi) => {
 		{ claim: "refuses a malformed selected mesh without falling back", mode: "malformed" },
 	])("AC-22: hosted startup $claim", async ({ mode }) => {
 		const override = mode !== "default";
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const project = join(dir, "project", ".prime", "agent");
 		const defaultMesh = join(shared, "mesh");
 		const mesh = override ? join(dir, "selected-mesh") : defaultMesh;
@@ -2319,7 +2356,7 @@ export default (pi) => {
 		expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
 			mcpServers: { fixture: { url: "http://127.0.0.1:1/mcp" } },
 		});
-		expect(existsSync(join(dir, ".prime", "agent", "mcp.json"))).toBe(false);
+		expect(existsSync(join(dir, ".pi-agent", "agent", "mcp.json"))).toBe(false);
 	});
 
 	it("AC-22: package and config help name the selected settings files", () => {
@@ -2340,7 +2377,7 @@ export default (pi) => {
 	});
 
 	it("AC-22: the untrusted-project warning names the resolved project folder", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const cwd = join(dir, "project");
 		seedModel(shared);
 		extensionAt(join(cwd, "project-resources", "extensions"), "unused");
@@ -2360,7 +2397,7 @@ export default (pi) => {
 	});
 
 	it("AC-22: a CLI theme colors the early project trust dialog after settings reload", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const project = join(dir, "project", ".prime", "agent");
 		put(join(shared, "settings.json"), '{"theme":"dark"}');
 		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
@@ -2386,7 +2423,7 @@ export default (pi) => {
 		{ choice: "session only", keys: "jj\r", remembered: false },
 	])("AC-22: early prompt choice $choice writes only as selected after open", ({ keys, remembered }) => {
 		const cwd = join(dir, "project");
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const project = join(cwd, ".prime", "agent");
 		const trustFile = join(shared, "trust.json");
 		const opened = join(dir, "project-opened");
@@ -2429,8 +2466,7 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 			const marker = join(product, "changelog-versions.json");
 			const lock = `${marker}.lock`;
 			const previous = '{"lastChangelogVersion":"0.0.1"}';
-			put(join(dir, ".prime", "agent", "settings.json"), '{"collapseChangelog":true}');
-			mkdirSync(product);
+			put(join(product, "agent", "settings.json"), '{"collapseChangelog":true}');
 			if (mode === "read-only") chmodSync(product, 0o500);
 			else {
 				put(marker, previous);
@@ -2458,7 +2494,7 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 	);
 
 	it("AC-22: interactive changelog progress stays private and a notice is not repeated", () => {
-		const shared = join(dir, ".prime", "agent");
+		const shared = join(dir, ".pi-agent", "agent");
 		const settings = join(shared, "settings.json");
 		const original = '{"collapseChangelog":true}\n';
 		put(settings, original);

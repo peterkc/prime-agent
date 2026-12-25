@@ -1514,6 +1514,22 @@ it("forks a named source before and at an entry without inheriting its name", as
 	expect(f.transcript()).toBe(sourceBytes);
 });
 
+it("marks a hosted fork of a depthless transcript as a root", async (ctx) => {
+	const f = await fixture(ctx, { hostedModels: true });
+	const path = join(f.dir, "depthless.jsonl");
+	const header = { type: "session", version: 3, id: "depthless", cwd: f.dir, timestamp: new Date(0).toISOString() };
+	writeFileSync(path, `${JSON.stringify(header)}\n`);
+	const source = (await f.send({ type: "create", cwd: f.dir, sessionPath: path })) as Descriptor;
+	const window = await f.connect();
+	const before = await attach(window, source.activeSessionId, f.locations, "depthless");
+	const fork = moved(await change(window, f, before, { type: "fork", position: "at" }));
+	const roster = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const forked = roster.sessions.find((row) => row.activeSessionId === fork.activeSessionId)!;
+	expect(JSON.parse(readFileSync(forked.sessionPath, "utf8").split("\n")[0])).toMatchObject({ rlmDepth: 0 });
+	expect(JSON.parse(readFileSync(path, "utf8").split("\n")[0])).not.toHaveProperty("rlmDepth");
+	await window.end();
+});
+
 it("keeps the source usable when a hook cancels a move or an installed extension requests hosted replacement", async (ctx) => {
 	const f = await fixture(ctx, { cancelSwitch: true });
 	const window = await f.connect();

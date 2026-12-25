@@ -41,7 +41,7 @@ import type { Readable } from "node:stream";
 import ignore from "ignore";
 import { minimatch } from "minimatch";
 import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
-import { getExtensionsDir, getProjectConfigDir, getSkillsDir } from "../config.ts";
+import { getExtensionsDir, getProjectConfigDir, getSkillsDir, requireProjectConfigDir } from "../config.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcess } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import {
@@ -1080,17 +1080,19 @@ export class DefaultPackageManager implements PackageManager {
 			const target = this.getTargetMap(accumulator, resourceType);
 			const globalEntries = (globalSettings[resourceType] ?? []) as string[];
 			const projectEntries = (projectSettings[resourceType] ?? []) as string[];
-			this.resolveLocalEntries(
-				projectEntries,
-				resourceType,
-				target,
-				{
-					source: "local",
-					scope: "project",
-					origin: "top-level",
-				},
-				projectBaseDir,
-			);
+			if (projectBaseDir !== undefined) {
+				this.resolveLocalEntries(
+					projectEntries,
+					resourceType,
+					target,
+					{
+						source: "local",
+						scope: "project",
+						origin: "top-level",
+					},
+					projectBaseDir,
+				);
+			}
 			this.resolveLocalEntries(
 				globalEntries,
 				resourceType,
@@ -1110,11 +1112,15 @@ export class DefaultPackageManager implements PackageManager {
 		// with `-builtin:mcp`. A matching `+`, `-`, or `!` entry in the project setting overrides that.
 		for (const name of this.builtinExtensions) {
 			const path = `${BUILTIN_PATH_PREFIX}${name}`;
-			const projectEnabled = applyAutoloadDisabledPatterns(
-				[path],
-				getOverridePatterns(projectSettings.extensions ?? []),
-				projectBaseDir,
-			).get(path);
+			// Without a project folder there are no project patterns to apply.
+			const projectEnabled =
+				projectBaseDir === undefined
+					? undefined
+					: applyAutoloadDisabledPatterns(
+							[path],
+							getOverridePatterns(projectSettings.extensions ?? []),
+							projectBaseDir,
+						).get(path);
 			this.addResource(
 				accumulator.extensions,
 				path,
@@ -2024,6 +2030,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private assertProjectTrustedForScope(scope: SourceScope): void {
+		if (scope === "project") requireProjectConfigDir(this.cwd);
 		if (scope === "project" && !this.settingsManager.isProjectTrusted()) {
 			throw new Error("Project is not trusted; refusing to access project package storage");
 		}
@@ -2449,7 +2456,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(getProjectConfigDir(this.cwd), "npm");
+			return join(requireProjectConfigDir(this.cwd), "npm");
 		}
 		return join(this.agentDir, "npm");
 	}
@@ -2490,7 +2497,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(getProjectConfigDir(this.cwd), "npm", "node_modules", source.name);
+			return join(requireProjectConfigDir(this.cwd), "npm", "node_modules", source.name);
 		}
 		return join(this.agentDir, "npm", "node_modules", source.name);
 	}
@@ -2530,7 +2537,7 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return join(getProjectConfigDir(this.cwd), "git");
+			return join(requireProjectConfigDir(this.cwd), "git");
 		}
 		return join(this.agentDir, "git");
 	}
@@ -2560,7 +2567,7 @@ export class DefaultPackageManager implements PackageManager {
 	private getBaseDirForScope(scope: SourceScope): string {
 		if (scope === "project") {
 			this.assertProjectTrustedForScope(scope);
-			return getProjectConfigDir(this.cwd);
+			return requireProjectConfigDir(this.cwd);
 		}
 		if (scope === "user") {
 			return this.agentDir;
@@ -2787,7 +2794,7 @@ export class DefaultPackageManager implements PackageManager {
 		globalSettings: ReturnType<SettingsManager["getGlobalSettings"]>,
 		projectSettings: ReturnType<SettingsManager["getProjectSettings"]>,
 		globalBaseDir: string,
-		projectBaseDir: string,
+		projectBaseDir: string | undefined,
 	): void {
 		const userMetadata: PathMetadata = {
 			source: "auto",
@@ -2821,12 +2828,16 @@ export class DefaultPackageManager implements PackageManager {
 			prompts: join(globalBaseDir, "prompts"),
 			themes: join(globalBaseDir, "themes"),
 		};
-		const projectDirs = {
-			extensions: join(projectBaseDir, "extensions"),
-			skills: join(projectBaseDir, "skills"),
-			prompts: join(projectBaseDir, "prompts"),
-			themes: join(projectBaseDir, "themes"),
-		};
+		const projectDirs =
+			projectBaseDir === undefined
+				? undefined
+				: {
+						baseDir: projectBaseDir,
+						extensions: join(projectBaseDir, "extensions"),
+						skills: join(projectBaseDir, "skills"),
+						prompts: join(projectBaseDir, "prompts"),
+						themes: join(projectBaseDir, "themes"),
+					};
 		const userAgentsSkillsDir = join(getHomeDir(), ".agents", "skills");
 		const projectTrusted = this.settingsManager.isProjectTrusted();
 		const projectAgentsSkillDirs = projectTrusted
@@ -2847,14 +2858,14 @@ export class DefaultPackageManager implements PackageManager {
 			}
 		};
 
-		if (projectTrusted) {
+		if (projectTrusted && projectDirs) {
 			// Project extensions from .pi/
 			addResources(
 				"extensions",
 				collectAutoExtensionEntries(projectDirs.extensions),
 				projectMetadata,
 				projectOverrides.extensions,
-				projectBaseDir,
+				projectDirs.baseDir,
 			);
 
 			// Project skills from .pi/
@@ -2863,7 +2874,7 @@ export class DefaultPackageManager implements PackageManager {
 				collectAutoSkillEntries(projectDirs.skills, "pi"),
 				projectMetadata,
 				projectOverrides.skills,
-				projectBaseDir,
+				projectDirs.baseDir,
 			);
 		}
 
@@ -2883,20 +2894,20 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 
-		if (projectTrusted) {
+		if (projectTrusted && projectDirs) {
 			addResources(
 				"prompts",
 				collectAutoPromptEntries(projectDirs.prompts),
 				projectMetadata,
 				projectOverrides.prompts,
-				projectBaseDir,
+				projectDirs.baseDir,
 			);
 			addResources(
 				"themes",
 				collectAutoThemeEntries(projectDirs.themes),
 				projectMetadata,
 				projectOverrides.themes,
-				projectBaseDir,
+				projectDirs.baseDir,
 			);
 		}
 

@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setKeybindings } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { CONFIG_DIR_NAME } from "../src/config.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { ResolvedPaths } from "../src/core/package-manager.ts";
 import { InMemorySettingsStorage, SettingsManager } from "../src/core/settings-manager.ts";
@@ -58,6 +59,51 @@ describe("config selector search", () => {
 		selector.getResourceList().handleInput("\t");
 		expect(render()).toContain(join(project, "settings.json"));
 		expect(render()).toContain(`Project (${project.replace(/\\/g, "/")}/)`);
+	});
+
+	it("keeps user overrides and offers no project scope at HOME", async () => {
+		const home = realpathSync(tempDir);
+		const agentDir = join(home, "agent");
+		const main = join(home, CONFIG_DIR_NAME, "settings.json");
+		mkdirSync(dirname(main), { recursive: true });
+		writeFileSync(main, "{}");
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
+		const settingsManager = SettingsManager.create(home, agentDir);
+		const paths: ResolvedPaths = {
+			extensions: [
+				{
+					path: join(agentDir, "extensions", "fixture.ts"),
+					enabled: true,
+					metadata: { source: "auto", scope: "user", origin: "top-level", baseDir: agentDir },
+				},
+			],
+			skills: [],
+			prompts: [],
+			themes: [],
+		};
+
+		for (const writeScope of ["global", "project"] as const) {
+			const selector = new ConfigSelectorComponent(
+				{ global: paths, project: paths },
+				settingsManager,
+				home,
+				agentDir,
+				() => {},
+				() => {},
+				() => {},
+				undefined,
+				writeScope,
+			);
+			selector.getResourceList().handleInput("\t");
+			expect(stripAnsi(selector.render(240).join("\n"))).not.toContain(dirname(main));
+			selector.getResourceList().handleInput(" ");
+		}
+		await settingsManager.flush();
+
+		expect(settingsManager.drainErrors()).toEqual([]);
+		expect(readFileSync(join(agentDir, "settings.json"), "utf8")).toContain("extensions/fixture.ts");
+		expect(readFileSync(main, "utf8")).toBe("{}");
 	});
 
 	it("keeps the selection when a cursor key leaves the query unchanged", () => {

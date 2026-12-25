@@ -254,7 +254,8 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
 	};
 
 	const globalPromptsDir = join(resolvedAgentDir, "prompts");
-	const projectPromptsDir = join(getProjectConfigDir(resolvedCwd), "prompts");
+	const projectDir = getProjectConfigDir(resolvedCwd);
+	const projectPromptsDir = projectDir && join(projectDir, "prompts");
 
 	const isUnderPath = (target: string, root: string): boolean => {
 		const normalizedRoot = resolve(root);
@@ -273,7 +274,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
 				baseDir: globalPromptsDir,
 			});
 		}
-		if (isUnderPath(resolvedPath, projectPromptsDir)) {
+		if (projectPromptsDir && isUnderPath(resolvedPath, projectPromptsDir)) {
 			return createSyntheticSourceInfo(resolvedPath, {
 				source: "local",
 				scope: "project",
@@ -288,7 +289,7 @@ export function loadPromptTemplates(options: LoadPromptTemplatesOptions): LoadPr
 
 	if (includeDefaults) {
 		addResult(loadTemplatesFromDir(globalPromptsDir, getSourceInfo));
-		addResult(loadTemplatesFromDir(projectPromptsDir, getSourceInfo));
+		if (projectPromptsDir) addResult(loadTemplatesFromDir(projectPromptsDir, getSourceInfo));
 	}
 
 	// 3. Load explicit prompt paths

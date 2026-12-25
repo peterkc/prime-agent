@@ -4,7 +4,7 @@ Prime Agent does not send telemetry or analytics. In a normal session it turns o
 
 This document covers the `pi-agent` command, its built-in extensions and its Python tool. The repository also holds packages whose network paths `pi-agent` does not use: apps built on Chord such as p2 and p3, the `pi-ai` command, pi-env's SSH environments and the agent package's `streamProxy` API. They make their own network calls and are outside this document. (p2's `telemetry` setting is off by default and sends spans only to the user's own p2 server.)
 
-In this document, `<agent folder>` defaults to `~/.prime/agent`. Set `PI_AGENT_CODING_AGENT_DIR` or pass `--agent-dir <path>` to use another folder; the flag takes precedence. [Folder and environment variable](../../coding-agent/src/locations.ts#L308-L317) · [CLI flag](../../coding-agent/src/cli/agent-dir-arg.ts#L19-L24)
+In this document, `<agent folder>` defaults to `~/.pi-agent/agent` (`agent` under `PI_AGENT_HOME`). Set `PI_AGENT_CODING_AGENT_DIR` or pass `--agent-dir <path>` to use another folder; the flag takes precedence. [Folder and environment variable](../../coding-agent/src/locations.ts#L308-L317) · [CLI flag](../../coding-agent/src/cli/agent-dir-arg.ts#L19-L24)
 
 ## What “offline” means
 

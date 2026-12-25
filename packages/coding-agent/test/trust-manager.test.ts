@@ -46,8 +46,9 @@ describe("ProjectTrustStore", () => {
 			expect(hasTrustRequiringProjectResources(tempDir)).toBe(false);
 			expect(hasTrustRequiringProjectResources(cwd)).toBe(false);
 
+			// HOME has no project folder, so its .prime/agent asks for no trust.
 			writeFileSync(join(tempDir, CONFIG_DIR_NAME, "settings.json"), "{}");
-			expect(hasTrustRequiringProjectResources(tempDir)).toBe(true);
+			expect(hasTrustRequiringProjectResources(tempDir)).toBe(false);
 			rmSync(join(tempDir, CONFIG_DIR_NAME, "settings.json"), { force: true });
 
 			mkdirSync(join(cwd, CONFIG_DIR_NAME), { recursive: true });

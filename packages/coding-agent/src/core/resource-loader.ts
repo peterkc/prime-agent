@@ -1035,12 +1035,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 			join(this.agentDir, "themes"),
 			getExtensionsDir(this.agentDir),
 		];
-		const projectRoots = [
-			join(getProjectConfigDir(this.cwd), "skills"),
-			join(getProjectConfigDir(this.cwd), "prompts"),
-			join(getProjectConfigDir(this.cwd), "themes"),
-			join(getProjectConfigDir(this.cwd), "extensions"),
-		];
+		const projectDir = getProjectConfigDir(this.cwd);
+		const projectRoots =
+			projectDir === undefined
+				? []
+				: ["skills", "prompts", "themes", "extensions"].map((name) => join(projectDir, name));
 
 		for (const root of agentRoots) {
 			if (this.isUnderPath(normalizedPath, root)) {
@@ -1093,7 +1092,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const themes: Theme[] = [];
 		const diagnostics: ResourceDiagnostic[] = [];
 		if (includeDefaults) {
-			const defaultDirs = [join(this.agentDir, "themes"), join(getProjectConfigDir(this.cwd), "themes")];
+			const projectDir = getProjectConfigDir(this.cwd);
+			const defaultDirs = [join(this.agentDir, "themes")];
+			if (projectDir !== undefined) defaultDirs.push(join(projectDir, "themes"));
 
 			for (const dir of defaultDirs) {
 				this.loadThemesFromDir(dir, themes, diagnostics, colorMode);
@@ -1253,8 +1254,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private discoverSystemPromptFile(): string | undefined {
-		const projectPath = join(getProjectConfigDir(this.cwd), "SYSTEM.md");
-		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
+		const projectDir = getProjectConfigDir(this.cwd);
+		const projectPath = projectDir && join(projectDir, "SYSTEM.md");
+		if (projectPath && this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
 			return projectPath;
 		}
 
@@ -1267,8 +1269,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	private discoverAppendSystemPromptFile(): string | undefined {
-		const projectPath = join(getProjectConfigDir(this.cwd), "APPEND_SYSTEM.md");
-		if (this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
+		const projectDir = getProjectConfigDir(this.cwd);
+		const projectPath = projectDir && join(projectDir, "APPEND_SYSTEM.md");
+		if (projectPath && this.settingsManager.isProjectTrusted() && existsSync(projectPath)) {
 			return projectPath;
 		}
 

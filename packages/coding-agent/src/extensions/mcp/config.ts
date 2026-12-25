@@ -141,7 +141,8 @@ function readConfigFile(path: string, scope: "global" | "project", state: McpCon
 export function loadMcpConfig(options: { agentDir: string; cwd: string; projectTrusted: boolean }): LoadedMcpConfig {
 	const state: McpConfigState = { servers: new Map(), errors: [] };
 	readConfigFile(getMcpConfigPath(options.agentDir), "global", state);
-	const projectConfig = options.projectTrusted ? join(getProjectConfigDir(options.cwd), "mcp.json") : undefined;
+	const projectDir = options.projectTrusted ? getProjectConfigDir(options.cwd) : undefined;
+	const projectConfig = projectDir && join(projectDir, "mcp.json");
 	if (projectConfig) readConfigFile(projectConfig, "project", state);
 	return {
 		servers: [...state.servers.values()],

@@ -641,7 +641,9 @@ function resolveConfigFolder(path: string): string {
 }
 
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
-	if (!pathsEqual(resolveConfigFolder(getProjectConfigDir(cwd)), resolveConfigFolder(agentDir))) return undefined;
+	const projectDir = getProjectConfigDir(cwd);
+	if (projectDir === undefined) return undefined;
+	if (!pathsEqual(resolveConfigFolder(projectDir), resolveConfigFolder(agentDir))) return undefined;
 	return `The project configuration folder is also your user agent folder: ${agentDir}. Start in a project folder instead.`;
 }
 

@@ -882,8 +882,8 @@ export async function discoverAndLoadExtensions(
 	};
 
 	// 1. Project-local extensions: under the selected project resource folder
-	const localExtDir = path.join(getProjectConfigDir(resolvedCwd), "extensions");
-	addPaths(discoverExtensionsInDir(localExtDir));
+	const projectDir = getProjectConfigDir(resolvedCwd);
+	if (projectDir !== undefined) addPaths(discoverExtensionsInDir(path.join(projectDir, "extensions")));
 
 	// 2. Global extensions: agentDir/extensions/
 	const globalExtDir = getExtensionsDir(resolvedAgentDir);

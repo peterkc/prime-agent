@@ -1137,3 +1137,65 @@ still needed, including wiring covered by another entry.
   header hook only when pi sends none of these headers by default, or has a
   setting that Prime uses to turn them off. Keep capture coverage until another
   isolated check distinguishes management traffic from approved connections.
+
+## Stage 2d: private user folder and no project folder at HOME
+
+- **Files:**
+  - `packages/coding-agent/.changes/private-user-folder.md`
+  - `packages/coding-agent/docs/configuration.md`
+  - `packages/coding-agent/docs/security.md`
+  - `packages/coding-agent/docs/sessions.md`
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/config.ts`
+  - `packages/coding-agent/src/core/extensions/loader.ts`
+  - `packages/coding-agent/src/core/package-manager.ts`
+  - `packages/coding-agent/src/core/project-trust.ts`
+  - `packages/coding-agent/src/core/prompt-templates.ts`
+  - `packages/coding-agent/src/core/resource-loader.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
+  - `packages/coding-agent/src/core/skills.ts`
+  - `packages/coding-agent/src/core/trust-manager.ts`
+  - `packages/coding-agent/src/extensions/mcp/cli.ts`
+  - `packages/coding-agent/src/extensions/mcp/config.ts`
+  - `packages/coding-agent/src/extensions/mcp/index.ts`
+  - `packages/coding-agent/src/locations.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/modes/interactive/components/config-selector.ts`
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/src/package-manager-cli.ts`
+  - `packages/coding-agent/test/config-selector.test.ts`
+  - `packages/coding-agent/test/config.test.ts`
+  - `packages/coding-agent/test/deleted-cwd.test.ts`
+  - `packages/coding-agent/test/mcp-command.test.ts`
+  - `packages/coding-agent/test/package-manager.test.ts`
+  - `packages/coding-agent/test/trust-manager.test.ts`
+  - `packages/prime/docs/privacy.md`
+  - `packages/prime/test/cli.test.ts`
+- **Reason:** The default user folder is `<product home>/agent`, apart from the
+  `.prime/agent` folder another build uses. At HOME the default project folder is
+  that same path, so the default selector gives no project layer there: reads skip
+  it and local project writes refuse. `PI_AGENT_PROJECT_DIR` and projects below
+  HOME are unchanged. **Limit:** a client that names the daemon's default project
+  path explicitly at HOME is accepted as matching, and the daemon's own selector
+  decides.
+- **Kind:** intentional difference.
+- **Removal condition:** Remove when pi selects its default user folder below the
+  product home and itself gives no project layer where the two folders coincide.
+
+## Stage 2d: depth zero in plain session headers
+
+- **Files:**
+  - `packages/coding-agent/src/core/agent-session-runtime.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/test/session-id-readonly.test.ts`
+  - `packages/coding-agent/test/session-manager/file-operations.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-runtime.test.ts`
+  - `packages/prime/test/daemon/attach.test.ts`
+  - `packages/prime/test/daemon/cotal.test.ts`
+- **Reason:** New saved plain sessions record `rlmDepth: 0`, the header field
+  extensions use to tell a root from a child. Forks keep the source value or its
+  absence, and opening, importing or resuming never adds one. The mark is not
+  proof of daemon ownership.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when pi's session header records delegation depth
+  for new and forked sessions.

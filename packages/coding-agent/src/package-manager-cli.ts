@@ -29,6 +29,7 @@ import {
 	getSelfUpdateUnavailableInstruction,
 	getSettingsPath,
 	makeConfiguredSelfUpdateCommand,
+	noProjectFolderMessage,
 	PACKAGE_NAME,
 	type SelfUpdateCommand,
 	type SelfUpdatePackageTarget,
@@ -332,6 +333,11 @@ function getPackageCommandUsage(command: PackageCommand): string {
 
 const CONFIG_COMMAND_USAGE = `${APP_NAME} config [-l] [--approve|--no-approve]`;
 
+function projectSettingsHelp(): string {
+	const dir = getProjectConfigDir(process.cwd());
+	return dir === undefined ? "no project folder here" : join(dir, "settings.json");
+}
+
 function printConfigCommandHelp(): void {
 	console.log(`${chalk.bold("Usage:")}
   ${CONFIG_COMMAND_USAGE}
@@ -341,7 +347,7 @@ Without -l, starts in global settings (${getSettingsPath()}).
 Press Tab in the TUI to switch between global and project-local modes.
 
 Options:
-  -l, --local       Edit project overrides (${join(getProjectConfigDir(process.cwd()), "settings.json")})
+  -l, --local       Edit project overrides (${projectSettingsHelp()})
   -a, --approve     Trust project-local files for this command with -l
   -na, --no-approve Ignore project-local files for this command with -l
 `);
@@ -356,7 +362,7 @@ function printPackageCommandHelp(command: PackageCommand): void {
 Install a package and add it to settings.
 
 Options:
-  -l, --local       Install project-locally (${join(getProjectConfigDir(process.cwd()), "settings.json")})
+  -l, --local       Install project-locally (${projectSettingsHelp()})
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
 
@@ -378,7 +384,7 @@ Remove a package and its source from settings.
 Alias: ${APP_NAME} uninstall <source> [-l]
 
 Options:
-  -l, --local       Remove from project settings (${join(getProjectConfigDir(process.cwd()), "settings.json")})
+  -l, --local       Remove from project settings (${projectSettingsHelp()})
   -a, --approve     Trust project-local files for this command
   -na, --no-approve Ignore project-local files for this command
 
@@ -938,6 +944,11 @@ export async function handleConfigCommand(
 
 	const cwd = process.cwd();
 	const agentDir = getAgentDir();
+	if (local && getProjectConfigDir(cwd) === undefined) {
+		console.error(chalk.red(noProjectFolderMessage(cwd)));
+		process.exitCode = 1;
+		return true;
+	}
 	const { settingsManager, projectTrustWarnings } = await createCommandSettingsManager({
 		cwd,
 		agentDir,

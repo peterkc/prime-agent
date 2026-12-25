@@ -83,7 +83,7 @@ export interface ResolvedLocations {
 interface LocationScope {
 	readonly locations: ResolvedLocations;
 	readonly sessionSetting: string | null | undefined;
-	readonly projectPaths: Map<string, string>;
+	readonly projectPaths: Map<string, string | undefined>;
 	readonly sessions: Map<string, SessionLocation>;
 }
 
@@ -141,9 +141,10 @@ function defaultLocation(
 	key: "agent" | "product" | "kernelVenv" | "sessions" | "daemonSocket" | "changelogVersions",
 	productHome?: string,
 ): string {
-	if (key === "agent") return join(homedir(), CONFIG_DIR_NAME);
 	const home = productHome ?? join(homedir(), ".pi-agent");
 	switch (key) {
+		case "agent":
+			return join(home, "agent");
 		case "product":
 			return home;
 		case "kernelVenv":
@@ -192,9 +193,10 @@ export function resolveLocations(
 	) {
 		return current;
 	}
+	const product = selectedPath(ENV_PRODUCT_HOME, defaultLocation("product"), "directory");
 	const agent: SelectedLocation =
 		options.agentDir === undefined
-			? selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory")
+			? selectedPath(ENV_AGENT_DIR, defaultLocation("agent", product.path), "directory")
 			: {
 					path: checkedPath(
 						options.agentSource === "flag" ? "--agent-dir" : "agentDir",
@@ -203,7 +205,6 @@ export function resolveLocations(
 					),
 					source: options.agentSource ?? "caller",
 				};
-	const product = selectedPath(ENV_PRODUCT_HOME, defaultLocation("product"), "directory");
 	const kernelVenv = selectedPath(
 		`${ENV_PREFIX}_KERNEL_VENV`,
 		defaultLocation("kernelVenv", product.path),
@@ -346,13 +347,14 @@ export function getChangelogVersionsPath(): string {
 }
 
 export function getAgentDir(): string {
-	return (
-		currentLocationScope()?.locations.agent.path ?? selectedPath(ENV_AGENT_DIR, getHomeAgentDir(), "directory").path
-	);
+	const scoped = currentLocationScope()?.locations.agent.path;
+	if (scoped !== undefined) return scoped;
+	const fallback = process.env[ENV_AGENT_DIR] === undefined ? getHomeAgentDir() : "";
+	return selectedPath(ENV_AGENT_DIR, fallback, "directory").path;
 }
 
 export function getHomeAgentDir(): string {
-	return defaultLocation("agent");
+	return defaultLocation("agent", getProductHome());
 }
 
 /** The home for pi-agent's private state, never the shared agent folder. */
@@ -363,13 +365,39 @@ export function getProductHome(): string {
 	);
 }
 
-export function getProjectConfigDir(cwd: string): string {
+function isHomeFolder(path: string): boolean {
+	try {
+		// Device and inode also match symlinked and differently cased spellings.
+		const folder = statSync(path);
+		const home = statSync(homedir());
+		return folder.dev === home.dev && folder.ino === home.ino;
+	} catch {
+		return false;
+	}
+}
+
+/** HOME has no default project folder: that path is the user folder of other builds. */
+function selectProjectDir(project: SelectedLocation, cwd: string): string | undefined {
+	return project.source === "default" && isHomeFolder(cwd) ? undefined : resolveProjectLocation(project, cwd);
+}
+
+export function getProjectConfigDir(cwd: string): string | undefined {
 	const scope = currentLocationScope();
-	if (!scope) return resolveProjectLocation(projectSelector(), cwd);
-	const cached = scope.projectPaths.get(cwd);
-	if (cached !== undefined) return cached;
-	const path = resolveProjectLocation(scope.locations.project, cwd);
+	if (!scope) return selectProjectDir(projectSelector(), cwd);
+	if (scope.projectPaths.has(cwd)) return scope.projectPaths.get(cwd);
+	const path = selectProjectDir(scope.locations.project, cwd);
 	scope.projectPaths.set(cwd, path);
+	return path;
+}
+
+export function noProjectFolderMessage(cwd: string): string {
+	return `There is no project folder here: ${cwd} is your home folder. Start in a project folder or set ${ENV_PREFIX}_PROJECT_DIR.`;
+}
+
+/** For project writes, which must stop before touching a file when there is no project folder. */
+export function requireProjectConfigDir(cwd: string): string {
+	const path = getProjectConfigDir(cwd);
+	if (path === undefined) throw new LocationError(noProjectFolderMessage(cwd));
 	return path;
 }
 

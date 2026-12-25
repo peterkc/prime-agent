@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME, CONFIG_DIR_NAME } from "../src/config.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
@@ -267,6 +267,50 @@ describe("pi mcp", () => {
 		expect(removed.exitCode).toBe(0);
 		expect(removed.output).toContain('Removed project MCP server "local"');
 		expect(readConfig(projectConfig)).toEqual({ mcpServers: {} });
+	});
+
+	it("refuses project writes at HOME, where the project folder is another build's user folder", async () => {
+		const home = realpathSync(mkdtempSync(join(tmpdir(), "pi-mcp-home-")));
+		dirs.push(home);
+		const agentDir = join(home, "user");
+		const main = join(home, CONFIG_DIR_NAME, "mcp.json");
+		mkdirSync(agentDir);
+		mkdirSync(dirname(main), { recursive: true });
+		const bytes = JSON.stringify({ mcpServers: { main: { command: "node" } } });
+		writeFileSync(main, bytes);
+		vi.stubEnv("HOME", home);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", undefined);
+		const call = async (args: string[], cwd = home) => {
+			const output: string[] = [];
+			const log = (line: string) => output.push(line);
+			const exitCode = await runMcpCommand(args, { cwd, agentDir, log, error: log });
+			return { exitCode, output: output.join("\n") };
+		};
+
+		for (const args of [
+			["add", "-l", "local", "--", "node", "server.js"],
+			["remove", "main", "--local"],
+		]) {
+			const refused = await call(args);
+			expect(refused.exitCode, args.join(" ")).toBe(1);
+			expect(refused.output).toContain("home folder");
+		}
+		expect((await call(["--help"])).output).not.toContain(main);
+		expect((await call(["list"])).output).not.toContain("main");
+		expect((await call(["add", "global", "--", "node", "server.js"])).exitCode).toBe(0);
+		expect((await call(["remove", "global"])).exitCode).toBe(0);
+		expect(readFileSync(main, "utf8")).toBe(bytes);
+
+		const project = join(home, "work");
+		mkdirSync(project);
+		expect((await call(["add", "-l", "local", "--", "node", "server.js"], project)).exitCode).toBe(0);
+		expect(Object.keys(readConfig(join(project, CONFIG_DIR_NAME, "mcp.json")).mcpServers as object)).toEqual([
+			"local",
+		]);
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", join(home, "chosen"));
+		expect((await call(["add", "-l", "chosen", "--", "node", "server.js"])).exitCode).toBe(0);
+		expect(existsSync(join(home, "chosen", "mcp.json"))).toBe(true);
+		expect(readFileSync(main, "utf8")).toBe(bytes);
 	});
 
 	it("removes global servers", async () => {
