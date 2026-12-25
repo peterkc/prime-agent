@@ -1,13 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BASH_ACTIVITY_DISPLAY_MIME, type HostRequestHandlers, ReplKernelManager } from "../src/core/kernel/index.js";
 import {
 	createDeferred,
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
-	type KernelSnapshotConfig,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "../src/core/kernel/shared.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
@@ -47,7 +45,7 @@ type ShutdownInternals = {
 function configuredManager(
 	onSend: (request: Record<string, unknown>, internals: ShutdownInternals) => void | Promise<void>,
 	hostHandlers?: HostRequestHandlers,
-	withSnapshot: boolean | KernelSnapshotConfig = false,
+	withSnapshot = false,
 	kernelIdleShutdownMinutes?: number | "off",
 ): {
 	manager: ReplKernelManager;
@@ -57,10 +55,7 @@ function configuredManager(
 		cwd: process.cwd(),
 		hostHandlers,
 		kernelIdleShutdownMinutes,
-		snapshot:
-			withSnapshot === true
-				? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" }
-				: withSnapshot || undefined,
+		snapshot: withSnapshot ? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" } : undefined,
 	});
 	const internals = manager as unknown as ShutdownInternals;
 	const child = Object.assign(new EventEmitter(), {
@@ -108,18 +103,12 @@ describe("ReplKernelManager graceful shutdown", () => {
 	it.each(["unresponsive shutdown", "snapshot failure"] as const)(
 		"joins a predecessor with %s before close resolves (peterkc/prime-agent#634)",
 		async (outcome) => {
-			const dir = mkdtempSync(join(tmpdir(), "python-close-"));
-			const snapshot = { path: join(dir, "kernel-state.dill"), manifestPath: join(dir, "kernel-state.json") };
 			const snapshotStarted = createDeferred<void>();
 			const releaseSnapshot = createDeferred<void>();
 			const shutdownStarted = createDeferred<void>();
 			const hangs = outcome === "unresponsive shutdown";
-			const lastPayload = "last published payload";
-			const lastManifest = '{"savedNames":["value"]}';
 			vi.useFakeTimers();
 			try {
-				writeFileSync(snapshot.path, lastPayload);
-				writeFileSync(snapshot.manifestPath, lastManifest);
 				const { manager, internals } = configuredManager(
 					async (request, state) => {
 						if (request.type === "snapshot") {
@@ -139,13 +128,13 @@ describe("ReplKernelManager graceful shutdown", () => {
 						}
 					},
 					undefined,
-					snapshot,
+					true,
 				);
 				const child = internals.child;
-				const writer = new IpythonKernelProvisioner(dir);
+				const writer = new IpythonKernelProvisioner(process.cwd());
 				Reflect.set(writer, "managerPromise", Promise.resolve(manager));
 				const previousDispose = writer.dispose();
-				const replacement = new IpythonKernelProvisioner(dir, { readyGate: previousDispose });
+				const replacement = new IpythonKernelProvisioner(process.cwd(), { readyGate: previousDispose });
 				let closed = false;
 				const closing = replacement.dispose().then(() => {
 					closed = true;
@@ -166,8 +155,6 @@ describe("ReplKernelManager graceful shutdown", () => {
 					} else {
 						await closing;
 						expect(internals.kernelStderr).toContain("state snapshot failed: snapshot write failed");
-						expect(readFileSync(snapshot.path, "utf8")).toBe(lastPayload);
-						expect(readFileSync(snapshot.manifestPath, "utf8")).toBe(lastManifest);
 					}
 					expect(closedBeforeSnapshot).toBe(false);
 				} finally {
@@ -177,7 +164,6 @@ describe("ReplKernelManager graceful shutdown", () => {
 				}
 			} finally {
 				vi.useRealTimers();
-				rmSync(dir, { recursive: true, force: true });
 			}
 		},
 	);

@@ -13208,6 +13208,7 @@ export class AgentSession {
 			}
 			// Lifecycle sends must wait for the fence, not inherit its owner.
 			await this._sessionActionCommitContext.exit(() => this._reloadRuntime(options ? "auto" : "manual"));
+			if (this._disposed || this._disposing) return "skipped";
 			if (options) {
 				const errors = this._resourceLoader.getExtensions().errors;
 				await this.sendCustomMessage({
@@ -13223,6 +13224,7 @@ export class AgentSession {
 			this._commitLoadRecord();
 			return "reloaded";
 		} catch (error) {
+			if (this._disposed || this._disposing) return "skipped";
 			if (options && started) {
 				await this.sendCustomMessage({
 					customType: "runtime-auto-reload",
@@ -13251,6 +13253,7 @@ export class AgentSession {
 		resetApiProviders();
 		this._mcpManager?.refresh();
 		await this._resourceLoader.reload();
+		if (this._disposed || this._disposing) return;
 		this._buildRuntime({
 			activeToolNames: this.getActiveToolNames(),
 			flagValues: previousFlagValues,

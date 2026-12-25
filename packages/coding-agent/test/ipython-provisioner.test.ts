@@ -308,6 +308,30 @@ describe("IpythonKernelProvisioner", () => {
 		}
 	});
 
+	it("joins a second dispose to the first shutdown and keeps its snapshot option (peterkc/prime-agent#634)", async () => {
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		const saving = createDeferred<void>();
+		const finishSave = createDeferred<void>();
+		const shutdown = vi.fn(async () => {
+			saving.resolve();
+			await finishSave.promise;
+		});
+		Reflect.set(provisioner, "managerPromise", Promise.resolve({ shutdown }));
+		const first = provisioner.dispose();
+		let secondDone = false;
+		const second = provisioner.dispose({ snapshot: false }).then(() => {
+			secondDone = true;
+		});
+		try {
+			await saving.promise;
+			expect(secondDone).toBe(false);
+			expect(shutdown).toHaveBeenCalledExactlyOnceWith({ snapshot: true, drainHostRequests: true });
+		} finally {
+			finishSave.resolve();
+			await Promise.all([first, second]);
+		}
+	});
+
 	it("disposes an unused provisioner immediately without a predecessor (peterkc/prime-agent#634)", async () => {
 		const provisioner = new IpythonKernelProvisioner(tempDir);
 		let closed = false;

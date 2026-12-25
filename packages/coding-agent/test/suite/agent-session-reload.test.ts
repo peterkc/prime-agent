@@ -347,6 +347,63 @@ describe("AgentSession guarded reload", () => {
 			await reload;
 		}
 	});
+	it.each(["manual", "automatic", "failing automatic"] as const)(
+		"abandons %s resource reload when the session closes (peterkc/prime-agent#634)",
+		async (mode) => {
+			const root = mkdtempSync(join(tmpdir(), "close-resource-reload-"));
+			roots.push(root);
+			const loader = makeLoader(root, () => {});
+			await loader.reload();
+			const h = await createHarness({ resourceLoader: loader });
+			harnesses.push(h);
+			const session = h.session as unknown as KernelSession;
+			const original = session._ipythonKernelProvisioner;
+			const loading = createDeferred<void>();
+			const finishLoad = createDeferred<void>();
+			vi.spyOn(loader, "reload").mockImplementation(async () => {
+				loading.resolve();
+				await finishLoad.promise;
+				if (mode === "failing automatic") throw new Error("resource reload failed");
+			});
+			const saving = createDeferred<void>();
+			const finishSave = createDeferred<void>();
+			const shutdown = vi.fn(async () => {
+				saving.resolve();
+				await finishSave.promise;
+			});
+			Reflect.set(original, "managerPromise", Promise.resolve({ shutdown }));
+			const reload =
+				mode === "manual"
+					? h.session.reload()
+					: h.session.autoReload({ changedAreas: ["skills"], isIdle: () => true });
+			void reload.catch(() => undefined);
+			let closing: Promise<void> | undefined;
+			let closed = false;
+			try {
+				await loading.promise;
+				closing = h.session.disposeAsync().then(() => {
+					closed = true;
+				});
+				await saving.promise;
+				finishLoad.resolve();
+				await expect(reload).resolves.toBe(mode === "manual" ? undefined : "skipped");
+				expect(session._ipythonKernelProvisioner).toBe(original);
+				expect(
+					h.session.messages.some(
+						(message) => message.role === "custom" && message.customType === "runtime-auto-reload",
+					),
+				).toBe(false);
+				expect(closed).toBe(false);
+			} finally {
+				finishLoad.resolve();
+				finishSave.resolve();
+				await Promise.allSettled([reload, closing]);
+			}
+			await expect(closing).resolves.toBeUndefined();
+			expect(shutdown).toHaveBeenCalledOnce();
+		},
+	);
+
 	it("waits for the first kernel when closing after two reloads (peterkc/prime-agent#634)", async () => {
 		const h = await createHarness();
 		harnesses.push(h);
