@@ -12737,6 +12737,10 @@ export class AgentSession {
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 				},
 			});
+			// Reload still rebinds shared providers during close, but the replacement must never start.
+			if (this._disposed || this._disposing) {
+				void this._ipythonKernelProvisioner.dispose().catch(() => undefined);
+			}
 			configuredBaseToolDefinitions = createAllToolDefinitions(this._cwd, {
 				questionnaire: {
 					entries: () => this.sessionManager.getBranch(),
@@ -13253,7 +13257,6 @@ export class AgentSession {
 		resetApiProviders();
 		this._mcpManager?.refresh();
 		await this._resourceLoader.reload();
-		if (this._disposed || this._disposing) return;
 		this._buildRuntime({
 			activeToolNames: this.getActiveToolNames(),
 			flagValues: previousFlagValues,

@@ -238,6 +238,35 @@ describe("IpythonKernelProvisioner", () => {
 		expect(provisioner.manager).toBeUndefined();
 	});
 
+	it.each([false, true])(
+		"rejects ensure and silently ignores prewarm after disposal (pending gate: %s)",
+		async (pending) => {
+			const gate = pending ? createDeferred<void>() : undefined;
+			const start = vi
+				.spyOn(ReplKernelManager.prototype, "start")
+				.mockRejectedValue(new Error("Unexpected kernel start"));
+			const warn = vi.spyOn(console, "warn");
+			const error = vi.spyOn(console, "error");
+			const provisioner = new IpythonKernelProvisioner(tempDir, { readyGate: gate?.promise });
+			const disposal = provisioner.dispose();
+			try {
+				await expect(provisioner.ensure()).rejects.toThrow(/aborted/i);
+				provisioner.prewarm();
+				// Drain the fire-and-forget rejection without attaching a test handler to it.
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(start).not.toHaveBeenCalled();
+				expect(warn).not.toHaveBeenCalled();
+				expect(error).not.toHaveBeenCalled();
+			} finally {
+				gate?.resolve();
+				start.mockRestore();
+				warn.mockRestore();
+				error.mockRestore();
+				await disposal;
+			}
+		},
+	);
+
 	it("skips the snapshot when dispose({ snapshot: false }) aborts a startup in flight", async () => {
 		const marker = join(tempDir, "snapshot-flushed");
 		const executeStarted = join(tempDir, "execute-started");

@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,12 +11,12 @@ import { SessionBusyError } from "../../src/core/agent-session.js";
 import { createAgentSessionRuntime, createAgentSessionServices } from "../../src/core/agent-session-runtime.js";
 import { AgentCronJobStore } from "../../src/core/cron-jobs.js";
 import type { ExtensionFactory } from "../../src/core/extensions/types.js";
-import { createDeferred, type HostRequestHandlers } from "../../src/core/kernel/index.js";
+import { createDeferred, type HostRequestHandlers, ReplKernelManager } from "../../src/core/kernel/index.js";
 import { collectReloadInputs, digestReloadInputs, type ReloadLoadRecord } from "../../src/core/reload-inputs.js";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.js";
 import { SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
-import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { useKernelPython } from "../helpers/kernel-bootstrap-timeout.js";
 import { createHarness, getMessageText, getUserTexts, type Harness } from "./harness.js";
 
@@ -348,22 +348,29 @@ describe("AgentSession guarded reload", () => {
 		}
 	});
 	it.each(["manual", "automatic", "failing automatic"] as const)(
-		"abandons %s resource reload when the session closes (peterkc/prime-agent#634)",
+		"settles %s resource reload during close without reporting success (peterkc/prime-agent#634)",
 		async (mode) => {
 			const root = mkdtempSync(join(tmpdir(), "close-resource-reload-"));
 			roots.push(root);
-			const loader = makeLoader(root, () => {});
+			const other = await createHarness();
+			harnesses.push(other);
+			const { api, streamSimple } = getApiProvider(other.faux.api)!;
+			const loader = makeLoader(root, (pi) => {
+				pi.registerProvider(other.getModel().provider, { api, streamSimple });
+			});
 			await loader.reload();
 			const h = await createHarness({ resourceLoader: loader });
 			harnesses.push(h);
 			const session = h.session as unknown as KernelSession;
 			const original = session._ipythonKernelProvisioner;
+			const originalReload = loader.reload.bind(loader);
 			const loading = createDeferred<void>();
 			const finishLoad = createDeferred<void>();
 			vi.spyOn(loader, "reload").mockImplementation(async () => {
 				loading.resolve();
 				await finishLoad.promise;
 				if (mode === "failing automatic") throw new Error("resource reload failed");
+				await originalReload();
 			});
 			const saving = createDeferred<void>();
 			const finishSave = createDeferred<void>();
@@ -387,7 +394,6 @@ describe("AgentSession guarded reload", () => {
 				await saving.promise;
 				finishLoad.resolve();
 				await expect(reload).resolves.toBe(mode === "manual" ? undefined : "skipped");
-				expect(session._ipythonKernelProvisioner).toBe(original);
 				expect(
 					h.session.messages.some(
 						(message) => message.role === "custom" && message.customType === "runtime-auto-reload",
@@ -401,6 +407,86 @@ describe("AgentSession guarded reload", () => {
 			}
 			await expect(closing).resolves.toBeUndefined();
 			expect(shutdown).toHaveBeenCalledOnce();
+			if (mode !== "failing automatic") {
+				expect(getApiProvider(api)).toBeDefined();
+				other.setResponses([fauxAssistantMessage("other session still works")]);
+				await other.session.prompt("after close");
+				expect(getMessageText(other.session.messages.at(-1))).toBe("other session still works");
+			}
+		},
+	);
+
+	it.each(["snapshot prewarm", "nested ipython"] as const)(
+		"prevents a replacement kernel start from %s during close (peterkc/prime-agent#634)",
+		async (startup) => {
+			const h = await createHarness({ persistSession: true });
+			harnesses.push(h);
+			if (startup === "snapshot prewarm") {
+				const artifacts = h.sessionManager.getSessionArtifactDir();
+				if (!artifacts) throw new Error("Expected a persistent session");
+				mkdirSync(artifacts, { recursive: true });
+				writeFileSync(join(artifacts, "kernel-state.dill"), "snapshot present");
+			} else {
+				h.setResponses([fauxAssistantMessage("ready")]);
+				await h.session.prompt("ready");
+			}
+			const loader = h.session.resourceLoader;
+			const loading = createDeferred<void>();
+			const finishLoad = createDeferred<void>();
+			vi.spyOn(loader, "reload").mockImplementation(async () => {
+				loading.resolve();
+				await finishLoad.promise;
+			});
+			const saving = createDeferred<void>();
+			const finishSave = createDeferred<void>();
+			const { _ipythonKernelProvisioner: original } = h.session as unknown as KernelSession;
+			const shutdown = () => {
+				saving.resolve();
+				return finishSave.promise;
+			};
+			Reflect.set(original, "managerPromise", Promise.resolve({ shutdown }));
+			const start = vi
+				.spyOn(ReplKernelManager.prototype, "start")
+				.mockRejectedValue(new Error("Unexpected kernel start"));
+			const ensure = vi.spyOn(IpythonKernelProvisioner.prototype, "ensure");
+			const reload = h.session.reload();
+			void reload.catch(() => undefined);
+			let closing: Promise<void> | undefined;
+			let closed = false;
+			let nested: ReturnType<Harness["session"]["runNestedToolCall"]> | undefined;
+			try {
+				await loading.promise;
+				closing = h.session.disposeAsync().then(() => {
+					closed = true;
+				});
+				await saving.promise;
+				finishLoad.resolve();
+				await reload;
+				if (startup === "nested ipython") {
+					const executing = createDeferred<void>();
+					nested = h.session.runNestedToolCall(
+						"closing-python",
+						"ipython",
+						{ code: "print(42)" },
+						undefined,
+						[],
+						() => {
+							executing.resolve();
+						},
+					);
+					await Promise.race([executing.promise, nested]);
+				}
+				expect(closed).toBe(false);
+			} finally {
+				finishLoad.resolve();
+				finishSave.resolve();
+				await Promise.allSettled([reload, closing, nested]);
+				await Promise.allSettled(ensure.mock.results.map(({ value }) => value));
+			}
+			await expect(closing).resolves.toBeUndefined();
+			if (nested) await expect(nested).resolves.toMatchObject({ isError: true });
+			expect(ensure).toHaveBeenCalledOnce();
+			expect(start).not.toHaveBeenCalled();
 		},
 	);
 
