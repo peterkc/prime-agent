@@ -1132,9 +1132,11 @@ still needed, including wiring covered by another entry.
   staged directory and never moves the originals. The first result names the
   original paths and planned directory, including when only the payload exists.
 - **Kind:** required integration.
-- **Removal condition:** Remove when the native host preserves the old payload
-  and manifest before a replacement after failed restore, refuses replacement
-  when recovery fails, and reports the recovery location without changing retry.
+- **Removal condition:** Remove together with the partial-restore entry below;
+  they share one save check and recovery copy. Require the native host to leave
+  the originals untouched when closing without a user cell, preserve the old
+  pair before saving new work after failed restore, refuse writes when recovery
+  fails, and report the recovery location without changing retry.
 
 ## Keep unrevived Python state after a partial restore (#644)
 
@@ -1147,9 +1149,11 @@ still needed, including wiring covered by another entry.
   rejected restore. Recovery copies are not deleted automatically. The active
   payload and manifest still publish separately.
 - **Kind:** required integration.
-- **Removal condition:** Remove when the native host protects partial restores
-  in startup and repair, including queued saves and pruning, and reports the
-  failed values and the exact kept-copy path.
+- **Removal condition:** Remove together with the rejected-restore entry above.
+  Require the native host to leave the originals untouched when closing without
+  a user cell after a partial restore, save new work after keeping the pair,
+  protect queued saves and pruning in startup and repair, and report the failed
+  values and the exact kept-copy path.
 
 ## Network defaults and privacy capture
 

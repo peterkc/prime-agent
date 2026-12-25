@@ -346,12 +346,12 @@ describe("daemon recovery", () => {
 		expect(readFileSync(f.busyMarker, "utf8").trim().split("\n")).toEqual(["started"]);
 	});
 
-	it.each(["failed", "skipped"] as const)(
-		"AC-5 %s save (supervisor kill): returns snapshot error to caller and lets a second kill succeed",
+	it.each(["snapshot failure", "preservation failure"] as const)(
+		"AC-5 %s (supervisor kill): returns snapshot error to caller and lets a second kill succeed",
 		async (save) => {
 			const snapshots = join(dir, "a", "session-artifacts", f.root.activeSessionId);
 			const snapPath = join(snapshots, "kernel-state.dill");
-			if (save === "skipped") {
+			if (save === "preservation failure") {
 				mkdirSync(snapshots, { recursive: true });
 				writeFileSync(snapPath, "broken snapshot");
 				chmodSync(snapshots, 0o500);
@@ -360,7 +360,7 @@ describe("daemon recovery", () => {
 			await f.prompt("set-saved");
 			await f.wait();
 			expect(transcript(f.root).filter((m) => m.role === "toolResult")).toMatchObject([{ isError: false }]);
-			if (save === "failed") {
+			if (save === "snapshot failure") {
 				rmSync(snapPath, { force: true });
 				mkdirSync(snapPath, { recursive: true });
 			}
@@ -370,8 +370,9 @@ describe("daemon recovery", () => {
 			expect(firstError).toBeInstanceOf(Error);
 			const message = (firstError as Error).message;
 			expect(message).toMatch(/Final Python snapshot failed/i);
-			if (save === "skipped") {
-				expect(message).toContain(`move the previous snapshot at ${snapPath}`);
+			if (save === "preservation failure") {
+				expect(message).toContain(`could not keep the previous snapshot at ${snapPath}.unrestored-`);
+				expect(message).toContain("EACCES");
 				expect(readFileSync(snapPath, "utf8")).toBe("broken snapshot");
 			} else expect(message).not.toMatch(/\bsaved\b/i);
 			expect(await kill()).toEqual({ closed: true });

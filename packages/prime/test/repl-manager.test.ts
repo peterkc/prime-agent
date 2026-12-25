@@ -8,6 +8,7 @@ import fs, {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -326,6 +327,74 @@ it.each(["failed write", "already aborted", "stale write", "written despite abor
 		}, "import asyncio");
 	},
 );
+
+it.each(["moved payload", "moved manifest", "new manifest"] as const)(
+	"#639: uses the files present at the first post-cell save (%s)",
+	async (change) => {
+		await withSnapshotKernel(async (manager, path, manifestPath) => {
+			writeFileSync(path, oldPayload);
+			if (change !== "new manifest") writeFileSync(manifestPath, oldManifest);
+			expect(await manager.restoreState()).toBeNull();
+			expect((await manager.execute("import rlm", { internal: true })).status).toBe("ok");
+			const notice = manager.takeSnapshotPreservationNotice();
+			expect(notice).toContain(`Recovery copy planned at ${path}.unrestored-`);
+			const lateManifest = Buffer.from('{"savedNames":["late_name"],"skipped":[]}');
+			if (change === "moved payload") renameSync(path, `${path}.moved`);
+			else if (change === "moved manifest") renameSync(manifestPath, `${manifestPath}.moved`);
+			else {
+				expect(notice).toContain("payload-only");
+				writeFileSync(manifestPath, lateManifest);
+			}
+
+			expect(await manager.pruneOversizedVariables()).toBeNull();
+			expect(recoveryCopies(path)).toEqual([]);
+			expect((await manager.execute("x = 42")).status).toBe("ok");
+			expect((await manager.snapshotState())?.saved).toEqual(["x"]);
+			const copies = recoveryCopies(path);
+			if (change === "moved payload") {
+				expect(copies).toEqual([]);
+				expect(readFileSync(`${path}.moved`)).toEqual(oldPayload);
+			} else {
+				expect(copies).toHaveLength(1);
+				expect(readFileSync(join(copies[0], basename(path)))).toEqual(oldPayload);
+				if (change === "moved manifest") {
+					expect(readdirSync(copies[0])).toEqual([basename(path)]);
+					expect(readFileSync(`${manifestPath}.moved`)).toEqual(oldManifest);
+				} else expect(readFileSync(join(copies[0], basename(manifestPath)))).toEqual(lateManifest);
+			}
+
+			expect((await manager.execute("y = x + 1")).status).toBe("ok");
+			await manager.shutdown({ snapshot: true });
+			expect(JSON.parse(readFileSync(manifestPath, "utf8")).savedNames).toEqual(["x", "y"]);
+			expect(recoveryCopies(path)).toEqual(copies);
+		});
+	},
+);
+
+it("#639: an unsuccessful later restore without a payload clears the old recovery plan", async () => {
+	await withSnapshotKernel(async (manager, path, manifestPath) => {
+		seedSnapshot(path, manifestPath);
+		expect(await manager.restoreState()).toBeNull();
+		expect((await manager.execute("import rlm", { internal: true })).status).toBe("ok");
+		renameSync(path, `${path}.moved`);
+		const wire = manager as unknown as SnapshotWire;
+		const write = wire.writeLine;
+		const transport = vi.spyOn(wire, "writeLine").mockImplementation(function (this: SnapshotWire, request) {
+			if (request.type === "restore") return Promise.reject(new Error("injected restore write failure"));
+			return write.call(this, request);
+		});
+		try {
+			expect(await manager.restoreState()).toBeNull();
+			expect(manager.takeSnapshotPreservationNotice()).toBe("");
+			expect((await manager.execute("x = 42")).status).toBe("ok");
+			expect(await manager.snapshotState()).toMatchObject({ saved: ["x"] });
+			expect(recoveryCopies(path)).toEqual([]);
+			expect(readFileSync(`${path}.moved`)).toEqual(oldPayload);
+		} finally {
+			transport.mockRestore();
+		}
+	});
+});
 
 it("#639: publication ENOSPC refuses every queued save and visibly refuses the final save", async () => {
 	await withSnapshotKernel(async (manager, path, manifestPath) => {

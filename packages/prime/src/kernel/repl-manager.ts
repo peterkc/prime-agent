@@ -273,7 +273,7 @@ export class ReplKernelManager {
 	/** Restore the saved namespace on that fresh start too (false when the snapshot itself is the declared culprit). */
 	private pendingRestore = false;
 	private restoreResult: RestoreResult | null = null;
-	private snapshotRecovery?: { readonly path: string; readonly manifestMissing: boolean; userCellSent: boolean };
+	private snapshotRecovery?: { readonly path: string; userCellSent: boolean };
 	private snapshotPreservationNotice = "";
 	private completedExecutions = 0;
 	/** Tri-state: undefined = no non-repair restore attempted yet, null = manifest was missing at that attempt. */
@@ -1696,11 +1696,15 @@ export class ReplKernelManager {
 
 		let staging: string | undefined;
 		try {
+			if (!lstatSync(cfg.path, { throwIfNoEntry: false })) {
+				this.snapshotRecovery = undefined;
+				return true;
+			}
 			if (lstatSync(recovery.path, { throwIfNoEntry: false }))
 				throw new Error("Recovery destination already exists");
 			staging = mkdtempSync(join(dirname(recovery.path), ".kernel-state-unrestored-"));
 			stageSnapshotFile(cfg.path, staging);
-			if (!recovery.manifestMissing) stageSnapshotFile(cfg.manifestPath, staging);
+			if (lstatSync(cfg.manifestPath, { throwIfNoEntry: false })) stageSnapshotFile(cfg.manifestPath, staging);
 			renameSync(staging, recovery.path);
 		} catch (error) {
 			if (staging) {
@@ -1789,16 +1793,14 @@ export class ReplKernelManager {
 	private planSnapshotRecovery(restored: RestoreResult | null): void {
 		const cfg = this.options.snapshot;
 		if (!cfg) return;
-		if (restored && restored.failed.length === 0) {
-			this.snapshotRecovery = undefined;
-			this.snapshotPreservationNotice = "";
-			return;
-		}
-
 		let manifestMissing = false;
 		let failed = restored?.failed.map(({ name }) => name) ?? [];
 		try {
-			if (!lstatSync(cfg.path, { throwIfNoEntry: false })) return;
+			if ((restored && restored.failed.length === 0) || !lstatSync(cfg.path, { throwIfNoEntry: false })) {
+				this.snapshotRecovery = undefined;
+				this.snapshotPreservationNotice = "";
+				return;
+			}
 			manifestMissing = !lstatSync(cfg.manifestPath, { throwIfNoEntry: false });
 			if (!restored && !manifestMissing) {
 				const manifest: unknown = JSON.parse(readFileSync(cfg.manifestPath, "utf8"));
@@ -1808,7 +1810,7 @@ export class ReplKernelManager {
 			this.appendKernelDiagnostic(`could not inspect previous snapshot: ${errorMessage(error)}`);
 		}
 		const path = this.snapshotRecovery?.path ?? `${cfg.path}.unrestored-${uuid()}`;
-		this.snapshotRecovery = { path, manifestMissing, userCellSent: false };
+		this.snapshotRecovery = { path, userCellSent: false };
 		this.snapshotPreservationNotice = [
 			restored ? "" : "Kernel snapshot could not be restored; all saved names were lost from the running namespace.",
 			failed.length > 0 ? `Failed to revive: ${failed.join(", ")}` : "",

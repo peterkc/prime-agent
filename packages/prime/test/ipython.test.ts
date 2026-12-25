@@ -1,7 +1,16 @@
 import childProcess, { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -1115,6 +1124,38 @@ finally:
 			"Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost.\n41",
 		);
 		expect(text(await cell("42")).trim()).toBe("42");
+	});
+
+	it("#639: a failed repair supersedes the replacement kernel's successful restore notice", async () => {
+		const { runtime, cell, dir } = await host();
+		const restores = vi.spyOn(ReplKernelManager.prototype, "restoreState");
+		expect((await cell("x = 41")).isError).toBe(false);
+		const manager = restores.mock.contexts[0] as ReplKernelManager;
+		expect((await manager.snapshotState())?.saved).toContain("x");
+		await manager.kill();
+
+		const code = "'x' in globals()";
+		const execute = ReplKernelManager.prototype.execute;
+		const path = snapshot(runtime);
+		vi.spyOn(ReplKernelManager.prototype, "execute").mockImplementation(function (
+			this: ReplKernelManager,
+			source,
+			opts,
+		) {
+			if (source === code) {
+				const wire = this as unknown as { child: childProcess.ChildProcess };
+				renameSync(path, join(dir, "restore-fixture.dill"));
+				writeFileSync(path, "corrupted after the replacement kernel restored");
+				wire.child.stdout?.emit("data", Buffer.from("invalid-protocol-frame\n"));
+			}
+			return execute.call(this, source, opts);
+		});
+		const result = await cell(code);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result)).toContain("Python kernel exited.");
+		expect(text(result)).toContain("all saved names were lost from the running namespace");
+		expect(text(result)).not.toContain("Variables were restored from the last saved snapshot");
+		expect(text(result)).toMatch(/\nFalse$/);
 	});
 
 	it("saves, lists and restores a user variable named compact in a native kernel", async () => {

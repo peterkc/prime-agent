@@ -56,6 +56,8 @@ try:
     _prime_load_compact()
 finally:
     del _prime_load_compact`;
+const restoredAfterExitNotice =
+	"Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost.";
 const harnessDigestType = "harness_digest";
 const OUTPUT_UPDATE_THROTTLE_MS = 100;
 const imageMimeTypes = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
@@ -255,7 +257,7 @@ class IpythonKernelProvisioner {
 			if (this.replacingKernel) {
 				notices.unshift(
 					snapshotExisted && manager.lastRestoreResult
-						? "Python kernel exited. Variables were restored from the last saved snapshot; newer changes may be lost."
+						? restoredAfterExitNotice
 						: "Python kernel exited. Previous variables were lost because no snapshot could be restored.",
 				);
 				this.replacingKernel = false;
@@ -345,10 +347,11 @@ class IpythonKernelProvisioner {
 		};
 	}
 
-	takeRestoreNotice(): string {
+	takeRestoreNotice(manager: ReplKernelManager): string {
 		const notice = this.restoreNotice;
 		this.restoreNotice = "";
-		return notice;
+		if (manager.lastRestoreResult || !notice.startsWith(restoredAfterExitNotice)) return notice;
+		return `Python kernel exited.${notice.slice(restoredAfterExitNotice.length)}`;
 	}
 
 	shutdown(options = { snapshot: true }): Promise<void> {
@@ -534,7 +537,7 @@ function createIpythonToolDefinition(
 					manager.execute(params.code, { signal, onStream, onExecutionStart }),
 				);
 			} catch (error) {
-				const notice = [provisioner.takeRestoreNotice(), manager.takeSnapshotPreservationNotice()]
+				const notice = [provisioner.takeRestoreNotice(manager), manager.takeSnapshotPreservationNotice()]
 					.filter(Boolean)
 					.join("\n");
 				if (notice) throw new Error(`${errorMessage(error)}\n${notice}`, { cause: error });
@@ -545,7 +548,7 @@ function createIpythonToolDefinition(
 				emitOutputUpdate();
 			}
 			const output = [
-				provisioner.takeRestoreNotice(),
+				provisioner.takeRestoreNotice(manager),
 				manager.takeSnapshotPreservationNotice(),
 				result.stdout,
 				result.stderr,

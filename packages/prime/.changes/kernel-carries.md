@@ -1,4 +1,4 @@
-- Fixed failed Python restore retries to preserve the previous snapshot and report whether it was moved or saving is blocked.
+- Fixed failed Python restore retries to leave the old files untouched until a user cell is sent and report where the next save will keep the recovery copy.
 - Fixed Python startup to load the installed runtime while still letting cells import project modules.
 - Fixed Windows orphan process checks so they no longer run a powershell.exe found in the current folder and no longer hang.
 - Fixed Python protocol frames so an interrupt or output from forked workers no longer tears them.
