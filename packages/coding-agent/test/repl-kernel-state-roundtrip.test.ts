@@ -634,6 +634,44 @@ kept = _SavedValue()`;
 		}
 	});
 
+	it.each(["failed", "partial"] as const)(
+		"saves a finished cell after a %s restore while its write callback is still pending",
+		async (outcome) => {
+			const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-late-write-"));
+			const { read } = openSnapshot(snapshotDir);
+			const provisioner = new IpythonKernelProvisioner(snapshotDir, {
+				python: python(),
+				snapshotDir,
+				env: { [outcome === "failed" ? "TEST_CANCEL_PYTHON_RESTORE" : "TEST_PARTIAL_PYTHON_RESTORE"]: "1" },
+			});
+			const wire = ReplKernelManager.prototype as unknown as {
+				writeLine(request: Record<string, unknown>): Promise<void>;
+			};
+			const write = wire.writeLine;
+			const callback = createDeferred<void>();
+			try {
+				await seedSnapshot(snapshotDir);
+				const before = read();
+				const manager = await provisioner.ensure();
+				vi.spyOn(wire, "writeLine").mockImplementation(function (this: typeof wire, request) {
+					const sent = write.call(this, request);
+					return request.code === "kept = 61" ? sent.then(() => callback.promise) : sent;
+				});
+				expect((await manager.execute("kept = 61")).status).toBe("ok");
+				await provisioner.dispose();
+				const archived = movedSnapshots(snapshotDir);
+				expect(archived).toHaveLength(1);
+				expect(readMovedSnapshot(snapshotDir, archived[0]!)).toEqual(before);
+				await verifyRestored(snapshotDir, "61");
+			} finally {
+				callback.resolve();
+				vi.restoreAllMocks();
+				await provisioner.dispose({ snapshot: false });
+				rmSync(snapshotDir, { recursive: true, force: true });
+			}
+		},
+	);
+
 	it("keeps the original files when moving the manifest aside fails", async () => {
 		const snapshotDir = mkdtempSync(join(tmpdir(), "prime-agent-restore-rename-"));
 		const { manifest, read } = openSnapshot(snapshotDir);

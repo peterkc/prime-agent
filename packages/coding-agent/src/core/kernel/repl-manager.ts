@@ -210,6 +210,7 @@ interface ActiveExecution {
 	error?: ExecuteResult["error"];
 	status: ExecuteResult["status"];
 	doneFields?: Record<string, unknown>;
+	markUserCellSent?: () => void;
 	settled: boolean;
 	resolve: (result: InternalExecuteResult) => void;
 	reject: (error: Error) => void;
@@ -1154,6 +1155,8 @@ export class ReplKernelManager {
 					execution.error = { ename: "KernelError", evalue: event.reason, traceback: [] };
 				}
 			}
+			// The reply proves the cell arrived even if the write callback is still pending.
+			execution.markUserCellSent?.();
 			this.finishActiveExecution(execution);
 		}
 	}
@@ -1369,21 +1372,19 @@ export class ReplKernelManager {
 			}
 			try {
 				const writeState = this.snapshotWrite;
-				const sendPromise = this.writeLine({ ...requestFields, id: requestId });
-				void sendPromise.then(
-					() => {
+				if (requestFields.type === "execute" && !opts.internal) {
+					execution.markUserCellSent = () => {
 						if (
-							requestFields.type === "execute" &&
-							!opts.internal &&
 							this.snapshotWrite === writeState &&
 							writeState.kind !== "unrestored" &&
 							writeState.userCellSent === false
 						) {
 							writeState.userCellSent = true;
 						}
-					},
-					() => undefined,
-				);
+					};
+				}
+				const sendPromise = this.writeLine({ ...requestFields, id: requestId });
+				void sendPromise.then(execution.markUserCellSent, () => undefined);
 				await Promise.race([sendPromise, result.promise.then(() => undefined)]);
 				if (this.activeExecution === execution && execution.status !== "aborted") {
 					await sendPromise;
