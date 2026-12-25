@@ -5,7 +5,8 @@
 # ready-to-merge: open, not draft, both bots' latest decisive reviews approve the current head.
 # Labels report state only. They do not block a merge.
 # The review-gate commit status reflects the latest decision for the event head,
-# not the conclusions of separate workflow runs.
+# not the conclusions of separate workflow runs. PRs with the same head commit
+# share that status, so the gate fails while another open PR has the head.
 name: review-labels
 
 on:
@@ -135,6 +136,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           REVIEWED_HEAD: ${{ steps.review-state.outputs.head }}
           BOTH_APPROVED: ${{ steps.review-state.outputs.both_approved }}
@@ -144,8 +146,14 @@ jobs:
           if [ "$REVIEWED_HEAD" != "$EVENT_HEAD" ]; then
             description='The PR head changed after this event.'
           elif [ "$BOTH_APPROVED" = true ]; then
-            state=success
-            description='Both review bots approved this head.'
+            others=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+              --jq '.[] | select(.head.sha == env.EVENT_HEAD and (.number | tostring) != env.PR) | .number')
+            if [ -n "$others" ]; then
+              description='Another open PR has this head. Close it, then rerun this gate.'
+            else
+              state=success
+              description='Both review bots approved this head.'
+            fi
           else
             description='Both review bots must approve this head.'
           fi
