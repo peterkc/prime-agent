@@ -1,13 +1,16 @@
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { BASH_ACTIVITY_DISPLAY_MIME, type HostRequestHandlers, ReplKernelManager } from "../src/core/kernel/index.js";
 import {
 	createDeferred,
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
+	type KernelSnapshotConfig,
 	SNAPSHOT_EXECUTION_TIMEOUT_MS,
 } from "../src/core/kernel/shared.js";
+import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
 
 type ShutdownInternals = {
 	state: "starting" | "running";
@@ -44,7 +47,7 @@ type ShutdownInternals = {
 function configuredManager(
 	onSend: (request: Record<string, unknown>, internals: ShutdownInternals) => void | Promise<void>,
 	hostHandlers?: HostRequestHandlers,
-	withSnapshot = false,
+	withSnapshot: boolean | KernelSnapshotConfig = false,
 	kernelIdleShutdownMinutes?: number | "off",
 ): {
 	manager: ReplKernelManager;
@@ -54,7 +57,10 @@ function configuredManager(
 		cwd: process.cwd(),
 		hostHandlers,
 		kernelIdleShutdownMinutes,
-		snapshot: withSnapshot ? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" } : undefined,
+		snapshot:
+			withSnapshot === true
+				? { path: "/tmp/shutdown-test.dill", manifestPath: "/tmp/shutdown-test.json" }
+				: withSnapshot || undefined,
 	});
 	const internals = manager as unknown as ShutdownInternals;
 	const child = Object.assign(new EventEmitter(), {
@@ -98,6 +104,83 @@ describe("ReplKernelManager graceful shutdown", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it.each(["unresponsive shutdown", "snapshot failure"] as const)(
+		"joins a predecessor with %s before close resolves (peterkc/prime-agent#634)",
+		async (outcome) => {
+			const dir = mkdtempSync(join(tmpdir(), "python-close-"));
+			const snapshot = { path: join(dir, "kernel-state.dill"), manifestPath: join(dir, "kernel-state.json") };
+			const snapshotStarted = createDeferred<void>();
+			const releaseSnapshot = createDeferred<void>();
+			const shutdownStarted = createDeferred<void>();
+			const hangs = outcome === "unresponsive shutdown";
+			const lastPayload = "last published payload";
+			const lastManifest = '{"savedNames":["value"]}';
+			vi.useFakeTimers();
+			try {
+				writeFileSync(snapshot.path, lastPayload);
+				writeFileSync(snapshot.manifestPath, lastManifest);
+				const { manager, internals } = configuredManager(
+					async (request, state) => {
+						if (request.type === "snapshot") {
+							snapshotStarted.resolve();
+							await releaseSnapshot.promise;
+							state.handleEvent(
+								hangs
+									? { event: "done", id: request.id, status: "ok", saved: ["value"] }
+									: { event: "done", id: request.id, status: "error", reason: "snapshot write failed" },
+							);
+						} else if (request.type === "shutdown") {
+							shutdownStarted.resolve();
+							if (!hangs) {
+								state.child.exitCode = 0;
+								state.child.emit("exit", 0, null);
+							}
+						}
+					},
+					undefined,
+					snapshot,
+				);
+				const child = internals.child;
+				const writer = new IpythonKernelProvisioner(dir);
+				Reflect.set(writer, "managerPromise", Promise.resolve(manager));
+				const previousDispose = writer.dispose();
+				const replacement = new IpythonKernelProvisioner(dir, { readyGate: previousDispose });
+				let closed = false;
+				const closing = replacement.dispose().then(() => {
+					closed = true;
+				});
+				try {
+					await snapshotStarted.promise;
+					await vi.advanceTimersByTimeAsync(0);
+					const closedBeforeSnapshot = closed;
+					releaseSnapshot.resolve();
+					await shutdownStarted.promise;
+					if (hangs) {
+						await vi.advanceTimersByTimeAsync(KERNEL_SHUTDOWN_TIMEOUT_MS - 1);
+						expect(closed).toBe(false);
+						expect(child.kill).not.toHaveBeenCalled();
+						await vi.advanceTimersByTimeAsync(1);
+						expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+						expect(closed).toBe(true);
+					} else {
+						await closing;
+						expect(internals.kernelStderr).toContain("state snapshot failed: snapshot write failed");
+						expect(readFileSync(snapshot.path, "utf8")).toBe(lastPayload);
+						expect(readFileSync(snapshot.manifestPath, "utf8")).toBe(lastManifest);
+					}
+					expect(closedBeforeSnapshot).toBe(false);
+				} finally {
+					releaseSnapshot.resolve();
+					await vi.advanceTimersByTimeAsync(KERNEL_SHUTDOWN_TIMEOUT_MS);
+					await Promise.all([closing, previousDispose]);
+				}
+			} finally {
+				vi.useRealTimers();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("refuses internal cells during the final flush and still saves the snapshot", async () => {
 		vi.useFakeTimers();

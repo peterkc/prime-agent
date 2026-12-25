@@ -461,6 +461,11 @@ export class IpythonKernelProvisioner {
 		const pending = this.managerPromise;
 		this.managerPromise = undefined;
 		this.startedManager = undefined;
+		// Startup can abort before the previous kernel's final save finishes.
+		// Keep that shutdown in the chain even if this kernel never starts.
+		if (this.options?.readyGate) {
+			await this.options.readyGate.catch(() => undefined);
+		}
 		if (!pending) return;
 		try {
 			const m = await pending;

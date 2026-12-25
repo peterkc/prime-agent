@@ -1,0 +1,1 @@
+- Fixed closing a session immediately after `/reload` so reopening it does not restore stale Python state while the previous kernel is still saving ([#634](https://github.com/peterkc/prime-agent/issues/634)).

@@ -24,6 +24,7 @@ import type { ExtensionFactory, ExtensionToolContext } from "../src/core/extensi
 import type { KernelBootstrapProgressHandler } from "../src/core/kernel/bootstrap.js";
 import {
 	ATTACHMENT_DISPLAY_MIME,
+	createDeferred,
 	type ExecuteResult,
 	isRecord,
 	KernelBusyAfterInterruptError,
@@ -279,6 +280,43 @@ describe("IpythonKernelProvisioner", () => {
 		release();
 		await Promise.all([started, disposed]);
 		expect(countRuns()).toBe(0); // disposed boot must never spawn a kernel
+	});
+
+	it("aborts pending startup immediately and still waits for a rejected predecessor (peterkc/prime-agent#634)", async () => {
+		const previousDispose = createDeferred<void>();
+		const provisioner = new IpythonKernelProvisioner(tempDir, { readyGate: previousDispose.promise });
+		let startupError: unknown;
+		const starting = provisioner.ensure().catch((error: unknown) => {
+			startupError = error;
+		});
+		let closed = false;
+		const closing = provisioner.dispose().then(() => {
+			closed = true;
+		});
+		vi.useFakeTimers();
+		try {
+			await vi.advanceTimersByTimeAsync(0);
+			expect(startupError).toEqual(new Error("Python execution aborted"));
+			expect(closed).toBe(false);
+		} finally {
+			previousDispose.reject(new Error("old kernel teardown failed"));
+			try {
+				await Promise.all([starting, closing]);
+			} finally {
+				vi.useRealTimers();
+			}
+		}
+	});
+
+	it("disposes an unused provisioner immediately without a predecessor (peterkc/prime-agent#634)", async () => {
+		const provisioner = new IpythonKernelProvisioner(tempDir);
+		let closed = false;
+		const closing = provisioner.dispose().then(() => {
+			closed = true;
+		});
+		await Promise.resolve();
+		expect(closed).toBe(true);
+		await closing;
 	});
 
 	it("aborting the startup owner before the boot slot prevents the kernel from spawning", async () => {
