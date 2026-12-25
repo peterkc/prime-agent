@@ -229,6 +229,29 @@ else:
 		}
 	});
 
+	it("finds the private user folder when no agent folder is passed", async () => {
+		const { cell, dir } = await host(false);
+		const result = await cell(`
+import importlib
+import os
+from pathlib import Path
+harness, mcp_base = (importlib.import_module("rlm." + name) for name in ("harness", "mcp_base"))
+
+root = Path(${JSON.stringify(dir)}).resolve()
+os.environ["HOME"] = str(root)
+os.environ.pop("PI_AGENT_CODING_AGENT_DIR", None)
+os.environ.pop("PI_AGENT_HOME", None)
+for module in (harness, mcp_base):
+    assert module._agent_dir() == root / ".pi-agent" / "agent", module._agent_dir()
+os.environ["PI_AGENT_HOME"] = str(root / "product")
+for module in (harness, mcp_base):
+    assert module._agent_dir() == root / "product" / "agent", module._agent_dir()
+print("private")
+`);
+		expect(result.isError, text(result)).toBe(false);
+		expect(text(result)).toBe("private\n");
+	});
+
 	it.each([false, true])(
 		"AC-22: a nested --agent-dir inherits auth only when the user overrides it (%s)",
 		async (explicit) => {

@@ -174,6 +174,7 @@ describe("DefaultPackageManager", () => {
 		it.each([
 			["install", "./pkg", "-l"],
 			["remove", "./pkg", "-l"],
+			["install", "./pkg", "-l", "--no-approve"],
 			["config", "-l"],
 		])("refuses the %s command with -l", async (...args) => {
 			vi.spyOn(process, "cwd").mockReturnValue(tempDir);

@@ -10,6 +10,8 @@ import {
 	getChangelogVersionsPath,
 	getProjectConfigDir,
 	getSettingsPath,
+	LocationError,
+	noProjectFolderMessage,
 	requireProjectConfigDir,
 } from "../config.ts";
 import { writeFileAtomicSync } from "../utils/atomic-file.ts";
@@ -285,7 +287,7 @@ export class FileSettingsStorage implements SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		if (path !== undefined) this.withPathLock(path, fn);
-		else if (fn(undefined) !== undefined) this.assertProjectWritable();
+		else if (fn(undefined) !== undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
 	}
 
 	assertProjectWritable(): void {

@@ -120,16 +120,23 @@ describe("startup with the project and user configuration in the same folder", (
 		}
 	});
 
-	test.each(["cleared", "explicit"] as const)(
-		"starts at HOME with the default project lookup and %s agent override",
+	test.each(["cleared", "explicit", "linked project"] as const)(
+		"starts with the default project lookup where HOME's folder would be the project's (%s)",
 		async (override) => {
 			const root = mkdtempSync(join(tmpdir(), "pi-config-home-"));
 			try {
 				const agentDir = join(root, CONFIG_DIR_NAME);
-				mkdirSync(agentDir, { recursive: true });
+				let cwd = root;
+				if (override === "linked project") {
+					// The agent folder is missing, and startup must not create it.
+					cwd = join(root, "project");
+					mkdirSync(join(root, ".prime"));
+					mkdirSync(cwd);
+					symlinkSync(join(root, ".prime"), join(cwd, ".prime"), "dir");
+				} else mkdirSync(agentDir, { recursive: true });
 				vi.stubEnv("HOME", root);
 				vi.stubEnv(ENV_AGENT_DIR, override === "explicit" ? agentDir : undefined);
-				vi.spyOn(process, "cwd").mockReturnValue(root);
+				vi.spyOn(process, "cwd").mockReturnValue(cwd);
 				const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
 				vi.spyOn(console, "log").mockImplementation(() => {});
 				vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
@@ -137,6 +144,7 @@ describe("startup with the project and user configuration in the same folder", (
 				}) as typeof process.exit);
 				await expect(main(["--version"])).rejects.toThrow("process.exit(0)");
 				expect(stderr).not.toHaveBeenCalled();
+				expect(existsSync(agentDir)).toBe(override !== "linked project");
 			} finally {
 				vi.restoreAllMocks();
 				vi.unstubAllEnvs();

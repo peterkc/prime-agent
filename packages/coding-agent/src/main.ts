@@ -5,8 +5,6 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
-import { existsSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
@@ -84,7 +82,7 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore, type ProjectTrustUpdate } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
-import { withCliResolvedLocations } from "./locations.ts";
+import { isSameConfigFolder, withCliResolvedLocations } from "./locations.ts";
 import { writeDiagnosticsToStderr } from "./modes/diagnostics-stderr.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -623,27 +621,10 @@ export interface MainOptions {
 	useCliLocationFallback?: boolean;
 }
 
-/** Resolve symlinks in the existing prefix of a configuration folder that may not exist yet. */
-function resolveConfigFolder(path: string): string {
-	let ancestor = resolve(path);
-	const missing: string[] = [];
-	while (!existsSync(ancestor)) {
-		const parent = dirname(ancestor);
-		if (parent === ancestor) break;
-		missing.unshift(basename(ancestor));
-		ancestor = parent;
-	}
-	try {
-		return join(realpathSync.native(ancestor), ...missing);
-	} catch {
-		return join(ancestor, ...missing);
-	}
-}
-
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
 	const projectDir = getProjectConfigDir(cwd);
 	if (projectDir === undefined) return undefined;
-	if (!pathsEqual(resolveConfigFolder(projectDir), resolveConfigFolder(agentDir))) return undefined;
+	if (!isSameConfigFolder(projectDir, agentDir)) return undefined;
 	return `The project configuration folder is also your user agent folder: ${agentDir}. Start in a project folder instead.`;
 }
 

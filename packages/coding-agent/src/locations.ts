@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 // Config owns package identity. This module reads it only when a location is requested.
 import { CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_PREFIX, ENV_PRODUCT_HOME, ENV_SESSION_DIR } from "./config.ts";
-import { normalizePath } from "./utils/paths.ts";
+import { normalizePath, pathsEqual } from "./utils/paths.ts";
 import { stripBom } from "./utils/text.ts";
 
 type PathKind = "directory" | "file" | "input file" | "socket";
@@ -365,20 +365,31 @@ export function getProductHome(): string {
 	);
 }
 
-function isHomeFolder(path: string): boolean {
+/** Resolve symlinks in the existing prefix of a configuration folder that may not exist yet. */
+function resolveConfigFolder(path: string): string {
+	let ancestor = resolve(path);
+	const missing: string[] = [];
+	while (!existsSync(ancestor)) {
+		const parent = dirname(ancestor);
+		if (parent === ancestor) break;
+		missing.unshift(basename(ancestor));
+		ancestor = parent;
+	}
 	try {
-		// Device and inode also match symlinked and differently cased spellings.
-		const folder = statSync(path);
-		const home = statSync(homedir());
-		return folder.dev === home.dev && folder.ino === home.ino;
+		return join(realpathSync.native(ancestor), ...missing);
 	} catch {
-		return false;
+		return join(ancestor, ...missing);
 	}
 }
 
-/** HOME has no default project folder: that path is the user folder of other builds. */
+export function isSameConfigFolder(left: string, right: string): boolean {
+	return pathsEqual(resolveConfigFolder(left), resolveConfigFolder(right));
+}
+
+/** The default project folder is never HOME/.prime/agent, which is the user folder of other builds. */
 function selectProjectDir(project: SelectedLocation, cwd: string): string | undefined {
-	return project.source === "default" && isHomeFolder(cwd) ? undefined : resolveProjectLocation(project, cwd);
+	const path = resolveProjectLocation(project, cwd);
+	return project.source === "default" && isSameConfigFolder(path, join(homedir(), CONFIG_DIR_NAME)) ? undefined : path;
 }
 
 export function getProjectConfigDir(cwd: string): string | undefined {
@@ -391,7 +402,7 @@ export function getProjectConfigDir(cwd: string): string | undefined {
 }
 
 export function noProjectFolderMessage(cwd: string): string {
-	return `There is no project folder here: ${cwd} is your home folder. Start in a project folder or set ${ENV_PREFIX}_PROJECT_DIR.`;
+	return `There is no project folder here: ${join(cwd, CONFIG_DIR_NAME)} is another build's user folder, as at your home folder or through a link to it. Start in another folder or set ${ENV_PREFIX}_PROJECT_DIR.`;
 }
 
 /** For project writes, which must stop before touching a file when there is no project folder. */

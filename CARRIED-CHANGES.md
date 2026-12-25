@@ -1171,16 +1171,23 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/trust-manager.test.ts`
   - `packages/prime/docs/privacy.md`
   - `packages/prime/test/cli.test.ts`
+  - `packages/prime/README.md`
+  - `packages/prime/test/ipython.test.ts`
+  - `packages/prime/runtime/src/rlm/mcp_base.py`
+  - `packages/prime/runtime/src/rlm/harness.py`
+  - `packages/prime/runtime/src/rlm/agent_dir.py`
 - **Reason:** The default user folder is `<product home>/agent`, apart from the
-  `.prime/agent` folder another build uses. At HOME the default project folder is
-  that same path, so the default selector gives no project layer there: reads skip
-  it and local project writes refuse. `PI_AGENT_PROJECT_DIR` and projects below
-  HOME are unchanged. **Limit:** a client that names the daemon's default project
-  path explicitly at HOME is accepted as matching, and the daemon's own selector
-  decides.
+  `.prime/agent` folder another build uses (`HOME/.prime/agent`). When the default
+  project folder is that folder, at HOME or through a link, there is no project
+  layer: reads skip it and local project writes refuse. The explicit-selector
+  startup check uses the same comparison. `PI_AGENT_PROJECT_DIR` and other projects
+  are unchanged. The kernel's fallback user folder is `agent` under the product
+  home. **Limit:** a client that names the daemon's default project path explicitly
+  at HOME is accepted as matching, and the daemon's own selector decides.
 - **Kind:** intentional difference.
 - **Removal condition:** Remove when pi selects its default user folder below the
-  product home and itself gives no project layer where the two folders coincide.
+  product home and itself never takes another build's user folder
+  (`HOME/.prime/agent`) as a default project folder.
 
 ## Stage 2d: depth zero in plain session headers
 
@@ -1198,4 +1205,5 @@ still needed, including wiring covered by another entry.
   proof of daemon ownership.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when pi's session header records delegation depth
-  for new and forked sessions.
+  for new sessions, forks keep the source's depth or its absence, and opening or
+  importing adds none.

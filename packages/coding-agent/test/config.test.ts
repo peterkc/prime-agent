@@ -1028,6 +1028,63 @@ describe("project lookup at HOME", () => {
 		});
 	});
 
+	// project/.prime links to HOME/.prime, so the default project folder is another build's user folder.
+	function linkedProject(agent: "present" | "missing"): string {
+		const other = join(home, ".prime", "agent");
+		if (agent === "missing") rmSync(other, { recursive: true });
+		const project = join(root, "project");
+		mkdirSync(project);
+		symlinkSync(join(home, ".prime"), join(project, ".prime"), "dir");
+		return project;
+	}
+
+	const snapshot = () => (readdirSync(join(home, ".prime"), { recursive: true }) as string[]).sort();
+
+	test.each(["present", "missing"] as const)("treats a link to HOME as no project folder (%s)", async (agent) => {
+		const cwd = linkedProject(agent);
+		const before = snapshot();
+		expect(await loaded(cwd)).toEqual({
+			resources: resources("private").sort(),
+			theme: "private",
+			projectSettings: {},
+			system: "private system",
+			append: ["private append"],
+			mcp: ["private"],
+		});
+		expect(snapshot()).toEqual(before);
+	});
+
+	test.each(["present", "missing"] as const)("refuses local writes through a link to HOME (%s)", async (agent) => {
+		const cwd = linkedProject(agent);
+		const agentDir = config.getAgentDir();
+		const settingsManager = publicApi.SettingsManager.create(cwd, agentDir);
+		const packageManager = new publicApi.DefaultPackageManager({ cwd, agentDir, settingsManager });
+		const settingsFile = join(home, ".prime", "agent", "settings.json");
+		const bytes = agent === "present" ? readFileSync(settingsFile, "utf8") : undefined;
+		const before = snapshot();
+		expect(() => settingsManager.setProjectPackages(["./pkg"])).toThrow("another build's user folder");
+		mkdirSync(join(cwd, "local-pkg"));
+		await expect(packageManager.installAndPersist("./local-pkg", { local: true })).rejects.toThrow(
+			"another build's user folder",
+		);
+		expect(snapshot()).toEqual(before);
+		if (bytes !== undefined) expect(readFileSync(settingsFile, "utf8")).toBe(bytes);
+	});
+
+	test("loads a project whose .prime links to another folder", async () => {
+		const cwd = join(root, "project");
+		mkdirSync(cwd);
+		seed(join(root, "elsewhere-prime", "agent"), "project");
+		symlinkSync(join(root, "elsewhere-prime"), join(cwd, ".prime"), "dir");
+		expect(await loaded(cwd)).toMatchObject({ theme: "project", system: "project system" });
+	});
+
+	test("treats a differently cased HOME as HOME", (context) => {
+		// test-policy: allow conditional-or-disabled-test -- Case-only aliases do not exist on case-sensitive filesystems.
+		if (!existsSync(home.toUpperCase())) context.skip();
+		expect(config.getProjectConfigDir(home.toUpperCase())).toBeUndefined();
+	});
+
 	test.each(["project below home", "explicit folder"] as const)("loads the %s", async (selection) => {
 		const cwd = selection === "explicit folder" ? home : join(home, "work");
 		const folder = selection === "explicit folder" ? join(root, "chosen") : join(cwd, ".prime", "agent");
