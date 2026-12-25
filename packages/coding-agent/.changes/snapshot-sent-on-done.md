@@ -1,0 +1,1 @@
+- Fixed new Python values being lost when the session closed right after the first cell that followed a failed or partial restore.
