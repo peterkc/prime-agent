@@ -125,8 +125,14 @@ async function runPrintModeWithConnectionInternal(
 					noProgressStop ??= sessionEvent.message;
 				}
 			}
-			// A resync replaces events that the daemon could not deliver with the current state.
-			if (event.type === "session_resynced") missedEvents = true;
+			// Events can be lost in an outage, or when a resync replaces them with the current state.
+			// The run can finish before the resync that follows an outage arrives.
+			if (
+				event.type === "session_resynced" ||
+				(event.type === "connection_status" && event.status === "reconnecting")
+			) {
+				missedEvents = true;
+			}
 			if (event.type === "closed") signalConnectionClosed(new Error(event.error ?? "Daemon connection closed"));
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
@@ -166,7 +172,7 @@ async function runPrintModeWithConnectionInternal(
 		if (noProgressStop) exitCode = 1;
 		if (mode === "json" && missedEvents) {
 			console.error(
-				"The JSON output may be missing events: the connection to the daemon fell behind or was restored.",
+				"The JSON output may be missing events: the connection to the daemon fell behind or was interrupted.",
 			);
 			exitCode = 1;
 		}

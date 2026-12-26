@@ -1,1 +1,1 @@
-- Fixed `--mode json` output losing events after a prompt, tool result or other event over 64 KiB. The run now exits with code 1 and a warning if events were dropped or the connection was restored.
+- Fixed `--mode json` output losing events after a prompt, tool result or other event over 64 KiB. The run now exits with code 1 and a warning if it learns that events were dropped, or if the connection was interrupted.

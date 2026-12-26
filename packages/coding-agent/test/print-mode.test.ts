@@ -418,26 +418,29 @@ describe("runPrintMode exit codes", () => {
 	);
 
 	it.each([
-		["json", 1],
-		["text", 0],
-	] as const)(
-		"peterkc/prime-agent#604: %s mode exits %i after a resync replaced live events",
-		async (mode, expected) => {
-			const runtime = createRuntimeHost(createAssistantMessage({ text: "Final response." }));
-			const connection = new InProcessAgentConnection(runtime as unknown as AgentSessionRuntime);
-			vi.spyOn(connection, "subscribe").mockImplementation((listener) => {
-				void listener({ type: "session_resynced", snapshot: {} as AgentConnectionSnapshot });
-				return () => {};
-			});
-			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		["json", "a resync", 1],
+		["json", "an outage without a resync", 1],
+		["text", "a resync", 0],
+		["text", "an outage without a resync", 0],
+	] as const)("peterkc/prime-agent#604: %s mode after %s exits %i", async (mode, cause, expected) => {
+		const runtime = createRuntimeHost(createAssistantMessage({ text: "Final response." }));
+		const connection = new InProcessAgentConnection(runtime as unknown as AgentSessionRuntime);
+		vi.spyOn(connection, "subscribe").mockImplementation((listener) => {
+			void listener(
+				cause === "a resync"
+					? { type: "session_resynced", snapshot: {} as AgentConnectionSnapshot }
+					: { type: "connection_status", status: "reconnecting" },
+			);
+			return () => {};
+		});
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
 
-			await expect(runPrintModeWithConnection(connection, { mode })).resolves.toBe(expected);
+		await expect(runPrintModeWithConnection(connection, { mode })).resolves.toBe(expected);
 
-			if (mode === "json") {
-				expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("JSON output may be missing events"));
-			} else expect(error).not.toHaveBeenCalled();
-		},
-	);
+		if (mode === "json") {
+			expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("JSON output may be missing events"));
+		} else expect(error).not.toHaveBeenCalled();
+	});
 
 	it("disposes the connection before exiting on SIGINT", async () => {
 		const runtimeHost = createRuntimeHost([createAssistantMessage({ text: "done" })]);
