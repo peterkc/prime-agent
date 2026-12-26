@@ -630,19 +630,11 @@ export class DaemonInput implements SessionInputController {
 		)
 			return false;
 		action.phase = { kind: "queued", missedNextTurn: false };
-		// Admission order survives selection and injection. Do not put an older
-		// notice behind a newer one, or reverse multiple notices from one run.
-		let seen = false;
-		for (const pending of this.actions.values()) {
-			if (pending === action) seen = true;
-			else if (seen && pending.custody.kind === "bash") {
-				const index = this.queue.indexOf(pending);
-				if (index < 0) continue;
-				this.queue.splice(index, 0, action);
-				return true;
-			}
-		}
-		this.queue.push(action);
+		// The actions map keeps admission order even after the run takes a notice.
+		const order = [...this.actions.values()];
+		const index = order.indexOf(action);
+		const next = this.queue.findIndex((a) => a.custody.kind === "bash" && order.indexOf(a) > index);
+		this.queue.splice(next < 0 ? this.queue.length : next, 0, action);
 		return true;
 	}
 	private async run() {

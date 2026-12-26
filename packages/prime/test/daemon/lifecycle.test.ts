@@ -606,6 +606,7 @@ it.for(["resume", "restart"] as const)("#254: paused Bash notices stay memory-on
 
 it.for([
 	{ boundary: "idle preparation", afterStop: "resume", exits: [0] },
+	{ boundary: "idle agent_start", afterStop: "read", exits: [0] },
 	{ boundary: "idle compaction", afterStop: "restart", exits: [0] },
 	{ boundary: "between-turn compaction", afterStop: "resume", exits: [0, 4] },
 	{ boundary: "between-turn compaction", afterStop: "read", exits: [0] },
@@ -625,7 +626,7 @@ it.for([
 			shellNotices,
 			heldPath,
 		} = await bashFixture(ctx);
-		const compactionHeld = Promise.withResolvers<void>();
+		const boundaryHeld = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		ctx.onTestFinished(() => release.resolve());
 		const runner = session.extensionRunner;
@@ -633,12 +634,12 @@ it.for([
 			const before = runner.emitBeforeAgentStart.bind(runner);
 			vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (...args) => {
 				if (args[0]?.messageType === "custom" && args[0].message.customType === "async_bash_completion") {
-					compactionHeld.resolve();
+					boundaryHeld.resolve();
 					await release.promise;
 				}
 				return before(...args);
 			});
-		} else {
+		} else if (boundary !== "idle agent_start") {
 			const handles = runner.hasHandlers.bind(runner);
 			vi.spyOn(runner, "hasHandlers").mockImplementation(
 				(event) => event === "session_before_compact" || handles(event),
@@ -646,7 +647,7 @@ it.for([
 			const emit = runner.emit.bind(runner);
 			vi.spyOn(runner, "emit").mockImplementation(async (event) => {
 				if (event.type === "session_before_compact") {
-					compactionHeld.resolve();
+					boundaryHeld.resolve();
 					await release.promise;
 					return { cancel: true };
 				}
@@ -662,6 +663,16 @@ it.for([
 		const command = await startHandle(
 			secondCode ? `second = bash(join([executable, '-c', ${JSON.stringify(secondCode)}]))` : "",
 		);
+		if (boundary === "idle agent_start") {
+			const emit = runner.emit.bind(runner);
+			vi.spyOn(runner, "emit").mockImplementation(async (event) => {
+				if (event.type === "agent_start") {
+					boundaryHeld.resolve();
+					await release.promise;
+				}
+				return emit(event);
+			});
+		}
 		let busy: Promise<void> | undefined;
 		let cellGate: Socket | undefined;
 		try {
@@ -690,7 +701,7 @@ it.for([
 				cellGate.end("x");
 			}
 			await Promise.race([
-				compactionHeld.promise,
+				boundaryHeld.promise,
 				inputController.waitForIdle().then(() => {
 					throw new Error("Input settled before the stop boundary");
 				}),
