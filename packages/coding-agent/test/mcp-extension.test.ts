@@ -1089,6 +1089,10 @@ describe("MCP event watches", () => {
 			listError?: number;
 			/** Writing a request of this method fails while this is set. */
 			writeError?: "events/poll" | "events/list";
+			/** The `code` of that write error. */
+			writeCode?: string;
+			/** Runs after the reply to `events/list` was sent, before the client's caller reads it. */
+			afterList?: () => void;
 			/** The description of the first event type. */
 			description?: string;
 			/** The message of every error reply. */
@@ -1135,7 +1139,7 @@ describe("MCP event watches", () => {
 				} else if (method === "events/list") {
 					const types = [
 						{ name: "process.exited", delivery: ["poll"], description: options.description ?? HOSTILE },
-						{ name: "push.only", delivery: ["push"] },
+						{ name: "push.only", delivery: ["push"], description: options.description },
 					];
 					options.onList?.();
 					if (options.listError !== undefined) void fail(options.listError);
@@ -1143,6 +1147,7 @@ describe("MCP event watches", () => {
 						void complete({ events: types.slice(0, 1), nextCursor: "page-2" });
 					} else if (options.paged) void complete({ events: types.slice(1) });
 					else void complete({ events: types, nextCursor: options.nextCursor });
+					if (options.afterList) queueMicrotask(options.afterList);
 				} else if (method === "events/poll") {
 					const replyWith = (value: Record<string, unknown>) =>
 						complete({ events: [], cursor: "c1", truncated: false, hasMore: false, ...value });
@@ -1169,7 +1174,7 @@ describe("MCP event watches", () => {
 			const send = pair.client.send.bind(pair.client);
 			pair.client.send = async (message: JsonRpcMessage) => {
 				if (options.writeError !== undefined && "method" in message && message.method === options.writeError) {
-					throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+					throw Object.assign(new Error("write failed"), { code: options.writeCode ?? "EPIPE" });
 				}
 				return send(message);
 			};
@@ -1416,7 +1421,12 @@ describe("MCP event watches", () => {
 		// The budget counts the escaped text: `<` takes six bytes.
 		options.description = "<".repeat(4_000);
 		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("over 20480 bytes");
-		options.description = "x".repeat(10_000);
+		// Each page fits alone; the two together do not.
+		options.description = "x".repeat(12_000);
+		const before = docs.methods.length;
+		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("over 20480 bytes");
+		expect(docs.methods.slice(before)).toEqual(["events/list", "events/list"]);
+		options.description = "x".repeat(8_000);
 		expect(outsideData(await session.watch("discover", { server: "docs" }))).toHaveLength(2);
 	});
 
@@ -1496,40 +1506,84 @@ describe("MCP event watches", () => {
 		expect(session.sent).toEqual([]);
 	});
 
-	it("closes the client on a failed write, so every watch on it is lost once", async () => {
-		const options: { writeError?: "events/poll" | "events/list" } = {};
+	it.each(["EPIPE", "ERR_STREAM_DESTROYED"])(
+		"ends only the watch whose write failed with %s, as a loss that keeps its position",
+		async (writeCode) => {
+			const options: { writeError?: "events/poll" | "events/list"; writeCode: string } = { writeCode };
+			const docs = eventsServer(options);
+			const session = await open({ docs });
+			await activate(session, docs, { cursor: "kept", nextPollMs: 1_000 });
+			await activate(session, docs, { cursor: "other", nextPollMs: 30_000 }, session.key({ pid: 2 }));
+			const watched = async () =>
+				JSON.parse(await session.watch("list")).map((entry: { arguments: unknown }) => entry.arguments);
+
+			options.writeError = "events/poll";
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(session.sent).toHaveLength(1);
+			expect(session.sent[0].content).toMatch(/connection .* was lost and the watch ended/);
+			expect(await watched()).toEqual([{ pid: 2 }]);
+			// A start whose write fails takes the position and puts it back.
+			await expect(session.watch("start", session.key())).rejects.toThrow(
+				'The connection to MCP server "docs" was lost and the watch ended: MCP connection closed',
+			);
+			expect(await watched()).toEqual([{ pid: 2 }]);
+			options.writeError = "events/list";
+			await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("MCP connection closed");
+			expect(await watched()).toEqual([{ pid: 2 }]);
+			expect(session.sent).toHaveLength(1);
+
+			// The other watch learns it at its own poll.
+			options.writeError = "events/poll";
+			await vi.advanceTimersByTimeAsync(29_000);
+			expect(session.sent).toHaveLength(2);
+			expect(await watched()).toEqual([]);
+			options.writeError = undefined;
+			expect((await activate(session, docs)).params.cursor).toBe("kept");
+			expect(docs.opened()).toBe(1);
+		},
+	);
+
+	it("cancels a start quietly when the caller's reason looks like a write failure", async () => {
+		const options: { afterList?: () => void } = {};
 		const docs = eventsServer(options);
 		const session = await open({ docs });
-		await activate(session, docs, { cursor: "kept" });
 		await activate(session, docs, { cursor: "other" }, session.key({ pid: 2 }));
+		await activate(session, docs, { nextPollMs: 1_000 });
+		await (await pollAfter(docs, 1_000)).reply({ events: [occurrence(1)], cursor: "kept" });
+		const call = new AbortController();
+		options.afterList = () => call.abort(Object.assign(new Error("cancelled by caller"), { code: "EPIPE" }));
+		await expect(session.watch("start", session.key(), call.signal)).rejects.toThrow(POSITION_GONE);
+		options.afterList = undefined;
+		// Only the report from before; no loss notice.
+		expect(session.sent).toHaveLength(1);
+		expect(JSON.parse(await session.watch("list"))).toMatchObject([{ arguments: { pid: 2 }, status: "active" }]);
+		expect((await activate(session, docs)).params.cursor).toBeNull();
+	});
+
+	it("ends a watch that had not reported the loss quietly, from now, when the server is reconnected", async () => {
+		const options: { writeError?: "events/poll" } = {};
+		const docs = eventsServer(options);
+		const session = await open({ docs });
+		await activate(session, docs, { cursor: "kept", nextPollMs: 1_000 });
+		await activate(session, docs, { cursor: "other", nextPollMs: 30_000 }, session.key({ pid: 2 }));
 		options.writeError = "events/poll";
-		await vi.advanceTimersByTimeAsync(5_000);
-		expect(session.sent).toHaveLength(2);
-		for (const { content } of session.sent) expect(content).toMatch(/connection .* was lost and the watch ended/);
+		await vi.advanceTimersByTimeAsync(1_000);
+		options.writeError = undefined;
+		await session.mcp("reconnect docs");
 		expect(await session.watch("list")).toBe("[]");
-		options.writeError = undefined;
-		const before = docs.methods.length;
-		await expect(session.watch("start", session.key())).rejects.toThrow("cannot watch");
-		expect(docs.methods.length).toBe(before);
-		expect(docs.opened()).toBe(1);
-		await docs.drop();
-		expect(session.sent).toHaveLength(2);
-
-		await session.mcp("reconnect docs");
-		options.writeError = "events/poll";
-		await expect(session.watch("start", session.key())).rejects.toThrow(
-			'The connection to MCP server "docs" was lost and the watch ended: MCP connection closed',
-		);
-		await expect(session.watch("start", session.key())).rejects.toThrow("cannot watch");
-
-		await session.mcp("reconnect docs");
-		options.writeError = "events/list";
-		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("EPIPE");
-		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("cannot watch");
-		options.writeError = undefined;
-		await session.mcp("reconnect docs");
+		expect(session.sent).toHaveLength(1);
+		expect((await activate(session, docs, {}, session.key({ pid: 2 }))).params.cursor).toBeNull();
 		expect((await activate(session, docs)).params.cursor).toBe("kept");
-		expect(session.sent).toHaveLength(2);
+	});
+
+	it("does not take a reply that asks for input for a lost connection", async () => {
+		const docs = eventsServer();
+		const session = await open({ docs });
+		await activate(session, docs);
+		await (await pollAfter(docs, 5_000)).reply({ resultType: "input_required", requestState: "state" });
+		expect(session.sent).toHaveLength(1);
+		expect(session.sent[0].content).toContain("The poll failed");
+		expect(session.sent[0].content).not.toContain("was lost");
 	});
 
 	it("lists no watch while an intentional reconnect closes the old client", async () => {

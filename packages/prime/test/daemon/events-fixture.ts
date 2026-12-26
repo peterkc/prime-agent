@@ -170,7 +170,8 @@ export function eventsRig(options: {
 	died.promise.catch(() => {});
 	/** Relays that are meant to end. */
 	const left = new Set<number>();
-	const held: ServerResponse[] = [];
+	/** Once resolved, `agent_settled` handlers are answered as they arrive. */
+	const release = Promise.withResolvers<void>();
 	/** A wait that fails when a worker or a server it depends on is gone; rows run without a time limit. */
 	const guard: Guard = async (pending, label) => {
 		const live = [...workers.values()].filter((worker) => worker.exitCode === null && worker.signalCode === null);
@@ -369,7 +370,7 @@ export function eventsRig(options: {
 				reloaded.push(true);
 				response.end();
 			} else if (url === "/mcp-settled") {
-				held.push(response);
+				void release.promise.then(() => response.end());
 				settled.push(() => response.end());
 			} else if (url === "/mcp-wire") serveWire(payload as Wire, response);
 			else model(payload as Parameters<typeof model>[0], response);
@@ -397,7 +398,7 @@ export function eventsRig(options: {
 		},
 		/** Answer the held `agent_settled` handlers, so that a failed test can still shut down. */
 		releaseHeld() {
-			for (const response of held) response.end();
+			release.resolve();
 		},
 	};
 }

@@ -99,14 +99,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * A failed write means the client is lost, and may come without a close from the transport. Closing
- * the client here ends every watch on it through the usual connection change, without a reconnect.
+ * The one place that reads a failed events request. A closed client, or a failed write (Node's write
+ * errors carry a string `code`), is a lost connection for this request's watch only; the client stays
+ * as it is. Everything else, and any failure of a cancelled request, stays as it was thrown.
  */
-function closeIfLost(client: McpClient, error: unknown): void {
-	const lost =
-		error instanceof McpConnectionClosedError ||
-		(error instanceof Error && "code" in error && error.code === "EPIPE");
-	if (lost) void client.close().catch(() => undefined);
+async function request(
+	client: McpClient,
+	method: string,
+	params: Record<string, unknown>,
+	options: McpRequestOptions,
+): Promise<unknown> {
+	try {
+		return await client.request(method, params, options);
+	} catch (error) {
+		if (!options.signal?.aborted && error instanceof Error && "code" in error && typeof error.code === "string") {
+			throw new McpConnectionClosedError();
+		}
+		throw error;
+	}
 }
 
 function matches(key: WatchKey, server: McpEventsServer, event: string, args: Record<string, unknown>): boolean {
@@ -199,7 +209,7 @@ async function listEventTypes(
 	let cursor: string | undefined;
 	for (let page = 0; page < MAX_LIST_PAGES; page++) {
 		if (page > 0) check();
-		const result = await client.request("events/list", cursor === undefined ? {} : { cursor }, options);
+		const result = await request(client, "events/list", cursor === undefined ? {} : { cursor }, options);
 		if (!isRecord(result) || !Array.isArray(result.events)) {
 			throw new UnusableReply("Invalid MCP events/list reply");
 		}
@@ -263,7 +273,7 @@ export class McpEventWatches {
 			name: WATCH_MCP_EVENT_TOOL,
 			label: WATCH_MCP_EVENT_TOOL,
 			description:
-				"Watch for events of MCP servers: discover lists a server's event types, start watches one, stop ends a watch, list shows the watches. A watch reports once, then ends; start it again to keep watching. Events already there at the first poll are the result of start; later ones arrive as a message. A lost connection ends an active watch with one notice; a starting one reports it as the result of start. Reload, restart, closing the session, and reconnecting, disabling or hiding the server end it without one. Watches are kept in memory only.",
+				"Watch for events of MCP servers: discover lists a server's event types, start watches one, stop ends a watch, list shows the watches. A watch reports once, then ends; start it again to keep watching. Events already there at the first poll are the result of start; later ones arrive as a message. A lost connection ends an active watch with one notice; a starting one reports it as the result of start. Reload, restart, closing the session, and reconnecting, disabling or hiding the server end it without one. If the server is reconnected after one watch reported a lost connection, its other watches that had not reported it end without a message and start from now. Watches are kept in memory only.",
 			// A JSON schema object, which is what TypeBox schemas are at runtime.
 			parameters: parameters as unknown as TSchema,
 			exposure: toToolExposure(exposure),
@@ -311,7 +321,6 @@ export class McpEventWatches {
 			check();
 			return outsideData(contained(types));
 		} catch (error) {
-			closeIfLost(client, error);
 			throw requestError(name, error);
 		}
 	}
@@ -374,10 +383,10 @@ export class McpEventWatches {
 				`Watch active. It reports the next change as a message.${watch.truncated ? TRUNCATED : ""}`
 			);
 		} catch (error) {
-			closeIfLost(client, error);
 			// `current` ends a watch whose connection is gone, as lost when it dropped.
 			const current = this.current(watch);
-			if (current) this.end(watch, false);
+			if (current && !signal?.aborted && error instanceof McpConnectionClosedError) this.lose(watch);
+			else if (current) this.end(watch, false);
 			if (watch.lost) {
 				throw new Error(
 					`The connection to MCP server "${name}" was lost and the watch ended: ${CONNECTION_CLOSED}`,
@@ -446,7 +455,7 @@ export class McpEventWatches {
 
 	private async poll(watch: Watch, options: McpRequestOptions): Promise<PollReply> {
 		const params = { name: watch.event, arguments: watch.args, cursor: watch.cursor, maxEvents: MAX_EVENTS };
-		return readPollReply(await watch.client.request("events/poll", params, options), watch.event);
+		return readPollReply(await request(watch.client, "events/poll", params, options), watch.event);
 	}
 
 	/**
@@ -483,8 +492,11 @@ export class McpEventWatches {
 			if (!this.current(watch)) return;
 			message = this.accept(watch, reply);
 		} catch (error) {
-			closeIfLost(watch.client, error);
 			if (!this.current(watch)) return;
+			if (error instanceof McpConnectionClosedError) {
+				this.lose(watch);
+				return;
+			}
 			const code = error instanceof McpError ? error.code : undefined;
 			if (error instanceof McpTimeoutError || code === JSON_RPC_ERROR_CODES.internalError) {
 				watch.error = code === undefined ? "timeout" : `server error ${code}`;
