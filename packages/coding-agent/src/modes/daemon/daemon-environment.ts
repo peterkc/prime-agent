@@ -127,10 +127,6 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 			if (bytes > MAX_OUTPUT_BYTES) stop("output limit exceeded");
 			else chunks.push(chunk);
 		});
-		// A failed spawn can leave stdio unset, so the waiter may not attach its error listener.
-		child.once("error", () => {
-			if (!settled) finish({ reason: "could not run command" });
-		});
 		void waitForChildProcess(child).then(
 			(code) => {
 				if (settled) return;

@@ -61,6 +61,23 @@ describe("execCommand output", () => {
 		expect(result.stderr).toMatch(/ENOENT/);
 	});
 
+	it("reports a spawn that fails without file descriptors (peterkc/prime-agent#594)", async () => {
+		// Node returns such a child before it creates the streams, then emits "error" on the next tick.
+		const child = new ChildProcess();
+		const error = Object.assign(new Error("spawn mock-command EMFILE"), { code: "EMFILE" });
+		vi.mocked(spawn).mockImplementationOnce(() => {
+			process.nextTick(() => child.emit("error", error));
+			return child;
+		});
+
+		expect(await execCommand("mock-command", [], process.cwd())).toEqual({
+			stdout: "",
+			stderr: "spawn mock-command EMFILE",
+			code: 1,
+			killed: false,
+		});
+	});
+
 	it("keeps stderr empty when a command exits silently (pi #11085)", async () => {
 		const result = await execCommand(process.execPath, ["-e", "process.exit(1)"], process.cwd());
 
