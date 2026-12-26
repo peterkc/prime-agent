@@ -25,7 +25,7 @@ When rotation succeeds, the session keeps its ID and active pathname. The new ac
 
 Archive ownership belongs to a transcript named `<sessionId>.jsonl` or any name ending in `_<sessionId>.jsonl`, including legacy timestamp names and backup names. An imported copy with another filename keeps its ID and can read available evidence, but never rotates or cleans the owner's archives. A move of that copy with committed evidence refuses before writing; move the owning transcript instead. Import and move refuse a second owner-name transcript for the same ID in the destination. Replacing the existing destination pathname stays allowed.
 
-When another owner-name transcript with the same ID remains in the folder, saved deletion keeps existing archives and reports a cleanup diagnostic. A move with committed or inherited evidence also refuses while another owner-name transcript remains in its source folder.
+When another owner-name transcript with the same ID remains in the folder, saved deletion keeps existing archives and reports a cleanup diagnostic. No transcript with that ID in the folder rotates until only one owner-name transcript is left; each attempt prints a diagnostic that names the other file, and compaction still works. A move with committed or inherited evidence also refuses while another owner-name transcript remains in its source folder.
 
 Sessions at explicit filenames that do not embed their UUID, such as `--resume ./work.jsonl` or an SDK-chosen name, compact normally but do not rotate. A rotation attempt prints a skip diagnostic.
 
