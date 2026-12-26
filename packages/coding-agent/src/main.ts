@@ -21,7 +21,12 @@ import {
 	StaleDaemonError,
 	shutdownDaemonAndWait,
 } from "./cli/daemon-launch.js";
-import { confirmDaemonSessionLoss, type DaemonSessionLossCopy, pluralizeSessions } from "./cli/daemon-stop-confirm.js";
+import {
+	confirmDaemonSessionLoss,
+	type DaemonSessionLossCopy,
+	mayLoseSessionWork,
+	pluralizeSessions,
+} from "./cli/daemon-stop-confirm.js";
 import { processFileArguments } from "./cli/file-processor.js";
 import { buildInitialMessage } from "./cli/initial-message.js";
 import { listModels } from "./cli/list-models.js";
@@ -366,19 +371,23 @@ type DaemonReadyResult = { ready: Promise<void> | undefined };
 // fresh ready promise so callers stop re-handling the original rejection.
 async function takeOverStaleDaemonOrExit(socketPath: string): Promise<DaemonReadyResult> {
 	const probe = await probeRunningDaemonSessions(socketPath, { checkUnlistedWork: true });
-	const confirmed = await confirmDaemonSessionLoss(probe, { force: false, copy: STARTUP_SESSION_LOSS_COPY });
-	if (!confirmed) {
-		// Non-TTY already printed the reason; at a TTY the user declined.
-		if (process.stdin.isTTY) {
-			console.error(chalk.dim("Cancelled."));
+	// Stop the daemon here only with the user's consent. Without a question to ask,
+	// startup checks the daemon again and replaces it only when it is idle.
+	if (mayLoseSessionWork(probe)) {
+		const confirmed = await confirmDaemonSessionLoss(probe, { force: false, copy: STARTUP_SESSION_LOSS_COPY });
+		if (!confirmed) {
+			// Non-TTY already printed the reason; at a TTY the user declined.
+			if (process.stdin.isTTY) {
+				console.error(chalk.dim("Cancelled."));
+			}
+			process.exit(1);
 		}
-		process.exit(1);
-	}
-	if (!(await shutdownDaemonAndWait(socketPath))) {
-		console.error(
-			chalk.red(`Could not stop the background service on ${socketPath}. Run "prime-agent shutdown" and retry.`),
-		);
-		process.exit(1);
+		if (!(await shutdownDaemonAndWait(socketPath))) {
+			console.error(
+				chalk.red(`Could not stop the background service on ${socketPath}. Run "prime-agent shutdown" and retry.`),
+			);
+			process.exit(1);
+		}
 	}
 	const ready = ensureInteractiveDaemonRunning(socketPath);
 	try {

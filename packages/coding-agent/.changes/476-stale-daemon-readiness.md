@@ -1,0 +1,1 @@
+- Fixed a client of another version stopping the background service while a run that had just started was working. When the service may still be working, or its sessions cannot be checked, startup now asks first in a terminal and exits with the shutdown command in scripts ([#476](https://github.com/peterkc/prime-agent/issues/476)).

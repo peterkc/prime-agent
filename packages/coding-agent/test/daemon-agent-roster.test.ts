@@ -839,6 +839,7 @@ describe("supervisor roster ledger", () => {
 			});
 			const unsubscribeCheckpoint = session.subscribeSessionInputCheckpoint(() => daemon.scheduleRosterFlush(state));
 			let observedCount: number | undefined;
+			let readinessRequested = false;
 			let shutdownRequested = false;
 			const sockets = new Set<Socket>();
 			const server = createServer((socket) => {
@@ -864,6 +865,7 @@ describe("supervisor roster ledger", () => {
 						observedCount = response.data?.busyClientOwnedSessionCount;
 						send(response);
 					} else if (command.type === "restart_readiness") {
+						readinessRequested = true;
 						const data = await supervisor.sampleRestartReadiness(command.horizonMinutes);
 						send({ type: "response", id: command.id, command: command.type, success: true, data });
 					} else if (command.type === "shutdown") {
@@ -915,6 +917,8 @@ describe("supervisor roster ledger", () => {
 				releaseProvider.resolve();
 				const promptResult = await prompt;
 				const evidence = `list busy count: ${observedCount}; startup: ${result}; one-shot: ${promptResult}`;
+				expect(observedCount, evidence).toBe(publishBusy ? 1 : 0);
+				expect(readinessRequested, evidence).toBe(!publishBusy);
 				expect(shutdownRequested, evidence).toBe(false);
 				expect(result, evidence).toMatchObject({ name: "StaleDaemonError" });
 				expect(promptResult, evidence).toBeUndefined();

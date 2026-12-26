@@ -28,6 +28,7 @@ import {
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 	DAEMON_WORKER_TOKEN_ENV,
 } from "../modes/daemon/daemon-worker-protocol.js";
+import { parseRestartReadinessReport } from "../modes/daemon/restart-readiness.js";
 import { spawnHidden } from "../utils/child-process.js";
 import {
 	extractHelpCommandPath,
@@ -283,12 +284,14 @@ function hasBusySession(result: { sessions: SessionSummary[]; busyClientOwnedSes
 	return result.busyClientOwnedSessionCount !== 0 || result.sessions.some(isSessionBusy);
 }
 
+// The daemon waits up to 5 seconds for each worker, in parallel.
+const READINESS_TIMEOUT_MS = 10_000;
+
 // The session list can lag behind a session that just started working. The readiness
 // check asks the workers. It cannot see into client-owned sessions, so those count as working.
 async function mayHaveUnlistedWork(client: DaemonClient): Promise<boolean> {
 	if (!client.supportsServerCapability("restart_readiness")) return false;
-	const { parseRestartReadinessReport } = await import("../modes/daemon/restart-readiness.js");
-	const response = await client.request({ type: "restart_readiness", horizonMinutes: 0 });
+	const response = await client.request({ type: "restart_readiness", horizonMinutes: 0 }, READINESS_TIMEOUT_MS);
 	const report = response.success ? parseRestartReadinessReport(response.data) : undefined;
 	return (
 		!report ||
