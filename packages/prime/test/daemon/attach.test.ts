@@ -47,8 +47,8 @@ import { supervise } from "../../src/daemon/supervisor.ts";
 import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
 import { attachWireWindow, whileWorkersLive, wire, wirePaint } from "./wire.ts";
 
-// test-policy: allow explicit-test-timeout -- CI and fork-pr-check bound the run, not individual rows. Direct Vitest runs have no whole-run limit.
-vi.setConfig({ testTimeout: 0, hookTimeout: 0 });
+// test-policy: allow explicit-test-timeout -- Only stops a hung row, so it fails by name. Rows take seconds even on a busy machine.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 type Cleanup = () => void | Promise<void>;
 
@@ -2136,6 +2136,7 @@ it.for(["composer", "extension", "suspend"] as const)("cancels a parked %s on wi
 	const proxy = createSocketServer((window) => {
 		const daemon = createConnection(f.path);
 		pipes.push(window, daemon);
+		window.on("error", () => {});
 		window.pipe(daemon).pipe(window);
 	});
 	proxy.listen(path);
@@ -3101,6 +3102,7 @@ it.for([
 		const seen = Promise.withResolvers<void>();
 		const forwarded = Promise.withResolvers<void>();
 		const remoteClosed = Promise.withResolvers<void>();
+		let sent = false;
 		const sockets = new Set<Socket>();
 		const proxyPath = join(f.dir, "opening-keys.sock");
 		const proxy = createSocketServer((window) => {
@@ -3117,10 +3119,19 @@ it.for([
 				daemon.write(`${line}\n`);
 				if (frame.type === "terminal_question_seen") seen.resolve();
 				const witness = key.endsWith("\r") ? "\r" : key;
-				if (frame.type === "terminal_input" && frame.bytes.includes(Buffer.from(witness).toString("base64")))
+				if (
+					sent &&
+					frame.type === "terminal_input" &&
+					frame.bytes.includes(Buffer.from(witness).toString("base64"))
+				)
 					forwarded.resolve();
 			});
-			frames.on("close", () => daemon.end());
+			// An exited window can fail a write with EPIPE or leave daemon output unread. End and drain on socket close.
+			frames.on("error", () => {});
+			window.on("close", () => {
+				daemon.end();
+				daemon.resume();
+			});
 		});
 		proxy.listen(proxyPath);
 		await once(proxy, "listening");
@@ -3148,6 +3159,7 @@ it.for([
 				throw new Error(ui.output());
 			}),
 		]);
+		sent = true;
 		ui.send(key);
 		if (interrupts) {
 			await expect(
@@ -3322,6 +3334,7 @@ async function dropPromptOutput(f: Awaited<ReturnType<typeof fixture>>) {
 			sockets.add(socket);
 			socket.on("close", () => sockets.delete(socket));
 		}
+		window.on("error", () => {});
 		window.on("close", () => daemon.destroy());
 		daemon.on("close", () => window.end());
 		window.pipe(daemon);
