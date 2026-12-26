@@ -19,7 +19,7 @@ import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, getCapabilities, resolveLocations } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -109,7 +109,6 @@ async function finishWireMove(client: Awaited<ReturnType<typeof wire>>, id: stri
 		columns: 120,
 		rows: 24,
 		kittyProtocolActive: false,
-		modifyOtherKeysActive: false,
 		trueColor: false,
 		hyperlinks: false,
 		images: null,
@@ -441,10 +440,12 @@ function relayChild(
 	const send = child.send.bind(child);
 	vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
 		if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "terminal_input") {
-			const input = frame as unknown as { bindingId: string; bytes: string };
-			receive?.(input);
-			const bytes = input.bytes.length > 16 * 1024 ? "bGFyZ2UtcGFzdGU=" : input.bytes;
-			queueMicrotask(() => child.emit("message", { type: "terminal_output", bindingId: input.bindingId, bytes }));
+			const { bindingId, bytes: events } = frame as unknown as { bindingId: string; bytes: string[] };
+			for (const event of events) {
+				receive?.({ bindingId, bytes: event });
+				const bytes = event.length > 16 * 1024 ? "bGFyZ2UtcGFzdGU=" : event;
+				queueMicrotask(() => child.emit("message", { type: "terminal_output", bindingId, bytes }));
+			}
 			const done = args.at(-1);
 			if (typeof done === "function") queueMicrotask(() => done(null));
 			return true;
@@ -546,7 +547,7 @@ it("relays ordered terminal bytes and refuses oversized input without dropping t
 			workerLocationFrame(resolveLocations()),
 		);
 		expect(await competing.read()).toMatchObject({ id: "occupied", code: "session_already_active" });
-		const input = (bytes: string) => ({ type: "terminal_input", bindingId, bytes });
+		const input = (bytes: string) => ({ type: "terminal_input", bindingId, bytes: [bytes] });
 		const encoded = (input: string) => Buffer.from(input).toString("base64");
 		const keys = [encoded("α\x1b[200~β"), encoded("💡\x1b[201~"), encoded("\x1b[13u")];
 		for (const bytes of keys) client.sendFrame(input(bytes));
@@ -630,7 +631,6 @@ it("attaches after joining a prompt reopening the stopped root during mesh close
 					columns: 80,
 					rows: 24,
 					kittyProtocolActive: false,
-					modifyOtherKeysActive: false,
 					trueColor: false,
 					hyperlinks: false,
 					images: null,
@@ -727,7 +727,7 @@ it("pauses the move open budget for the shown target question and drops retired 
 		const current = reservation.bindingId;
 		expect(current).not.toBe(bindingId);
 		await vi.advanceTimersByTimeAsync(10_000);
-		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: "eA==" });
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["eA=="] });
 		const shown = { type: "terminal_question", bindingId: current, shown: true, sequence: 1 };
 		target.emit("message", shown);
 		expect(await client.read()).toEqual(shown);
@@ -736,7 +736,7 @@ it("pauses the move open budget for the shown target question and drops retired 
 		expect(await client.read()).toMatchObject({ id: "barrier", success: false });
 		await vi.advanceTimersByTimeAsync(65_000);
 		expect(target.connected).toBe(true);
-		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: "DQ==" });
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["DQ=="] });
 		expect(await client.read()).toEqual({ type: "terminal_output", bindingId: current, bytes: "DQ==" });
 		target.emit("message", { ...shown, shown: false, sequence: 2 });
 		expect(await client.read()).toMatchObject({ type: "terminal_question", shown: false });
@@ -753,8 +753,8 @@ it("pauses the move open budget for the shown target question and drops retired 
 			success: true,
 			data: { bindingId: current, activeSessionId: pending.activeSessionId },
 		});
-		client.sendFrame({ type: "terminal_input", bindingId, bytes: "eA==" });
-		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: "eQ==" });
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["eQ=="] });
 		expect(await client.read()).toEqual({ type: "terminal_output", bindingId: current, bytes: "eQ==" });
 		expect(admitted).toEqual(["DQ==", "eQ=="]);
 	} finally {
@@ -858,7 +858,6 @@ it("keeps geometry and capabilities current through a refused move", async () =>
 			...resize,
 			type: "terminal_capabilities",
 			kittyProtocolActive: true,
-			modifyOtherKeysActive: false,
 			trueColor: true,
 			hyperlinks: false,
 			images: null,
@@ -870,7 +869,7 @@ it("keeps geometry and capabilities current through a refused move", async () =>
 		refuse();
 		refuse = undefined;
 		expect(await pending).toMatchObject({ id: "move", success: false, error: "move vetoed" });
-		client.sendFrame({ type: "terminal_input", bindingId, bytes: "eA==" });
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
 		expect(await client.read()).toEqual({ type: "terminal_output", bindingId, bytes: "eA==" });
 	} finally {
 		refuse?.();
@@ -878,7 +877,7 @@ it("keeps geometry and capabilities current through a refused move", async () =>
 	}
 });
 
-it.each(["malformed bytes", "missing frame kind"] as const)(
+it.each(["malformed bytes", "missing frame kind", "too many events"] as const)(
 	"detaches a window sending %s without forwarding input",
 	async (fault) => {
 		const admitted: string[] = [];
@@ -894,7 +893,10 @@ it.each(["malformed bytes", "missing frame kind"] as const)(
 			client.sendFrame({
 				...(fault === "missing frame kind" ? {} : { type: "terminal_input" }),
 				bindingId,
-				bytes: fault === "malformed bytes" ? "!bad" : "eA==",
+				bytes:
+					fault === "too many events"
+						? Array<string>(4_097).fill("eA==")
+						: [fault === "malformed bytes" ? "!bad" : "eA=="],
 			});
 			await expect(client.read()).rejects.toThrow("Socket closed before reply");
 			expect(admitted).toEqual([]);
@@ -961,7 +963,7 @@ it("flushes a queued window close reason even when a late terminal key arrives",
 		const index = writes.mock.calls.findIndex(([line]) => typeof line === "string" && line.includes(bindingId));
 		const endpoint = writes.mock.contexts[index];
 		if (!(endpoint instanceof Socket)) throw new Error("Missing supervisor window socket");
-		const key = { type: "terminal_input", bindingId, bytes: "eA==" };
+		const key = { type: "terminal_input", bindingId, bytes: ["eA=="] };
 		unbound.sendFrame(key);
 		await expect(unbound.read()).rejects.toThrow("Socket closed before reply");
 
@@ -1028,10 +1030,10 @@ it("refreshes the worker terminal on a new binding and drops old worker input", 
 		const { channel, terminal } = fixture;
 		const data: string[] = [];
 		const sizes: [number, number, boolean, boolean][] = [];
-		terminal.onInput = (text) => data.push(text);
-		terminal.onProfile = ({ columns, rows, trueColor, kittyProtocolActive }) => {
-			sizes.push([columns, rows, trueColor, kittyProtocolActive]);
-		};
+		terminal.start(
+			(text) => data.push(text),
+			() => sizes.push([terminal.columns, terminal.rows, getCapabilities().trueColor, terminal.kittyProtocolActive]),
+		);
 		terminal.claim("first");
 		const profile = {
 			type: "terminal_capabilities",
@@ -1040,7 +1042,6 @@ it("refreshes the worker terminal on a new binding and drops old worker input", 
 			rows: 24,
 			trueColor: false,
 			kittyProtocolActive: false,
-			modifyOtherKeysActive: true,
 			hyperlinks: true,
 			images: null,
 		};
@@ -1056,8 +1057,8 @@ it("refreshes the worker terminal on a new binding and drops old worker input", 
 			trueColor: true,
 			kittyProtocolActive: true,
 		});
-		channel.emit("message", { type: "terminal_input", bindingId: "first", bytes: "eA==" });
-		channel.emit("message", { type: "terminal_input", bindingId: "second", bytes: "eQ==" });
+		channel.emit("message", { type: "terminal_input", bindingId: "first", bytes: ["eA=="] });
+		channel.emit("message", { type: "terminal_input", bindingId: "second", bytes: ["eQ=="] });
 		expect(sizes).toEqual([
 			[88, 24, false, false],
 			[113, 33, true, true],
@@ -1090,12 +1091,12 @@ await serveWorkerIpc(process, async command => {
 	if (command.type === "detach") terminal.retire(command.bindingId);
 }, async () => {}, undefined, relay => {
 	terminal = relay;
-	terminal.onInput = () => {
+	terminal.start(() => {
 		terminal.write("x".repeat(16 * 1024 - 1) + "💡");
 		const image = "\x1b_G" + "A".repeat(4_500_000) + "\x1b\\\\";
 		for (let i = 0; i < 8; i++) terminal.write(image);
 		terminal.write("💡 Frame complete");
-	};
+	}, () => {});
 });
 `,
 	);
@@ -1133,7 +1134,7 @@ await serveWorkerIpc(process, async command => {
 		let rawBytes = 0;
 		let wireBytes = 0;
 		let maxFrame = 0;
-		client.sendFrame({ type: "terminal_input", bindingId, bytes: "eA==" });
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
 		await whileWorkersLive(
 			(async () => {
 				while (rawBytes < expectedBytes) {

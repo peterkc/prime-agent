@@ -48,7 +48,7 @@ const restoreScreen =
 const finishScreen = `\x1b[999;1H\r\n${restoreScreen}`;
 
 type StartWindowTerminal = (
-	onInput: (data: string | string[]) => void,
+	onInput: (data: string[]) => void,
 	onProfile: (profile: TerminalProfile) => void,
 	onResize: (columns: number, rows: number) => void,
 ) => { stop: (sync?: boolean) => void; drain?: () => Promise<void>; status?: (value: ProgramStatus) => void };
@@ -59,14 +59,16 @@ function terminalProfile(terminal = new ProcessTerminal()): TerminalProfile {
 		columns: terminal.columns,
 		rows: terminal.rows,
 		kittyProtocolActive: terminal.kittyProtocolActive,
-		modifyOtherKeysActive: terminal.modifyOtherKeysActive,
 	};
 }
 
 const startWindowTerminal: StartWindowTerminal = (onInput, onProfile, onResize) => {
 	const terminal = new ProcessTerminal(() => onProfile(terminalProfile(terminal)), onInput);
 	try {
-		terminal.start(onInput, () => onResize(terminal.columns, terminal.rows));
+		terminal.start(
+			() => {},
+			() => onResize(terminal.columns, terminal.rows),
+		); // Input is delivered by onInputBatch.
 		onProfile(terminalProfile(terminal));
 	} catch (error) {
 		terminal.restoreOnExit("", "", true);
@@ -119,11 +121,11 @@ export function createForegroundTerminal(
 				let size = 0;
 				function flush() {
 					if (!batch.length) return;
-					send({ type: "terminal_input", bindingId: id, bytes: batch.length === 1 ? batch[0]! : batch });
+					send({ type: "terminal_input", bindingId: id, bytes: batch });
 					batch = [];
 					size = 0;
 				}
-				for (const event of typeof data === "string" ? [data] : data) {
+				for (const event of data) {
 					if (!event) continue;
 					const length = Buffer.byteLength(event);
 					if (

@@ -722,7 +722,6 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 				columns: 120,
 				rows: 24,
 				kittyProtocolActive: false,
-				modifyOtherKeysActive: false,
 				trueColor: false,
 				hyperlinks: false,
 				images: null,

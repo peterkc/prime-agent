@@ -1023,7 +1023,6 @@ it("queries an image terminal again after committing the window-first open", asy
 		hyperlinks: false,
 		images: "iterm2",
 		kittyProtocolActive: false,
-		modifyOtherKeysActive: false,
 	});
 	const colorQuery = "\x1b]11;?\x07";
 	const cellQuery = "\x1b[16t";
@@ -1032,15 +1031,14 @@ it("queries an image terminal again after committing the window-first open", asy
 		if (output.includes(colorQuery)) bytes.push("\x1b]11;rgb:ff/ff/ff\x07", "\x1b[?1;2c");
 		if (output.includes(cellQuery)) bytes.push("\x1b[6;20;10t");
 		const encoded = bytes.map((text) => Buffer.from(text).toString("base64"));
-		if (encoded.length)
-			client.sendFrame({ type: "terminal_input", bindingId, bytes: encoded.length === 1 ? encoded[0] : encoded });
+		if (encoded.length) client.sendFrame({ type: "terminal_input", bindingId, bytes: encoded });
 	};
 	let before = "";
 	for (;;) {
 		const frame = (await client.read()) as WorkerOutbound;
 		if (frame.type === "terminal_question" && frame.shown) {
 			client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: frame.sequence });
-			client.sendFrame({ type: "terminal_input", bindingId, bytes: "DQ==" });
+			client.sendFrame({ type: "terminal_input", bindingId, bytes: ["DQ=="] });
 		} else if (frame.type === "terminal_output") {
 			const output = Buffer.from(frame.bytes, "base64").toString();
 			before += output;
@@ -1209,7 +1207,7 @@ it.for(["create", "reopen"] as const)(
 			expect(reserved).toMatchObject({ type: "terminal_reserved", id: "create" });
 			const { bindingId, activeSessionId } = reserved;
 			const key = (data: string) =>
-				client.sendFrame({ type: "terminal_input", bindingId, bytes: Buffer.from(data).toString("base64") });
+				client.sendFrame({ type: "terminal_input", bindingId, bytes: [Buffer.from(data).toString("base64")] });
 			key("must not become a draft\r");
 			client.sendFrame({
 				type: "terminal_capabilities",
@@ -1217,7 +1215,6 @@ it.for(["create", "reopen"] as const)(
 				columns: 120,
 				rows: 24,
 				kittyProtocolActive: false,
-				modifyOtherKeysActive: false,
 				trueColor: true,
 				hyperlinks: false,
 				images: null,
@@ -1261,7 +1258,6 @@ it.for(["create", "reopen"] as const)(
 				columns: 120,
 				rows: 24,
 				kittyProtocolActive: false,
-				modifyOtherKeysActive: false,
 				trueColor: true,
 				hyperlinks: false,
 				images: null,
@@ -1319,7 +1315,6 @@ it.for(["loss", "kill", "stop"] as const)("cancels an unanswered native startup 
 			columns: 120,
 			rows: 24,
 			kittyProtocolActive: false,
-			modifyOtherKeysActive: false,
 			trueColor: true,
 			hyperlinks: false,
 			images: null,
@@ -1415,7 +1410,6 @@ async function imageWindow(f: Awaited<ReturnType<typeof fixture>>, activeSession
 				columns: 120,
 				rows: 24,
 				kittyProtocolActive: false,
-				modifyOtherKeysActive: false,
 				trueColor: true,
 				hyperlinks: false,
 				images: "iterm2",
@@ -3604,7 +3598,9 @@ it("refuses a picker file whose original folder is missing before opening it", a
 	await window.rendered("Resume Session");
 	const opened = window.output().length;
 	window.send("\t");
-	await window.rendered("missing project picker target", opened);
+	// Current can still paint after Tab; only All lists each session's project folder.
+	await window.rendered(/missing project picker target[^\r\n]*removed-project/, opened);
+	await window.rendered("◉ All", opened);
 	window.send("missing project picker target\r");
 	await window.rendered(/Target session project is not available|Imported the original session file/);
 	expect(window.output()).toContain("Target session project is not available");

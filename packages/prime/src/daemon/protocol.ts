@@ -230,7 +230,7 @@ const terminalInput = Type.Union([
 		{
 			...terminalBinding,
 			type: Type.Literal("terminal_input"),
-			bytes: Type.Union([bytes, Type.Array(bytes, { minItems: 2, maxItems: TERMINAL_INPUT_EVENTS })]),
+			bytes: Type.Array(bytes, { minItems: 1, maxItems: TERMINAL_INPUT_EVENTS }),
 		},
 		{ additionalProperties: false },
 	),
@@ -245,7 +245,6 @@ const terminalInput = Type.Union([
 			type: Type.Literal("terminal_capabilities"),
 			...size,
 			kittyProtocolActive: Type.Boolean(),
-			modifyOtherKeysActive: Type.Boolean(),
 			trueColor: Type.Boolean(),
 			hyperlinks: Type.Boolean(),
 			images: Type.Union([Type.Null(), Type.Literal("kitty"), Type.Literal("iterm2")]),
@@ -376,8 +375,7 @@ export function decodeTerminalInput(frame: unknown): { frame: TerminalInput; ove
 		return { frame, oversized };
 	}
 	if (frame.type !== "terminal_input") return { frame, oversized: false };
-	const events = Array.isArray(frame.bytes) ? frame.bytes : [frame.bytes];
-	const length = events.reduce((sum, event) => sum + decodeTerminalBytes(event).byteLength, 0);
+	const length = frame.bytes.reduce((sum, event) => sum + decodeTerminalBytes(event).byteLength, 0);
 	return { frame, oversized: length > TERMINAL_INPUT_BYTES };
 }
 

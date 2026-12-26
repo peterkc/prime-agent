@@ -124,13 +124,12 @@ it("the foreground relay refuses a whole over-limit paste and fences old output"
 			rows: 33,
 			trueColor: true,
 			kittyProtocolActive: true,
-			modifyOtherKeysActive: false,
 			hyperlinks: true,
 			images: null,
 		});
 		const paste = (length: number) => `\x1b[200~${"a".repeat(length - 12)}\x1b[201~`;
 		const limit = 1024 * 1024;
-		input(paste(limit));
+		input([paste(limit)]);
 		// The native read completes an over-limit paste with keys on both sides.
 		input(["x", paste(limit + 1), "\r", "y"]);
 		expect(frames).toEqual([
@@ -141,8 +140,8 @@ it("the foreground relay refuses a whole over-limit paste and fences old output"
 				trueColor: true,
 				kittyProtocolActive: true,
 			}),
-			{ type: "terminal_input", bindingId: "next", bytes: Buffer.from(paste(limit)).toString("base64") },
-			{ type: "terminal_input", bindingId: "next", bytes: Buffer.from("x").toString("base64") },
+			{ type: "terminal_input", bindingId: "next", bytes: [Buffer.from(paste(limit)).toString("base64")] },
+			{ type: "terminal_input", bindingId: "next", bytes: [Buffer.from("x").toString("base64")] },
 			{ type: "terminal_input", bindingId: "next", bytes: ["DQ==", "eQ=="] },
 		]);
 		expect(notices).toEqual(["Input exceeds 1 MiB and was not sent."]);
@@ -176,7 +175,6 @@ it("cancels lost foreground operations and fences retired bindings and action se
 			trueColor: true,
 			hyperlinks: true,
 			kittyProtocolActive: false,
-			modifyOtherKeysActive: false,
 		});
 	};
 	const park = vi.fn();

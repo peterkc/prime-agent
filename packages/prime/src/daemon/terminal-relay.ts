@@ -99,8 +99,6 @@ export class WorkerTerminalRelay implements Terminal {
 	private readonly send: (frame: TerminalRenderFrame | TerminalClosed) => Promise<void>;
 	private onKey?: (data: string) => void;
 	private onResize?: () => void;
-	onInput?: (data: string) => void;
-	onProfile?: (profile: TerminalProfile) => void;
 	onCapabilitiesChanged?: () => void;
 	onOpeningKey?: (data: string) => void;
 	onActivate?: () => void;
@@ -191,16 +189,13 @@ export class WorkerTerminalRelay implements Terminal {
 				if (this.foreground?.sequence === frame.sequence) this.foreground.result.resolve(frame.result);
 				return;
 			case "terminal_input": {
-				for (const bytes of Array.isArray(frame.bytes) ? frame.bytes : [frame.bytes]) {
+				for (const bytes of frame.bytes) {
 					if (this.foreground || frame.bindingId !== this.bindingId) break;
 					const data = Buffer.from(bytes, "base64").toString("utf8");
 					try {
 						if (this.opening) {
 							if (this.question !== undefined && this.seenQuestion === this.question) this.onOpeningKey?.(data);
-						} else {
-							this.onKey?.(data);
-							this.onInput?.(data);
-						}
+						} else this.onKey?.(data);
 					} catch (error) {
 						this.reportPresentationError(error);
 						return;
@@ -241,7 +236,6 @@ export class WorkerTerminalRelay implements Terminal {
 				break;
 			}
 		}
-		this.onProfile?.(this.profile);
 		this.onResize?.();
 	}
 

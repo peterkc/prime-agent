@@ -82,7 +82,6 @@ export async function nextWireWindow(
 				columns: 120,
 				rows: 24,
 				kittyProtocolActive: false,
-				modifyOtherKeysActive: false,
 				trueColor: true,
 				hyperlinks: false,
 				images: null,
