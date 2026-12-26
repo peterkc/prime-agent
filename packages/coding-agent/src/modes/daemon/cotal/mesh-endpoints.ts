@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { CotalEndpoint, type CotalMessage, credsClaims, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import {
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -679,6 +679,26 @@ export class MeshEndpoints {
 			throw error;
 		});
 		return session.close;
+	}
+
+	/** Sessions enrolled with a transcript path below this canonical directory, which may be gone. */
+	enrolledBelow(directory: string): { sessions: Array<{ id: string; path: string }>; unreadable: string[] } {
+		const sessions: Array<{ id: string; path: string }> = [];
+		const unreadable: string[] = [];
+		const enrollments = join(this.options.meshRoot, "enrollments");
+		if (!existsSync(enrollments)) return { sessions, unreadable };
+		for (const file of readdirSync(enrollments)) {
+			if (!file.endsWith(".json")) continue;
+			const id = file.slice(0, -5);
+			try {
+				const path = readEnrollment(this.options.meshRoot, id).sessionFile;
+				if (path.startsWith(`${directory}${sep}`)) sessions.push({ id, path });
+			} catch (error) {
+				unreadable.push(id);
+				this.options.log(`Mesh session ${id}: enrollment not read: ${redactMeshError(error)}`);
+			}
+		}
+		return { sessions, unreadable };
 	}
 
 	reconcileDeletedChildren(): Promise<void> {

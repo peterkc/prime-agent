@@ -68,7 +68,7 @@ import {
 	type IdleEvictionMinutes,
 	type WorkerEvictionSnapshot,
 } from "../../core/session-action-store.js";
-import { acquireSessionDeleteLeases, sessionArtifactFiles } from "../../core/session-file-actions.js";
+import { acquireSessionDeleteLeases } from "../../core/session-file-actions.js";
 import {
 	canonicalSessionPath,
 	findLiveSessionCopy,
@@ -92,7 +92,6 @@ import {
 } from "../../core/session-move.js";
 import { assertSessionNameAvailable } from "../../core/session-name-holder.js";
 import { looksLikeSessionPath } from "../../core/session-resolver.js";
-import { readSessionHeaderLineSync } from "../../core/session-rotation-state.js";
 import { SettingsManager } from "../../core/settings-manager.js";
 import { writeFileAtomicSync } from "../../utils/atomic-file.js";
 import {
@@ -823,6 +822,12 @@ type WorkerFate =
 
 function stopSignalExitCode(signal: StopSignal): number {
 	return signal === "SIGTERM" ? 143 : signal === "SIGINT" ? 130 : 129;
+}
+
+interface MeshDeletion {
+	root: { id: string; path: string };
+	/** Keeps children whose transcript was already missing, or whose enrollment could not be read. */
+	children?: { directory: string; keep: ReadonlySet<string> };
 }
 
 export class DaemonSupervisor {
@@ -3449,10 +3454,10 @@ export class DaemonSupervisor {
 						// A client-owned worker's files are invisible to other clients: a foreign delete is an unknown target.
 						this.assertWorkerAccessibleToClient(client, owner, command.sessionPath);
 						if (owner.client && !this.isWorkerStopping(owner)) {
-							const enrolled = await this.meshSessionsDeletedWith(command.sessionPath);
+							const meshDeletion = await this.meshSessionsDeletedWith(command.sessionPath);
 							const response = await this.forwardToWorker(owner, command);
-							if (response.success && (response.data as { ok?: boolean } | undefined)?.ok)
-								await this.unenrollMeshSessions(enrolled);
+							if (meshDeletion && response.success && (response.data as { ok?: boolean } | undefined)?.ok)
+								await this.unenrollMeshSessions(meshDeletion);
 							return response;
 						}
 						if (
@@ -3490,7 +3495,7 @@ export class DaemonSupervisor {
 						}
 						await tombstoneSavedSessionDelete(this.rlmSpawnLedger(), command.sessionPath, entry?.summary);
 						// The leases keep a move of this session from changing it between this list and the delete.
-						const enrolled = await this.meshSessionsDeletedWith(command.sessionPath);
+						const meshDeletion = await this.meshSessionsDeletedWith(command.sessionPath);
 						const result = await this.catalog.delete(command.sessionPath);
 						if (result.ok && entry && this.roster().get(entry.agentId) === entry) {
 							this.roster().delete(entry.agentId);
@@ -3499,7 +3504,7 @@ export class DaemonSupervisor {
 						// snapshot too; their rows would otherwise linger until the TTL.
 						if (result.ok) {
 							this.invalidatePassiveScheduledJobs();
-							await this.unenrollMeshSessions(enrolled);
+							if (meshDeletion) await this.unenrollMeshSessions(meshDeletion);
 						}
 						return success(command.id, command.type, result);
 					} finally {
@@ -3744,13 +3749,13 @@ export class DaemonSupervisor {
 						this.reloadRequesters.set(activeSessionId, requesters);
 					}
 					try {
-						const enrolled =
+						const meshDeletion =
 							command.type === "delete_saved_session"
 								? await this.meshSessionsDeletedWith(command.sessionPath)
-								: [];
+								: undefined;
 						const response = await this.forwardToWorker(match.worker, resolvedCommand);
-						if (enrolled.length > 0 && response.success && (response.data as { ok?: boolean } | undefined)?.ok)
-							await this.unenrollMeshSessions(enrolled);
+						if (meshDeletion && response.success && (response.data as { ok?: boolean } | undefined)?.ok)
+							await this.unenrollMeshSessions(meshDeletion);
 						if (admission && response.success) admission.status = "owned";
 						return response;
 					} finally {
@@ -6009,47 +6014,59 @@ export class DaemonSupervisor {
 		return worker === undefined || this.isVisibleWorker(worker);
 	}
 
-	/** The saved session, then the sessions in its artifact folder. Read before the delete. */
-	private async meshSessionsDeletedWith(sessionPath: string): Promise<Array<{ id: string; path: string }>> {
-		if (!this.mesh) return [];
-		const sessions: Array<{ id: string; path: string }> = [];
+	/** What a delete of this saved session may unenroll. Read before the delete. */
+	private async meshSessionsDeletedWith(sessionPath: string): Promise<MeshDeletion | undefined> {
+		if (!this.mesh) return undefined;
+		let deletion: MeshDeletion | undefined;
 		try {
 			const session = await readSessionInfo(sessionPath);
 			// Without the root file, leftover children can be the old copies of a half-finished move.
-			if (!session) return [];
-			const root = canonicalSessionPath(sessionPath);
-			sessions.push({ id: session.id, path: root });
-			if (this.activeSessionMoves.has(root)) return sessions;
+			if (!session) return undefined;
+			const path = canonicalSessionPath(sessionPath);
+			deletion = { root: { id: session.id, path } };
+			if (this.activeSessionMoves.has(path)) return deletion;
 			// A degenerate name (".jsonl") would resolve to the artifacts root itself.
-			if (!basename(sessionPath).replace(/\.jsonl$/, "")) return sessions;
-			for (const path of sessionArtifactFiles(getSessionArtifactPathForFile(sessionPath))) {
-				const { id } = JSON.parse(readSessionHeaderLineSync(path) ?? "{}") as { id?: unknown };
-				if (typeof id === "string") sessions.push({ id, path: canonicalSessionPath(path) });
-			}
+			if (!basename(sessionPath).replace(/\.jsonl$/, "")) return deletion;
+			const artifacts = getSessionArtifactPathForFile(sessionPath);
+			// The delete removes a linked folder itself, not the sessions behind it.
+			if (!lstatSync(artifacts, { throwIfNoEntry: false })?.isDirectory()) return deletion;
+			const directory = canonicalSessionPath(artifacts);
+			const { sessions, unreadable } = this.mesh.enrolledBelow(directory);
+			const missing = sessions.filter((child) => !existsSync(child.path)).map(({ id }) => id);
+			deletion.children = { directory, keep: new Set([...missing, ...unreadable]) };
 		} catch (error) {
-			this.log(`Mesh sessions deleted with ${sessionPath}: not all found: ${redactMeshError(error)}`);
+			this.log(`Mesh sessions deleted with ${sessionPath}: not listed: ${redactMeshError(error)}`);
 		}
-		return sessions;
+		return deletion;
 	}
 
 	/**
-	 * Unenrolling skips a session whose transcript still exists. Every local record is gone when
-	 * this returns. Only the root's server cleanup is awaited: each one can take seconds, and the
-	 * client's delete request has a time limit.
+	 * Unenrolling skips a session whose transcript still exists. When this returns, removal of every
+	 * listed local record was attempted; failures are logged. Only the root's server cleanup is
+	 * awaited: each one can take seconds, and the client's delete request has a time limit.
 	 */
-	private async unenrollMeshSessions(sessions: ReadonlyArray<{ id: string; path: string }>): Promise<void> {
+	private async unenrollMeshSessions({ root, children }: MeshDeletion): Promise<void> {
 		const mesh = this.mesh;
 		if (!mesh) return;
-		const failed = (id: string) => (error: unknown) => {
-			this.log(`Mesh session ${id}: unenrollment failed: ${redactMeshError(error)}`);
-			return undefined;
-		};
-		const records = await Promise.all(sessions.map(({ id, path }) => mesh.removeRecord(id, path).catch(failed(id))));
-		const [root] = sessions.map(async ({ id, path }, index) => {
-			const record = records[index];
-			if (record) await mesh.retireRemoved(record, path).catch(failed(id));
+		const sessions = [root];
+		try {
+			if (children)
+				sessions.push(
+					...mesh.enrolledBelow(children.directory).sessions.filter(({ id }) => !children.keep.has(id)),
+				);
+		} catch (error) {
+			this.log(`Mesh sessions deleted with ${root.path}: not listed: ${redactMeshError(error)}`);
+		}
+		const removals = sessions.map(({ id, path }) => {
+			const local = mesh.removeRecord(id, path);
+			// Follows its own record directly: a later session with this ID must not be retired instead.
+			const server = local
+				.then((record) => (record ? mesh.retireRemoved(record, path) : undefined))
+				.catch((error) => this.log(`Mesh session ${id}: unenrollment failed: ${redactMeshError(error)}`));
+			return { local, server };
 		});
-		await root;
+		await Promise.allSettled(removals.map(({ local }) => local));
+		await removals[0]?.server;
 	}
 
 	private async renameMeshSession(sessionId: string, sessionFile?: string): Promise<void> {

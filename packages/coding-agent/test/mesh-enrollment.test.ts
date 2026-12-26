@@ -760,7 +760,7 @@ describe("mesh enrollment", () => {
 
 	it("peterkc/prime-agent#560 deletes a session although its children cannot be listed", async () => {
 		const f = await deletionFixture();
-		const list = vi.spyOn(sessionFileActions, "sessionArtifactFiles").mockImplementation(() => {
+		const list = vi.spyOn(f.mesh, "enrolledBelow").mockImplementation(() => {
 			throw new Error("folder not readable");
 		});
 		try {
@@ -778,15 +778,88 @@ describe("mesh enrollment", () => {
 	it("peterkc/prime-agent#560 keeps children behind a linked artifact folder", async () => {
 		const f = await deletionFixture();
 		const artifacts = getSessionArtifactPathForFile(f.sessionFile);
-		const target = join(f.root, "linked-target");
+		const target = join(canonicalSessionPath(f.root), "linked-target");
 		renameSync(artifacts, target);
 		symlinkSync(target, artifacts);
-		const unenroll = vi.spyOn(f.mesh, "removeRecord");
+		const path = canonicalSessionPath(f.child.path);
+		expect(path.startsWith(target)).toBe(true);
+		const record = readEnrollment(f.meshRoot, f.child.id);
+		writeFileSync(enrollmentPath(f.meshRoot, f.child.id), JSON.stringify({ ...record, sessionFile: path }));
+		f.remove.mockImplementation(async (sessionPath) => {
+			const result = await deleteSessionFile(sessionPath);
+			expect(existsSync(path)).toBe(true);
+			rmSync(path); // The child is moved away during the delete.
+			return result;
+		});
 		try {
 			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
-			expect(unenroll.mock.calls.map(([id]) => id)).toEqual([f.sessionId]);
-			expect(existsSync(join(target, "sub-child"))).toBe(true);
 			expect([f.sessionId, f.child.id].map(f.enrolled)).toEqual([false, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps a missing child whose enrollment was unreadable before the delete", async () => {
+		const f = await deletionFixture();
+		const record = enrollmentPath(f.meshRoot, f.child.id);
+		const text = readFileSync(record);
+		rmSync(f.child.path);
+		writeFileSync(record, "{");
+		f.remove.mockImplementation(async (path) => {
+			writeFileSync(record, text);
+			return deleteSessionFile(path);
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([false, true, false]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps a child whose transcript was missing before the delete", async () => {
+		const f = await deletionFixture();
+		rmSync(f.child.path);
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([false, true, false]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps the target of a linked transcript enrolled", async () => {
+		const f = await deletionFixture();
+		symlinkSync(f.outside.path, join(dirname(f.child.path), "linked.jsonl"));
+		f.remove.mockImplementation(async (path) => {
+			const result = await deleteSessionFile(path);
+			rmSync(f.outside.path); // The target is moved away during the delete.
+			return result;
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect([f.sessionId, f.child.id, f.outside.id].map(f.enrolled)).toEqual([false, false, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 cleans up a child's server part before a slower record is removed", async () => {
+		const f = await deletionFixture();
+		const target = readEnrollment(f.meshRoot, f.child.id).identity.id;
+		const started = createDeferred<void>();
+		vi.spyOn(core, "deprovisionAgent").mockImplementation(async ({ targetId }) => {
+			if (targetId === target) started.resolve();
+			return {} as core.DeprovisionResourceAccounting;
+		});
+		const removeRecord = f.mesh.removeRecord.bind(f.mesh);
+		vi.spyOn(f.mesh, "removeRecord").mockImplementation(async (id, path) => {
+			if (id === f.grandchild.id) await started.promise;
+			return removeRecord(id, path);
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([false, false, false]);
 		} finally {
 			await f.supervisor.cleanupSupervisorResources();
 		}
