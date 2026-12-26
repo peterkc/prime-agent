@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { CotalEndpoint, type CotalMessage, credsClaims, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import {
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -681,24 +681,6 @@ export class MeshEndpoints {
 		return session.close;
 	}
 
-	/** Enrolled sessions whose transcript currently exists below this directory. */
-	enrolledBelow(directory: string): Array<{ id: string; path: string }> {
-		const enrollments = join(this.options.meshRoot, "enrollments");
-		if (!existsSync(directory) || !existsSync(enrollments)) return [];
-		const prefix = `${canonicalSessionPath(directory)}${sep}`;
-		return readdirSync(enrollments).flatMap((file) => {
-			if (!file.endsWith(".json")) return [];
-			const id = file.slice(0, -5);
-			try {
-				const path = canonicalSessionPath(readEnrollment(this.options.meshRoot, id).sessionFile);
-				return path.startsWith(prefix) && existsSync(path) ? [{ id, path }] : [];
-			} catch (error) {
-				this.options.log(`Mesh session ${id}: enrollment not read: ${redactMeshError(error)}`);
-				return [];
-			}
-		});
-	}
-
 	reconcileDeletedChildren(): Promise<void> {
 		if (this.closing || this.refusal) return Promise.resolve();
 		if (this.reconciling) {
@@ -742,6 +724,16 @@ export class MeshEndpoints {
 	}
 
 	async unenroll(sessionId: string, sessionFile: string, ledgerProof?: boolean): Promise<void> {
+		const record = await this.removeRecord(sessionId, sessionFile, ledgerProof);
+		if (record) await this.retireRemoved(record, sessionFile);
+	}
+
+	/** The local half of unenrolling. Pass the returned record to retireRemoved. */
+	async removeRecord(
+		sessionId: string,
+		sessionFile: string,
+		ledgerProof?: boolean,
+	): Promise<EnrollmentRecord | undefined> {
 		const record = await removeEnrollment(
 			this.options.meshRoot,
 			sessionId,
@@ -749,11 +741,17 @@ export class MeshEndpoints {
 			ledgerProof,
 			(record) => this.dropHeldForDeletion(record, ledgerProof ? "deleted child" : "deleted session"),
 		);
-		if (record === "absent") return;
+		if (record === "absent") return undefined;
 		if (record === "mismatch") {
 			this.options.log(`Mesh session ${sessionId}: deleted file is not the enrolled file; inbox unchanged`);
-			return;
+			return undefined;
 		}
+		return record;
+	}
+
+	/** The server half of unenrolling: close the endpoint and remove the inbox. */
+	async retireRemoved(record: EnrollmentRecord, sessionFile: string): Promise<void> {
+		const { sessionId } = record;
 		const replacement = this.replacements.get(sessionId);
 		if (replacement) {
 			await this.closeSession(sessionId);

@@ -21,6 +21,7 @@ import { dirname, join, resolve } from "node:path";
 import * as core from "@cotal-ai/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
+import * as sessionFileActions from "../src/core/session-file-actions.js";
 import { deleteSessionFile } from "../src/core/session-file-actions.js";
 import { canonicalSessionPath, hasSessionLease } from "../src/core/session-lease.js";
 import { getSessionArtifactPathForFile, SessionManager } from "../src/core/session-manager.js";
@@ -61,6 +62,10 @@ import { RlmSpawnLedger, readDeletedRlmChildPaths } from "../src/modes/daemon/rl
 import { createDeferred } from "./suite/scheduling.js";
 
 vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsPromises>()) }));
+
+vi.mock("../src/core/session-file-actions.js", async (original) => ({
+	...(await original<typeof sessionFileActions>()),
+}));
 
 vi.mock("@cotal-ai/core", async (original) => ({
 	...(await original<typeof core>()),
@@ -595,6 +600,7 @@ describe("mesh enrollment", () => {
 			findWorkerForClient(client: object, id: string): Promise<unknown>;
 			assertWorkerAccessibleToClient(): void;
 			forwardToWorker(worker: unknown, command: { sessionPath: string }): Promise<unknown>;
+			activeSessionMoves: Set<string>;
 		};
 		const enrolled = (id: string) => existsSync(enrollmentPath(meshRoot, id));
 		return { ...f, supervisor, remove, enrolled, child, grandchild, outside, lookalike };
@@ -657,6 +663,132 @@ describe("mesh enrollment", () => {
 			expect([f.sessionId, f.child.id, f.grandchild.id].map(enrolled)).toEqual(expected);
 		} finally {
 			await supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps the children of a missing root, as after a half-finished move", async () => {
+		const { supervisor, enrolled, sessionFile, child, grandchild, mesh } = await deletionFixture();
+		const unenroll = vi.spyOn(mesh, "removeRecord");
+		rmSync(sessionFile);
+		try {
+			expect(
+				await supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: sessionFile }),
+			).toMatchObject({ data: { ok: true } });
+			expect(existsSync(child.path)).toBe(false);
+			expect(unenroll).not.toHaveBeenCalled();
+			expect([child.id, grandchild.id].map(enrolled)).toEqual([true, true]);
+		} finally {
+			await supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 removes a child's enrollment written after the delete started", async () => {
+		const f = await deletionFixture();
+		const record = enrollmentPath(f.meshRoot, f.child.id);
+		const text = readFileSync(record);
+		rmSync(record);
+		f.remove.mockImplementation(async (path) => {
+			writeFileSync(record, text, { mode: 0o600 });
+			return deleteSessionFile(path);
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect(f.remove).toHaveBeenCalledOnce();
+			expect(f.enrolled(f.child.id)).toBe(false);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 answers with every record gone while a child's inbox removal hangs", async () => {
+		const f = await deletionFixture();
+		const target = readEnrollment(f.meshRoot, f.child.id).identity.id;
+		const started = createDeferred<void>();
+		const hang = createDeferred<core.DeprovisionResourceAccounting>();
+		vi.spyOn(core, "deprovisionAgent").mockImplementation(async ({ targetId }) => {
+			if (targetId !== target) return {} as core.DeprovisionResourceAccounting;
+			started.resolve();
+			return hang.promise;
+		});
+		try {
+			expect(
+				await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile }),
+			).toMatchObject({ data: { ok: true } });
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([false, false, false]);
+			await started.promise;
+		} finally {
+			hang.resolve({} as core.DeprovisionResourceAccounting);
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 looks for the root only once the delete holds its leases", async () => {
+		const f = await deletionFixture();
+		const acquire = sessionFileActions.acquireSessionDeleteLeases;
+		vi.spyOn(sessionFileActions, "acquireSessionDeleteLeases").mockImplementation((path, agentDir) => {
+			rmSync(path); // A move that published its target and then failed.
+			return acquire(path, agentDir);
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect(existsSync(f.child.path)).toBe(false);
+			expect([f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([true, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps children when a worker deletes a root that is being moved", async () => {
+		const f = await deletionFixture();
+		const worker = { client: {}, descriptor: {} };
+		vi.spyOn(f.supervisor, "findWorkerForClient").mockResolvedValue({ worker, summary: { id: "active" } });
+		vi.spyOn(f.supervisor, "forwardToWorker").mockImplementation(async (_worker, { sessionPath }) => ({
+			success: true,
+			data: await deleteSessionFile(sessionPath),
+		}));
+		f.supervisor.activeSessionMoves.add(canonicalSessionPath(f.sessionFile));
+		try {
+			await f.supervisor.handleCommand(
+				{},
+				{ type: "delete_saved_session", sessionPath: f.sessionFile, activeSessionId: "active" },
+			);
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(f.enrolled)).toEqual([false, true, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 deletes a session although its children cannot be listed", async () => {
+		const f = await deletionFixture();
+		const list = vi.spyOn(sessionFileActions, "sessionArtifactFiles").mockImplementation(() => {
+			throw new Error("folder not readable");
+		});
+		try {
+			expect(
+				await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile }),
+			).toMatchObject({ data: { ok: true } });
+			expect(list).toHaveBeenCalled();
+			expect(existsSync(f.child.path)).toBe(false);
+			expect([f.sessionId, f.child.id].map(f.enrolled)).toEqual([false, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
+	it("peterkc/prime-agent#560 keeps children behind a linked artifact folder", async () => {
+		const f = await deletionFixture();
+		const artifacts = getSessionArtifactPathForFile(f.sessionFile);
+		const target = join(f.root, "linked-target");
+		renameSync(artifacts, target);
+		symlinkSync(target, artifacts);
+		const unenroll = vi.spyOn(f.mesh, "removeRecord");
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect(unenroll.mock.calls.map(([id]) => id)).toEqual([f.sessionId]);
+			expect(existsSync(join(target, "sub-child"))).toBe(true);
+			expect([f.sessionId, f.child.id].map(f.enrolled)).toEqual([false, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
 		}
 	});
 
