@@ -700,6 +700,7 @@ export class InteractiveMode {
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
 	private seededStreamingMessage?: AssistantMessage;
+	private readonly hostedMessageStarts?: WeakSet<AgentMessage>;
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
@@ -826,6 +827,7 @@ export class InteractiveMode {
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
 		this.hostedAttached = options.hosted?.startExtensions ?? true;
+		this.hostedMessageStarts = options.hosted ? new WeakSet() : undefined;
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		if (options.programResumeToken) {
 			this.programResume = new ProgramResumeReporter(
@@ -2462,7 +2464,10 @@ export class InteractiveMode {
 
 		if (!options.renderBeforeBind) {
 			if (this.options.hosted) {
-				this.programStatus.reset(session.isStreaming, session.isCompacting);
+				this.programStatus.reset(
+					session.agent.state.isStreaming || session.isRetrying || (session.isCompacting && session.isStreaming),
+					session.isCompacting,
+				);
 				// No event can arrive between reading saved entries, seeding the current response and subscribing.
 				this.renderInitialMessages();
 				const partial = session.agent.state.streamingMessage;
@@ -2473,7 +2478,7 @@ export class InteractiveMode {
 				}
 			}
 			this.subscribeToAgent();
-			if (this.options.hosted) this.setWorkingVisible(this.workingVisible);
+			if (this.options.hosted && session.agent.state.isStreaming) this.setWorkingVisible(this.workingVisible);
 		}
 
 		await this.updateAvailableProviderCount();
@@ -4151,12 +4156,10 @@ export class InteractiveMode {
 				break;
 
 			case "message_start":
-				if (event.message.role === "custom") {
+				if (event.message.role === "user" || event.message.role === "custom") {
+					this.hostedMessageStarts?.add(event.message);
 					this.addMessageToChat(event.message);
-					this.ui.requestRender();
-				} else if (event.message.role === "user") {
-					this.addMessageToChat(event.message);
-					this.updatePendingMessagesDisplay();
+					if (event.message.role === "user") this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
 					// A later start can report a run failure without ending the earlier partial response.
@@ -4206,8 +4209,22 @@ export class InteractiveMode {
 				break;
 
 			case "message_end":
-				if (event.message.role === "user") break;
-				if (event.message.role === "assistant") {
+				if (event.message.role === "user" || event.message.role === "custom") {
+					// A first hosted view can miss the start while an extension holds the unsaved end.
+					const missedStart = this.hostedMessageStarts && !this.hostedMessageStarts.delete(event.message);
+					if (missedStart) this.addMessageToChat(event.message);
+					if (event.message.role === "user") {
+						if (!missedStart) break;
+						this.updatePendingMessagesDisplay();
+					}
+				} else if (event.message.role === "toolResult") {
+					// A parallel tool can finish before the view exists; its result arrives when the batch ends.
+					const component = this.pendingTools.get(event.message.toolCallId);
+					if (component) {
+						component.updateResult(event.message);
+						this.pendingTools.delete(event.message.toolCallId);
+					}
+				} else if (event.message.role === "assistant") {
 					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
@@ -7401,6 +7418,7 @@ export class InteractiveMode {
 			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 			this.applyRuntimeSettings();
 			if (this.hostedAttached) this.themeController.applyFromSettings();
+			else this.hostedThemeApplied = false;
 			this.setupAutocompleteProvider();
 			const runner = this.session.extensionRunner;
 			this.setupExtensionShortcuts(runner);

@@ -256,6 +256,23 @@ async function fixture(
 			response.write(chunk({ content: text === "split" ? "stream-first" : "initial\u2028unicode-delta" }, null));
 			await releaseStream.promise;
 			response.end(`${chunk({ content: " stream-last" }, "stop")}data: [DONE]\n\n`);
+		} else if (text === "post-run compaction witness") {
+			response.end(
+				`${chunk({ content: "answer before post-run compaction" }, "stop")}` +
+					`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 90_000, completion_tokens: 10, total_tokens: 90_010 } })}\n\ndata: [DONE]\n\n`,
+			);
+		} else if (text === "parallel tools witness") {
+			const tool_calls = ["fixture_completed_tool", "fixture_held_tool"].map((name, index) => ({
+				index,
+				id: `fixture-parallel-${index}`,
+				type: "function",
+				function: { name, arguments: "{}" },
+			}));
+			response.end(`${chunk({ tool_calls }, "tool_calls")}data: [DONE]\n\n`);
+		} else if (text === "second tool final output") {
+			response.end(`${chunk({ content: "parallel tools settled" }, "stop")}data: [DONE]\n\n`);
+		} else if (text?.includes("first-attach-message-witness")) {
+			response.end(`${chunk({ content: "message witness response" }, "stop")}data: [DONE]\n\n`);
 		} else if (text === "ask-dialog") {
 			const call = {
 				index: 0,
@@ -610,6 +627,7 @@ export default (pi) => {
 		parentTurn: parentTurn.promise,
 		compactionStarted: compactionStarted.promise,
 		compactionCommitted: compactionCommitted.promise,
+		compactionReportBarrier: `${origin}/compaction-committed`,
 		releaseCompactionReport,
 		switchEntered: switchEntered.promise,
 		releaseSwitch,
@@ -729,13 +747,175 @@ it.for(["message_start", "message_update", "message_end"] as const)(
 		f.releaseSwitch.resolve();
 		f.releaseStream.resolve();
 		await f.wait();
+		const answer = boundary === "message_end" ? "answer-held answer" : "stream-first stream-last";
+		const settled = window.output().length;
+		await window.control("resize");
+		await window.rendered(completeWindowRepaint, settled);
+		expect(window.output().slice(settled).match(completeWindowRepaint)![0].split(answer)).toHaveLength(2);
 		await window.disconnect();
 		const reopened = terminal(f, f.path);
 		await reopened.rendered(completeWindowRepaint);
-		const answer = boundary === "message_end" ? "answer-held answer" : "stream-first stream-last";
 		expect(reopened.output().match(completeWindowRepaint)![0].split(answer)).toHaveLength(2);
 	},
 );
+
+it("first hosted window shows no Working during post-run auto-compaction", async (ctx) => {
+	const f = await fixture(ctx, { holdCompaction: true });
+	const agent = f.env[ENV_AGENT_DIR];
+	const settings = join(agent, "settings.json");
+	const models = join(agent, "models.json");
+	const config = JSON.parse(readFileSync(models, "utf8"));
+	config.providers.local.models[0].contextWindow = 100_000;
+	writeFileSync(models, JSON.stringify(config));
+	writeFileSync(
+		settings,
+		JSON.stringify({
+			...JSON.parse(readFileSync(settings, "utf8")),
+			compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 16_384 },
+		}),
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "post-run compaction witness" });
+	await f.compactionStarted;
+	const window = cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], {
+		PI_PROGRAM_STATUS: "1",
+	});
+	await window.rendered(completeWindowRepaint);
+	expect.soft(window.output().match(completeWindowRepaint)![0]).not.toContain("Working");
+	expect(window.output()).toContain("state=working");
+	const running = window.output().length;
+	f.releaseCompaction.resolve();
+	await f.wait();
+	await window.rendered("state=done", running);
+	const settled = window.output().length;
+	await window.control("resize");
+	await window.rendered(completeWindowRepaint, settled);
+	const paint = window.output().slice(settled).match(completeWindowRepaint)![0];
+	expect(paint).toContain("Compacted from");
+	expect(paint).not.toContain("Working");
+});
+
+it("first hosted window reports idle program status if preparation is stopped before a turn", async (ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "held-preparation.js"),
+		`export default pi => pi.on("before_agent_start", async ({ prompt }) => {
+			if (prompt === "program status preparation") await fetch(${JSON.stringify(f.messageBarrier)});
+		});`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	const preparing = f.send({
+		type: "prompt",
+		activeSessionId: f.activeSessionId,
+		message: "program status preparation",
+	});
+	void preparing.catch(() => {});
+	await f.switchEntered;
+	const window = cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], {
+		PI_PROGRAM_STATUS: "1",
+	});
+	await window.rendered(completeWindowRepaint);
+	window.send("\x1b[27u/name Stopped preparation\r");
+	await window.rendered("Session name set:");
+	f.releaseSwitch.resolve();
+	await expect(preparing).rejects.toThrow("Input interrupted before delivery");
+	await f.wait();
+	expect(window.output()).toContain("state=idle");
+	expect(window.output()).not.toContain("state=working");
+	expect(window.output()).not.toContain("Working");
+	window.send("continues after preparation stop\r");
+	await window.rendered("answer-continues after preparation stop");
+	expect(f.calls).toEqual(["saved", "continues after preparation stop"]);
+});
+
+it("first hosted window settles an already-finished parallel tool in the same view", async (ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "parallel-attach.js"),
+		`
+		export default (pi) => {
+			pi.registerTool({ name: "fixture_completed_tool", label: "First parallel tool", description: "Finishes before attach",
+				parameters: { type: "object", properties: {} }, async execute() {
+				return { content: [{ type: "text", text: "first tool final output" }], details: {} };
+			}});
+			pi.registerTool({ name: "fixture_held_tool", label: "Second parallel tool", description: "Held across attach",
+				parameters: { type: "object", properties: {} }, async execute(_id, _params, signal) {
+				await fetch(${JSON.stringify(f.shellBarrier)}, { signal });
+				return { content: [{ type: "text", text: "second tool final output" }], details: {} };
+			}});
+			pi.on("tool_execution_end", ({ toolName }) => {
+				if (toolName !== "fixture_completed_tool") return;
+				// Report after the synchronous listeners and the awaited event dispatch have finished.
+				setImmediate(() => void fetch(${JSON.stringify(f.messageBarrier)}));
+			});
+		};
+	`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "parallel tools witness" });
+	await f.switchEntered;
+	const window = terminal(f, f.path);
+	await window.rendered(completeWindowRepaint);
+	const firstPaint = window.output().match(completeWindowRepaint)![0];
+	expect(firstPaint).toContain("fixture_completed_tool");
+	expect(firstPaint).toContain("fixture_held_tool");
+	expect(firstPaint).not.toContain("first tool final output");
+	expect(firstPaint).not.toContain("second tool final output");
+	f.releaseSwitch.resolve();
+	f.releaseBeforeStart.resolve();
+	await window.rendered("parallel tools settled");
+	await f.wait();
+	const settled = window.output().length;
+	await window.control("resize");
+	await window.rendered(completeWindowRepaint, settled);
+	const paint = window.output().slice(settled).match(completeWindowRepaint)![0];
+	expect(paint.split("first tool final output")).toHaveLength(2);
+	expect(paint.split("second tool final output")).toHaveLength(2);
+});
+
+it.for([
+	["user", "message_start"],
+	["user", "message_end"],
+	["displayed custom", "message_start"],
+	["displayed custom", "message_end"],
+	["hidden custom", "message_end"],
+] as const)("first hosted window shows %s correctly across %s", async ([kind, event], ctx) => {
+	const f = await fixture(ctx);
+	const witness = "first-attach-message-witness";
+	const role = kind === "user" ? "user" : "custom";
+	const text = role === "user" ? witness : "sends the custom note";
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "held-input-message.js"),
+		`
+		export default (pi) => {
+			if (${role === "custom"}) pi.on("before_agent_start", ({ prompt }) => {
+				if (prompt === ${JSON.stringify(text)}) return {
+					message: { customType: "first-attach-note", content: ${JSON.stringify(witness)}, display: ${kind === "displayed custom"} }
+				};
+			});
+			pi.on(${JSON.stringify(event)}, async ({ message }) => {
+				if (message.role !== ${JSON.stringify(role)}) return;
+				const body = typeof message.content === "string" ? message.content : message.content[0]?.text;
+				if (body === ${JSON.stringify(witness)}) await fetch(${JSON.stringify(f.messageBarrier)});
+			});
+		};
+	`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: text });
+	await f.switchEntered;
+	const window = terminal(f, f.path);
+	await window.rendered(completeWindowRepaint);
+	expect(window.output()).not.toContain(witness);
+	f.releaseSwitch.resolve();
+	await window.rendered("message witness response");
+	await f.wait();
+	const settled = window.output().length;
+	await window.control("resize");
+	await window.rendered(completeWindowRepaint, settled);
+	const paint = window.output().slice(settled).match(completeWindowRepaint)![0];
+	expect(paint.split(witness)).toHaveLength(kind === "hidden custom" ? 1 : 2);
+});
 
 it("shows each hosted startup warning once in each complete paint", async (ctx) => {
 	const f = await fixture(ctx);
@@ -830,8 +1010,15 @@ it.for(["draw", "key", "opening key"] as const)(
 			await exited;
 		}
 		const window = terminal(f, f.path, root.activeSessionId);
+		let openingWorkerPid: number | undefined;
 		if (boundary === "opening key") {
 			await window.rendered("Fixture opening input");
+			const { sessions } = (await f.send({ type: "list" })) as {
+				sessions: Array<Descriptor & { workerPid?: number }>;
+			};
+			openingWorkerPid = sessions.find((session) => session.activeSessionId === root.activeSessionId)?.workerPid;
+			expect(openingWorkerPid).toEqual(expect.any(Number));
+			expect(openingWorkerPid).not.toBe(root.workerPid);
 			window.send("\r");
 		} else {
 			await window.rendered(completeWindowRepaint);
@@ -845,20 +1032,23 @@ it.for(["draw", "key", "opening key"] as const)(
 		expect(window.output()).toContain(reason);
 		expect(window.output()).not.toContain("SECOND LINE");
 		expect(window.output()).toContain("The session still runs.");
-		if (boundary === "opening key") return;
+		if (boundary === "opening key") await f.send({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
 		expect(await f.send({ type: "list" })).toMatchObject({
 			sessions: expect.arrayContaining([
 				expect.objectContaining({
 					activeSessionId: root.activeSessionId,
-					workerPid: root.workerPid,
+					workerPid: openingWorkerPid ?? root.workerPid,
 					state: "running",
 				}),
 			]),
 		});
 		const reopened = terminal(f, f.path, root.activeSessionId);
-		await reopened.rendered("Fixture failure input");
-		reopened.send("\r");
-		await reopened.rendered("Fixture failure cleared");
+		if (boundary === "opening key") await reopened.rendered(completeWindowRepaint);
+		else {
+			await reopened.rendered("Fixture failure input");
+			reopened.send("\r");
+			await reopened.rendered("Fixture failure cleared");
+		}
 		const since = reopened.output().length;
 		reopened.send("after window error\r");
 		await reopened.rendered("answer-after window error", since);
@@ -2149,6 +2339,71 @@ it("uses the plain native MCP tool list and closes only its own enabled server",
 			.map((entry) => entry.pid)
 			.sort(),
 	).toEqual(opened.map((entry) => entry.pid).sort());
+});
+
+it("uses the edited theme when a hosted reload finishes detached", async (ctx) => {
+	const f = await fixture(ctx);
+	const agent = f.env[ENV_AGENT_DIR];
+	const settings = join(agent, "settings.json");
+	const themes = join(agent, "themes");
+	mkdirSync(themes);
+	const builtin = JSON.parse(
+		readFileSync(new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url), "utf8"),
+	);
+	for (const [name, color] of [
+		["fixture-before-reload", "#234567"],
+		["fixture-after-reload", "#765432"],
+	]) {
+		writeFileSync(
+			join(themes, `${name}.json`),
+			JSON.stringify({ ...builtin, name, colors: { ...builtin.colors, success: color } }),
+		);
+	}
+	const selectTheme = (theme: string) => {
+		writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), theme }));
+	};
+	selectTheme("fixture-before-reload");
+	writeFileSync(
+		join(agent, "extensions", "reload-theme.js"),
+		`
+		export default pi => {
+			pi.on("session_start", async ({ reason }) => {
+				if (reason === "reload") await fetch(${JSON.stringify(f.messageBarrier)});
+			});
+			pi.registerCommand("fixture-reload-theme", { handler: async (_args, ctx) => {
+				await ctx.reload();
+				await fetch(${JSON.stringify(f.compactionReportBarrier)});
+			} });
+			pi.registerCommand("fixture-theme-probe", { handler: (args, ctx) => {
+				ctx.ui.setWidget("reload-theme", [ctx.ui.theme.fg("success", "reload theme probe " + args)]);
+			} });
+		};
+		`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	const probe = async (window: ReturnType<typeof terminal>, label: string) => {
+		await window.rendered(completeWindowRepaint);
+		window.send("\x1b[?1;2c");
+		window.send("\x1b]10;rgb:00/00/00\x07\x1b]11;rgb:ff/ff/ff\x07\x1b[?1;2c/fixture-theme-probe ready\r");
+		await window.rendered("reload theme probe ready");
+		const since = window.output().length;
+		window.send(`/fixture-theme-probe ${label}\r`);
+		await window.rendered(`reload theme probe ${label}`, since);
+		return window.output().slice(since);
+	};
+	const first = terminal(f, f.path);
+	expect(await probe(first, "before")).toContain("\x1b[38;2;35;69;103mreload theme probe before");
+	selectTheme("fixture-after-reload");
+	first.send("/fixture-reload-theme\r");
+	await f.switchEntered;
+	await first.disconnect();
+	f.releaseSwitch.resolve();
+	await f.compactionCommitted;
+	f.releaseCompactionReport.resolve();
+	const second = terminal(f, f.path);
+	const result = await probe(second, "after");
+	expect(second.output()).toContain("Reloaded keybindings");
+	expect(result).toContain("\x1b[38;2;118;84;50mreload theme probe after");
 });
 
 it("keeps one native interface through reload, disconnect and reattach", async (ctx) => {
