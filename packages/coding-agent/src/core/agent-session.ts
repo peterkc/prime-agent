@@ -2130,6 +2130,7 @@ export class AgentSession {
 
 	private _baseSystemPrompt = "";
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
+	/** Unset while the live prompt is a base prompt that no before_agent_start hook has seen. */
 	private _lastPreparedSystemPromptModel?: Model<string>;
 	private _assistantTurnsSinceAutoRefine = 0;
 	private _lastAutoRefineReviewAt = 0;
@@ -2772,6 +2773,7 @@ export class AgentSession {
 		if (resolved.maxDepth !== previousMaxDepth) {
 			this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
 			this.agent.state.systemPrompt = this._baseSystemPrompt;
+			this._lastPreparedSystemPromptModel = undefined;
 		}
 	}
 
@@ -6411,6 +6413,7 @@ export class AgentSession {
 
 		this._baseSystemPrompt = this._rebuildSystemPrompt(validToolNames);
 		this.agent.state.systemPrompt = this._baseSystemPrompt;
+		this._lastPreparedSystemPromptModel = undefined;
 	}
 
 	get isCompacting(): boolean {
@@ -8532,6 +8535,7 @@ export class AgentSession {
 		const firstTurn = activeTurns()[0];
 		if (!firstTurn) return;
 		const executionPolicy = firstTurn.payload.executionPolicy;
+		let runBeforeAgentStart = executionPolicy.runBeforeAgentStart;
 		const preparation = executionPolicy.preparation;
 		// Idle agent messages normally skip this work. Reopen compaction before
 		// their first request if the governor stopped the preceding run.
@@ -8571,7 +8575,9 @@ export class AgentSession {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
 						nextTurnMessages = this._takePendingNextTurnMessages();
 					}
-					if (!executionPolicy.runBeforeAgentStart) return undefined;
+					// A turn that skips the hooks reuses the last prepared prompt, so one must exist.
+					runBeforeAgentStart ||= this._lastPreparedSystemPromptModel === undefined;
+					if (!runBeforeAgentStart) return undefined;
 					while (activeTurns().some((action) => action.payload.prepared === undefined)) {
 						if (this._isSessionInputHandoffDeferred(epoch)) {
 							throw new DeferredSessionInputError("Session input paused before preparation");
@@ -8659,7 +8665,7 @@ export class AgentSession {
 							this._markAutonomousContinuationSuppressed(primaryDeliveryRecord(action).message);
 						}
 					}
-					if (executionPolicy.runBeforeAgentStart) {
+					if (runBeforeAgentStart) {
 						this._appendBeforeAgentStartMessages(preparedMessages, prepared?.result);
 						this._applyPreparedSystemPrompt(prepared, executionPolicy.preserveEmptyExtensionPrompt);
 					} else if (

@@ -1,0 +1,1 @@
+- Fixed system prompt text from extensions missing when an agent message or extension message was the first turn after a session reopened, extensions reloaded or the active tools changed.

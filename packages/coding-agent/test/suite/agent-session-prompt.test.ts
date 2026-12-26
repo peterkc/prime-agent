@@ -1,10 +1,17 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	type Context,
+	fauxAssistantMessage,
+	fauxToolCall,
+	getApiProvider,
+	registerApiProvider,
+} from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_MESSAGE_SOURCE, createAgentSessionMessage } from "../../src/core/agent-messages.js";
 import type { BashResult } from "../../src/core/bash-executor.js";
 import type { BeforeAgentStartInput } from "../../src/core/extensions/index.js";
 import {
@@ -15,6 +22,8 @@ import {
 } from "../../src/core/messages.js";
 import type { PromptTemplate } from "../../src/core/prompt-templates.js";
 import { getLocalHarnessStateDir, loadHarnessState, saveHarnessState } from "../../src/core/refinement/index.js";
+import { DefaultResourceLoader } from "../../src/core/resource-loader.js";
+import { SettingsManager } from "../../src/core/settings-manager.js";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.js";
 import { createTestResourceLoader } from "../utilities.js";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
@@ -209,6 +218,119 @@ describe("AgentSession prompt characterization", () => {
 			["Extension rule: fresh"],
 		]);
 	});
+
+	it.each(["reopening the session", "reloading extensions"])(
+		"applies extension rules to the first idle agent message after %s (peterkc/prime-agent#561)",
+		async (transition) => {
+			const cwd = mkdtempSync(join(tmpdir(), "extension-prompt-"));
+			tempDirs.push(cwd);
+			const hookRules: string[] = [];
+			const requestRules: string[][] = [];
+			let rule = "Extension rule: original";
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir: join(cwd, "agent"),
+				bundledSkillsDir: null,
+				settingsManager: SettingsManager.inMemory(),
+				extensionFactories: [
+					(pi) => {
+						const loadedRule = rule;
+						pi.on("before_agent_start", (event) => {
+							hookRules.push(loadedRule);
+							return { systemPrompt: `${event.systemPrompt}\n${loadedRule}` };
+						});
+					},
+				],
+			});
+			await loader.reload();
+			const options = { tools: [], resourceLoader: loader, persistSession: true };
+			let harness = await createHarness(options);
+			harnesses.push(harness);
+			function respond(context: Context) {
+				requestRules.push(
+					context.systemPrompt?.split("\n").filter((line) => line.startsWith("Extension rule: ")) ?? [],
+				);
+				return fauxAssistantMessage("done");
+			}
+			harness.setResponses([respond]);
+			await harness.session.prompt("seed the session");
+			expect(requestRules).toEqual([[rule]]);
+
+			if (transition === "reopening the session") {
+				const existingSessionFile = harness.session.sessionFile!;
+				await harness.session.disposeAsync();
+				await loader.reload();
+				harness = await createHarness({ ...options, existingSessionFile });
+				harnesses.push(harness);
+			} else {
+				rule = "Extension rule: changed";
+				const provider = getApiProvider(harness.faux.api)!;
+				await harness.session.reload();
+				registerApiProvider(provider);
+			}
+			harness.setResponses([respond]);
+			const message = createAgentSessionMessage({
+				id: "agentmsg_extension_prompt",
+				source: AGENT_MESSAGE_SOURCE,
+				message: "continue the saved task",
+				deliveryMode: "follow_up",
+				target: { activeSessionId: "target", sessionId: harness.session.sessionId },
+			});
+			await harness.session.acceptAgentMessagePrompt(message.content, {
+				customMessage: message,
+				queueIfBusy: true,
+				streamingBehavior: "followUp",
+			});
+			await harness.session.waitForIdle();
+
+			expect({ requestRules: requestRules.slice(1), hookRules }).toEqual({
+				requestRules: [[rule]],
+				hookRules: ["Extension rule: original", rule],
+			});
+		},
+	);
+
+	it.each(["agent message", "extension message"])(
+		"prepares the extension prompt once for an idle %s after the tools change (peterkc/prime-agent#561)",
+		async (kind) => {
+			let hookRuns = 0;
+			const harness = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						pi.on("before_agent_start", (event) => {
+							hookRuns++;
+							return { systemPrompt: `${event.systemPrompt}\nExtension rule` };
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			const requestHasRule: boolean[] = [];
+			harness.setResponses(
+				Array.from({ length: 3 }, () => (context: Context) => {
+					requestHasRule.push(context.systemPrompt?.endsWith("\nExtension rule") ?? false);
+					return fauxAssistantMessage("done");
+				}),
+			);
+			const send = async (text: string) => {
+				if (kind === "agent message") await harness.session.acceptAgentMessagePrompt(text);
+				else
+					await harness.session.sendCustomMessage(
+						{ customType: "test", content: text, display: true },
+						{ triggerTurn: true },
+					);
+				await harness.session.waitForIdle();
+			};
+
+			await harness.session.prompt("seed the session");
+			harness.session.setActiveToolsByName(harness.session.getActiveToolNames());
+			await send("first after the change");
+			await send("second after the change");
+
+			expect(requestHasRule).toEqual([true, true, true]);
+			expect(hookRuns).toBe(2);
+		},
+	);
 
 	it("uses only the base prompt for a direct agent message after switching models", async () => {
 		const harness = await createHarness({
