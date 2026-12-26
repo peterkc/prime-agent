@@ -633,10 +633,7 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/core/agent-session-runtime.ts`: The input hook suspends input on teardown; the storage hook refuses replacement before any writes.
   - `packages/coding-agent/src/core/agent-session.ts`: Offer model input to the host, share prepared user outcomes, and reject unwritten hosted input invalidated by a user stop. Recheck the current model and auth before starting a hosted run (#251). Record each refused hosted trigger and its error, with the session's own model, without starting a run. A user prompt recovered on reopen is checked at run start, so its refusal is recorded too. After a user stop, do not run commands sent before it, and do not emit `message_end` or `before_agent_start` for stopped input. Preserve upstream #12708 native prompt race guards.
   - `packages/coding-agent/src/core/input-controller.ts` (81 added + 0 deleted = 81): New fork-only file. Define the controller, session port, ticket and prompt preparation callback.
-  - `packages/coding-agent/src/index.ts`: Export the host controller and the
-    fork-internal `createAttachedWindow`.
-  - `packages/coding-agent/src/modes/interactive/attached-window.ts`:
-    Compose the native terminal components for the attached window.
+  - `packages/coding-agent/src/index.ts`: Export the host controller.
   - `packages/coding-agent/test/suite/agent-session-queue.test.ts` (2221 added + 2 deleted = 2223): Check admission, run-start revalidation, delivery order, cancellation and idle behavior with a host controller.
   - `packages/coding-agent/test/suite/harness.ts` (3 added + 0 deleted = 3): Allow queue tests to install a controller.
   - `packages/coding-agent/test/suite/input-controller-host.ts` (388 added + 0 deleted = 388): New fork-only test fixture. Exercise host policy with a real session.
@@ -645,34 +642,15 @@ still needed, including wiring covered by another entry.
   The session reports delivery after append. The append is durable only for a
   session opened from a backend-written file.
 
-  The attached window displays the worker's history, streamed text and
-  thinking, and notices. The worker keeps custody of the session and runs its
-  extensions. Only one window per session can answer.
-  Prompts from that window reach input hooks as interactive input (#505).
+  Prompts from the attached terminal reach input hooks as interactive input (#505).
   During settlement, callers that name a client source (interactive or RPC)
   and request a prompt disposition still receive a late refusal. Other
   callers return early so an awaited hook can finish.
-  The window moves only after the daemon validates the target and reads its
-  snapshot. Import opens the original file in place. A refusal keeps the source
-  window usable.
-
-  The worker owns pending select, confirm, input, and editor
-  dialogs. Only the bound window can answer, and each reply resolves at most
-  one pending dialog. Detaching and reopening does not replay input or answers.
-  The worker clears dialogs through the input controller's suspend hook and
-  suppresses new ones until idle. Dialog timeouts that are not positive or
-  exceed the timer limit are ignored.
-- **Limits:** The window does not display images or native tool widgets, and
-  custom UI factories do not run. Reopen manually after a disconnect. If the
-  window lost a command result, it reports uncertainty rather than resending.
-  If a new target opens but the window cannot move, the target can stay hosted.
 - **Kind:** upstreamable hook
-- **Removal condition:** Remove the controller hook when pi offers equivalent
+- **Removal condition:** Remove the controller hook when Pi offers equivalent
   SDK controls for prepared input, run-start model and auth checks, and
-  cancelling delivery before append. Remove the attached presentation when pi
-  can render an equivalent remote session, move between validated sessions,
-  and own pending dialogs across stop and reconnect without replay. The worker
-  must still own session writes, input, and extension effects.
+  cancelling delivery before append. See [Hosted daemon and attached window](#hosted-daemon-and-attached-window)
+  for the terminal and dialog interfaces.
 
 ## Host storage backend
 
@@ -1058,14 +1036,47 @@ still needed, including wiring covered by another entry.
 
 ## Hosted daemon and attached window
 
-- **Files:** `packages/prime/README.md`, `packages/prime/src/cli.ts`,
-  `packages/prime/src/daemon/{attach,dialogs,input,lease,protocol,storage,supervisor,worker}.ts`,
+- **Files:** `packages/prime/{README.md,docs/privacy.md,src/cli.ts}`,
+  `packages/prime/src/daemon/{attach,input,lease,protocol,storage,supervisor,terminal-relay,worker}.ts`,
   `packages/prime/test/cli.test.ts`,
-  `packages/prime/test/daemon/{attach,exit-trace,hosted-extensions,lease,lifecycle,protocol,restart,supervisor}.test.ts`,
+  `packages/prime/test/daemon/{attach,cotal,exit-trace,hosted-extensions,lease,lifecycle,mcp-host,messages,protocol,restart,supervisor}.test.ts`,
   `packages/prime/test/daemon/wire.ts`.
+- **Hosted Pi seams:** `packages/coding-agent/src/core/agent-session.ts` separates updating host bindings
+  from emitting startup events. `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  keeps the native interface in its worker across detach and reattach. The coding-agent entry point
+  exposes the terminal interface to Prime. `packages/tui/src/{terminal,tui}.ts` lets an injected
+  terminal defer drawing until its previous paint drains. `packages/coding-agent/src/core/settings-manager.ts`
+  exposes the selected terminal capabilities. The interactive `theme/theme.ts` uses the attached
+  terminal's color mode for file-backed themes. The interactive `components/session-selector.ts`
+  delegates hosted picker writes to the owner. `components/extension-editor.ts` and `external-editor.ts`
+  send editor work to the foreground window without settling the extension's editor dialog on detach.
+  Remove these seams when upstream offers equivalents and the plain and hosted lifecycle tests pass.
+- **Upstream tests:** Explicit plain-mode fixture settings and the dialog helpers keep the original
+  assertions for plain Pi. Remove these fixture additions with the hosted interfaces that need them.
+  - `packages/coding-agent/test/interactive-mode-clone-command.test.ts`
+  - `packages/coding-agent/test/interactive-mode-extension-dialogs.test.ts`
+  - `packages/coding-agent/test/interactive-mode-import-command.test.ts`
+  - `packages/coding-agent/test/interactive-mode-paste.test.ts`
+  - `packages/coding-agent/test/interactive-mode-resume-missing-cwd.test.ts`
+  - `packages/coding-agent/test/interactive-mode-startup-input.test.ts`
+  - `packages/coding-agent/test/interactive-mode-status.test.ts`
+  - `packages/coding-agent/test/interactive-mode-suspend.test.ts`
+  - `packages/coding-agent/test/suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts`
+  - `packages/coding-agent/test/suite/regressions/5724-sigterm-signal-exit.test.ts`
+  - `packages/coding-agent/test/suite/regressions/9068-user-bash-fail-closed.test.ts`
+  Hosted binding, theme parity and terminal-relay coverage also extends:
+  - `packages/coding-agent/test/interactive-tui.test.ts`
+  - `packages/coding-agent/test/resource-loader-theme.test.ts`
+  - `packages/tui/test/terminal.test.ts`
+- **Hosted input parity:** The resident interface attaches clipboard images only when their generated
+  paths remain in the submitted draft. Remove this hosted-only attachment path when upstream delivers
+  clipboard image content on submit with the same refusal and queued-input behavior. The coding-agent
+  entry point also exposes the editor and resume reporter so only the window owns the real terminal.
 - **Reason:** Own long-lived sessions behind a local socket, fence transcript
   writers, restore stopped and restarted workers, and bind the remote terminal
-  and its dialogs to one worker. Validate model and credentials at admission
+  and its dialogs to one worker. A move commits only after the target is ready
+  and both bindings pass their identity checks. The native interface replaces
+  the old projected history and dialog protocol. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
   `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.
 - **Kind:** required integration

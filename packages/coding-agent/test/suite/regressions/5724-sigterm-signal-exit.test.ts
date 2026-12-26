@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../../../src/modes/interactive/interactive-mode.ts";
 
 // Regression for https://github.com/earendil-works/pi/issues/5724
 //
@@ -9,6 +9,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 // registered until async terminal cleanup has completed.
 
 type ShutdownThis = {
+	readonly options: InteractiveModeOptions;
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
 	runtimeHost: { dispose: () => Promise<void> };
@@ -57,6 +58,7 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 		const order: string[] = [];
 		const dispose = deferred();
 		const context: ShutdownThis = {
+			options: {},
 			isShuttingDown: false,
 			unregisterSignalHandlers: vi.fn(() => {
 				order.push("unregister");

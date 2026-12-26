@@ -1,9 +1,10 @@
 import { type Component, Container, Text } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 type DialogContext = {
+	readonly options: InteractiveModeOptions;
 	extensionDialogs: Component[];
 	editorContainer: Container;
 	editor: Component & { getText(): string; setText(text: string): void };
@@ -52,6 +53,7 @@ function createContext(): DialogContext & DialogMethods {
 		},
 	});
 	const context: DialogContext = {
+		options: {},
 		extensionDialogs: [],
 		editorContainer: new Container(),
 		editor,

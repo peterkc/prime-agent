@@ -1114,11 +1114,14 @@ export class SettingsManager {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
+	getConfiguredExternalEditorCommand(): string | undefined {
+		const configured = this.settings.externalEditor;
+		return typeof configured === "string" && configured.trim() !== "" ? configured : undefined;
+	}
+
 	getExternalEditorCommand(): string {
-		const configuredEditor = this.settings.externalEditor;
-		if (typeof configuredEditor === "string" && configuredEditor.trim() !== "") {
-			return configuredEditor;
-		}
+		const configured = this.getConfiguredExternalEditorCommand();
+		if (configured) return configured;
 		const environmentEditor = process.env.VISUAL || process.env.EDITOR;
 		if (environmentEditor) {
 			return environmentEditor;

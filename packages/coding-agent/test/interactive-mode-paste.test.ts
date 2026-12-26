@@ -91,6 +91,7 @@ describe("InteractiveMode keeps collapsed paste content when it moves a draft", 
 	describe("around non-overlay custom UI", () => {
 		function createHost() {
 			return {
+				options: {},
 				ui,
 				keybindings,
 				editor: new Editor(ui, getEditorTheme()),
@@ -101,6 +102,8 @@ describe("InteractiveMode keeps collapsed paste content when it moves a draft", 
 				pushExtensionDialog: Reflect.get(InteractiveMode.prototype, "pushExtensionDialog"),
 				removeExtensionDialog: Reflect.get(InteractiveMode.prototype, "removeExtensionDialog"),
 				showTopExtensionDialog: Reflect.get(InteractiveMode.prototype, "showTopExtensionDialog"),
+				hostedDialogSignal: Reflect.get(InteractiveMode.prototype, "hostedDialogSignal"),
+				setStartupQuestion: Reflect.get(InteractiveMode.prototype, "setStartupQuestion"),
 			};
 		}
 		const showExtensionCustom = Reflect.get(InteractiveMode.prototype, "showExtensionCustom") as (

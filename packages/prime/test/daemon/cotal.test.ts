@@ -81,7 +81,7 @@ import {
 	writeLocalModel,
 	writeMeshConfig,
 } from "./fixtures.ts";
-import { whileWorkersLive, wire } from "./wire.ts";
+import { attachWireWindow, nextWireWindow, whileWorkersLive, wire, wirePaint, wireType } from "./wire.ts";
 
 let root: string;
 let meshRoot: string;
@@ -364,8 +364,7 @@ describe("authenticated standalone broker", () => {
 		await request({ type: "wait_for_idle", activeSessionId: attached.activeSessionId });
 		const c = await wire(socketPath());
 		cleanups.push(c.close);
-		c.send("attach", { type: "attach", activeSessionId: attached.activeSessionId }, undefined, daemon.locations);
-		const snapshot = (await c.read()) as { data: { bindingId: string } };
+		const sourceWindow = await attachWireWindow(c, attached.activeSessionId, daemon.locations);
 		const attachedFiles = [attached.sessionPath, ...rootMeshFiles(attached.activeSessionId)];
 		const before = attachedFiles.map((path) => readFileSync(path, "utf8"));
 		expect(await daemon.deleteRoot(attached.activeSessionId)).toMatchObject({
@@ -377,21 +376,11 @@ describe("authenticated standalone broker", () => {
 			code: "invalid_command",
 		});
 		expect(attachedFiles.map((path) => readFileSync(path, "utf8"))).toEqual(before);
-		c.send(
-			"fork",
-			{
-				type: "move",
-				bindingId: snapshot.data.bindingId,
-				activeSessionId: attached.activeSessionId,
-				operation: { type: "fork", position: "at" },
-			},
-			undefined,
-			daemon.locations,
-		);
-		const forked = (await c.read()) as { data: { activeSessionId: string } };
+		wireType(c, sourceWindow.bindingId, "/clone");
+		const forked = await nextWireWindow(c);
 		await c.end();
 		const roster = (await request({ type: "list" })) as { sessions: Descriptor[] };
-		const fork = roster.sessions.find(({ activeSessionId }) => activeSessionId === forked.data.activeSessionId);
+		const fork = roster.sessions.find(({ activeSessionId }) => activeSessionId === forked.activeSessionId);
 		if (!fork) throw new Error("Fork not found");
 		for (const [row, sessionId] of [
 			[imported, "foreign-session"],
@@ -770,11 +759,11 @@ describe("authenticated standalone broker", () => {
 		const publish = vi.spyOn(CotalEndpoint.prototype, "unicastAttributed");
 		const window = await wire(socketPath());
 		try {
-			window.send("attach", { type: "attach", activeSessionId }, ["attach"], daemon.locations);
-			const attached = (await whileWorkersLive(window.read(), "watcher attachment", worker)) as {
-				data: { bindingId: string };
-			};
-			expect(attached).toMatchObject({ success: true });
+			const attached = await whileWorkersLive(
+				attachWireWindow(window, activeSessionId, daemon.locations),
+				"watcher attachment",
+				worker,
+			);
 			async function refuseDuringRename(name: string) {
 				const entered = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
@@ -783,17 +772,7 @@ describe("authenticated standalone broker", () => {
 					await release.promise;
 					await originalRename.apply(this, args);
 				});
-				window.send(
-					"rename",
-					{
-						type: "move",
-						activeSessionId,
-						bindingId: attached.data.bindingId,
-						operation: { type: "rename", name },
-					},
-					["attach"],
-					daemon.locations,
-				);
+				wireType(window, attached.bindingId, `/name ${name}`);
 				try {
 					await whileWorkersLive(entered.promise, "watcher rename before mesh update", worker!);
 					expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, name }] });
@@ -806,14 +785,7 @@ describe("authenticated standalone broker", () => {
 				} finally {
 					release.resolve();
 				}
-				expect(await whileWorkersLive(window.read(), "watcher rename event", worker!)).toMatchObject({
-					type: "attach_event",
-					event: { type: "name", name },
-				});
-				expect(await whileWorkersLive(window.read(), "watcher rename reply", worker!)).toMatchObject({
-					id: "rename",
-					success: true,
-				});
+				await whileWorkersLive(wirePaint(window, `Session name set: ${name}`), "watcher rename completed", worker!);
 			}
 			await refuseDuringRename("gate-watcher");
 			expect(publish).not.toHaveBeenCalled();
@@ -855,11 +827,11 @@ describe("authenticated standalone broker", () => {
 		const originalRow = readFileSync(directory, "utf8");
 		const window = await wire(socketPath());
 		try {
-			window.send("attach", { type: "attach", activeSessionId }, ["attach"], daemon.locations);
-			const attached = (await whileWorkersLive(window.read(), "watcher attachment", worker)) as {
-				data: { bindingId: string };
-			};
-			expect(attached).toMatchObject({ success: true });
+			const attached = await whileWorkersLive(
+				attachWireWindow(window, activeSessionId, daemon.locations),
+				"watcher attachment",
+				worker,
+			);
 			sender.emit("connection", { connected: false });
 			const pending = request({ type: "notify", target: "recipient", message: "do not publish" });
 			try {
@@ -868,25 +840,12 @@ describe("authenticated standalone broker", () => {
 				);
 				if (change === "rename") {
 					const name = "renamed-watcher";
-					window.send(
-						"rename",
-						{
-							type: "move",
-							activeSessionId,
-							bindingId: attached.data.bindingId,
-							operation: { type: "rename", name },
-						},
-						["attach"],
-						daemon.locations,
+					wireType(window, attached.bindingId, `/name ${name}`);
+					await whileWorkersLive(
+						wirePaint(window, `Session name set: ${name}`),
+						"watcher rename completed",
+						worker,
 					);
-					expect(await whileWorkersLive(window.read(), "watcher rename event", worker)).toMatchObject({
-						type: "attach_event",
-						event: { type: "name", name },
-					});
-					expect(await whileWorkersLive(window.read(), "watcher rename reply", worker)).toMatchObject({
-						id: "rename",
-						success: true,
-					});
 				} else {
 					writeFileSync(
 						directory,
@@ -2080,30 +2039,11 @@ process.disconnect();`,
 			const window = await wire(socketPath());
 			try {
 				const locations = workerLocationFrame(resolveLocations());
-				window.send("attach", { type: "attach", activeSessionId }, ["attach"], locations);
-				const attached = (await window.read()) as { success: boolean; data: { bindingId: string } };
-				expect(attached).toMatchObject({ success: true });
-				window.send(
-					"rename",
-					{
-						type: "move",
-						activeSessionId,
-						bindingId: attached.data.bindingId,
-						operation: { type: "rename", name: "unpublished name" },
-					},
-					["attach"],
-					locations,
-				);
-				expect(await window.read()).toMatchObject({
-					type: "attach_event",
-					event: { type: "name", name: "unpublished name" },
-				});
-				expect(await window.read()).toMatchObject({
-					id: "rename",
-					success: false,
-					code: "rename_partial",
-					error: expect.stringContaining("injected parked rename failure"),
-				});
+				const attached = await attachWireWindow(window, activeSessionId, locations);
+				wireType(window, attached.bindingId, "/name unpublished name");
+				const painted = await wirePaint(window, /injected parked rename failure|Session name set/);
+				expect(painted).toContain("Name saved to the transcript; publication failed");
+				expect(painted).toContain("injected parked rename failure");
 				expect(JSON.parse(readFileSync(sessionPath, "utf8").trimEnd().split("\n").at(-1)!)).toMatchObject({
 					type: "session_info",
 					name: "unpublished name",

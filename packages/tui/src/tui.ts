@@ -650,6 +650,15 @@ export abstract class TuiBase extends Container implements TUI {
 
 	protected abstract doRender(): void;
 
+	private renderIfAvailable(): void {
+		if (this.terminal.beginRender?.() === false) return;
+		try {
+			this.doRender();
+		} finally {
+			this.terminal.endRender?.();
+		}
+	}
+
 	protected resetRenderState(): void {}
 
 	protected beforeTerminalStart(): void {}
@@ -1146,7 +1155,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.renderRequested = false;
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.renderIfAvailable();
 	}
 
 	requestRender(force = false): void {
@@ -1180,7 +1189,7 @@ export abstract class TuiBase extends Container implements TUI {
 			this.cancelRenderTimer();
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.renderIfAvailable();
 		});
 	}
 
@@ -1203,7 +1212,7 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.renderIfAvailable();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
@@ -1659,6 +1668,7 @@ export abstract class TuiBase extends Container implements TUI {
 		timeoutMs: number;
 		onLateReply?: (colors: TerminalColors) => void;
 	}): Promise<TerminalColors> {
+		if (this.terminal.isAvailable === false) return Promise.resolve({});
 		return new Promise((resolve) => {
 			const query: PendingTerminalColorQuery = {
 				palette: Array.from({ length: TERMINAL_PALETTE_SIZE }, () => undefined),

@@ -85,8 +85,11 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		cleanup(): void;
 	};
 
-	function setupNegotiation(): NegotiationHarness {
-		const terminal = new ProcessTerminal();
+	function setupNegotiation(
+		onKeyboardProtocolChange?: () => void,
+		onInputBatch?: (events: string[]) => void,
+	): NegotiationHarness {
+		const terminal = new ProcessTerminal(onKeyboardProtocolChange, onInputBatch);
 		const writes: string[] = [];
 		let input: string | undefined;
 		let dataHandler: ((data: string) => void) | undefined;
@@ -135,6 +138,38 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 			},
 		};
 	}
+
+	it("reports negotiated keyboard mode changes before forwarding input", () => {
+		const modes: [boolean, boolean][] = [];
+		const harness = setupNegotiation(() => {
+			modes.push([harness.terminal.kittyProtocolActive, harness.terminal.modifyOtherKeysActive]);
+		});
+		try {
+			harness.send("\x1b[?62;4;52c");
+			harness.send("\x1b[?7u");
+			assert.deepEqual(modes, [
+				[false, true],
+				[true, false],
+			]);
+			assert.equal(harness.getInput(), undefined);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("keeps the completed paste and its following Enter in the same read batch", () => {
+		const batches: string[][] = [];
+		const harness = setupNegotiation(undefined, (events) => batches.push(events));
+		try {
+			harness.send("\x1b[200~pasted");
+			assert.deepEqual(batches, []);
+			harness.send(" text\x1b[201~\r");
+			assert.deepEqual(batches, [["\x1b[200~pasted text\x1b[201~", "\r"]]);
+			assert.equal(harness.getInput(), undefined);
+		} finally {
+			harness.cleanup();
+		}
+	});
 
 	it("queries Kitty mode before enabling modifyOtherKeys fallback", () => {
 		const harness = setupNegotiation();

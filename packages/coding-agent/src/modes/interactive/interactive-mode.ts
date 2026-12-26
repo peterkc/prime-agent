@@ -71,6 +71,7 @@ import {
 import {
 	type AgentSession,
 	type AgentSessionEvent,
+	type ExtensionBindings,
 	parseSkillBlock,
 	resolveTreeNavigationTarget,
 } from "../../core/agent-session.ts";
@@ -184,7 +185,7 @@ import {
 import { piLogoLines, piWordmark, supportsPiLogo } from "./components/pi-logo.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent } from "./components/session-selector.ts";
+import { type deleteSessionFile, SessionSelectorComponent } from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
 import {
@@ -202,7 +203,7 @@ import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
-import { editInExternalEditor } from "./external-editor.ts";
+import { type ExternalEditorResult, editInExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
 import { getModelSearchPenalty, getModelSearchText } from "./model-search.ts";
 import { ProgramResumeReporter } from "./program-resume-reporter.ts";
@@ -287,6 +288,24 @@ class BuiltInHeader extends ExpandableText {
 }
 
 type ExtensionDialogComponent = Component & { dispose?(): void };
+
+function insertClipboardPaths(editor: ActiveEditor, paths: string): void {
+	const cursor = editor.getCursor?.();
+	const currentLine = cursor ? (editor.getText().split("\n")[cursor.line] ?? "") : "";
+	const characterBeforeCursor = cursor && cursor.col > 0 ? currentLine[cursor.col - 1] : "";
+	const characterAfterCursor = cursor ? currentLine[cursor.col] : "";
+	const leadingSpace = characterBeforeCursor && !/\s/.test(characterBeforeCursor) ? " " : "";
+	const trailingSpace = characterAfterCursor && !/\s/.test(characterAfterCursor) ? " " : "";
+	editor.insertTextAtCursor?.(`${leadingSpace}${paths}${trailingSpace}`);
+}
+
+type HostedClipboardImage = { filePath: string; image: ImageContent };
+type HostedQueuedPrompt = { text: string; images?: readonly ImageContent[] };
+
+function clipboardImagePath(mimeType: string): string {
+	const extension = extensionForImageMimeType(mimeType) ?? "png";
+	return path.join(os.tmpdir(), `pi-clipboard-${crypto.randomUUID()}.${extension}`);
+}
 
 type CompactionQueuedMessage = {
 	text: string;
@@ -489,9 +508,22 @@ function formatLoginProviderCompletionDescription(provider: LoginProviderComplet
 	return provider.name === provider.id ? authTypes : `${provider.name} · ${authTypes}`;
 }
 
-/**
- * Options for InteractiveMode initialization.
- */
+/** A session operation selected by the hosted interface, not by an extension. */
+export type HostedWindowOperation =
+	| { type: "new" }
+	| { type: "switch"; targetId: string }
+	| { type: "picker" | "import"; path: string }
+	| { type: "fork"; entryId?: string; position: "before" | "at" }
+	| { type: "rename"; name: string }
+	| { type: "rename_file"; path: string; name: string }
+	| { type: "delete_file"; path: string };
+
+export interface HostedWindowDraft {
+	text: string;
+	images: readonly (readonly [path: string, mimeType: string])[];
+}
+
+/** Options for InteractiveMode initialization. */
 export interface InteractiveModeOptions {
 	/** Diagnostics collected before the interactive TUI was initialized. */
 	startupDiagnostics?: AgentSessionRuntimeDiagnostic[];
@@ -513,6 +545,36 @@ export interface InteractiveModeOptions {
 	initialThemeSetting?: string;
 	/** Terminal implementation. Defaults to the current process terminal. */
 	terminal?: Terminal;
+	/** A resident worker owns the session. Its attached window owns the real terminal. */
+	hosted?: {
+		startExtensions: boolean;
+		signal: AbortSignal;
+		startupSignal?: AbortSignal;
+		startupQuestion?: (shown: boolean) => void;
+		finishStartup?: () => void;
+		windowSignal: () => AbortSignal | undefined;
+		moveDialogSignal: () => AbortSignal | undefined;
+		runDialogSignal: () => AbortSignal;
+		operate: (operation: HostedWindowOperation) => Promise<unknown>;
+		detach: () => void;
+		stop: () => Promise<void>;
+		terminalSettings: (
+			overrides: ReturnType<AgentSession["settingsManager"]["getTerminalCapabilityOverrides"]>,
+		) => void;
+		queuedInput: () => {
+			busy: boolean;
+			paused: boolean;
+			count: number;
+			canRestore: boolean;
+			user: readonly { text: string; behavior: "prompt" | "steer" | "followUp" }[];
+		};
+		restoreQueuedInput: (restore: (inputs: readonly HostedQueuedPrompt[]) => void) => number;
+		foreground: (
+			action: { kind: "edit"; content: string; command?: string } | { kind: "suspend" },
+			park: () => void,
+			resume: () => void,
+		) => Promise<ExternalEditorResult | undefined>;
+	};
 	/**
 	 * Token the terminal set in `OSC7577_TOKEN`, taken out of the environment before any child process starts.
 	 * When set, pi tells the terminal how to resume the session after the terminal restarts.
@@ -676,6 +738,9 @@ export class InteractiveMode {
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	private readonly hostedClipboardPaths = new Map<string, string>();
+	// Only images made by this composer can reclaim an existing paste path. Recovery gets new objects.
+	private readonly hostedClipboardSources = new WeakMap<ImageContent, string>();
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -697,6 +762,11 @@ export class InteractiveMode {
 	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
 	// The last entry is visible; see pushExtensionDialog().
 	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
+	private hostedUI?: ExtensionUIContext;
+	private hostedAttached = true;
+	private hostedMoving = false;
+	private startupQuestion?: Component;
+	private startingHostedExtensions = false;
 	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
 	private nextBlockingOverlayId = 0;
 	/**
@@ -750,9 +820,10 @@ export class InteractiveMode {
 
 	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {}) {
 		this.runtimeHost = runtimeHost;
-		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
+		if (!options.hosted) setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
 		const tuiMode = options.tuiMode ?? this.settingsManager.getTuiMode();
 		this.options = { ...options, tuiMode };
+		this.hostedAttached = options.hosted?.startExtensions ?? true;
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		if (options.programResumeToken) {
 			this.programResume = new ProgramResumeReporter(
@@ -1084,7 +1155,7 @@ export class InteractiveMode {
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
 		nextUi.onDebug = onDebug;
-		nextUi.setSuspendSignalHandler(() => this.handleCtrlZ());
+		if (!this.options.hosted) nextUi.setSuspendSignalHandler(() => this.handleCtrlZ());
 		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
@@ -1093,7 +1164,7 @@ export class InteractiveMode {
 		this.mountInteractiveTui(nextUi, components);
 		nextUi.invalidate();
 		nextUi.setFocus(focus);
-		if (!startRenderer) return true;
+		if (!startRenderer || (!this.hostedAttached && this.options.hosted)) return true;
 		nextUi.start();
 		this.themeController.rebindTui();
 		this.rebindExtensionTerminalInputListeners();
@@ -1110,7 +1181,7 @@ export class InteractiveMode {
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
 
-		this.registerSignalHandlers();
+		if (!this.options.hosted) this.registerSignalHandlers();
 
 		// Load changelogs (only show new entries, skip for resumed sessions)
 		this.changelogMarkdown = this.getChangelogForDisplay();
@@ -1118,7 +1189,7 @@ export class InteractiveMode {
 
 		// Fullscreen renders on the alternate screen, so text printed to stdout here would stay in the shell
 		// after exit. Fullscreen shows the notice in the header instead (#11508).
-		if (this.renderer.mode !== "fullscreen") {
+		if (!this.options.hosted && this.renderer.mode !== "fullscreen") {
 			const modelScopeNotice = this.getModelScopeNotice();
 			if (modelScopeNotice) console.log(modelScopeNotice);
 		}
@@ -1155,18 +1226,18 @@ export class InteractiveMode {
 		this.ui.setFocus(this.editor);
 
 		// An external SIGTSTP (kill -TSTP) restores the terminal like Ctrl+Z (#12272).
-		this.ui.setSuspendSignalHandler(() => this.handleCtrlZ());
-		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
-		this.ui.start();
+		if (!this.options.hosted) this.ui.setSuspendSignalHandler(() => this.handleCtrlZ());
+		// A window-first session can show startup questions. A late bind waits for its commit.
+		if (this.hostedAttached) this.ui.start();
 		this.isInitialized = true;
 		this.programStatus.report();
 		this.programResume?.report();
 		this.ensurePngTranscoder();
 
-		this.themeController.applyFromSettings();
+		if (this.hostedAttached) this.themeController.applyFromSettings();
 		// The header and startup notices bake theme colors into their text, so build them once the terminal
 		// reported its colors. This ends at the terminal's DA1 reply, or after 100 ms if it answers nothing.
-		await this.themeController.waitForTerminalColors();
+		if (!this.options.hosted) await this.themeController.waitForTerminalColors();
 
 		// Add header with keybindings from config (unless silenced)
 		if (this.shouldShowStartupHeader()) {
@@ -1261,7 +1332,15 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		// Initialize extensions first so resources are shown before messages
-		await this.rebindCurrentSession();
+		this.startingHostedExtensions = this.options.hosted?.startExtensions === true;
+		try {
+			await this.rebindCurrentSession();
+		} finally {
+			this.setStartupQuestion(undefined);
+			if (this.startingHostedExtensions) this.options.hosted?.finishStartup?.();
+			this.startingHostedExtensions = false;
+		}
+		if (this.options.hosted && this.options.modelFallbackMessage) this.showWarning(this.options.modelFallbackMessage);
 
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
@@ -2181,16 +2260,28 @@ export class InteractiveMode {
 	 * Initialize the extension system with TUI-based UI context.
 	 */
 	private async bindCurrentSessionExtensions(): Promise<void> {
-		const uiContext = this.createExtensionUIContext();
-		await this.session.bindExtensions({
-			uiContext,
+		const ui = this.createExtensionUIContext();
+		const hosted = this.options.hosted;
+		let uiContext = ui;
+		if (hosted) {
+			// Extensions may keep a reference to ctx.ui from before the window left.
+			uiContext = new Proxy(ui, {
+				get: (target, key) =>
+					Reflect.get(this.hostedAttached ? target : this.session.extensionRunner.getUIContext(), key),
+			});
+			this.hostedUI = uiContext;
+		}
+		const bindings: ExtensionBindings = {
+			uiContext: this.hostedAttached ? uiContext : undefined,
 			mode: "tui",
 			abortHandler: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+				if (hosted) void this.stopHostedRun(hosted);
+				else this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.waitForIdle(),
 				newSession: async (options) => {
+					if (hosted) return this.refuseHostedReplacement();
 					this.clearStatusIndicator();
 					try {
 						return await this.runtimeHost.newSession(options);
@@ -2199,6 +2290,7 @@ export class InteractiveMode {
 					}
 				},
 				fork: async (entryId, options) => {
+					if (hosted) return this.refuseHostedReplacement();
 					try {
 						const result = await this.runtimeHost.fork(entryId, options);
 						if (!result.cancelled) {
@@ -2235,6 +2327,7 @@ export class InteractiveMode {
 					return { cancelled: false };
 				},
 				switchSession: async (sessionPath, options) => {
+					if (hosted) return this.refuseHostedReplacement();
 					return this.handleResumeSession(sessionPath, options);
 				},
 				reload: async () => {
@@ -2242,6 +2335,7 @@ export class InteractiveMode {
 				},
 			},
 			shutdownHandler: () => {
+				if (hosted) return hosted.detach();
 				this.shutdownRequested = true;
 				if (this.session.isIdle) {
 					void this.shutdown();
@@ -2250,7 +2344,9 @@ export class InteractiveMode {
 			onError: (error) => {
 				this.showExtensionError(error.extensionPath, error.error, error.stack);
 			},
-		});
+		};
+		if (hosted && !hosted.startExtensions) this.session.updateExtensionBindings(bindings);
+		else await this.session.bindExtensions(bindings);
 
 		setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 		this.setupAutocompleteProvider();
@@ -2274,7 +2370,9 @@ export class InteractiveMode {
 	}
 
 	private applyRuntimeSettings(): void {
-		setCapabilityOverrides(this.settingsManager.getTerminalCapabilityOverrides());
+		const overrides = this.settingsManager.getTerminalCapabilityOverrides();
+		if (this.options.hosted) this.options.hosted.terminalSettings(overrides);
+		else setCapabilityOverrides(overrides);
 		this.ensurePngTranscoder();
 		configureHttpDispatcher(this.settingsManager.getHttpIdleTimeoutMs());
 		this.applyFullscreenScrollbarSetting();
@@ -2342,6 +2440,101 @@ export class InteractiveMode {
 		await this.updateAvailableProviderCount();
 		this.updateEditorBorderColor();
 		this.updateTerminalTitle();
+	}
+
+	/** Change only terminal availability; the renderer's components and promises stay owned here. */
+	setHostedWindowAttached(attached: boolean): void {
+		if (!this.options.hosted) return;
+		if (this.hostedAttached === attached) {
+			if (attached) {
+				this.updatePendingMessagesDisplay();
+				this.ui.requestRender(true);
+			}
+			return;
+		}
+		this.hostedAttached = attached;
+		if (this.hostedUI) this.session.updateExtensionBindings({ uiContext: attached ? this.hostedUI : null });
+		if (!this.isInitialized) return;
+		if (attached) {
+			this.updatePendingMessagesDisplay();
+			this.ui.start();
+			this.ensurePngTranscoder();
+			this.programStatus.report();
+			this.themeController.applyFromSettings();
+			this.ui.invalidate();
+			this.ui.requestRender(true);
+		} else {
+			this.themeController.disableAutoSync();
+			this.ui.stop({ preserveScreen: true });
+		}
+	}
+
+	handleHostedCapabilitiesChange(): void {
+		if (!this.hostedAttached) return;
+		this.ensurePngTranscoder();
+		this.themeController.applyFromSettings();
+		this.ui.invalidate();
+		this.ui.requestRender(true);
+	}
+
+	/** Bypass composer and global key handlers until the reserved open commits. */
+	handleHostedStartupInput(data: string): void {
+		const question = this.startupQuestion;
+		if (!question || question !== this.renderer.getFocusedComponent()) return;
+		question.handleInput?.(data);
+		this.ui.requestRender();
+	}
+
+	private setStartupQuestion(component: Component | undefined): void {
+		if (!this.startingHostedExtensions || component === this.startupQuestion) return;
+		this.startupQuestion = component;
+		if (component) this.ui.renderNow();
+		this.options.hosted?.startupQuestion?.(component !== undefined);
+	}
+
+	private hostedDialogSignal(signal?: AbortSignal): AbortSignal | undefined {
+		const hosted = this.options.hosted;
+		if (!hosted) return signal;
+		const signals = [hosted.signal, hosted.runDialogSignal()];
+		if (signal) signals.push(signal);
+		if (this.startingHostedExtensions && hosted.startupSignal) signals.push(hosted.startupSignal);
+		const moveDialog = hosted.moveDialogSignal();
+		if (moveDialog) signals.push(moveDialog);
+		return AbortSignal.any(signals);
+	}
+
+	/** The same resident composer survives a failed window move; this reads its draft without consuming it. */
+	getHostedWindowDraft(): HostedWindowDraft {
+		const text = this.editor.getExpandedText?.() ?? this.editor.getText();
+		return { text, images: [...this.hostedClipboardPaths].filter(([path]) => text.includes(path)) };
+	}
+
+	/** Apply transferred input only on commit; never submit it or replace a target's existing draft. */
+	commitHostedWindowMove(draft: HostedWindowDraft, notice: string): void {
+		const current = this.getHostedWindowDraft().text;
+		if (draft.text) this.editor.setText(current ? `${current}\n${draft.text}` : draft.text);
+		for (const [path, mimeType] of draft.images) this.hostedClipboardPaths.set(path, mimeType);
+		this.showStatus(notice);
+	}
+
+	private async moveHostedWindow(
+		operation: Exclude<HostedWindowOperation, { type: "rename" | "rename_file" | "delete_file" }>,
+	): Promise<void> {
+		this.hostedMoving = true;
+		try {
+			await this.options.hosted!.operate(operation);
+			this.editor.setText("");
+			this.hostedClipboardPaths.clear();
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.hostedMoving = false;
+		}
+	}
+
+	private refuseHostedReplacement(): { cancelled: true } {
+		this.showError("Session replacement is not available in this hosted window.");
+		return { cancelled: true };
 	}
 
 	private async recoverSessionReplacementRefusal<T>(
@@ -2974,6 +3167,7 @@ export class InteractiveMode {
 		this.editorContainer.addChild(component);
 		this.ui.setFocus(component);
 		this.programStatus.setBlocked("extension-dialog", top?.blocked);
+		this.setStartupQuestion(top?.component);
 		this.ui.requestRender();
 	}
 
@@ -2985,20 +3179,21 @@ export class InteractiveMode {
 		options: string[],
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
+		const signal = this.hostedDialogSignal(opts?.signal);
 		return new Promise((resolve) => {
-			if (opts?.signal?.aborted) {
+			if (signal?.aborted) {
 				resolve(undefined);
 				return;
 			}
 
 			const finish = (option: string | undefined) => {
-				opts?.signal?.removeEventListener("abort", onAbort);
+				signal?.removeEventListener("abort", onAbort);
 				selector.dispose();
 				this.removeExtensionDialog(selector);
 				resolve(option);
 			};
 			const onAbort = () => finish(undefined);
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
+			signal?.addEventListener("abort", onAbort, { once: true });
 
 			const selector = new ExtensionSelectorComponent(
 				title,
@@ -3045,20 +3240,21 @@ export class InteractiveMode {
 		placeholder?: string,
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
+		const signal = this.hostedDialogSignal(opts?.signal);
 		return new Promise((resolve) => {
-			if (opts?.signal?.aborted) {
+			if (signal?.aborted) {
 				resolve(undefined);
 				return;
 			}
 
 			const finish = (value: string | undefined) => {
-				opts?.signal?.removeEventListener("abort", onAbort);
+				signal?.removeEventListener("abort", onAbort);
 				input.dispose();
 				this.removeExtensionDialog(input);
 				resolve(value);
 			};
 			const onAbort = () => finish(undefined);
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
+			signal?.addEventListener("abort", onAbort, { once: true });
 
 			const input = new ExtensionInputComponent(
 				title,
@@ -3075,8 +3271,11 @@ export class InteractiveMode {
 	 * Show a multi-line editor for extensions (with Ctrl+G support).
 	 */
 	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
+		const signal = this.hostedDialogSignal();
 		return new Promise((resolve) => {
+			if (signal?.aborted) return resolve(undefined);
 			const finish = (value: string | undefined) => {
+				signal?.removeEventListener("abort", onAbort);
 				this.removeExtensionDialog(editor);
 				resolve(value);
 			};
@@ -3088,8 +3287,12 @@ export class InteractiveMode {
 				(value) => finish(value),
 				() => finish(undefined),
 				undefined,
-				this.settingsManager.getExternalEditorCommand(),
+				this.options.hosted
+					? (content) => this.editInForeground(content)
+					: this.settingsManager.getExternalEditorCommand(),
 			);
+			const onAbort = () => finish(undefined);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(editor, dialogBlockedStatus("question", title));
 		});
 	}
@@ -3209,8 +3412,10 @@ export class InteractiveMode {
 	): Promise<T> {
 		const savedText = this.editor.getExpandedText?.() ?? this.editor.getText();
 		const isOverlay = options?.overlay ?? false;
+		const signal = this.hostedDialogSignal();
 
 		return new Promise((resolve, reject) => {
+			if (signal?.aborted) return resolve(undefined as T);
 			let component: ExtensionDialogComponent | undefined;
 			let overlayHandle: OverlayHandle | undefined;
 			// An overlay stays blocked until its interaction ends, also while setHidden() hides it.
@@ -3244,6 +3449,8 @@ export class InteractiveMode {
 			const close = (result: T) => {
 				if (closed) return;
 				closed = true;
+				signal?.removeEventListener("abort", onAbort);
+				if (component === this.startupQuestion && isOverlay) this.setStartupQuestion(undefined);
 				if (isOverlay) {
 					removeOverlay();
 					resolve(result);
@@ -3254,9 +3461,14 @@ export class InteractiveMode {
 				}
 			};
 
+			const onAbort = () => close(undefined as T);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			Promise.resolve(factory(this.ui, theme, this.keybindings, close))
 				.then((c) => {
-					if (closed) return;
+					if (closed) {
+						if (signal?.aborted) c?.dispose?.();
+						return;
+					}
 					component = c;
 					if (isOverlay) {
 						// Resolve overlay options - can be static or dynamic function
@@ -3277,12 +3489,15 @@ export class InteractiveMode {
 						if (overlayStatusSource) this.programStatus.setBlocked(overlayStatusSource, options?.blocked);
 						// Expose handle to caller for visibility control
 						options?.onHandle?.(overlayHandle);
+						if (this.startingHostedExtensions && this.renderer.getFocusedComponent() === c)
+							this.setStartupQuestion(c);
 					} else {
 						this.pushExtensionDialog(c, options?.blocked);
 					}
 				})
 				.catch((err) => {
 					if (closed) return;
+					signal?.removeEventListener("abort", onAbort);
 					if (!isOverlay) restoreEditor();
 					reject(err);
 				});
@@ -3311,11 +3526,25 @@ export class InteractiveMode {
 	// Key Handlers
 	// =========================================================================
 
+	private async stopHostedRun(hosted: NonNullable<InteractiveModeOptions["hosted"]>): Promise<void> {
+		try {
+			await hosted.stop();
+		} catch (error) {
+			this.showError(String(error));
+		} finally {
+			this.updatePendingMessagesDisplay();
+			this.ui.requestRender();
+		}
+	}
+
 	private setupKeyHandlers(): void {
 		// Set up handlers on defaultEditor - they use this.editor for text access
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
-			if (this.session.isStreaming) {
+			const hosted = this.options.hosted;
+			if (hosted && (!this.session.isIdle || this.session.isRetrying || hosted.queuedInput().busy)) {
+				void this.stopHostedRun(hosted);
+			} else if (this.session.isStreaming) {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
@@ -3404,26 +3633,20 @@ export class InteractiveMode {
 					throw new Error("Clipboard file path contains control characters");
 				}
 				const paths = this.isBashMode ? filePaths.map(quoteIfNeeded).join(" ") : filePaths.join("\n");
-				const cursor = this.editor.getCursor?.();
-				const currentLine = cursor ? (this.editor.getText().split("\n")[cursor.line] ?? "") : "";
-				const characterBeforeCursor = cursor && cursor.col > 0 ? currentLine[cursor.col - 1] : "";
-				const characterAfterCursor = cursor ? currentLine[cursor.col] : "";
-				const leadingSpace = characterBeforeCursor && !/\s/.test(characterBeforeCursor) ? " " : "";
-				const trailingSpace = characterAfterCursor && !/\s/.test(characterAfterCursor) ? " " : "";
-				this.editor.insertTextAtCursor?.(`${leadingSpace}${paths}${trailingSpace}`);
+				insertClipboardPaths(this.editor, paths);
 				this.ui.requestRender();
 				return;
 			}
 
 			const image = await readClipboardImage();
 			if (image) {
-				const tmpDir = os.tmpdir();
-				const ext = extensionForImageMimeType(image.mimeType) ?? "png";
-				const fileName = `pi-clipboard-${crypto.randomUUID()}.${ext}`;
-				const filePath = path.join(tmpDir, fileName);
+				const filePath = clipboardImagePath(image.mimeType);
 				fs.writeFileSync(filePath, Buffer.from(image.bytes));
 
-				this.editor.insertTextAtCursor?.(filePath);
+				if (this.options.hosted) {
+					this.hostedClipboardPaths.set(filePath, image.mimeType);
+					insertClipboardPaths(this.editor, filePath);
+				} else this.editor.insertTextAtCursor?.(filePath);
 				this.ui.requestRender();
 				return;
 			}
@@ -3445,8 +3668,46 @@ export class InteractiveMode {
 
 	private setupEditorSubmitHandler(): void {
 		const submit = async (text: string) => {
+			if (this.hostedMoving) {
+				this.editor.setText(text);
+				this.showStatus("Session change pending. Input was not sent.");
+				return;
+			}
 			text = text.trim();
 			if (!text) return;
+			if (this.options.hosted) {
+				const [verb, ...words] = text.split(/\s+/);
+				const argument = text.slice(verb.length).trim();
+				if (verb === "/resume" && argument) {
+					this.editor.setText("");
+					await this.moveHostedWindow({ type: "switch", targetId: argument });
+					return;
+				}
+				if (verb === "/fork" && argument) {
+					const [entryId, position = "before"] = words;
+					if (words.length > 2 || (position !== "before" && position !== "at")) {
+						this.showError("Usage: /fork [ENTRY [before|at]]");
+						return;
+					}
+					this.editor.setText("");
+					await this.moveHostedWindow({ type: "fork", entryId, position });
+					return;
+				}
+				if (verb === "/new" && argument) {
+					this.showError("Usage: /new");
+					return;
+				}
+				if (verb === "/name" && argument) {
+					this.editor.setText("");
+					try {
+						await this.options.hosted.operate({ type: "rename", name: argument });
+						this.showStatus(`Session name set: ${this.sessionManager.getSessionName()}`);
+					} catch (error) {
+						this.showError(error instanceof Error ? error.message : String(error));
+					}
+					return;
+				}
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -3477,6 +3738,11 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
+				if (this.options.hosted) {
+					this.editor.setText("");
+					await this.handleImportCommand(text);
+					return;
+				}
 				await this.recoverSessionReplacementRefusal("Failed to import session", async () => {
 					await this.handleImportCommand(text);
 					this.editor.setText("");
@@ -3612,6 +3878,12 @@ export class InteractiveMode {
 				}
 			}
 
+			if (this.options.hosted) {
+				this.flushPendingBashComponents();
+				await this.submitHostedPrompt(text, "steer");
+				return;
+			}
+
 			// Queue input during compaction (extension commands execute immediately)
 			if (this.session.isCompacting) {
 				if (this.isExtensionCommand(text)) {
@@ -3648,6 +3920,61 @@ export class InteractiveMode {
 		};
 		this.defaultEditor.onSubmit = (text) =>
 			submit(text).catch((error: unknown) => this.showError(error instanceof Error ? error.message : String(error)));
+	}
+
+	private takeHostedClipboardImages(text: string): HostedClipboardImage[] {
+		const clipboard: HostedClipboardImage[] = [];
+		for (const [filePath, mimeType] of this.hostedClipboardPaths) {
+			const parts = text.split(filePath);
+			if (
+				!parts.some((after, index) => {
+					if (index === 0) return false;
+					const before = parts[index - 1]!;
+					return (!before || /[\s"']$/.test(before)) && (!after || /^[\s"']/.test(after));
+				})
+			)
+				continue;
+			try {
+				clipboard.push({ filePath, image: { type: "image", mimeType, data: fs.readFileSync(filePath, "base64") } });
+			} catch {
+				throw new Error(`Could not read clipboard image: ${filePath}. Paste it again or remove the path.`);
+			}
+		}
+		for (const { filePath, image } of clipboard) this.hostedClipboardSources.set(image, filePath);
+		// The submitted paths now belong to this attempt; removed paths are no longer draft attachments.
+		this.hostedClipboardPaths.clear();
+		return clipboard;
+	}
+
+	private async submitHostedPrompt(text: string, mode: "steer" | "followUp"): Promise<void> {
+		if (this.hostedMoving) {
+			this.showStatus("Session change pending. Input was not sent.");
+			return;
+		}
+		let admitted = false;
+		let clipboard: HostedClipboardImage[] | undefined;
+		this.editor.setText("");
+		try {
+			if (!this.isExtensionCommand(text)) clipboard = this.takeHostedClipboardImages(text);
+			await this.session.prompt(text, {
+				source: "interactive",
+				streamingBehavior: mode,
+				images: clipboard?.map(({ image }) => image),
+				preflightResult: () => {
+					admitted = true;
+					this.editor.addToHistory?.(text);
+					this.updatePendingMessagesDisplay();
+					this.ui.requestRender();
+				},
+			});
+		} catch (error) {
+			if (!admitted) {
+				for (const { filePath, image } of clipboard ?? []) this.hostedClipboardPaths.set(filePath, image.mimeType);
+				const draft = this.editor.getExpandedText?.() ?? this.editor.getText();
+				this.editor.setText(draft ? `${text}\n${draft}` : text);
+			}
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
 	}
 
 	private subscribeToAgent(): void {
@@ -3933,11 +4260,11 @@ export class InteractiveMode {
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
 				}
-				// Keep editor active; submissions are queued during compaction.
-				this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
-				this.defaultEditor.onEscape = () => {
-					this.session.abortCompaction();
-				};
+				// Hosted keeps its saved stop handler while local Pi cancels compaction alone.
+				if (!this.options.hosted) {
+					this.autoCompactionEscapeHandler = this.defaultEditor.onEscape;
+					this.defaultEditor.onEscape = () => this.session.abortCompaction();
+				}
 				const colorFn = isEmbeddedStatus(this.editor)
 					? (text: string) =>
 							(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(
@@ -4002,11 +4329,10 @@ export class InteractiveMode {
 			}
 
 			case "auto_retry_start": {
-				// Set up escape to abort retry
-				this.retryEscapeHandler = this.defaultEditor.onEscape;
-				this.defaultEditor.onEscape = () => {
-					this.session.abortRetry();
-				};
+				if (!this.options.hosted) {
+					this.retryEscapeHandler = this.defaultEditor.onEscape;
+					this.defaultEditor.onEscape = () => this.session.abortRetry();
+				}
 				this.showStatusIndicator(
 					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
 				);
@@ -4598,6 +4924,7 @@ export class InteractiveMode {
 	private terminalLost = false;
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
+		if (this.options.hosted) return this.options.hosted.detach();
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4775,6 +5102,14 @@ export class InteractiveMode {
 	}
 
 	private handleCtrlZ(): void {
+		if (this.options.hosted) {
+			void this.runForeground({ kind: "suspend" })
+				.then((result) => {
+					if (result?.status === "failed") this.showStatus(result.message);
+				})
+				.catch((error) => this.showError(String(error)));
+			return;
+		}
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
@@ -4819,6 +5154,10 @@ export class InteractiveMode {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
 
+		if (this.options.hosted && (this.session.isStreaming || this.session.isCompacting)) {
+			await this.submitHostedPrompt(text, "followUp");
+			return;
+		}
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
 			if (this.isExtensionCommand(text)) {
@@ -4848,12 +5187,40 @@ export class InteractiveMode {
 	}
 
 	private handleDequeue(): void {
-		const restored = this.restoreQueuedMessagesToEditor();
-		if (restored === 0) {
-			this.showStatus("No queued messages to restore");
-		} else {
-			this.showStatus(`Restored ${restored} queued message${restored > 1 ? "s" : ""} to editor`);
+		try {
+			const hosted = this.options.hosted;
+			const restored = hosted
+				? hosted.restoreQueuedInput((inputs) => this.restoreHostedDraft(inputs))
+				: this.restoreQueuedMessagesToEditor();
+			if (hosted) this.updatePendingMessagesDisplay();
+			if (restored === 0) {
+				this.showStatus("No queued messages to restore");
+			} else {
+				this.showStatus(`Restored ${restored} queued message${restored > 1 ? "s" : ""} to editor`);
+			}
+		} catch (error) {
+			this.showError(`Could not restore queued messages: ${error instanceof Error ? error.message : String(error)}`);
 		}
+	}
+
+	private restoreHostedDraft(inputs: readonly HostedQueuedPrompt[]): void {
+		const clipboard: HostedClipboardImage[] = [];
+		const draft = this.editor.getExpandedText?.() ?? this.editor.getText();
+		const restored = inputs.map(({ text, images }) => {
+			const added: string[] = [];
+			for (const image of images ?? []) {
+				const original = this.hostedClipboardSources.get(image);
+				const filePath = original ?? clipboardImagePath(image.mimeType);
+				if (!original || !fs.existsSync(filePath)) {
+					fs.writeFileSync(filePath, Buffer.from(image.data, "base64"), { flag: "wx", mode: 0o600 });
+				}
+				if (!original) added.push(filePath);
+				clipboard.push({ image, filePath });
+			}
+			return [text, ...added].join(" ");
+		});
+		this.editor.setText([...restored, draft].filter((text) => text.trim()).join("\n\n"));
+		for (const { filePath, image } of clipboard) this.hostedClipboardPaths.set(filePath, image.mimeType);
 	}
 
 	private updateEditorBorderColor(): void {
@@ -4940,9 +5307,34 @@ export class InteractiveMode {
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
+	private runForeground(action: { kind: "edit"; content: string; command?: string } | { kind: "suspend" }) {
+		return this.options.hosted!.foreground(
+			action,
+			() => this.ui.stop({ preserveScreen: true }),
+			() => {
+				this.ui.start();
+				this.ui.requestRender(true);
+			},
+		);
+	}
+
+	private editInForeground(content: string) {
+		return this.runForeground({
+			kind: "edit",
+			content,
+			command: this.settingsManager.getConfiguredExternalEditorCommand(),
+		});
+	}
+
 	private async handleOpenExternalEditor(): Promise<void> {
-		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
+		if (this.options.hosted) {
+			const result = await this.editInForeground(content);
+			if (result?.status === "complete") this.editor.setText(result.content);
+			else if (result) this.showStatus(result.message);
+			return;
+		}
+		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		this.ui.stop();
 		try {
 			const result = await editInExternalEditor({
@@ -5072,6 +5464,37 @@ export class InteractiveMode {
 		// User bash output shown while the agent works lives here until it moves to the chat.
 		for (const component of this.pendingBashComponents) {
 			this.pendingMessagesContainer.addChild(component);
+		}
+		const held = this.options.hosted?.queuedInput();
+		if (held?.paused) {
+			this.pendingMessagesContainer.addChild(
+				new TruncatedText(
+					theme.fg(
+						"warning",
+						held.count
+							? `${held.count} held input${held.count === 1 ? "" : "s"} · Send a prompt to resume`
+							: "Paused · Send a prompt to resume",
+					),
+					1,
+					0,
+				),
+			);
+		}
+		for (const input of held?.user ?? []) {
+			const label = held?.paused
+				? "Held"
+				: input.behavior === "steer"
+					? "Steering"
+					: input.behavior === "followUp"
+						? "Follow-up"
+						: "Queued";
+			this.pendingMessagesContainer.addChild(new TruncatedText(theme.fg("dim", `${label}: ${input.text}`), 1, 0));
+		}
+		if (held?.canRestore) {
+			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
+			this.pendingMessagesContainer.addChild(
+				new TruncatedText(theme.fg("dim", `↳ ${dequeueHint} to edit queued prompts`), 1, 0),
+			);
 		}
 		const { steering: steeringMessages, followUp: followUpMessages } = this.getAllQueuedMessages();
 		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
@@ -5849,6 +6272,7 @@ export class InteractiveMode {
 	}
 
 	private showUserMessageSelector(): void {
+		if (this.hostedMoving) return;
 		const userMessages = this.session.getUserMessagesForForking();
 
 		if (userMessages.length === 0) {
@@ -5863,6 +6287,7 @@ export class InteractiveMode {
 				userMessages.map((m) => ({ id: m.entryId, text: m.text })),
 				async (entryId) => {
 					done();
+					if (this.options.hosted) return this.moveHostedWindow({ type: "fork", entryId, position: "before" });
 					try {
 						const result = await this.runtimeHost.fork(entryId);
 						if (result.cancelled) {
@@ -5887,6 +6312,7 @@ export class InteractiveMode {
 	}
 
 	private async handleCloneCommand(): Promise<void> {
+		if (this.options.hosted) return this.moveHostedWindow({ type: "fork", position: "at" });
 		const leafId = this.sessionManager.getLeafId();
 		if (!leafId) {
 			this.showStatus("Nothing to clone yet");
@@ -6069,6 +6495,8 @@ export class InteractiveMode {
 	}
 
 	private showSessionSelector(): void {
+		if (this.hostedMoving) return;
+		const hosted = this.options.hosted;
 		this.showSelector((done) => {
 			const selector = new SessionSelectorComponent(
 				(onProgress, signal) =>
@@ -6082,6 +6510,7 @@ export class InteractiveMode {
 					SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal),
 				async (sessionPath) => {
 					done();
+					if (this.options.hosted) return this.moveHostedWindow({ type: "picker", path: sessionPath });
 					await this.handleResumeSession(sessionPath);
 				},
 				() => {
@@ -6096,9 +6525,17 @@ export class InteractiveMode {
 					renameSession: async (sessionFilePath: string, nextName: string | undefined) => {
 						const next = (nextName ?? "").trim();
 						if (!next) return;
+						if (hosted) {
+							await hosted.operate({ type: "rename_file", path: sessionFilePath, name: next });
+							return;
+						}
 						const mgr = SessionManager.open(sessionFilePath);
 						mgr.appendSessionInfo(next);
 					},
+					deleteSession:
+						hosted &&
+						(async (path) =>
+							(await hosted.operate({ type: "delete_file", path })) as ReturnType<typeof deleteSessionFile>),
 					showRenameHint: true,
 					keybindings: this.keybindings,
 				},
@@ -6888,7 +7325,7 @@ export class InteractiveMode {
 			}
 			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 			this.applyRuntimeSettings();
-			this.themeController.applyFromSettings();
+			if (this.hostedAttached) this.themeController.applyFromSettings();
 			this.setupAutocompleteProvider();
 			const runner = this.session.extensionRunner;
 			this.setupExtensionShortcuts(runner);
@@ -6968,18 +7405,33 @@ export class InteractiveMode {
 	}
 
 	private async handleImportCommand(text: string): Promise<void> {
-		const inputPath = this.getPathCommandArgument(text, "/import");
+		const hosted = this.options.hosted;
+		const argument = text.slice("/import".length).trim();
+		const quote = argument[0];
+		const inputPath = hosted
+			? (quote === '"' || quote === "'") && argument.endsWith(quote)
+				? argument.slice(1, -1)
+				: argument
+			: this.getPathCommandArgument(text, "/import");
 		if (!inputPath) {
 			this.showError("Usage: /import <path.jsonl>");
 			return;
 		}
 
-		const confirmed = await this.showExtensionConfirm("Import session", `Replace current session with ${inputPath}?`);
+		const title = "Import session";
+		const message = `Replace current session with ${inputPath}?`;
+		const confirmed = hosted
+			? await this.showExtensionConfirm(title, message, { signal: hosted.windowSignal() })
+			: await this.showExtensionConfirm(title, message);
 		if (!confirmed) {
 			this.showStatus("Import cancelled");
 			return;
 		}
 
+		if (hosted) {
+			const path = inputPath.startsWith("~/") ? os.homedir() + inputPath.slice(1) : inputPath;
+			return this.moveHostedWindow({ type: "import", path });
+		}
 		try {
 			this.clearStatusIndicator();
 			const result = await this.runtimeHost.importFromJsonl(inputPath);
@@ -7339,6 +7791,10 @@ export class InteractiveMode {
 	}
 
 	private async handleClearCommand(): Promise<void> {
+		if (this.options.hosted) {
+			if (!this.hostedMoving) await this.moveHostedWindow({ type: "new" });
+			return;
+		}
 		this.clearStatusIndicator();
 		try {
 			const result = await this.runtimeHost.newSession();
@@ -7520,7 +7976,8 @@ export class InteractiveMode {
 			this.unsubscribe();
 		}
 		if (this.isInitialized) {
-			this.stopInteractiveTui(fullscreenExitOutput);
+			if (this.options.hosted) this.ui.stop({ preserveScreen: true });
+			else this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;
 		}
 		this.unregisterSignalHandlers();

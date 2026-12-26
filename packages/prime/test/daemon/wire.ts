@@ -2,7 +2,14 @@ import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
-import { protocol } from "../../src/daemon/protocol.ts";
+import { Check } from "typebox/value";
+import {
+	protocol,
+	reply,
+	terminalAttachment,
+	terminalReservation,
+	terminalWindowOutput,
+} from "../../src/daemon/protocol.ts";
 
 // Keep one connection when reply ordering or an invalid envelope is under test.
 export async function wire(path: string) {
@@ -26,6 +33,9 @@ export async function wire(path: string) {
 			send(id: string, command: object, requires?: string[], locations?: Record<string, string>) {
 				socket.write(`${JSON.stringify({ type: "command", id, protocol, requires, command, locations })}\n`);
 			},
+			sendFrame(frame: object) {
+				socket.write(`${JSON.stringify(frame)}\n`);
+			},
 			close,
 			pause: () => socket.pause(),
 			resume: () => socket.resume(),
@@ -38,6 +48,74 @@ export async function wire(path: string) {
 	} catch (error) {
 		close();
 		throw error;
+	}
+}
+
+/** Witness a data-only window without placing a second real tty in the fixture. */
+export async function attachWireWindow(
+	client: Awaited<ReturnType<typeof wire>>,
+	activeSessionId: string,
+	locations: Record<string, string>,
+	sessionId = activeSessionId,
+) {
+	client.send("attach", { type: "attach", activeSessionId, window: true }, ["attach"], locations);
+	return nextWireWindow(client, { id: "attach", activeSessionId, sessionId });
+}
+
+export async function nextWireWindow(
+	client: Awaited<ReturnType<typeof wire>>,
+	expected?: { id: string; activeSessionId: string; sessionId: string },
+) {
+	let reservation: { id: string; bindingId: string; activeSessionId: string } | undefined;
+	for (;;) {
+		const frame = await client.read();
+		if (Check(terminalReservation, frame)) {
+			if (
+				reservation ||
+				(expected && (frame.id !== expected.id || frame.activeSessionId !== expected.activeSessionId))
+			)
+				throw new Error(`Invalid terminal reservation: ${JSON.stringify(frame)}`);
+			reservation = frame;
+			client.sendFrame({
+				type: "terminal_capabilities",
+				bindingId: frame.bindingId,
+				columns: 120,
+				rows: 24,
+				kittyProtocolActive: false,
+				modifyOtherKeysActive: false,
+				trueColor: true,
+				hyperlinks: false,
+				images: null,
+			});
+		} else if (Check(reply, frame)) {
+			if (
+				!frame.success ||
+				!reservation ||
+				frame.id !== reservation.id ||
+				!Check(terminalAttachment, frame.data) ||
+				(expected && frame.data.sessionId !== expected.sessionId) ||
+				frame.data.activeSessionId !== reservation.activeSessionId ||
+				frame.data.bindingId !== reservation.bindingId
+			)
+				throw new Error(`Invalid terminal attachment: ${JSON.stringify(frame)}`);
+			return frame.data;
+		}
+	}
+}
+
+export function wireType(client: Awaited<ReturnType<typeof wire>>, bindingId: string, text: string) {
+	client.sendFrame({ type: "terminal_input", bindingId, bytes: [Buffer.from(text).toString("base64"), "DQ=="] });
+}
+
+export async function wirePaint(client: Awaited<ReturnType<typeof wire>>, witness: string | RegExp) {
+	let paint = "";
+	for (;;) {
+		const frame = await client.read();
+		if (Check(terminalWindowOutput, frame)) {
+			if (frame.type === "terminal_closed") throw new Error(`Window closed before ${witness}: ${paint}`);
+			if (frame.type === "terminal_output") paint += Buffer.from(frame.bytes, "base64").toString("utf8");
+		}
+		if (typeof witness === "string" ? paint.includes(witness) : witness.test(paint)) return paint;
 	}
 }
 

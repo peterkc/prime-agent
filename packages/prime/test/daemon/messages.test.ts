@@ -1509,6 +1509,7 @@ describe("supervisor family relay", () => {
 				child.send = (raw) => {
 					const frame = raw as unknown as WorkerInbound;
 					if (frame.type === "family_result") return child.emit("outbound", frame);
+					if (frame.type !== undefined) return false;
 					const { id, command } = frame;
 					const ok = (data: unknown) => child.emit("message", { id, success: true, data });
 					if (command.type === "open") {

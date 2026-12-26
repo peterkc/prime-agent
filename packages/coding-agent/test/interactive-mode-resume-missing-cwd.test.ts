@@ -8,12 +8,13 @@ import type { AgentSession } from "../src/core/agent-session.ts";
 import { SessionReplacementRefusedError } from "../src/core/agent-session-runtime.ts";
 import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 import { getEditorTheme } from "../src/modes/interactive/theme/theme.ts";
 
 type SwitchSession = (sessionPath: string, options?: { cwdOverride?: string }) => Promise<{ cancelled: boolean }>;
 
 type ResumeContext = {
+	readonly options: InteractiveModeOptions;
 	clearStatusIndicator: () => void;
 	runtimeHost: { switchSession: SwitchSession };
 	sessionManager: SessionManager;
@@ -90,6 +91,7 @@ describe("InteractiveMode /resume with a missing session cwd", () => {
 			throw new Error("unexpected fatal error");
 		});
 		const context: ResumeContext = {
+			options: {},
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { switchSession },
 			sessionManager: SessionManager.create(currentCwd, currentSessionDir),

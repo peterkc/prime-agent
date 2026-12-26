@@ -1,9 +1,18 @@
+// Native terminal primitives for a foreground host.
+export {
+	getCapabilities,
+	ProcessTerminal,
+	setCapabilities,
+	setCellDimensions,
+	setKittyProtocolActive,
+	type Terminal,
+} from "@earendil-works/pi-tui";
+
 // Core session management
 
+export { type ProgramStatus, type TerminalCapabilities, takeProgramResumeToken } from "@earendil-works/pi-tui";
 export { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
-
 export { type Args, parseArgs } from "./cli/args.ts";
-
 // Config paths
 export {
 	APP_NAME,
@@ -446,6 +455,7 @@ export {
 // Built-in extensions. The CLI loads them; SDK sessions add them to their extension factories.
 export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
 export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+export { builtInExtensions } from "./extensions/index.ts";
 export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
 export {
 	loadMcpConfig,
@@ -476,7 +486,6 @@ export {
 	runPrintMode,
 	runRpcMode,
 } from "./modes/index.ts";
-export { createAttachedWindow } from "./modes/interactive/attached-window.ts";
 // UI components for extensions
 export {
 	ArminComponent,
@@ -517,6 +526,10 @@ export {
 	UserMessageSelectorComponent,
 	type VisualTruncateResult,
 } from "./modes/interactive/components/index.ts";
+export { deleteSessionFile } from "./modes/interactive/components/session-selector.ts";
+export { editInExternalEditor } from "./modes/interactive/external-editor.ts";
+export type { HostedWindowDraft, HostedWindowOperation } from "./modes/interactive/interactive-mode.ts";
+export { ProgramResumeReporter } from "./modes/interactive/program-resume-reporter.ts";
 // Theme utilities for custom tools and extensions
 export {
 	getLanguageFromPath,

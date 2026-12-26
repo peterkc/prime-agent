@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
-import type { StopReason } from "@earendil-works/pi-ai";
 import {
 	getDaemonSocket,
+	type HostedWindowDraft,
+	type HostedWindowOperation,
 	type ResolvedLocations,
 	readSelectedSettingsSessionDir,
 	resolveLocations,
@@ -11,17 +12,16 @@ import {
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { MeshSession } from "./cotal.ts";
+import type { SessionFileIdentity } from "./lease.ts";
 import type { AgentMessageDelivery, AgentMessageSchedulingOptions, AgentSessionMessageEndpoint } from "./messages.ts";
 
-export const protocol = { name: "prime.sdk.daemon", version: 1 } as const;
+export const protocol = { name: "prime.sdk.daemon", version: 2 } as const;
 export const capabilities = [
 	"list",
 	"create",
 	"prompt",
 	"notify",
 	"attach",
-	"extension_ui_response",
-	"move",
 	"abort",
 	"wait_for_idle",
 	"kill",
@@ -29,30 +29,12 @@ export const capabilities = [
 	"restart",
 	"shutdown",
 ] as const;
-const features = ["create_thinking", "list_children", "matching_locations"] as const;
+const features = ["create_thinking", "list_children", "matching_locations", "terminal_relay"] as const;
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 const thinking = Type.Unsafe<ThinkingLevel>({ type: "string", enum: [...THINKING_LEVELS] });
 export const socketPath = getDaemonSocket;
 const text = Type.String({ minLength: 1 });
-const moveOperation = Type.Union([
-	Type.Object({ type: Type.Literal("new") }),
-	Type.Object({ type: Type.Literal("switch"), targetId: text }),
-	Type.Object({ type: Type.Literal("import"), path: text }),
-	Type.Object({ type: Type.Literal("rename"), name: text }),
-	Type.Object({
-		type: Type.Literal("fork"),
-		entryId: Type.Optional(text),
-		position: Type.Union([Type.Literal("before"), Type.Literal("at")]),
-	}),
-]);
-export type MoveOperation = Static<typeof moveOperation>;
-const rpcReply = { type: Type.Literal("extension_ui_response"), id: text };
-const rpcUIResponse = Type.Union([
-	Type.Object({ ...rpcReply, value: Type.String() }, { additionalProperties: false }),
-	Type.Object({ ...rpcReply, confirmed: Type.Boolean() }, { additionalProperties: false }),
-	Type.Object({ ...rpcReply, cancelled: Type.Literal(true) }, { additionalProperties: false }),
-]);
 const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("list"), status: Type.Optional(Type.Boolean()) }),
 	Type.Object({ type: Type.Literal("shutdown") }),
@@ -64,23 +46,12 @@ const commandSchema = Type.Union([
 		model: Type.Optional(text),
 		thinking: Type.Optional(thinking),
 		message: Type.Optional(text),
+		window: Type.Optional(Type.Literal(true)),
 	}),
-	Type.Object({
-		type: Type.Literal("prompt"),
-		activeSessionId: text,
-		message: text,
-		bindingId: Type.Optional(text),
-	}),
+	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("notify"), target: text, message: text }, { additionalProperties: false }),
-	Type.Object({ type: Type.Literal("attach"), activeSessionId: text }),
-	Type.Object({
-		type: Type.Literal("extension_ui_response"),
-		activeSessionId: text,
-		bindingId: text,
-		response: rpcUIResponse,
-	}),
-	Type.Object({ type: Type.Literal("move"), activeSessionId: text, bindingId: text, operation: moveOperation }),
-	Type.Object({ type: Type.Literal("abort"), activeSessionId: text, bindingId: Type.Optional(text) }),
+	Type.Object({ type: Type.Literal("attach"), activeSessionId: text, window: Type.Literal(true) }),
+	Type.Object({ type: Type.Literal("abort"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({
 		type: Type.Union([Type.Literal("wait_for_idle"), Type.Literal("kill"), Type.Literal("restart")]),
@@ -111,7 +82,7 @@ export class DaemonError extends Error {
 	}
 }
 export function decodeCommand(frame: unknown): { id: string; command: Command; locations?: Record<string, string> } {
-	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v1 command");
+	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v2 command");
 	if (!capabilities.some((c) => c === frame.command.type))
 		throw new DaemonError("unknown_command", `Unknown command: ${frame.command.type}`);
 	if (frame.requires?.some((required) => !greeting.capabilities.some((c) => c === required)))
@@ -158,12 +129,15 @@ export type WorkerCommand =
 			checkedHeader?: { sessionId: string; cwd?: string };
 			fork?: ForkProjection;
 			mesh?: { root?: string };
+			windowBinding?: string;
 	  }
-	| Extract<Command, { type: "prompt" | "extension_ui_response" }>
-	| { type: "attach_snapshot" | "detach"; bindingId: string }
+	| Extract<Command, { type: "prompt" }>
+	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }
+	| { type: "activate_terminal"; bindingId: string; move?: { draft: HostedWindowDraft; notice: string } }
 	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
-	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<MoveOperation, { type: "fork" }>, "type">)
-	| { type: "rename"; bindingId: string; name: string }
+	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<HostedWindowOperation, { type: "fork" }>, "type">)
+	| { type: "rename"; bindingId?: string; name: string; file?: SessionFileIdentity }
+	| { type: "delete_picker_file"; bindingId: string; file: SessionFileIdentity }
 	| { type: "family_deliver"; delivery: AgentMessageDelivery }
 	| {
 			type: "mesh_deliver";
@@ -172,7 +146,7 @@ export type WorkerCommand =
 			cotalId: string;
 			mode: "steer" | "follow_up";
 	  }
-	| { type: "abort"; bindingId?: string }
+	| { type: "abort" }
 	| { type: "wait_for_idle" | "close" };
 export interface WorkerRequest {
 	type?: undefined;
@@ -181,6 +155,7 @@ export interface WorkerRequest {
 }
 // Internal messages travel only on the supervisor's fork IPC channel, never the public socket.
 export type FamilyRequest =
+	| { type: "window_move"; id: string; bindingId: string; operation: HostedWindowOperation }
 	| { type: "family_roots"; id: string }
 	| { type: "family_send"; id: string; target: string; delivery: AgentMessageDelivery }
 	| { type: "session_name_at_open"; id: string; name?: string }
@@ -196,8 +171,227 @@ export type FamilyRequest =
 			message: string;
 			scheduling: AgentMessageSchedulingOptions;
 	  };
-export type WorkerInbound = WorkerRequest | { type: "family_result"; reply: Reply };
-export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | AttachEventFrame;
+export const TERMINAL_INPUT_BYTES = 1024 * 1024;
+export const TERMINAL_INPUT_EVENTS = 4096;
+export const TERMINAL_OUTPUT_BYTES = 16 * 1024;
+export const TERMINAL_LINE_BYTES = 2 * 1024 * 1024;
+export const TERMINAL_BACKLOG_BYTES = 64 * 1024 * 1024;
+export const TERMINAL_OUTPUT_LIMIT_NOTICE =
+	"Window closed: terminal output exceeded 64 MiB. The session still runs. For large transcripts, use fullscreen mode.";
+
+const terminalBinding = { bindingId: Type.String({ minLength: 1, maxLength: 128 }) };
+const bytes = Type.String({ minLength: 1 });
+const questionSequence = Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
+const foregroundRequest = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_action"),
+		sequence: questionSequence,
+		action: Type.Union([
+			Type.Object(
+				{
+					kind: Type.Literal("edit"),
+					bytes: Type.String(),
+					command: Type.Optional(Type.String({ maxLength: 4096 })),
+				},
+				{ additionalProperties: false },
+			),
+			Type.Object({ kind: Type.Literal("suspend") }, { additionalProperties: false }),
+		]),
+	},
+	{ additionalProperties: false },
+);
+export type ForegroundRequest = Static<typeof foregroundRequest>;
+const foregroundResult = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_action_result"),
+		sequence: questionSequence,
+		result: Type.Union([
+			Type.Object({ kind: Type.Literal("edited"), bytes: Type.String() }, { additionalProperties: false }),
+			Type.Object({ kind: Type.Literal("done") }, { additionalProperties: false }),
+			Type.Object(
+				{ kind: Type.Literal("cancelled"), message: Type.Optional(Type.String({ maxLength: 256 })) },
+				{ additionalProperties: false },
+			),
+		]),
+	},
+	{ additionalProperties: false },
+);
+export type ForegroundResult = Static<typeof foregroundResult>["result"];
+const size = {
+	columns: Type.Integer({ minimum: 1, maximum: 1000 }),
+	rows: Type.Integer({ minimum: 1, maximum: 1000 }),
+};
+const terminalInput = Type.Union([
+	foregroundResult,
+	Type.Object(
+		{
+			...terminalBinding,
+			type: Type.Literal("terminal_input"),
+			bytes: Type.Union([bytes, Type.Array(bytes, { minItems: 2, maxItems: TERMINAL_INPUT_EVENTS })]),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object({ ...terminalBinding, type: Type.Literal("terminal_resize"), ...size }, { additionalProperties: false }),
+	Type.Object(
+		{ ...terminalBinding, type: Type.Literal("terminal_question_seen"), sequence: questionSequence },
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			...terminalBinding,
+			type: Type.Literal("terminal_capabilities"),
+			...size,
+			kittyProtocolActive: Type.Boolean(),
+			modifyOtherKeysActive: Type.Boolean(),
+			trueColor: Type.Boolean(),
+			hyperlinks: Type.Boolean(),
+			images: Type.Union([Type.Null(), Type.Literal("kitty"), Type.Literal("iterm2")]),
+		},
+		{ additionalProperties: false },
+	),
+]);
+export type TerminalInput = Static<typeof terminalInput>;
+export type TerminalProfile = Omit<Extract<TerminalInput, { type: "terminal_capabilities" }>, "type" | "bindingId">;
+const terminalOutput = Type.Object(
+	{ ...terminalBinding, type: Type.Literal("terminal_output"), bytes },
+	{ additionalProperties: false },
+);
+export type TerminalOutput = Static<typeof terminalOutput>;
+export const terminalReservation = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_reserved"),
+		id: text,
+		activeSessionId: text,
+	},
+	{ additionalProperties: false },
+);
+export const terminalAttachment = Type.Object(
+	{ ...terminalBinding, activeSessionId: text, sessionId: text },
+	{ additionalProperties: false },
+);
+const terminalQuestion = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_question"),
+		shown: Type.Boolean(),
+		sequence: questionSequence,
+	},
+	{ additionalProperties: false },
+);
+export type TerminalQuestion = Static<typeof terminalQuestion>;
+const terminalMode = Type.Object(
+	{ ...terminalBinding, type: Type.Literal("terminal_mode"), active: Type.Boolean() },
+	{ additionalProperties: false },
+);
+export type TerminalMode = Static<typeof terminalMode>;
+const terminalSettings = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_settings"),
+		overrides: Type.Object(
+			{
+				images: Type.Optional(Type.Union([Type.Null(), Type.Literal("kitty"), Type.Literal("iterm2")])),
+				trueColor: Type.Optional(Type.Boolean()),
+				hyperlinks: Type.Optional(Type.Boolean()),
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{ additionalProperties: false },
+);
+export type TerminalSettings = Static<typeof terminalSettings>["overrides"];
+const terminalStatus = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_status"),
+		status: Type.Object(
+			{
+				state: Type.Union([
+					Type.Literal("idle"),
+					Type.Literal("working"),
+					Type.Literal("blocked"),
+					Type.Literal("done"),
+					Type.Literal("error"),
+					Type.Literal("clear"),
+				]),
+				app: Type.Optional(Type.String({ maxLength: 32 })),
+				kind: Type.Optional(
+					Type.Union([Type.Literal("permission"), Type.Literal("question"), Type.Literal("auth")]),
+				),
+				message: Type.Optional(Type.String({ maxLength: 2048 })),
+			},
+			{ additionalProperties: false },
+		),
+	},
+	{ additionalProperties: false },
+);
+// Internal barriers are not accepted from the foreground socket.
+export type TerminalPaintEnd = { type: "terminal_paint_end"; bindingId: string; sequence: number };
+export type TerminalPaintFlushed = { type: "terminal_paint_flushed"; bindingId: string; sequence: number };
+export type TerminalRenderFrame =
+	| TerminalOutput
+	| TerminalQuestion
+	| TerminalMode
+	| TerminalPaintEnd
+	| ForegroundRequest
+	| Static<typeof terminalSettings>
+	| Static<typeof terminalStatus>;
+const terminalClosed = Type.Object(
+	{
+		...terminalBinding,
+		type: Type.Literal("terminal_closed"),
+		reason: Type.Optional(Type.String({ maxLength: 256 })),
+	},
+	{ additionalProperties: false },
+);
+export type TerminalClosed = Static<typeof terminalClosed>;
+export const terminalWindowOutput = Type.Union([
+	terminalOutput,
+	terminalQuestion,
+	terminalMode,
+	terminalSettings,
+	terminalStatus,
+	terminalClosed,
+	foregroundRequest,
+	Type.Object(
+		{
+			...terminalBinding,
+			type: Type.Literal("terminal_notice"),
+			code: Type.Literal("terminal_input_too_large"),
+			message: Type.String({ maxLength: 256 }),
+		},
+		{ additionalProperties: false },
+	),
+]);
+export const TERMINAL_INPUT_LIMIT_NOTICE = "Input exceeds 1 MiB and was not sent.";
+
+export function decodeTerminalInput(frame: unknown): { frame: TerminalInput; oversized: boolean } {
+	if (!Check(terminalInput, frame)) throw new DaemonError("invalid_terminal_frame", "Invalid terminal frame");
+	if (frame.type === "terminal_action_result" && frame.result.kind === "edited") {
+		const oversized = decodeTerminalBytes(frame.result.bytes).byteLength > TERMINAL_INPUT_BYTES;
+		return { frame, oversized };
+	}
+	if (frame.type !== "terminal_input") return { frame, oversized: false };
+	const events = Array.isArray(frame.bytes) ? frame.bytes : [frame.bytes];
+	const length = events.reduce((sum, event) => sum + decodeTerminalBytes(event).byteLength, 0);
+	return { frame, oversized: length > TERMINAL_INPUT_BYTES };
+}
+
+export function decodeTerminalBytes(bytes: string): Buffer {
+	const decoded = Buffer.from(bytes, "base64");
+	if (decoded.toString("base64") !== bytes) throw new DaemonError("invalid_terminal_frame", "Invalid terminal bytes");
+	return decoded;
+}
+
+export type WorkerInbound =
+	| WorkerRequest
+	| { type: "family_result"; reply: Reply }
+	| TerminalInput
+	| TerminalPaintFlushed;
+export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | TerminalRenderFrame | TerminalClosed;
 export interface WorkerOpened {
 	opened: true;
 	endpoint: AgentSessionMessageEndpoint;
@@ -222,105 +416,8 @@ export const reply = Type.Union([
 	Type.Object({ id: text, success: Type.Literal(false), code: text, error: text }),
 ]);
 
-// The attached window gets display data, not stored entries, tool arguments, or extension state.
-const blockIndex = Type.Integer({ minimum: 0 });
-const string = Type.String();
-const count = Type.Number();
-const usage = Type.Object({
-	input: count,
-	output: count,
-	cacheRead: count,
-	cacheWrite: count,
-	totalTokens: count,
-	cost: Type.Object({ input: count, output: count, cacheRead: count, cacheWrite: count, total: count }),
-});
-const attachedAssistant = Type.Object({
-	role: Type.Literal("assistant"),
-	api: string,
-	provider: string,
-	model: string,
-	usage,
-	timestamp: count,
-	stopReason: Type.Unsafe<StopReason>({
-		type: "string",
-		enum: ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"],
-	}),
-	errorMessage: Type.Optional(string),
-	content: Type.Array(
-		Type.Union([
-			Type.Object({ index: blockIndex, type: Type.Literal("text"), text: string }),
-			Type.Object({ index: blockIndex, type: Type.Literal("thinking"), thinking: string }),
-		]),
-	),
-});
-const attachedMessage = Type.Union([
-	attachedAssistant,
-	Type.Object({ role: Type.Union([Type.Literal("user"), Type.Literal("notice")]), text: string }),
-]);
-export type AttachedAssistant = Static<typeof attachedAssistant>;
-export type AttachedMessage = Static<typeof attachedMessage>;
-const rpcRequest = { type: Type.Literal("extension_ui_request"), id: text, title: string };
-const timeout = Type.Optional(Type.Number());
-const dialogRequest = Type.Union([
-	Type.Object({ ...rpcRequest, method: Type.Literal("select"), options: Type.Array(string), timeout }),
-	Type.Object({ ...rpcRequest, method: Type.Literal("confirm"), message: string, timeout }),
-	Type.Object({ ...rpcRequest, method: Type.Literal("input"), placeholder: Type.Optional(string), timeout }),
-	Type.Object({ ...rpcRequest, method: Type.Literal("editor"), prefill: Type.Optional(string) }),
-]);
-const rpcNotify = Type.Object({
-	type: rpcRequest.type,
-	id: text,
-	method: Type.Literal("notify"),
-	message: string,
-	notifyType: Type.Optional(Type.Union([Type.Literal("info"), Type.Literal("warning"), Type.Literal("error")])),
-});
-export const attachmentSnapshot = Type.Object({
-	bindingId: text,
-	activeSessionId: text,
-	sessionId: text,
-	name: Type.Optional(string),
-	draft: Type.Optional(string),
-	history: Type.Array(attachedMessage),
-	runActive: Type.Boolean(),
-	dialogs: Type.Array(dialogRequest),
-	partial: Type.Optional(attachedAssistant),
-});
-export type AttachmentSnapshot = Static<typeof attachmentSnapshot>;
-const assistantDelta = Type.Object({
-	type: Type.Literal("assistant_delta"),
-	index: blockIndex,
-	blockType: Type.Union([Type.Literal("text"), Type.Literal("thinking")]),
-	delta: string,
-});
-export const attachEventFrame = Type.Object({
-	type: Type.Literal("attach_event"),
-	bindingId: text,
-	event: Type.Union([
-		Type.Object({ type: Type.Literal("assistant_start"), message: attachedAssistant }),
-		assistantDelta,
-		Type.Object({ type: Type.Literal("message"), message: attachedMessage }),
-		Type.Object({ type: Type.Literal("name"), name: Type.Optional(string) }),
-		Type.Object({ type: Type.Literal("run_state"), active: Type.Boolean() }),
-		Type.Object({ type: Type.Literal("ui_request"), request: Type.Union([dialogRequest, rpcNotify]) }),
-		Type.Object({ type: Type.Literal("ui_dismiss"), id: text }),
-	]),
-});
-export type AttachEventFrame = Static<typeof attachEventFrame>;
-
-// Provider partials are shared mutable objects. Track only deltas observed at the session boundary.
-export function appendAssistantDelta(
-	message: AttachedAssistant,
-	{ index, blockType, delta }: Static<typeof assistantDelta>,
-) {
-	const existing = message.content.find((block) => block.index === index);
-	if (existing?.type === "text" && blockType === "text") existing.text += delta;
-	else if (existing?.type === "thinking" && blockType === "thinking") existing.thinking += delta;
-	else if (blockType === "text") message.content.push({ index, type: "text", text: delta });
-	else message.content.push({ index, type: "thinking", thinking: delta });
-}
-
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" | "attach" | "move" | "delete" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "delete" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -329,7 +426,6 @@ export function requiresMatchingLocations(command: Command): command is Location
 		command.type === "create" ||
 		command.type === "prompt" ||
 		command.type === "attach" ||
-		command.type === "move" ||
 		command.type === "delete" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||
@@ -356,18 +452,29 @@ export function workerLocationFrame(locations: ResolvedLocations) {
 }
 
 /** Yield only LF-terminated JSONL frames. Raw U+2028/U+2029 are valid in JSON strings. */
-export async function* readSocketLines(socket: Socket): AsyncGenerator<string> {
+export async function* readSocketLines(socket: Socket, maxBytes?: () => number | undefined): AsyncGenerator<string> {
 	socket.setEncoding("utf8");
 	let buffer = "";
+	let bytes = 0;
+	function append(part: string) {
+		const limit = maxBytes?.();
+		if (limit !== undefined) {
+			bytes += Buffer.byteLength(part);
+			if (bytes > limit) throw new DaemonError("terminal_frame_too_large", "Window frame exceeds the wire limit");
+		}
+		buffer += part;
+	}
 	for await (const chunk of socket as AsyncIterable<string>) {
 		let start = 0;
 		for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
-			const line = buffer + chunk.slice(start, end);
+			append(chunk.slice(start, end));
+			const line = buffer;
 			buffer = "";
+			bytes = 0;
 			start = end + 1;
 			yield line.endsWith("\r") ? line.slice(0, -1) : line;
 		}
-		buffer += chunk.slice(start);
+		append(chunk.slice(start));
 	}
 }
 

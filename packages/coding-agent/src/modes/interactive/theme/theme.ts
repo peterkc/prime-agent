@@ -559,7 +559,11 @@ function loadTheme(name: string, mode?: TerminalColorMode): Theme {
 	if (name === SYSTEM_THEME_NAME) return createSystemTheme(mode);
 	const registeredTheme = registeredThemes.get(name);
 	if (registeredTheme) {
-		return registeredTheme;
+		const activeMode = mode ?? getTerminalColorMode();
+		if (!registeredTheme.sourcePath || registeredTheme.getColorMode() === activeMode) return registeredTheme;
+		const theme = loadThemeFromPath(registeredTheme.sourcePath, activeMode);
+		theme.sourceInfo = registeredTheme.sourceInfo;
+		return theme;
 	}
 	const themeJson = loadThemeJson(name);
 	return createTheme(themeJson, mode);

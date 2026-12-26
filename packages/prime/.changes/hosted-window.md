@@ -1,0 +1,2 @@
+- Changed daemon attach to show the full Pi interface, keep drafts and dialogs across reconnects, and switch hosted sessions without resending input.
+- Added hosted session-picker rename and delete with transcript ownership checks.

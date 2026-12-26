@@ -37,11 +37,17 @@ A daemon worker holds the writer lease for its transcript. After a supervisor cr
 
 ### Attach a terminal window
 
-Run `pi-agent daemon attach ID_OR_NAME` from an interactive terminal. The window sends prompts to the existing worker rather than opening a second writer. Use Escape to stop the current run. Use `/quit` to close only the window. Ctrl+D also closes it when the editor is empty. The daemon keeps the session.
+Run `pi-agent daemon attach ID_OR_NAME` from an interactive terminal. The worker runs the full Pi interface and keeps the session's only transcript writer. The window relays keys and draws the worker's output. Use Escape to stop the current run and hold pending input. Use `/quit` or Ctrl+D with an empty editor to close only the window. The worker keeps running, and an ordinary open dialog, draft and pending input remain available on reattach. If the worker restarts, reopen the window; it does not resend input.
 
-The window uses the default theme and shows a notice if the selected theme is available only through the `themes` setting or a package.
+In a hosted window, pasting a clipboard image inserts its temporary path and attaches the image when you send the draft with that path still in it. Plain Pi inserts the path only.
 
-The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` create another hosted session and move the window. `/name` renames the current one.
+Terminal output can queue up to 64 MiB of encoded data at each relay hop. A repaint that exceeds the limit closes the window, not the session. For a large transcript, set `"tuiMode": "fullscreen"` in the session's settings before starting its worker. Fullscreen sends only the visible portion of the transcript, rather than replaying the whole regular-mode scrollback.
+
+The worker uses the session's loaded settings and themes, including themes loaded through the `themes` setting. A missing theme shows a warning and falls back to the system theme. Reattaching does not reload settings. `/reload` picks up an edited theme setting only if no theme was chosen in that session or set at launch with `--use-theme`.
+
+The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` move the window to another hosted session; `/import` opens the original file in place. `/name` renames the current session. If a move fails, the source keeps its draft and any waiting session dialog. While the target opens, the window drops keystrokes except answers to the target's displayed startup question. If a new target opens but the window cannot move, the target may remain hosted.
+
+The session picker can rename a transcript through its owner or under a transcript lease. It refuses to delete any transcript on the daemon roster, even if its worker is stopped. Use `pi-agent daemon delete` for an eligible hosted root. For an unhosted transcript, the picker uses Pi's ordinary delete action after taking the lease.
 
 ### Stop or delete a session
 

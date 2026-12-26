@@ -1,8 +1,19 @@
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+} from "../src/core/agent-session-runtime.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -47,6 +58,66 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 		super.stop();
 	}
 }
+
+it("emits plain startup extension events once and in order", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-tui-start-")));
+	const events: string[] = [];
+	const terminal = new RecordingTerminal();
+	try {
+		const modelRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: join(dir, "models.json"),
+		});
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd, sessionManager, sessionStartEvent }) => {
+				const services = await createAgentSessionServices({
+					cwd,
+					agentDir: dir,
+					modelRuntime,
+					resourceLoaderOptions: {
+						extensionFactories: [
+							(pi) => {
+								pi.on("session_start", (event, ctx) => {
+									events.push(`${event.reason}:${ctx.hasUI}`);
+									ctx.ui.setWidget("test", ["startup widget"]);
+								});
+								pi.on("resources_discover", (event, ctx) => {
+									events.push(`resources:${event.reason}:${ctx.hasUI}`);
+								});
+							},
+						],
+					},
+				});
+				return {
+					...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })),
+					services,
+					diagnostics: services.diagnostics,
+				};
+			},
+			{ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir) },
+		);
+		const view = new InteractiveMode(runtime, { terminal });
+		try {
+			await view.init();
+			await view.init();
+			expect(events).toEqual(["startup:true", "resources:startup:true"]);
+			expect(terminal.writes.join("")).toContain("startup widget");
+		} finally {
+			view.stop();
+			await runtime.dispose();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("does not query terminal colors when an injected terminal is detached", async () => {
+	const terminal = Object.assign(new RecordingTerminal(), { isAvailable: false });
+	const ui = createInteractiveTui({ tuiMode: "regular", showHardwareCursor: false, logDirectory: "/tmp", terminal });
+	const pending = ui.queryTerminalColors({ timeoutMs: 100 });
+	expect(terminal.writes).toEqual([]);
+	await expect(pending).resolves.toEqual({});
+});
 
 describe("createInteractiveTui", () => {
 	it("selects the alternate-screen renderer only when requested", async () => {

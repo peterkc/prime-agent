@@ -1,40 +1,50 @@
 import { fork, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
+	watch,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, createConnection, createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { ENV_AGENT_DIR, resolveLocations, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
-import { Check } from "typebox/value";
+import { crc32, deflateSync } from "node:zlib";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	CONFIG_DIR_NAME,
+	ENV_AGENT_DIR,
+	ProjectTrustStore,
+	resolveLocations,
+	type SessionEntry,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
 import { expect, it, type TestContext, vi } from "vitest";
 import {
-	type AttachEventFrame,
-	attachEventFrame,
-	attachmentSnapshot,
 	type Command,
 	type Descriptor,
 	greeting,
-	reply,
+	type Reply,
 	request,
+	TERMINAL_BACKLOG_BYTES,
+	type WorkerInbound,
+	type WorkerOutbound,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
-import { whileWorkersLive, wire } from "./wire.ts";
+import { attachWireWindow, whileWorkersLive, wire, wirePaint } from "./wire.ts";
 
 // test-policy: allow explicit-test-timeout -- CI and fork-pr-check bound the run, not individual rows. Direct Vitest runs have no whole-run limit.
 vi.setConfig({ testTimeout: 0, hookTimeout: 0 });
@@ -45,11 +55,18 @@ async function fixture(
 	{ onTestFinished }: TestContext,
 	options: {
 		cancelSwitch?: true;
+		vetoQuestion?: true;
+		stopDialog?: "confirm" | "select" | "custom";
+		stopDialogAction?: "abort" | "compact";
 		holdSwitch?: true;
 		finishCompaction?: true;
+		holdCompaction?: true;
+		retryWitness?: true;
 		sourceName?: string;
 		hostedModels?: true;
+		clipboardImage?: true;
 		seedHistory?: false;
+		hostedChild?: true;
 	} = {},
 ) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
@@ -57,10 +74,12 @@ async function fixture(
 	const releaseSwitch = Promise.withResolvers<void>();
 	const releaseBeforeStart = Promise.withResolvers<void>();
 	const releaseCompactionReport = Promise.withResolvers<void>();
+	const releaseCompaction = Promise.withResolvers<void>();
 	onTestFinished(async () => {
 		releaseSwitch.resolve();
 		releaseBeforeStart.resolve();
 		releaseCompactionReport.resolve();
+		releaseCompaction.resolve();
 		try {
 			for (const cleanup of cleanups.reverse()) await cleanup();
 		} finally {
@@ -71,21 +90,45 @@ async function fixture(
 	const agent = join(dir, "agent");
 	const path = join(dir, "daemon", "test.sock");
 	const trace = join(dir, "extension.log");
+	const clipboardImage = options.clipboardImage ? testPng(1, 1) : undefined;
+	const clipboardAddon = join(dir, "clipboard-addon.cjs");
+	if (clipboardImage)
+		writeFileSync(
+			clipboardAddon,
+			`
+		const extensions = require("node:module")._extensions;
+		const load = extensions[".node"];
+		extensions[".node"] = (module, file) => {
+			if (!/(?:darwin|win32|linux)-platform(?:-x11)?\\.node$/.test(file)) return load(module, file);
+			module.exports = {
+				getText: async () => null,
+				getFilePaths: async () => null,
+				getImage: async () => Buffer.from(${JSON.stringify(clipboardImage)}, "base64"),
+			};
+		};
+	`,
+		);
 	const env = {
 		HOME: dir,
 		TMPDIR: dir,
 		[ENV_AGENT_DIR]: agent,
 		PI_AGENT_HOME: dir,
 		PI_AGENT_DAEMON_SOCKET: path,
-		PI_AGENT_KERNEL_VENV: join(dir, "kernel"),
+		PI_AGENT_KERNEL_VENV: options.hostedChild
+			? fileURLToPath(new URL("../../runtime/.venv", import.meta.url))
+			: join(dir, "kernel"),
 	};
 	for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
 	const releaseStream = Promise.withResolvers<void>();
 	const toolStarted = Promise.withResolvers<void>();
+	const childTurn = Promise.withResolvers<void>();
+	const parentTurn = Promise.withResolvers<void>();
 	const compactionStarted = Promise.withResolvers<void>();
 	const compactionCommitted = Promise.withResolvers<void>();
 	const switchEntered = Promise.withResolvers<void>();
 	const calls: string[] = [];
+	const toolLists = new Map<string, string[]>();
+	const promptImages = new Map<string, string[]>();
 	const routed: Array<{ route: string; model: string; effort?: string | number }> = [];
 	const workerErrors = new Map<number, string>();
 	const provider = createServer(async (incoming, response) => {
@@ -108,6 +151,10 @@ async function fixture(
 		}
 		if (incoming.url === "/compaction-started") {
 			compactionStarted.resolve();
+			if (options.holdCompaction) {
+				await releaseCompaction.promise;
+				response.end();
+			}
 			return;
 		}
 		if (incoming.url === "/tool-started") {
@@ -161,6 +208,22 @@ async function fixture(
 		const content = payload.messages.at(-1).content;
 		const text: string = typeof content === "string" ? content : content[0].text;
 		calls.push(text);
+		if (options.retryWitness && text === "retry witness") {
+			response.writeHead(503, { "content-type": "application/json" });
+			response.end(JSON.stringify({ error: { message: "The service is temporarily unavailable" } }));
+			return;
+		}
+		if (clipboardImage)
+			promptImages.set(
+				text,
+				(typeof content === "string" ? [] : content)
+					.filter((part: { type: string }) => part.type === "image_url")
+					.map((part: { image_url: { url: string } }) => part.image_url.url),
+			);
+		toolLists.set(
+			text,
+			(payload.tools ?? []).map((tool: { function: { name: string } }) => tool.function.name),
+		);
 		const chunk = (delta: object, finish_reason: string | null) =>
 			`data: ${JSON.stringify({
 				id: "local",
@@ -169,7 +232,26 @@ async function fixture(
 				choices: [{ index: 0, delta, finish_reason }],
 			})}\n\n`;
 		response.setHeader("content-type", "text/event-stream");
-		if (text === "split" || text === "split-unicode") {
+		if (options.hostedChild && text === "spawn a held child") {
+			const call = {
+				index: 0,
+				id: "fixture-child-kernel-call",
+				type: "function",
+				function: {
+					name: "ipython",
+					arguments: JSON.stringify({ code: "await rlm.spawn('detached child turn', name='detach-test-child')" }),
+				},
+			};
+			response.end(`${chunk({ tool_calls: [call] }, "tool_calls")}data: [DONE]\n\n`);
+		} else if (options.hostedChild && text === "detached child turn") {
+			childTurn.resolve();
+			await releaseStream.promise;
+			response.end(`${chunk({ content: "child kept running" }, "stop")}data: [DONE]\n\n`);
+		} else if (options.hostedChild && payload.messages.at(-1).role === "tool") {
+			parentTurn.resolve();
+			await releaseStream.promise;
+			response.end(`${chunk({ content: "parent kept running" }, "stop")}data: [DONE]\n\n`);
+		} else if (text === "split" || text === "split-unicode") {
 			response.write(chunk({ content: text === "split" ? "stream-first" : "initial\u2028unicode-delta" }, null));
 			await releaseStream.promise;
 			response.end(`${chunk({ content: " stream-last" }, "stop")}data: [DONE]\n\n`);
@@ -213,6 +295,12 @@ async function fixture(
 	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
 		agentMessageTransport: "native",
 	});
+	if (clipboardImage) {
+		const models = join(agent, "models.json");
+		const config = JSON.parse(readFileSync(models, "utf8"));
+		config.providers.local.models[0].input = ["text", "image"];
+		writeFileSync(models, JSON.stringify(config));
+	}
 	const meridianPath = join(agent, "extensions", "meridian-fixture.ts");
 	const meridianModel = {
 		id: "claude-opus-5-5",
@@ -255,6 +343,9 @@ async function fixture(
 		JSON.stringify({
 			...JSON.parse(readFileSync(settingsPath, "utf8")),
 			compaction: { enabled: false, keepRecentTokens: 1 },
+			...(options.retryWitness
+				? { retry: { enabled: true, maxRetries: 1, baseDelayMs: 30_000, provider: { maxRetries: 0 } } }
+				: {}),
 		}),
 	);
 	writeFileSync(
@@ -266,7 +357,7 @@ export default (pi) => {
     pi.on("session_start", () => { write("started"); });
     pi.on("input", async ({text}, ctx) => {
         write(text);
-        if (text !== "hold input hook") return;
+        if (text !== "hold input hook" && !(${options.clipboardImage === true} && text.startsWith("hold input hook "))) return;
         ctx.ui.notify("Waiting in input hook");
         await fetch(${JSON.stringify(`${origin}/before-start`)});
         ctx.ui.notify("Released input hook");
@@ -287,12 +378,23 @@ export default (pi) => {
     pi.registerCommand("host-notice", { handler: async () => {
         pi.sendMessage({customType:"attach-fixture",content:"host-only notice",display:true}, { triggerTurn: false });
     } });
-    pi.on("session_before_switch", async () => {
+    const vetoQuestion = async (_event, ctx) => {
+        if (!${options.vetoQuestion === true}) return;
+        const answer = await ctx.ui.confirm("Allow this move?", "Veto witness");
+        write("veto answer: " + answer);
+        return { cancel: !answer };
+    };
+    pi.on("session_before_switch", async (event, ctx) => {
         if (${options.cancelSwitch === true}) return { cancel: true };
         if (${options.holdSwitch === true}) await fetch(${JSON.stringify(`${origin}/switch-entered`)});
+        return vetoQuestion(event, ctx);
     });
+    pi.on("session_before_fork", vetoQuestion);
     let cachedUI;
-    pi.registerCommand("fixture-cache-ui", { handler: async (_args, ctx) => { cachedUI = ctx.ui; } });
+    pi.registerCommand("fixture-cache-ui", { handler: async (_args, ctx) => {
+        cachedUI = ctx.ui;
+        ctx.ui.setWidget("fixture-cached", ["Fixture context cached"]);
+    } });
     pi.registerCommand("fixture-use-cached-ui", { handler: async () => {
         const answer = await cachedUI.select("Cached UI question", ["From window two"]);
         write("cached UI answer: " + answer);
@@ -300,6 +402,21 @@ export default (pi) => {
     pi.registerCommand("fixture-window-state", { handler: async (_args, ctx) => {
         const response = await ctx.ui.confirm("Detached fixture", "Must not be shown");
         write("detached context: " + ctx.hasUI + "; confirm: " + response);
+    } });
+    pi.registerCommand("fixture-waiting-question", { handler: async (_args, ctx) => {
+        void fetch(${JSON.stringify(`${origin}/before-start`)}).then(async () => {
+            const answer = await ctx.ui.confirm("Independent question", "Not part of the move");
+            write("independent answer: " + answer);
+            ctx.ui.notify("Independent question answered: " + answer);
+        });
+        ctx.ui.notify("Independent question scheduled");
+    } });
+    pi.registerCommand("fixture-dialog-stack", { handler: async (_args, ctx) => {
+        const first = ctx.ui.input("First pending question");
+        await fetch(${JSON.stringify(`${origin}/before-start`)});
+        const second = await ctx.ui.input("Second pending question");
+        ctx.ui.setWidget("second-result", ["Second question answer: " + second]);
+        ctx.ui.setWidget("first-result", ["First question answer: " + await first]);
     } });
     pi.registerCommand("fixture-timeout", { handler: async (args, ctx) => {
         const answer = await ctx.ui.select("Timeout fixture", ["Answer"], { timeout: args === "string-500" ? "500" : Number(args) });
@@ -312,11 +429,19 @@ export default (pi) => {
     } });
     pi.registerCommand("try-replacement", { handler: async (_args, ctx) => {
         const results = [];
-        for (const action of [() => ctx.newSession(), () => ctx.fork("missing"), () => ctx.switchSession("missing")]) {
-            try { await action(); results.push("unexpected success"); }
+        const callback = async () => write("extension replacement callback ran");
+        for (const action of [
+            () => ctx.newSession({setup: callback, withSession: callback}),
+            () => ctx.fork(ctx.sessionManager.getLeafId(), { position: "at", withSession: callback }),
+            () => ctx.switchSession(ctx.sessionManager.getSessionFile(), { withSession: callback }),
+        ]) {
+            try { results.push((await action()).cancelled ? "cancelled" : "unexpected success"); }
             catch (error) { results.push(error.message); }
         }
-        pi.sendMessage({ customType: "extension-refusal", content: results.join(" | "), display: true }, { triggerTurn: false });
+        write("extension replacement: " + results.join(" | "));
+        if (results.some((result) => result !== "cancelled"))
+            pi.sendMessage({ customType: "extension-refusal", content: results.join(" | "), display: true }, { triggerTurn: false });
+        else ctx.ui.setWidget("extension-refusal", ["Extension replacement: " + results.join(" | ")]);
     } });
     pi.registerCommand("start-compact", { handler: async (args, ctx) => {
         const finished = () => pi.sendMessage({ customType: "fixture", content: "compact operation finished", display: true }, { triggerTurn: false });
@@ -324,9 +449,10 @@ export default (pi) => {
         if (args === "with-dialog") ctx.ui.notify("Fixture compaction requested");
     } });
     pi.on("session_before_compact", async ({ signal, preparation }) => {
-        if (${options.finishCompaction === true}) return { compaction: { summary: "fixture compaction summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+        const result = { compaction: { summary: "fixture compaction summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+        if (${options.finishCompaction === true}) return result;
         try { await fetch(${JSON.stringify(`${origin}/compaction-started`)}, { signal }); } catch (error) { if (!signal.aborted) throw error; }
-        return { cancel: true };
+        return ${options.holdCompaction === true} && !signal.aborted ? result : { cancel: true };
     });
     pi.on("session_compact", async () => {
         if (${options.finishCompaction === true}) await fetch(${JSON.stringify(`${origin}/compaction-committed`)});
@@ -339,7 +465,11 @@ export default (pi) => {
         async execute(_id, _params, signal, _update, ctx) {
             const finish = (text) => ({ content: [{ type: "text", text }], details: {}, terminate: true });
             if (!ctx.hasUI) return finish("No window");
-            const custom = await ctx.ui.custom(() => { write("factory ran"); });
+            const custom = await ctx.ui.custom((_tui, _theme, _keys, done) => {
+                write("factory ran");
+                done(undefined);
+                return { render: () => [], invalidate() {} };
+            });
             if (custom !== undefined) return finish("Unexpected custom result");
             const saved = ctx.sessionManager.getBranch().findLast((entry) => entry.type === "custom" && entry.customType === "fixture-saved-answer");
             const first = saved?.data ?? await ctx.ui.select("Fixture first question", ["Choice A", "Defer"], { signal });
@@ -353,17 +483,19 @@ export default (pi) => {
             return finish(second === undefined ? "Cancelled" : "Submitted: " + first + "; " + second);
         }
     });
-    let abortDialogRun;
-    pi.on("tool_call", (event, ctx) => {
-        if (event.toolName === "fixture_stop_dialog") abortDialogRun = () => ctx.abort();
-    });
-    pi.registerCommand("fixture-abort", { handler: async (_args, ctx) => {
-        abortDialogRun();
-        ctx.ui.notify("Fixture abort requested");
-    } });
     pi.registerTool({ name: "fixture_stop_dialog", label: "Stop dialog fixture", description: "Ask without an abort signal", parameters: { type: "object", properties: {} },
         async execute(_id, _params, _signal, _update, ctx) {
-            const first = await ctx.ui.select("Stop dialog fixture", ["Answer"]);
+            const mode = ${JSON.stringify(options.stopDialog ?? "select")};
+            const action = ${JSON.stringify(options.stopDialogAction ?? "none")};
+            if (action !== "none") void fetch(${JSON.stringify(`${origin}/before-start`)}).then(() => {
+                if (action === "abort") ctx.abort();
+                else ctx.compact({ onComplete: () => ctx.ui.setWidget("compaction-result", ["Compaction after cancelling dialog"]) });
+            });
+            const title = "Stop dialog " + mode + " fixture";
+            const first = await (mode === "confirm" ? ctx.ui.confirm(title, "Approve only on explicit input") :
+                mode === "custom" ? ctx.ui.custom((_tui, _theme, _keys, done) => ({
+                    render: () => [title], handleInput: () => done(true), invalidate() {},
+                })) : ctx.ui.select(title, ["Answer"]));
             const second = await ctx.ui.select("Must not open while stopping", ["Answer"]);
             write("Stop dialog result: " + first + "; next: " + second);
             return { content: [], details: {} };
@@ -378,17 +510,6 @@ export default (pi) => {
 };`,
 	);
 	const workers = new Map<number, ReturnType<typeof fork>>();
-	let stopNotices = 0;
-	function countStopNotice(frame: unknown) {
-		if (
-			Check(attachEventFrame, frame) &&
-			frame.event.type === "message" &&
-			frame.event.message.role === "notice" &&
-			frame.event.message.text === "Run stopped."
-		) {
-			stopNotices++;
-		}
-	}
 	const send = (command: Command) => request(command, agent, path);
 	let daemon: Promise<void> | undefined;
 	async function startDaemon() {
@@ -397,11 +518,16 @@ export default (pi) => {
 			() => {
 				const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
 					cwd: dir,
-					env: { ...env, PATH: process.env.PATH, USER: process.env.USER, PI_OFFLINE: "1" },
+					env: {
+						...env,
+						PATH: process.env.PATH,
+						USER: process.env.USER,
+						PI_OFFLINE: "1",
+						...(clipboardImage && process.platform === "linux" ? { DISPLAY: ":synthetic-clipboard" } : {}),
+					},
 					stdio: ["ignore", "ignore", options.hostedModels ? "pipe" : "inherit", "ipc"],
-					execArgv: [],
+					execArgv: clipboardImage ? ["--require", clipboardAddon] : [],
 				});
-				child.on("message", countStopNotice);
 				const pid = child.pid;
 				if (pid !== undefined) {
 					workers.set(pid, child);
@@ -457,10 +583,13 @@ export default (pi) => {
 		transcript,
 		trace,
 		calls,
+		toolLists,
+		promptImages,
+		clipboardImage,
 		routed,
 		workerErrors,
-		stopNoticeCount: () => stopNotices,
 		configureMeridian,
+		stopDaemon,
 		async restartDaemon() {
 			await stopDaemon();
 			await startDaemon();
@@ -471,7 +600,11 @@ export default (pi) => {
 		cleanups,
 		releaseStream,
 		releaseBeforeStart,
+		releaseCompaction,
+		shellBarrier: `${origin}/before-start`,
 		toolStarted: toolStarted.promise,
+		childTurn: childTurn.promise,
+		parentTurn: parentTurn.promise,
 		compactionStarted: compactionStarted.promise,
 		compactionCommitted: compactionCommitted.promise,
 		releaseCompactionReport,
@@ -488,24 +621,7 @@ async function attach(
 	locations: Record<string, string>,
 	sessionId = activeSessionId,
 ) {
-	client.send("attach", { type: "attach", activeSessionId }, ["attach", "matching_locations"], locations);
-	const result = await client.read();
-	expect(result).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId } });
-	if (!Check(reply, result) || !result.success || !Check(attachmentSnapshot, result.data))
-		throw new Error("Invalid attachment snapshot");
-	return result.data;
-}
-
-async function readThrough(client: Client, until: (event: AttachEventFrame["event"]) => boolean) {
-	const frames: AttachEventFrame[] = [];
-	for (;;) {
-		const frame = await client.read();
-		if (Check(attachEventFrame, frame)) {
-			frames.push(frame);
-			if (until(frame.event)) return frames;
-		} else if (!Check(reply, frame) || !frame.success)
-			throw new Error(`Unexpected attach frame: ${JSON.stringify(frame)}`);
-	}
+	return attachWireWindow(client, activeSessionId, locations, sessionId);
 }
 
 it("refuses mismatched, absent and competing claims and prompts, but keeps operator abort available", async (ctx) => {
@@ -513,121 +629,490 @@ it("refuses mismatched, absent and competing claims and prompts, but keeps opera
 	const { activeSessionId, locations } = f;
 	const other = await f.connect();
 	const before = f.transcript();
-	other.send("wrong", { type: "attach", activeSessionId }, undefined, {
+	other.send("wrong", { type: "attach", activeSessionId, window: true }, undefined, {
 		...locations,
 		productHome: join(f.dir, "other"),
 	});
 	expect(await other.read()).toMatchObject({ id: "wrong", success: false, code: "location_mismatch" });
-	other.send("absent", { type: "attach", activeSessionId: "absent" }, undefined, locations);
+	other.send("absent", { type: "attach", activeSessionId: "absent", window: true }, undefined, locations);
 	expect(await other.read()).toMatchObject({ id: "absent", success: false, code: "command_not_dispatched" });
-
 	const window = await f.connect();
-	const { bindingId, runActive } = await attach(window, activeSessionId, locations);
-	expect(runActive).toBe(false);
-	window.send("idle-escape", { type: "abort", activeSessionId, bindingId }, undefined, locations);
-	expect(await window.read()).toEqual({ id: "idle-escape", success: true, data: { aborted: false } });
-	expect(existsSync(`${f.root.sessionPath}.held-inputs.json`)).toBe(false);
-	other.send("claim", { type: "attach", activeSessionId }, undefined, locations);
+	const attached = await attach(window, activeSessionId, locations);
+	other.send("claim", { type: "attach", activeSessionId, window: true }, undefined, locations);
 	expect(await other.read()).toMatchObject({ id: "claim", success: false, code: "session_already_active" });
 	await expect(f.send({ type: "prompt", activeSessionId, message: "plain competitor" })).rejects.toMatchObject({
 		code: "session_already_active",
 	});
 	other.send(
 		"copy",
-		{ type: "prompt", activeSessionId, bindingId, message: "copied competitor" },
+		{ type: "prompt", activeSessionId, bindingId: attached.bindingId, message: "copied competitor" },
 		undefined,
 		locations,
 	);
-	expect(await other.read()).toMatchObject({ id: "copy", success: false, code: "session_already_active" });
+	expect(await other.read()).toMatchObject({ id: "copy", success: false, code: "invalid_command" });
 	expect(f.transcript()).toBe(before);
-
-	window.send("held", { type: "prompt", activeSessionId, bindingId, message: "split" }, undefined, locations);
-	const running = await readThrough(
-		window,
-		(event) => event.type === "assistant_delta" && event.delta === "stream-first",
-	);
-	expect(running).toContainEqual({ type: "attach_event", bindingId, event: { type: "run_state", active: true } });
+	promptInWindow(window, attached, locations, "split");
+	await wirePaint(window, "stream-first");
 	await expect(f.send({ type: "abort", activeSessionId })).resolves.toEqual({ aborted: true });
-	const stopped = await readThrough(
-		window,
-		(event) =>
-			event.type === "message" && event.message.role === "assistant" && event.message.stopReason === "aborted",
-	);
-	expect(stopped.at(-1)).toMatchObject({
-		event: { type: "message", message: { role: "assistant", stopReason: "aborted" } },
-	});
-	const settled = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
-	expect(settled).toContainEqual({ type: "attach_event", bindingId, event: { type: "run_state", active: false } });
-	expect(settled.at(-1)).toMatchObject({
-		event: { type: "message", message: { role: "notice", text: "Run stopped." } },
-	});
-	window.send("next", { type: "prompt", activeSessionId, bindingId, message: "next" }, undefined, locations);
-	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	await wirePaint(window, /Operation aborted|Run stopped/);
+	promptInWindow(window, attached, locations, "next");
+	await wirePaint(window, "answer-next");
 	expect(await f.wait()).toEqual({ text: "answer-next" });
 	expect(f.calls).toEqual(["saved", "split", "next"]);
 });
 
 it("reattaches during streaming with one current partial and displays host extension input", async (ctx) => {
 	const f = await fixture(ctx);
-	const { activeSessionId, locations } = f;
-	const first = await f.connect();
-	const { bindingId } = await attach(first, activeSessionId, locations);
-	first.send("input", { type: "prompt", activeSessionId, bindingId, message: "/host-notice" }, undefined, locations);
-	const notice = await readThrough(first, (event) => event.type === "message" && event.message.role === "notice");
-	expect(notice.at(-1)).toMatchObject({
-		event: { type: "message", message: { role: "notice", text: "host-only notice" } },
-	});
-	first.send("split", { type: "prompt", activeSessionId, bindingId, message: "split" }, undefined, locations);
-	const started = await readThrough(
-		first,
-		(event) => event.type === "assistant_delta" && event.delta === "stream-first",
-	);
-	expect(started.at(-1)).toMatchObject({ event: { type: "assistant_delta", delta: "stream-first" } });
-	await first.end();
-
-	const second = await f.connect();
-	const snap = await attach(second, activeSessionId, locations);
-	expect(snap).not.toHaveProperty("bindingId", bindingId);
-	expect(snap).toMatchObject({
-		runActive: true,
-		history: [
-			{ role: "user", text: "saved" },
-			{ role: "assistant", content: [{ type: "text", text: "answer-saved" }] },
-			{ role: "notice", text: "host-only notice" },
-			{ role: "user", text: "split" },
-		],
-		partial: { role: "assistant", content: [{ type: "text", text: "stream-first" }] },
-	});
+	const first = terminal(f, f.path);
+	await first.rendered("answer-saved");
+	first.send("/host-notice\r");
+	await first.rendered("host-only notice");
+	first.send("split\r");
+	await first.rendered("stream-first");
+	await first.disconnect();
+	const second = terminal(f, f.path);
+	await second.rendered("stream-first");
+	expect(second.output()).toContain("answer-saved");
+	expect(second.output()).toContain("host-only notice");
 	f.releaseStream.resolve();
-	const frames = await readThrough(second, (event) => event.type === "message" && event.message.role === "assistant");
-	expect(frames).toMatchObject([
-		{ bindingId: snap.bindingId, event: { type: "assistant_delta", delta: " stream-last" } },
-		{
-			bindingId: snap.bindingId,
-			event: {
-				type: "message",
-				message: { role: "assistant", content: [{ type: "text", text: "stream-first stream-last" }] },
-			},
-		},
-	]);
+	await second.rendered("stream-first stream-last");
+	await f.wait();
 	expect(f.calls).toEqual(["saved", "split"]);
+	expect(
+		SessionManager.open(f.root.sessionPath)
+			.getEntries()
+			.filter(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.content.some((part) => part.type === "text" && part.text === "stream-first stream-last"),
+			),
+	).toHaveLength(1);
 });
 
-// Relay the test's piped stdin/stdout through a real PTY, waiting on rendered output (not a delay).
-const pty = `
-import errno, fcntl, os, pty, select, struct, sys, termios
+it.for(["create", "reopen"] as const)(
+	"reserves a window before %s and admits only the startup question",
+	async (mode, ctx) => {
+		const f = await fixture(ctx);
+		writeFileSync(
+			join(f.dir, "agent", "extensions", "native-start.js"),
+			`export default function (pi) {
+		pi.on("session_start", async (_event, ctx) => {
+			if (!ctx.hasUI) return;
+			const answer = await ctx.ui.select("Native startup question", ["Continue"]);
+			ctx.ui.setWidget("startup-witness", ["Startup settled: " + answer]);
+		});
+	}`,
+		);
+		if (mode === "reopen") {
+			const oldWorker = f.workers.get(f.root.workerPid)!;
+			const exited = once(oldWorker, "exit");
+			oldWorker.kill("SIGKILL");
+			await exited;
+		}
+		const client = await wire(f.path);
+		try {
+			client.send(
+				"create",
+				mode === "create"
+					? { type: "create", cwd: f.dir, name: "window-first", model: "local/echo", window: true }
+					: { type: "attach", activeSessionId: f.activeSessionId, window: true },
+				["attach"],
+				f.locations,
+			);
+			const reserved = (await client.read()) as { type: string; bindingId: string; activeSessionId: string };
+			expect(reserved).toMatchObject({ type: "terminal_reserved", id: "create" });
+			const { bindingId, activeSessionId } = reserved;
+			const key = (data: string) =>
+				client.sendFrame({ type: "terminal_input", bindingId, bytes: Buffer.from(data).toString("base64") });
+			key("must not become a draft\r");
+			client.sendFrame({
+				type: "terminal_capabilities",
+				bindingId,
+				columns: 120,
+				rows: 24,
+				kittyProtocolActive: false,
+				modifyOtherKeysActive: false,
+				trueColor: true,
+				hyperlinks: false,
+				images: null,
+			});
+			let painted = "";
+			while (true) {
+				const frame = (await client.read()) as {
+					type?: string;
+					bytes?: string;
+					shown?: boolean;
+					sequence?: number;
+				};
+				if (frame.type === "terminal_output") painted += Buffer.from(frame.bytes!, "base64").toString();
+				else if (frame.type === "terminal_question") {
+					expect(frame).toMatchObject({ type: "terminal_question", bindingId, shown: true });
+					expect(painted).toContain("Native startup question");
+					client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: frame.sequence });
+					break;
+				} else expect(["terminal_mode", "terminal_settings", "terminal_status"]).toContain(frame.type);
+			}
+			client.send("early", { type: "prompt", activeSessionId, message: "must not run" }, undefined, f.locations);
+			expect(await client.read()).toMatchObject({ id: "early", success: false, code: "command_not_dispatched" });
+			key("\r");
+			for (;;) {
+				const frame = (await client.read()) as { id?: string };
+				if (frame.id !== "create") continue;
+				expect(frame).toMatchObject({ success: true, data: { activeSessionId, bindingId } });
+				break;
+			}
+			expect(f.calls).not.toContain("must not run");
+			expect(painted).not.toContain("must not become a draft");
+			await client.end();
+			const reopened = await f.connect();
+			reopened.send("reattach", { type: "attach", activeSessionId, window: true }, ["attach"], f.locations);
+			const next = (await reopened.read()) as { type: string; bindingId: string };
+			expect(next).toMatchObject({ type: "terminal_reserved", id: "reattach" });
+			expect(next.bindingId).not.toBe(bindingId);
+			reopened.sendFrame({
+				type: "terminal_capabilities",
+				bindingId: next.bindingId,
+				columns: 120,
+				rows: 24,
+				kittyProtocolActive: false,
+				modifyOtherKeysActive: false,
+				trueColor: true,
+				hyperlinks: false,
+				images: null,
+			});
+			let redrawn = "";
+			while (!redrawn.includes("Startup settled: Continue")) {
+				const frame = (await reopened.read()) as { type?: string; bytes?: string };
+				if (frame.type === "terminal_output") redrawn += Buffer.from(frame.bytes!, "base64").toString();
+			}
+			expect(redrawn).not.toContain("Native startup question");
+			expect(redrawn).not.toContain("must not become a draft");
+		} finally {
+			client.close();
+		}
+	},
+);
+
+it.for(["loss", "kill", "stop"] as const)("cancels an unanswered native startup question on %s", async (end, ctx) => {
+	const f = await fixture(ctx);
+	const witness = join(f.dir, "startup-cancelled");
+	writeFileSync(witness, "pending");
+	const settled = Promise.withResolvers<void>();
+	const observed = watch(witness, () => {
+		if (readFileSync(witness, "utf8") !== "pending") settled.resolve();
+	});
+	try {
+		writeFileSync(
+			join(f.dir, "agent", "extensions", "native-cancel.js"),
+			`
+			import { writeFileSync } from "node:fs";
+			export default function (pi) {
+				pi.on("session_start", async (_event, ctx) => {
+					const answer = await ctx.ui.confirm("Awaiting cancellation", "No answer has been accepted");
+					writeFileSync(${JSON.stringify(witness)}, String(answer));
+				});
+			}
+		`,
+		);
+		const client = await f.connect();
+		client.send(
+			"reserved",
+			{ type: "create", cwd: f.dir, model: "local/echo", window: true },
+			["attach"],
+			f.locations,
+		);
+		const { type, bindingId, activeSessionId } = (await client.read()) as {
+			type: string;
+			bindingId: string;
+			activeSessionId: string;
+		};
+		expect(type).toBe("terminal_reserved");
+		client.sendFrame({
+			type: "terminal_capabilities",
+			bindingId,
+			columns: 120,
+			rows: 24,
+			kittyProtocolActive: false,
+			modifyOtherKeysActive: false,
+			trueColor: true,
+			hyperlinks: false,
+			images: null,
+		});
+		for (;;) {
+			const frame = (await client.read()) as { id?: string; type?: string; sequence?: number };
+			expect(frame.id).toBeUndefined();
+			if (frame.type === "terminal_question") {
+				client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: frame.sequence });
+				break;
+			}
+		}
+		if (end === "loss") await client.end();
+		else if (end === "kill")
+			await expect(f.send({ type: "kill", activeSessionId })).resolves.toEqual({ closed: true });
+		else await f.stopDaemon();
+		await settled.promise;
+		expect(readFileSync(witness, "utf8")).toBe("false");
+		if (end === "kill")
+			expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
+	} finally {
+		observed.close();
+	}
+});
+
+function testPng(width = 1024, height = 1024): string {
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(width, 0);
+	header.writeUInt32BE(height, 4);
+	header[8] = 8;
+	header[9] = 2; // RGB without alpha.
+	const pixels = randomBytes((width * 3 + 1) * height);
+	for (let row = 0; row < height; row++) pixels[row * (width * 3 + 1)] = 0; // No row filter.
+	const chunk = (kind: string, data: Buffer) => {
+		const payload = Buffer.concat([Buffer.from(kind), data]);
+		const length = Buffer.alloc(4);
+		length.writeUInt32BE(data.length);
+		const checksum = Buffer.alloc(4);
+		checksum.writeUInt32BE(crc32(payload));
+		return Buffer.concat([length, payload, checksum]);
+	};
+	return Buffer.concat([
+		Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+		chunk("IHDR", header),
+		chunk("IDAT", deflateSync(pixels, { level: 0 })),
+		chunk("IEND", Buffer.alloc(0)),
+	]).toString("base64");
+}
+
+async function imageHistory(f: Awaited<ReturnType<typeof fixture>>, images: number) {
+	const settings = join(f.dir, "agent", "settings.json");
+	writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), tuiMode: "regular" }));
+	const manager = SessionManager.create(f.dir, join(f.dir, "image-history"));
+	for (let index = 0; index < 96; index++) {
+		manager.appendMessage({ role: "user", content: `Historic message ${index}`, timestamp: Date.now() });
+		manager.appendMessage(fauxAssistantMessage(`Historic answer ${index}`));
+	}
+	const png = testPng();
+	for (let index = 0; index < images; index++) {
+		const call = fauxToolCall("fixture_image", { index });
+		manager.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
+		manager.appendMessage({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "image", mimeType: "image/png", data: png }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	}
+	manager.appendMessage(fauxAssistantMessage("END OF MEASURED TRANSCRIPT"));
+	return (await f.send({
+		type: "create",
+		cwd: f.dir,
+		sessionPath: manager.getSessionFile()!,
+		model: "local/echo",
+	})) as Descriptor & { workerPid: number };
+}
+
+async function imageWindow(f: Awaited<ReturnType<typeof fixture>>, activeSessionId: string, id: string) {
+	const client = await f.connect();
+	client.send(id, { type: "attach", activeSessionId, window: true }, ["attach"], f.locations);
+	const reserved = (await client.read()) as { type: string; bindingId: string };
+	expect(reserved).toMatchObject({ type: "terminal_reserved", id });
+	const { bindingId } = reserved;
+	return {
+		client,
+		bindingId,
+		start: () =>
+			client.sendFrame({
+				type: "terminal_capabilities",
+				bindingId,
+				columns: 120,
+				rows: 24,
+				kittyProtocolActive: false,
+				modifyOtherKeysActive: false,
+				trueColor: true,
+				hyperlinks: false,
+				images: "iterm2",
+			}),
+	};
+}
+
+it("measures full native repaint across a lost paint acknowledgment and a backlogged socket", async (ctx) => {
+	const f = await fixture(ctx);
+	const root = await imageHistory(f, 8);
+	const worker = f.workers.get(root.workerPid)!;
+	const markerFor = new Map<string, ReturnType<typeof Promise.withResolvers<number>>>();
+	const markers: Array<{ bindingId: string; bytes: number }> = [];
+	const secondPaint = Promise.withResolvers<number>();
+	worker.on("message", (frame: WorkerOutbound) => {
+		if (frame.type !== "terminal_paint_end") return;
+		const bytes = Buffer.byteLength(JSON.stringify(frame)) + 1;
+		markers.push({ bindingId: frame.bindingId, bytes });
+		markerFor.get(frame.bindingId)?.resolve(bytes);
+		if (markers.filter(({ bindingId }) => bindingId === frame.bindingId).length === 2) secondPaint.resolve(bytes);
+	});
+	const send = worker.send.bind(worker);
+	const lastResize = Promise.withResolvers<void>();
+	const lost = await imageWindow(f, root.activeSessionId, "lost-paint");
+	const detach = Promise.withResolvers<void>();
+	const sent = vi.spyOn(worker, "send").mockImplementation((frame, ...args) => {
+		const result = Reflect.apply(send, worker, [frame, ...args]);
+		if (
+			typeof frame === "object" &&
+			frame !== null &&
+			"type" in frame &&
+			frame.type === "terminal_resize" &&
+			"columns" in frame &&
+			frame.columns === 131
+		)
+			lastResize.resolve();
+		if (typeof frame === "object" && frame !== null && "command" in frame) {
+			const command = frame.command as { type: string; bindingId?: string };
+			if (command.type === "detach" && command.bindingId === lost.bindingId) detach.resolve();
+		}
+		return result;
+	});
+	const previousPaint = Promise.withResolvers<number>();
+	markerFor.set(lost.bindingId, previousPaint);
+	lost.client.pause();
+	lost.start();
+	await whileWorkersLive(previousPaint.promise, "first paint while reads are paused", worker);
+	const flushedFor = (bindingId: string) =>
+		sent.mock.calls.filter(
+			([frame]) =>
+				typeof frame === "object" &&
+				frame !== null &&
+				"type" in frame &&
+				frame.type === "terminal_paint_flushed" &&
+				"bindingId" in frame &&
+				frame.bindingId === bindingId,
+		);
+	expect(flushedFor(lost.bindingId)).toHaveLength(0);
+	lost.client.close();
+	await detach.promise;
+
+	const slow = await imageWindow(f, root.activeSessionId, "reattach-image-paint");
+	const repaint = Promise.withResolvers<number>();
+	markerFor.set(slow.bindingId, repaint);
+	slow.client.pause();
+	slow.start();
+	await whileWorkersLive(repaint.promise, "reattach paint while reads are paused", worker);
+	for (const columns of [125, 131])
+		slow.client.sendFrame({ type: "terminal_resize", bindingId: slow.bindingId, columns, rows: 24 });
+	// The last resize is already queued on the worker's IPC channel, ahead of the socket paint acknowledgment.
+	await whileWorkersLive(lastResize.promise, "last resize with paused reads", worker);
+	expect(flushedFor(slow.bindingId)).toHaveLength(0);
+	expect(markers.filter(({ bindingId }) => bindingId === slow.bindingId)).toHaveLength(1);
+	slow.client.resume();
+
+	const measurements: Array<{
+		decoded: number;
+		socketBytes: number;
+		ipcBytes: number;
+		largestFrame: number;
+		images: number;
+	}> = [];
+	for (let paint = 0; paint < 2; paint++) {
+		let decoded = 0;
+		let socketBytes = 0;
+		let largestFrame = 0;
+		let foundTail = false;
+		let images = 0;
+		const tail = "END OF MEASURED TRANSCRIPT";
+		let remainder = "";
+		for (;;) {
+			const frame = (await slow.client.read()) as { id?: string; type?: string; bytes?: string; reason?: string };
+			if (frame.type === "terminal_closed") throw new Error(`${frame.reason} after ${socketBytes} encoded bytes`);
+			if (frame.id) expect(frame).toMatchObject({ success: true, data: { bindingId: slow.bindingId } });
+			if (frame.type !== "terminal_output") continue;
+			const bytes = Buffer.from(frame.bytes!, "base64");
+			decoded += bytes.byteLength;
+			socketBytes += Buffer.byteLength(JSON.stringify(frame)) + 1;
+			largestFrame = Math.max(largestFrame, bytes.byteLength);
+			const text = remainder + bytes.toString();
+			const safeEnd = text.length - tail.length;
+			for (const match of text.matchAll(/\x1b\]1337;File=/g)) if (match.index < safeEnd) images++;
+			if (text.includes(tail)) foundTail = true;
+			if (foundTail && text.includes("\x1b[?2026l")) break;
+			remainder = text.slice(Math.max(0, safeEnd));
+		}
+		const markerBytes = await whileWorkersLive(
+			paint === 0 ? repaint.promise : secondPaint.promise,
+			"measured paint marker",
+			worker,
+		);
+		measurements.push({ decoded, socketBytes, ipcBytes: socketBytes + markerBytes, largestFrame, images });
+	}
+	await slow.client.end();
+	for (const draw of measurements) {
+		expect(draw.images).toBe(8);
+		expect(draw.ipcBytes).toBeLessThan(TERMINAL_BACKLOG_BYTES);
+	}
+	expect(measurements.reduce((sum, value) => sum + value.socketBytes, 0)).toBeGreaterThan(TERMINAL_BACKLOG_BYTES);
+	console.log("Regular-mode reattach: 96 prior turns, eight PNG tool results, and forced resize:", measurements);
+});
+
+it("closes an over-limit repaint with recovery instructions without stopping the worker", async (ctx) => {
+	const f = await fixture(ctx);
+	const root = await imageHistory(f, 12);
+	const window = await imageWindow(f, root.activeSessionId, "oversize-image-paint");
+	window.start();
+	for (;;) {
+		const frame = (await window.client.read()) as { type?: string; reason?: string };
+		if (frame.type !== "terminal_closed") continue;
+		expect(frame.reason).toMatch(/64 MiB.*session still runs.*fullscreen/);
+		break;
+	}
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: expect.arrayContaining([{ ...root, state: "running", workerPid: root.workerPid }]),
+	});
+	await expect(f.send({ type: "wait_for_idle", activeSessionId: root.activeSessionId })).resolves.toMatchObject({
+		text: "END OF MEASURED TRANSCRIPT",
+	});
+});
+
+// Relay the test's piped stdin/stdout through a real PTY and record the actual tty attributes.
+const pty = String.raw`
+import errno, fcntl, os, pty, select, signal, struct, sys, termios
+ready_r, ready_w = os.pipe()
 pid, fd = pty.fork()
 if pid == 0:
+    os.close(ready_w)
+    os.read(ready_r, 1)
+    os.close(ready_r)
     os.execv(sys.argv[1], sys.argv[1:])
+os.close(ready_r)
+original_tty = termios.tcgetattr(fd)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
-inputs = [fd, 0]
+os.write(ready_w, b"1")
+os.close(ready_w)
+os.write(1, str(pid).encode() + b" PTY pid\n")
+control = int(os.environ["PTY_CONTROL_FD"])
+inputs = [fd, 0, control]
+input_lost = False
+def child_stopped(_signal, _frame):
+    if os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG):
+        os.write(1, b"PTY foreground stopped\n")
+signal.signal(signal.SIGCHLD, child_stopped)
 try:
     while True:
         ready, _, _ = select.select(inputs, [], [])
+        if control in ready:
+            data = os.read(control, 4096)
+            if not data: inputs.remove(control)
+            for command in data.splitlines():
+                if command == b"resize":
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 33, 113, 0, 0))
+                elif command == b"continue":
+                    os.write(1, b"PTY foreground continued\n")
+                    os.kill(pid, signal.SIGCONT)
         if 0 in ready:
             keys = os.read(0, 65536)
             if keys: os.write(fd, keys)
-            else: break
+            else:
+                input_lost = True
+                break
         if fd in ready:
             data = os.read(fd, 65536)
             if not data: break
@@ -635,21 +1120,44 @@ try:
 except OSError as error:
     if error.errno != errno.EIO: raise
 finally:
-    os.close(fd)
-sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    # The foreground is not stopping any more. Do not let the stop handler run after waitpid reaps it.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    if input_lost:
+        os.close(fd)
+        status = os.waitpid(pid, 0)[1]
+    else:
+        status = os.waitpid(pid, 0)[1]
+        restored = termios.tcgetattr(fd) == original_tty
+        os.write(1, b"\nPTY attributes restored\n" if restored else b"\nPTY attributes changed\n")
+        os.close(fd)
+sys.exit(os.waitstatus_to_exitcode(status))
 `;
 
+const completeWindowRepaint = /\x1b\[\?2026h\x1b\[2J[\s\S]*\x1b\[\?2026l/;
+
 function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target = f.activeSessionId) {
+	return cliTerminal(f, ["daemon", "attach", target, "--socket", path]);
+}
+
+function cliTerminal(
+	f: Awaited<ReturnType<typeof fixture>>,
+	args: string[],
+	environment: Record<string, string> = {},
+	cwd = f.dir,
+) {
 	const python = fileURLToPath(new URL("../../runtime/.venv/bin/python", import.meta.url));
-	const child = spawn(python, ["-c", pty, process.execPath, cliEntry, "daemon", "attach", target, "--socket", path], {
-		cwd: f.dir,
+	const child = spawn(python, ["-c", pty, process.execPath, cliEntry, ...args], {
+		cwd,
+		stdio: ["pipe", "pipe", "pipe", "pipe"],
 		env: {
 			...f.env,
 			PATH: process.env.PATH,
 			USER: process.env.USER,
+			PTY_CONTROL_FD: "3",
 			TERM: "xterm-256color",
 			PI_TRUE_COLOR: "1",
 			PI_OFFLINE: "1",
+			...environment,
 		},
 	});
 	const exit = once(child, "close");
@@ -663,9 +1171,9 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	}
 	child.stdout.on("data", append);
 	child.stderr.on("data", append);
-	async function rendered(text: string | RegExp) {
+	async function rendered(text: string | RegExp, since = 0) {
 		const seen = Promise.withResolvers<void>();
-		const matches = () => (typeof text === "string" ? output.includes(text) : text.test(output));
+		const matches = () => (typeof text === "string" ? output.includes(text, since) : text.test(output.slice(since)));
 		function check() {
 			if (matches()) seen.resolve();
 		}
@@ -688,6 +1196,14 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	return {
 		exit,
 		rendered,
+		get pid() {
+			return rendered(/\d+ PTY pid/).then(() => Number(output.match(/(\d+) PTY pid/)![1]));
+		},
+		control: async (command: "resize" | "continue") => {
+			await new Promise<void>((resolve, reject) =>
+				(child.stdio[3] as Socket).write(`${command}\n`, (error) => (error ? reject(error) : resolve())),
+			);
+		},
 		output: () => output,
 		send: (text: string) => child.stdin.write(text),
 		async disconnect() {
@@ -697,7 +1213,925 @@ function terminal(f: Awaited<ReturnType<typeof fixture>>, path: string, target =
 	};
 }
 
-async function dropPromptReply(f: Awaited<ReturnType<typeof fixture>>) {
+it.for(["composer", "extension"] as const)("opens the real window-side editor from the %s", async (entry, ctx) => {
+	const f = await fixture(ctx);
+	const script = join(f.dir, "editor.cjs");
+	const files = join(f.dir, "editor-witness.json");
+	writeFileSync(
+		script,
+		`
+		const fs = require("node:fs");
+		const path = process.argv[2];
+		fs.writeFileSync(${JSON.stringify(files)}, JSON.stringify({ parent: process.ppid, path, before: fs.readFileSync(path, "utf8"), tty: !!process.stdin.isTTY, resumeToken: !!process.env.OSC7577_TOKEN }));
+		fs.writeFileSync(path, "edited in foreground");
+		process.stdout.write("fixture editor ran on tty\\n");
+	`,
+	);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "foreground-editor.js"),
+		`export default function (pi) {
+		pi.registerCommand("fixture-editor", { handler: async (_args, ctx) => {
+			const answer = await ctx.ui.editor("Extension editor witness", "extension draft");
+			ctx.ui.setWidget("editor-result", ["Received " + answer]);
+		} });
+	}`,
+	);
+	const { activeSessionId, workerPid } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "editor seed",
+	})) as Descriptor & { workerPid: number };
+	const ui = cliTerminal(f, ["daemon", "attach", activeSessionId, "--socket", f.path], {
+		VISUAL: `${process.execPath} ${script}`,
+		OSC7577_TOKEN: "fixture-only-resume-token",
+	});
+	await ui.rendered("answer-editor seed");
+	await ui.rendered(/\x1b\]7577;pid=\d+;?/);
+	if (entry === "extension") {
+		ui.send("/fixture-editor\r");
+		await ui.rendered("Extension editor witness");
+	} else ui.send("composer draft");
+	ui.send("\x07");
+	await ui.rendered(/fixture editor ran on tty|External editor is not available/);
+	expect(ui.output()).toContain("fixture editor ran on tty");
+	await ui.rendered("edited in foreground");
+	const record = JSON.parse(readFileSync(files, "utf8"));
+	expect(record).toMatchObject({ before: `${entry} draft`, tty: true, parent: await ui.pid, resumeToken: false });
+	const resumeReport = ui.output().match(/\x1b\]7577;pid=(\d+):[^\x1b]*?argv=([^:]+):mac=/);
+	expect(Number(resumeReport?.[1])).toBe(await ui.pid);
+	expect(resumeReport?.[2]?.split(",").map((token) => Buffer.from(token, "base64").toString())).toContain(
+		activeSessionId,
+	);
+	expect(record.parent).not.toBe(workerPid);
+	ui.send("\r");
+	await ui.rendered(entry === "extension" ? "Received edited in foreground" : "answer-edited in foreground");
+	expect(existsSync(record.path)).toBe(false);
+});
+
+it("suspends and resumes only the foreground window with its draft and new tty size", async (ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "geometry.js"),
+		`export default function (pi) {
+		pi.registerCommand("fixture-geometry", { handler: async (_args, ctx) => {
+			let dimensions;
+			let action = "no wheel";
+			const result = await ctx.ui.custom((_tui, _theme, _keys, done) => ({
+				render: () => ["Geometry ready " + dimensions],
+				invalidate() {},
+				handleMouse(event) {
+					if (event.type !== "wheel") return;
+					action = "wheel " + (event.wheelDelta < 0 ? "up" : "down");
+					return { handled: true };
+				},
+				handleInput: () => done(dimensions + " " + action),
+			}), { overlay: true, overlayOptions: { width: 40, row: 0, col: 0, visible(c, r) { dimensions = c + "x" + r; return true; } } });
+			ctx.ui.setWidget("geometry", ["Geometry result: " + result]);
+		} });
+	}`,
+	);
+	const { activeSessionId } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "geometry seed",
+	})) as Descriptor;
+	const ui = terminal(f, f.path, activeSessionId);
+	await ui.rendered("answer-geometry seed");
+	ui.send("suspended draft\x1a");
+	await ui.rendered(/PTY foreground stopped|Suspend is not available/);
+	expect(ui.output()).toContain("PTY foreground stopped");
+	await expect(f.send({ type: "wait_for_idle", activeSessionId })).resolves.toMatchObject({
+		text: "answer-geometry seed",
+	});
+	await ui.control("resize");
+	await ui.control("continue");
+	await ui.rendered(/PTY foreground continued[\s\S]*suspended draft/);
+	ui.send("\r");
+	await ui.rendered("answer-suspended draft");
+	ui.send("/fixture-geometry\r");
+	await ui.rendered("Geometry ready");
+	ui.send("\x1b[<64;2;1M\r");
+	await ui.rendered(/Geometry result: [^\x1b]+\x1b/);
+	expect(ui.output()).toContain("Geometry result: 113x33 wheel up");
+});
+
+it.for(["composer", "extension", "suspend"] as const)("cancels a parked %s on window loss", async (action, ctx) => {
+	const f = await fixture(ctx);
+	const path = join(f.dir, "parked.sock");
+	const pipes: Socket[] = [];
+	const proxy = createSocketServer((window) => {
+		const daemon = createConnection(f.path);
+		pipes.push(window, daemon);
+		window.pipe(daemon).pipe(window);
+	});
+	proxy.listen(path);
+	await once(proxy, "listening");
+	f.cleanups.push(async () => {
+		for (const socket of pipes) socket.destroy();
+		await new Promise<void>((resolve) => proxy.close(() => resolve()));
+	});
+	const script = join(f.dir, "parked-editor.cjs");
+	const editorPath = join(f.dir, "parked-editor-path");
+	writeFileSync(
+		script,
+		`
+		const fs = require("node:fs");
+		const path = process.argv[2];
+		fs.writeFileSync(${JSON.stringify(editorPath)}, path);
+		fs.writeFileSync(path, "must not be injected");
+		process.stdout.write("parked editor ready\\n");
+		process.stdin.resume();
+	`,
+	);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "parked-editor.js"),
+		`export default function (pi) {
+		pi.registerCommand("parked-editor", { handler: async (_args, ctx) => {
+			const result = await ctx.ui.editor("Parked extension editor", "extension draft");
+			pi.sendMessage({ customType: "fixture", content: "Parked editor: " + String(result), display: true }, { triggerTurn: false });
+		} });
+	}`,
+	);
+	const { activeSessionId, sessionPath } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "parked seed",
+	})) as Descriptor;
+	const first = cliTerminal(f, ["daemon", "attach", activeSessionId, "--socket", path], {
+		VISUAL: `${process.execPath} ${script}`,
+	});
+	await first.rendered("answer-parked seed");
+	if (action === "extension") {
+		first.send("/parked-editor\r");
+		await first.rendered("Parked extension editor");
+	} else first.send("draft survives");
+	first.send(action === "suspend" ? "\x1a" : "\x07");
+	await first.rendered(action === "suspend" ? "PTY foreground stopped" : "parked editor ready");
+	for (const socket of pipes) socket.destroy();
+	if (action === "suspend") await first.control("continue");
+	await first.exit;
+	if (action !== "suspend") expect(existsSync(readFileSync(editorPath, "utf8"))).toBe(false);
+	const second = terminal(f, f.path, activeSessionId);
+	// The synchronized paint containing the seed ends whether the cancellation worked or not.
+	await second.rendered(/answer-parked seed[\s\S]*\x1b\[\?2026l/);
+	const screen = second.output();
+	if (action === "extension") {
+		expect(screen).toContain("Parked extension editor");
+		expect(screen).toContain("extension draft");
+		expect(screen).not.toContain("must not be injected");
+		second.send("\rinput after cancellation\r");
+	} else {
+		expect(screen).toContain("draft survives");
+		second.send("\r");
+	}
+	await second.rendered(/answer-(?:input after cancellation|draft survives|must not be injected)/);
+	await f.send({ type: "wait_for_idle", activeSessionId });
+	expect(f.calls).toEqual([
+		"saved",
+		"parked seed",
+		action === "extension" ? "input after cancellation" : "draft survives",
+	]);
+	if (action === "extension") {
+		const transcript = readFileSync(sessionPath, "utf8");
+		expect(transcript.match(/Parked editor: extension draft/g)).toHaveLength(1);
+		expect(transcript).not.toContain("must not be injected");
+	}
+});
+
+it.for([
+	["plain", "one write"],
+	["hosted", "one write"],
+	["plain", "two writes"],
+	["hosted", "two writes"],
+] as const)("executes /reload from quickly typed keys in %s Pi (%s)", async ([mode, writes], ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "fast-typed.js"),
+		`export default function (pi) {
+		pi.on("session_start", (event, ctx) => {
+			ctx.ui.setWidget("typed-test", [event.reason === "reload" ? "Typed reload completed" : "Typed fixture ready"]);
+		});
+	}`,
+	);
+	const ui =
+		mode === "plain"
+			? cliTerminal(f, ["--no-session", "--model", "local/echo"])
+			: terminal(
+					f,
+					f.path,
+					(
+						(await f.send({
+							type: "create",
+							cwd: f.dir,
+							model: "local/echo",
+							message: "initial seed",
+						})) as Descriptor
+					).activeSessionId,
+				);
+	await ui.rendered(mode === "plain" ? "Typed fixture ready" : "answer-initial seed");
+	if (writes === "one write") ui.send("/reload\r");
+	else {
+		ui.send("/reload");
+		await ui.rendered("/reload");
+		ui.send("\r");
+	}
+	await ui.rendered(/Typed reload completed|answer-\/reloa[^\s]+/);
+	expect(ui.output()).toContain("Typed reload completed");
+});
+
+it("runs native model, effort, Bash, settings, login and export actions in the hosted window", async (ctx) => {
+	const f = await fixture(ctx, { hostedModels: true });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/model codex-lb/gpt-6.2-sol\r");
+	await window.rendered(/Model: gpt-6.2-sol|Error:/);
+	window.send("\x1b[Z");
+	await window.rendered(/Thinking level: .*\x1b/);
+	window.send("selected model witness\r");
+	await window.rendered(/codex-lb answer|answer-selected model witness/);
+	await f.wait();
+	expect(f.routed).toEqual([{ route: "codex-lb", model: "gpt-6.2-sol", effort: "minimal" }]);
+	window.send("!printf '%s%s' held- bash-witness\r");
+	await window.rendered(/held-bash-witness|Error:/);
+	expect(window.output()).toContain("held-bash-witness");
+	window.send("/settings\r");
+	await window.rendered(/(?:Auto-compact|answer-\/settings)[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("Auto-compact");
+	window.send(" ");
+	await window.rendered(/Auto-compact[^\r\n]*?true[\s\S]*?\x1b\[\?2026l/);
+	window.send("\x1b[27u/login\r");
+	await window.rendered(/Select authentication method:|answer-\/login/);
+	expect(window.output()).toContain("Select authentication method:");
+	const settings = join(f.dir, "agent", "settings.json");
+	expect(JSON.parse(readFileSync(settings, "utf8")).compaction.enabled, window.output()).toBe(true);
+	const exported = join(f.dir, "disposable-export.jsonl");
+	window.send(`\x1b[27u/export ${exported}\r`);
+	await window.rendered(/Session exported to:|Failed to export session:/);
+	expect(readFileSync(exported, "utf8")).toContain("selected model witness");
+});
+
+it.for(["tree", "compact"] as const)("runs native /%s against the hosted transcript", async (command, ctx) => {
+	const f = await fixture(ctx, { finishCompaction: true });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("second branch prompt\r");
+	await window.rendered("answer-second branch prompt");
+	await f.wait();
+	const since = window.output().length;
+	window.send(`/${command}\r`);
+	if (command === "compact") {
+		await f.compactionCommitted;
+		f.releaseCompactionReport.resolve();
+		await window.rendered(/Compacted from|Nothing to compact|Compaction failed/, since);
+		expect(window.output().slice(since)).toContain("Compacted from");
+		const entries = SessionManager.open(f.root.sessionPath).getEntries();
+		expect(entries.findLast((entry) => entry.type === "compaction")?.summary).toBe("fixture compaction summary");
+	} else {
+		await window.rendered(/(?:assistant:|No entries in session|answer-\/tree)[\s\S]*\x1b\[\?2026l/, since);
+		expect(window.output().slice(since)).toContain("assistant:");
+		window.send("\x1b[A\r");
+		await window.rendered(/Summarize branch\?|Already at this point/);
+		expect(window.output()).toContain("Summarize branch?");
+		window.send("\r");
+		await window.rendered(/Navigated to selected point|Navigation cancelled/);
+		expect(window.output()).toContain("Navigated to selected point");
+		window.send("\x15next branch\r");
+		await window.rendered("answer-next branch");
+		await f.wait();
+		const branch = SessionManager.open(f.root.sessionPath).getBranch();
+		expect(JSON.stringify(branch)).toContain("answer-saved");
+		expect(JSON.stringify(branch)).toContain("answer-next branch");
+		expect(JSON.stringify(branch)).not.toContain("second branch prompt");
+	}
+});
+
+it.for(["plain", "hosted"] as const)("records same-read /mcp dismiss and /reload in %s Pi", async (mode, ctx) => {
+	const f = await fixture(ctx);
+	const events = join(f.dir, "mcp-same-read.log");
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "mcp-same-read.js"),
+		`
+		import { appendFileSync } from "node:fs";
+		export default function (pi) {
+			pi.on("session_start", (event) => appendFileSync(${JSON.stringify(events)}, event.reason + "\\n"));
+		}
+	`,
+	);
+	writeFileSync(
+		join(f.dir, "agent", "mcp.json"),
+		JSON.stringify({
+			mcpServers: {
+				disabled: { command: process.execPath, enabled: false },
+			},
+		}),
+	);
+	const { activeSessionId } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "hosted view seed",
+	})) as Descriptor;
+	const window =
+		mode === "plain"
+			? cliTerminal(f, ["--no-session", "--model", "local/echo", "plain view seed"])
+			: terminal(f, f.path, activeSessionId);
+	await window.rendered(mode === "plain" ? "answer-plain view seed" : "answer-hosted view seed");
+	const ready = readFileSync(events, "utf8");
+	window.send("/mcp\r");
+	await window.rendered(/MCP servers[\s\S]*disabled[\s\S]*\x1b\[\?2026l/);
+	const since = window.output().length;
+	window.send("\x1b[27u/reload\r");
+	// This paint shows the composer is back even when the following command was not submitted.
+	await window.rendered(/\x1b\[7m \x1b\[27m[\s\S]*\x1b\[\?2026l/, since);
+	window.send("editor after dismiss\r");
+	await window.rendered(/answer-editor after dismiss|answer-\/reload/);
+	expect(window.output()).toContain("answer-editor after dismiss");
+	expect(readFileSync(events, "utf8"), window.output().slice(since)).toBe(ready);
+});
+
+it("uses the plain native MCP tool list and closes only its own enabled server", async (ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "mcp-reload-witness.js"),
+		`export default function (pi) {
+		pi.on("session_start", (event, ctx) => {
+			if (event.reason === "reload") ctx.ui.setWidget("mcp-reload", ["Native MCP reload initialized"]);
+		});
+	}`,
+	);
+	const project = join(f.dir, "mcp-project");
+	const projectConfigDir = join(project, CONFIG_DIR_NAME);
+	mkdirSync(projectConfigDir, { recursive: true });
+	const log = join(f.dir, "mcp-processes.jsonl");
+	const fixtureSource = new URL("../../../mcp/test/fixtures/stdio-server.mjs", import.meta.url);
+	const server = (name: string) => {
+		const script = join(f.dir, `${name}.mjs`);
+		writeFileSync(
+			script,
+			`import { appendFileSync } from "node:fs";
+			const log = (kind) => appendFileSync(${JSON.stringify(log)}, JSON.stringify({ pid: process.pid, name: ${JSON.stringify(name)}, kind }) + "\\n");
+			log("open");
+			process.on("exit", () => log("close"));
+			${readFileSync(fixtureSource, "utf8")}`,
+		);
+		return { command: process.execPath, args: [script], exposure: "direct" };
+	};
+	writeFileSync(join(projectConfigDir, "mcp.json"), JSON.stringify({ mcpServers: { project: server("project") } }));
+	writeFileSync(
+		join(f.dir, "agent", "mcp.json"),
+		JSON.stringify({
+			mcpServers: {
+				"native-witness": server("native-witness"),
+				disabled: { ...server("disabled"), enabled: false },
+			},
+		}),
+	);
+	const installed = () =>
+		readFileSync(log, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+	const plain = cliTerminal(
+		f,
+		["--no-session", "--no-approve", "--model", "local/echo", "plain MCP seed"],
+		{},
+		project,
+	);
+	await plain.rendered("answer-plain MCP seed");
+	const [plainServer] = installed();
+	expect(plainServer).toMatchObject({ name: "native-witness", kind: "open" });
+	const { activeSessionId } = (await f.send({
+		type: "create",
+		cwd: project,
+		model: "local/echo",
+		message: "hosted MCP seed",
+	})) as Descriptor;
+	const hosted = terminal(f, f.path, activeSessionId);
+	await hosted.rendered("answer-hosted MCP seed");
+	expect(installed()).toEqual([plainServer, expect.objectContaining({ name: "native-witness", kind: "open" })]);
+	const hostedServer = installed()[1];
+	expect(hostedServer.pid).not.toBe(plainServer.pid);
+	const plainTools = f.toolLists.get("plain MCP seed")!;
+	const hostedTools = f.toolLists.get("hosted MCP seed")!;
+	expect(hostedTools).toEqual(plainTools);
+	expect(hostedTools.some((name) => name.includes("witness") && name.endsWith("echo"))).toBe(true);
+	const trust = new ProjectTrustStore(f.env[ENV_AGENT_DIR]);
+	// A saved change must not recalculate the trust of an already opened session on reload.
+	trust.set(project, true);
+	hosted.send("/reload\r");
+	await hosted.rendered(/(?:Native MCP reload initialized|answer-\/reload)[\s\S]*\x1b\[\?2026l/);
+	expect(hosted.output()).toContain("Native MCP reload initialized");
+	hosted.send("MCP after reload\r");
+	await hosted.rendered("answer-MCP after reload");
+	expect(f.toolLists.get("MCP after reload")).toEqual(plainTools);
+	const reloadedServer = installed()[3];
+	expect(installed()).toEqual([
+		plainServer,
+		hostedServer,
+		{ ...hostedServer, kind: "close" },
+		expect.objectContaining({ name: "native-witness", kind: "open" }),
+	]);
+	hosted.send("/mcp\r");
+	await hosted.rendered(/(?:MCP servers|answer-\/mcp)[\s\S]*\x1b\[\?2026l/);
+	expect(hosted.output()).toContain("native-witness");
+	expect(hosted.output()).toContain("disabled");
+	await f.send({ type: "kill", activeSessionId });
+	await hosted.exit;
+	expect(installed().at(-1)).toEqual({ ...reloadedServer, kind: "close" });
+	plain.send("/quit\r");
+	expect(await plain.exit, plain.output()).toEqual([0, null]);
+	expect(installed().at(-1)).toEqual({ ...plainServer, kind: "close" });
+
+	const trusted = (await f.send({
+		type: "create",
+		cwd: project,
+		model: "local/echo",
+		message: "trusted MCP seed",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: trusted.activeSessionId });
+	expect(f.toolLists.get("trusted MCP seed")?.some((name) => name.includes("project") && name.endsWith("echo"))).toBe(
+		true,
+	);
+	const opened = installed().filter((entry) => entry.kind === "open");
+	expect(opened.map((entry) => entry.name).sort()).toEqual([
+		"native-witness",
+		"native-witness",
+		"native-witness",
+		"native-witness",
+		"project",
+	]);
+	await f.send({ type: "kill", activeSessionId: trusted.activeSessionId });
+	expect(
+		installed()
+			.filter((entry) => entry.kind === "close")
+			.map((entry) => entry.pid)
+			.sort(),
+	).toEqual(opened.map((entry) => entry.pid).sort());
+});
+
+it("keeps one native interface through reload, disconnect and reattach", async (ctx) => {
+	const f = await fixture(ctx);
+	const events = join(f.dir, "native-lifecycle.log");
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "native-reload.js"),
+		`
+		import { appendFileSync } from "node:fs";
+		const log = (text) => appendFileSync(${JSON.stringify(events)}, text + "\\n");
+		export default function (pi) {
+			pi.registerCommand("reload-detached-ask", { handler: async (_args, ctx) => {
+				const answer = await ctx.ui.confirm("Detached reload witness", "Do not display this");
+				log("detached:" + ctx.hasUI + ":" + answer);
+			} });
+			pi.on("session_start", async (event, ctx) => {
+				log(event.reason + ":" + ctx.hasUI);
+				if (event.reason !== "reload") return;
+				const answer = await ctx.ui.select("Native reload question", ["Finish reload"]);
+				log("answer:" + answer);
+				ctx.ui.setWidget("native-witness", ["Reload answer accepted"]);
+			});
+		}
+	`,
+	);
+	const { activeSessionId } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "headless seed",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId });
+	const first = terminal(f, f.path, activeSessionId);
+	await first.rendered("answer-headless seed");
+	expect(readFileSync(events, "utf8")).toBe("startup:false\n");
+	first.send("\x1b[200~/reload\x1b[201~\r");
+	await first.rendered("Native reload question");
+	await first.disconnect();
+	expect(readFileSync(events, "utf8")).toBe("startup:false\nreload:true\n");
+	const second = terminal(f, f.path, activeSessionId);
+	await second.rendered("Native reload question");
+	second.send("\r");
+	await second.rendered("Reload answer accepted");
+	await second.rendered("Reloaded keybindings");
+	second.send("editor-restored\r");
+	await second.rendered("answer-editor-restored");
+	second.send("\x1b[200~/quit\x1b[201~\r");
+	expect(await second.exit).toEqual([0, null]);
+	expect(second.output()).toContain("PTY attributes restored");
+	await f.send({ type: "prompt", activeSessionId, message: "/reload-detached-ask" });
+	await f.send({ type: "wait_for_idle", activeSessionId });
+	expect(readFileSync(events, "utf8")).toBe(
+		"startup:false\nreload:true\nanswer:Finish reload\ndetached:false:false\n",
+	);
+});
+
+it.for([false, true])(
+	"restores an entered alternate screen on loss without stop (terminal started: %s)",
+	async (started, ctx) => {
+		const f = await fixture(ctx);
+		const path = join(f.dir, "alternate-screen.sock");
+		const connected = Promise.withResolvers<Socket>();
+		const server = createSocketServer((socket) => {
+			connected.resolve(socket);
+			socket.write(`${JSON.stringify(greeting)}\n`);
+			createInterface({ input: socket }).once("line", (line) => {
+				const send = (frame: object) => socket.write(`${JSON.stringify(frame)}\n`);
+				const bindingId = "terminal-restore";
+				send({ type: "terminal_reserved", id: JSON.parse(line).id, bindingId, activeSessionId: f.activeSessionId });
+				send({
+					type: "terminal_output",
+					bindingId,
+					bytes: Buffer.from("\x1b[?1049halternate-entered").toString("base64"),
+				});
+				if (started) send({ type: "terminal_mode", bindingId, active: true });
+			});
+		});
+		server.listen(path);
+		await once(server, "listening");
+		f.cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+		const ui = terminal(f, path);
+		const socket = await Promise.race([
+			connected.promise,
+			ui.exit.then(() => {
+				throw new Error(ui.output());
+			}),
+		]);
+		try {
+			await ui.rendered(started ? "\x1b[?2004h" : "alternate-entered");
+			socket.end();
+			expect(await ui.exit).toEqual([1, null]);
+			expect(ui.output()).toContain("\x1b[?1049l");
+			expect(ui.output()).toContain("PTY attributes restored");
+		} finally {
+			socket.destroy();
+		}
+	},
+);
+
+it("keeps the native custom dialog and draft, and skips new UI calls and drawing while detached", async (ctx) => {
+	const f = await fixture(ctx);
+	const witness = join(f.dir, "custom-dialog.log");
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "native-custom.js"),
+		`
+		import { appendFileSync } from "node:fs";
+		const log = (line) => appendFileSync(${JSON.stringify(witness)}, line + "\\n");
+		export default function (pi) {
+			let cached, terminalUI;
+			pi.registerCommand("native-custom", { handler: async (_args, ctx) => {
+				cached = ctx.ui;
+				ctx.ui.setEditorText("unfinished draft survives");
+				const answer = await ctx.ui.custom((tui, _theme, _keys, done) => {
+					terminalUI = tui;
+					log("created");
+					return {
+						render() { log("draw"); return ["Native custom dialog"]; }, invalidate() {},
+						handleInput(data) { if (data === "\\r") done("answered"); },
+					};
+				});
+				log("result:" + answer);
+				ctx.ui.setWidget("custom-done", ["Custom dialog settled"]);
+			} });
+			pi.registerCommand("native-detached-probe", { handler: async (_args, ctx) => {
+				terminalUI.renderNow(true);
+				log("probe:" + ctx.hasUI + ":" + await ctx.ui.confirm("new question", "not visible") + ":" + await cached.select("cached question", ["not visible"]));
+			} });
+		}
+	`,
+	);
+	const root = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "custom seed",
+	})) as Descriptor & { workerPid: number };
+	await f.send({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+	const first = terminal(f, f.path, root.activeSessionId);
+	await first.rendered("answer-custom seed");
+	first.send("\x1b[200~/native-custom\x1b[201~\r");
+	await first.rendered("Native custom dialog");
+	const worker = f.workers.get(root.workerPid)!;
+	const detached = Promise.withResolvers<void>();
+	const send = worker.send.bind(worker);
+	const spy = vi.spyOn(worker, "send").mockImplementation((frame, ...args) => {
+		const result = Reflect.apply(send, worker, [frame, ...args]);
+		if (
+			typeof frame === "object" &&
+			frame !== null &&
+			"command" in frame &&
+			(frame.command as { type: string }).type === "detach"
+		)
+			detached.resolve();
+		return result;
+	});
+	await first.disconnect();
+	await detached.promise;
+	spy.mockRestore();
+	const before = readFileSync(witness, "utf8");
+	await f.send({ type: "prompt", activeSessionId: root.activeSessionId, message: "/native-detached-probe" });
+	expect(readFileSync(witness, "utf8")).toBe(`${before}probe:false:false:undefined\n`);
+	const second = terminal(f, f.path, root.activeSessionId);
+	await second.rendered("Native custom dialog");
+	second.send("\r");
+	await second.rendered("Custom dialog settled");
+	await second.rendered("unfinished draft survives");
+	second.send("\r");
+	await second.rendered("answer-unfinished draft survives");
+	const events = readFileSync(witness, "utf8").split("\n");
+	expect(events.filter((line) => line === "created" || line.startsWith("result:"))).toEqual([
+		"created",
+		"result:answered",
+	]);
+	expect(f.calls.filter((text) => text === "unfinished draft survives")).toHaveLength(1);
+	second.send("\x04");
+	expect(await second.exit).toEqual([0, null]);
+	expect(second.output()).toContain("PTY attributes restored");
+});
+
+it("finishes the original parent turn and real hosted child after the window detaches", async (ctx) => {
+	const f = await fixture(ctx, { hostedChild: true });
+	const ui = terminal(f, f.path);
+	await ui.rendered("answer-saved");
+	ui.send("spawn a held child\r");
+	const worker = f.workers.get(f.root.workerPid)!;
+	await whileWorkersLive(Promise.all([f.childTurn, f.parentTurn]), "both provider turns held", worker);
+	const roster = (await f.send({ type: "list" })) as {
+		sessions: Array<{ sessionPath: string; runtimeKind?: string; name?: string }>;
+	};
+	const child = roster.sessions.find(
+		({ runtimeKind, name }) => runtimeKind === "subagent" && name === "detach-test-child",
+	);
+	expect(child).toBeDefined();
+	await ui.disconnect();
+	const childSettled = Promise.withResolvers<void>();
+	function checkChild() {
+		if (readFileSync(child!.sessionPath, "utf8").includes("child kept running")) childSettled.resolve();
+	}
+	const observed = watch(child!.sessionPath, checkChild);
+	try {
+		f.releaseStream.resolve();
+		checkChild();
+		await whileWorkersLive(Promise.all([f.wait(), childSettled.promise]), "parent and child settle detached", worker);
+	} finally {
+		observed.close();
+	}
+	expect(f.transcript()).toContain("parent kept running");
+	expect(f.calls.filter((text) => text === "spawn a held child" || text === "detached child turn")).toEqual([
+		"spawn a held child",
+		"detached child turn",
+	]);
+	const reopened = terminal(f, f.path);
+	await reopened.rendered("parent kept running");
+	reopened.send("second window prompt\r");
+	await reopened.rendered("answer-second window prompt");
+});
+
+it.for(["/quit", "Ctrl+D"] as const)("restores the real PTY after %s without stopping the worker", async (end, ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(end === "/quit" ? "/quit\r" : "\x04");
+	expect(await window.exit, window.output()).toEqual([0, null]);
+	expect(window.output()).toContain("PTY attributes restored");
+	await expect(f.wait()).resolves.toMatchObject({ text: "answer-saved" });
+});
+
+it.for(["worker crash", "daemon stop", "SIGTERM"] as const)(
+	"restores the real native window after %s",
+	async (end, ctx) => {
+		const f = await fixture(ctx);
+		const ui = terminal(f, f.path);
+		await ui.rendered("answer-saved");
+		if (end === "SIGTERM") {
+			process.kill(await ui.pid, "SIGTERM");
+			expect(await ui.exit).toEqual([0, null]);
+			expect(ui.output()).toContain("PTY attributes restored");
+			await expect(f.wait()).resolves.toMatchObject({ text: "answer-saved" });
+			return;
+		}
+		if (end === "worker crash") f.workers.get(f.root.workerPid)!.kill("SIGKILL");
+		else await f.stopDaemon();
+		expect(await ui.exit).toEqual([1, null]);
+		expect(ui.output()).toContain(
+			end === "worker crash"
+				? "Session worker disconnected. Input was not resent."
+				: "Hosted session closed. Input was not resent.",
+		);
+		expect(ui.output()).toContain("PTY attributes restored");
+	},
+);
+
+it("reports worker restart in the real window and does not resend input", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	const restarted = (await f.send({ type: "restart", activeSessionId: f.activeSessionId })) as { workerPid: number };
+	expect(restarted.workerPid).not.toBe(f.root.workerPid);
+	expect(await window.exit, window.output()).toEqual([1, null]);
+	expect(window.output()).toContain("Session worker restarted. Input was not resent.");
+	expect(window.output()).toContain("PTY attributes restored");
+	f.releaseStream.resolve();
+	const reopened = terminal(f, f.path);
+	await reopened.rendered("answer-saved");
+	reopened.send("explicit after restart\r");
+	await reopened.rendered("answer-explicit after restart");
+	await f.wait();
+	expect(f.calls).toEqual(["saved", "split", "explicit after restart"]);
+	const entries = SessionManager.open(f.root.sessionPath).getEntries();
+	expect(
+		entries.filter(
+			(entry) =>
+				entry.type === "message" &&
+				entry.message.role === "user" &&
+				Array.isArray(entry.message.content) &&
+				entry.message.content.some((block) => block.type === "text" && block.text === "split"),
+		),
+	).toHaveLength(1);
+});
+
+it.for(["/new", "/clone"])("routes Escape to the %s veto instead of stopping a hosted turn", async (command, ctx) => {
+	const f = await fixture(ctx, { vetoQuestion: true });
+	const ui = terminal(f, f.path);
+	await ui.rendered("answer-saved");
+	ui.send("split\r");
+	await ui.rendered("stream-first");
+	ui.send(`${command}\r`);
+	await ui.rendered(/Veto witness|Session replacement is not available/);
+	expect(ui.output()).toContain("Veto witness");
+	ui.send("\x1b");
+	await ui.rendered("An extension cancelled");
+	f.releaseStream.resolve();
+	await ui.rendered("stream-last");
+	expect(readFileSync(f.trace, "utf8")).toContain("veto answer: false");
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: f.activeSessionId, state: "running" }],
+	});
+	ui.send("after veto\r");
+	await ui.rendered("answer-after veto");
+	expect(f.calls).toEqual(["saved", "split", "after veto"]);
+});
+
+it("cancels only the move veto when its window is lost", async (ctx) => {
+	const f = await fixture(ctx, { vetoQuestion: true });
+	const ui = terminal(f, f.path);
+	await ui.rendered("answer-saved");
+	ui.send("/fixture-waiting-question\r");
+	await ui.rendered("Independent question scheduled");
+	ui.send("/new\r");
+	await ui.rendered("Veto witness");
+	f.releaseBeforeStart.resolve();
+	await ui.rendered("Not part of the move");
+	await ui.disconnect();
+	const reopened = terminal(f, f.path);
+	await reopened.rendered("Not part of the move");
+	expect(readFileSync(f.trace, "utf8")).toContain("veto answer: false");
+	expect(readFileSync(f.trace, "utf8")).not.toContain("independent answer:");
+	expect(reopened.output()).not.toContain("Veto witness");
+	reopened.send("\r");
+	await reopened.rendered("Independent question answered: true");
+	reopened.send("after losing veto\r");
+	await reopened.rendered("answer-after losing veto");
+	expect(f.calls).toEqual(["saved", "after losing veto"]);
+});
+
+it.for(["answer", "lose window"])(
+	"opens the target's native startup question during a move: %s",
+	async (finish, ctx) => {
+		const f = await fixture(ctx);
+		const source = f.transcript();
+		const target = importTranscript(f, () => {});
+		const witness = join(f.dir, "move-startup-answer");
+		writeFileSync(witness, "pending");
+		const settled = Promise.withResolvers<void>();
+		const observe = watch(witness, () => {
+			if (readFileSync(witness, "utf8") !== "pending") settled.resolve();
+		});
+		f.cleanups.push(() => observe.close());
+		writeFileSync(
+			join(f.dir, "agent", "extensions", "move-startup.js"),
+			`import { writeFileSync } from "node:fs";
+		export default (pi) => pi.on("session_start", async (_event, ctx) => {
+			const answer = await ctx.ui.select("Move target startup question", ["Target only"]);
+			writeFileSync(${JSON.stringify(witness)}, String(answer));
+		});`,
+		);
+		const ui = terminal(f, f.path);
+		await ui.rendered("answer-saved");
+		if (finish === "answer") {
+			ui.send("split\r");
+			await ui.rendered("stream-first");
+		}
+		ui.send(`/import "${target.sessionPath}"\r`);
+		await ui.rendered(/Replace current session with|Session replacement is not available/);
+		expect(ui.output()).toContain("Replace current session with");
+		ui.send("\r");
+		await ui.rendered("Move target startup question");
+		expect(readFileSync(witness, "utf8")).toBe("pending");
+		expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
+		if (finish === "answer") {
+			const shown = ui.output().length;
+			f.releaseStream.resolve();
+			await expect(f.wait()).resolves.toEqual({ text: "stream-first stream-last" });
+			expect(f.transcript()).toContain("stream-last");
+			ui.send("\r");
+			await ui.rendered("Imported the original session file in place");
+			expect(ui.output().slice(shown)).not.toContain("stream-last");
+			expect(f.calls).toEqual(["saved", "split"]);
+			await settled.promise;
+			expect(readFileSync(witness, "utf8")).toBe("Target only");
+			expect(await f.send({ type: "list" })).toMatchObject({
+				sessions: [{ activeSessionId: f.activeSessionId }, { sessionPath: target.sessionPath }],
+			});
+		} else {
+			await ui.disconnect();
+			await settled.promise;
+			expect(readFileSync(witness, "utf8")).toBe("undefined");
+			const reopened = terminal(f, f.path);
+			await reopened.rendered("answer-saved");
+			reopened.send("source survived\r");
+			await reopened.rendered("answer-source survived");
+			expect(reopened.output()).not.toContain("Move target startup question");
+		}
+		expect(f.calls.slice(0, 1)).toEqual(["saved"]);
+		expect(f.transcript().startsWith(source)).toBe(true);
+	},
+);
+
+it.for([
+	["target", "kill"],
+	["target", "restart"],
+	["target", "crash"],
+	["source", "kill"],
+	["source", "restart"],
+	["source", "crash"],
+	["source", "daemon stop"],
+] as const)("settles a provisional move after %s %s", async ([side, action], ctx) => {
+	const f = await fixture(ctx, { holdSwitch: true });
+	const target = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "provisional target",
+		message: "target history",
+	})) as Descriptor & { workerPid: number };
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const stopped = f.workers.get(target.workerPid)!;
+	const stoppedExit = once(stopped, "exit");
+	stopped.kill("SIGKILL");
+	await stoppedExit;
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "move-settle.js"),
+		`export default (pi) => pi.on("session_start", async (_event, ctx) => {
+		await ctx.ui.select("Provisional death witness", ["Open target"]);
+	});`,
+	);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	if (side === "target") {
+		window.send("/fixture-waiting-question\r");
+		await window.rendered("Independent question scheduled");
+	}
+	window.send(`/resume ${target.activeSessionId}\r`);
+	await f.switchEntered;
+	if (side === "target") {
+		window.send("draft through rollback");
+		await window.rendered("draft through rollback");
+		f.releaseBeforeStart.resolve();
+		await window.rendered("Not part of the move");
+	}
+	f.releaseSwitch.resolve();
+	await window.rendered(/Provisional death witness|Session changed\.|Error: /);
+	expect(window.output()).toContain("Provisional death witness");
+	const since = window.output().length;
+	const actor = side === "target" ? target.activeSessionId : f.activeSessionId;
+	if (action === "crash") {
+		const worker = side === "target" ? [...f.workers.values()].at(-1)! : f.workers.get(f.root.workerPid)!;
+		const exited = once(worker, "exit");
+		worker.kill("SIGKILL");
+		await exited;
+	} else if (action === "daemon stop") await f.stopDaemon();
+	else await f.send({ type: action, activeSessionId: actor });
+	if (side === "source") {
+		expect(await window.exit, window.output()).toEqual([1, null]);
+		expect(window.output().slice(since)).toContain("Input was not resent");
+		expect(window.output().slice(since)).not.toContain("Session changed.");
+		expect(window.output()).toContain("PTY attributes restored");
+	} else {
+		await window.rendered("Not part of the move", since);
+		window.send("\r");
+		await window.rendered("Independent question answered: true", since);
+		await window.rendered("draft through rollback", since);
+		window.send("\r");
+		await window.rendered("answer-draft through rollback", since);
+		await f.wait();
+		expect(f.transcript()).toContain("draft through rollback");
+		expect(readFileSync(target.sessionPath, "utf8")).not.toContain("draft through rollback");
+	}
+});
+
+async function dropPromptOutput(f: Awaited<ReturnType<typeof fixture>>) {
 	const path = join(f.dir, "proxy.sock");
 	const sockets = new Set<Socket>();
 	const proxy = createSocketServer((window) => {
@@ -707,17 +2141,18 @@ async function dropPromptReply(f: Awaited<ReturnType<typeof fixture>>) {
 			socket.on("close", () => sockets.delete(socket));
 		}
 		window.on("close", () => daemon.destroy());
-		daemon.on("close", () => window.destroy());
-		let promptId: string | undefined;
-		createInterface({ input: window }).on("line", (line) => {
-			const request = JSON.parse(line);
-			if (request.command.type === "prompt") promptId = request.id;
-			daemon.write(`${line}\n`);
-		});
+		daemon.on("close", () => window.end());
+		window.pipe(daemon);
 		createInterface({ input: daemon }).on("line", (line) => {
-			const reply = JSON.parse(line);
-			if (promptId !== undefined && reply.id === promptId && reply.success) daemon.end();
-			else window.write(`${line}\n`);
+			if (window.writableEnded || window.destroyed) return;
+			const frame = JSON.parse(line);
+			if (
+				frame.type === "terminal_output" &&
+				Buffer.from(frame.bytes, "base64").toString().includes("answer-lost")
+			) {
+				window.end();
+				daemon.end();
+			} else window.write(`${line}\n`);
 		});
 	});
 	proxy.listen(path);
@@ -729,12 +2164,13 @@ async function dropPromptReply(f: Awaited<ReturnType<typeof fixture>>) {
 	return path;
 }
 
-it("runs the packaged terminal as a data-only window and does not replay on reconnect after a lost reply", async (ctx) => {
+it("relays the packaged terminal and does not replay on reconnect after lost reply output", async (ctx) => {
 	const f = await fixture(ctx);
-	const first = terminal(f, await dropPromptReply(f));
+	const first = terminal(f, await dropPromptOutput(f));
 	await first.rendered("answer-saved");
 	first.send("lost\r");
-	await first.rendered("command_result_uncertain");
+	await first.rendered(/input was not resent|answer-lost/);
+	expect(first.output()).toContain("input was not resent");
 	expect(await first.exit).toEqual([1, null]);
 	await f.wait();
 
@@ -767,10 +2203,8 @@ it("runs the packaged terminal as a data-only window and does not replay on reco
 
 it("reports a daemon disconnect instead of parsing the cut attachment frame", async (ctx) => {
 	const f = await fixture(ctx);
-	const source = await f.connect();
-	const snapshot = await attach(source, f.activeSessionId, f.locations);
-	await source.end();
 	const path = join(f.dir, "cut.sock");
+	const bindingId = randomUUID();
 	const connected = Promise.withResolvers<Socket>();
 	const server = createSocketServer((socket) => {
 		connected.resolve(socket);
@@ -778,7 +2212,15 @@ it("reports a daemon disconnect instead of parsing the cut attachment frame", as
 		const lines = createInterface({ input: socket });
 		lines.once("line", (line) => {
 			lines.close();
-			socket.write(`${JSON.stringify({ id: JSON.parse(line).id, success: true, data: snapshot })}\n`);
+			const id = JSON.parse(line).id;
+			const activeSessionId = f.activeSessionId;
+			const frames = [
+				{ type: "terminal_reserved", id, bindingId, activeSessionId },
+				{ id, success: true, data: { bindingId, activeSessionId, sessionId: activeSessionId } },
+				{ type: "terminal_mode", bindingId, active: true },
+				{ type: "terminal_output", bindingId, bytes: Buffer.from("answer-saved").toString("base64") },
+			];
+			socket.write(`${frames.map((frame) => JSON.stringify(frame)).join("\n")}\n`);
 		});
 	});
 	server.listen(path);
@@ -794,7 +2236,7 @@ it("reports a daemon disconnect instead of parsing the cut attachment frame", as
 		socket.destroy();
 	});
 	await window.rendered("answer-saved");
-	socket.end('{"type":"attach_event","bindingId":"cut');
+	socket.end('{"type":"terminal_output","bindingId":"cut');
 	expect(await window.exit).toEqual([1, null]);
 	expect(window.output()).toContain("connection_closed: Daemon disconnected.");
 	expect(window.output()).not.toContain("SyntaxError");
@@ -867,12 +2309,10 @@ it.for(["legacy usage", "null content"])(
 			if (problem === "null content") Object.assign(row.message, { content: null });
 		});
 		const imported = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor;
-		const client = await f.connect();
-		const snapshot = await attach(client, imported.activeSessionId, f.locations, old.sessionId);
-		expect(snapshot.history).toMatchObject([
-			{ role: "user", text: problem === "null content" ? "" : "saved" },
-			{ role: "assistant", content: problem === "null content" ? [] : [{ type: "text", text: "answer-saved" }] },
-		]);
+		const ui = terminal(f, f.path, imported.activeSessionId);
+		await ui.rendered(/\[Extensions\][\s\S]*\x1b\[\?2026l/);
+		if (problem === "null content") expect(ui.output()).not.toContain("answer-saved");
+		else expect(ui.output()).toContain("answer-saved");
 		expect(readFileSync(old.sessionPath, "utf8")).toBe(old.bytes);
 	},
 );
@@ -884,14 +2324,14 @@ it("stops a run on Escape while before_agent_start is still pending", async (ctx
 	window.send("hold before start\r");
 	await window.rendered("Waiting in before_agent_start");
 	window.send("\x1b[27u/name Escape observed\r");
-	await window.rendered("Session renamed.");
+	await window.rendered("Session name set: ");
 	f.releaseBeforeStart.resolve();
 	await window.rendered(/Input interrupted before delivery|answer-hold before start/);
+	expect(window.output()).toContain("Input interrupted before delivery");
 	await f.wait();
-	window.send("/host-notice\r");
+	window.send("\x15/host-notice\r");
 	await window.rendered("host-only notice");
-	await window.rendered("Run stopped.");
-	expect(f.stopNoticeCount()).toBe(1);
+	expect(JSON.parse(readFileSync(`${f.root.sessionPath}.held-inputs.json`, "utf8"))).toMatchObject({ paused: true });
 	expect(f.calls).toEqual(["saved"]);
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
@@ -946,25 +2386,356 @@ it.for(["open queue", "paused queue with held note"] as const)(
 			await window.rendered("Input interrupted before delivery");
 		} else {
 			window.send("\x1b[27u/name Escape observed\r");
-			await window.rendered("Session renamed.");
+			await window.rendered("Session name set: ");
 		}
 		f.releaseBeforeStart.resolve();
 		await window.rendered("Released input hook");
 		await window.rendered(/Input interrupted before delivery|answer-hold input hook/);
 		expect(f.calls).toEqual(["saved"]);
-		await window.rendered("Run stopped.");
+		const savedHold = JSON.parse(readFileSync(held, "utf8"));
+		if (paused) expect(savedHold).toMatchObject([{ id: "held-note", paused: true }]);
+		else expect(savedHold).toEqual({ paused: true });
 		expect(window.output()).toContain("Input interrupted before delivery");
-		window.send("new prompt after stop\r");
-		await window.rendered("answer-new prompt after stop");
+		// The error may arrive before the editor paint, and an unchanged draft is omitted from a delta.
+		const repaint = window.output().length;
+		await window.control("resize");
+		await window.rendered(completeWindowRepaint, repaint);
+		expect(window.output().slice(repaint)).toContain("hold input hook");
+		window.send("\x15new prompt after stop\r");
+		await window.rendered(/answer-new prompt after stop|answer-hold input hook/);
+		expect(window.output()).toContain("answer-new prompt after stop");
 		await f.wait();
 		expect(f.calls).toEqual(["saved", "new prompt after stop"]);
-		expect(f.stopNoticeCount()).toBe(1);
 		expect(f.transcript()).not.toContain('"text":"hold input hook"');
 		if (paused) expect(f.transcript()).toContain("kept held note");
 		window.send("\x04");
 		expect(await window.exit).toEqual([0, null]);
 	},
 );
+
+async function pasteFixtureImage(
+	f: Awaited<ReturnType<typeof fixture>>,
+	window: ReturnType<typeof terminal>,
+	label: string,
+) {
+	const existing = new Set(readdirSync(f.dir));
+	const created = Promise.withResolvers<string>();
+	const watcher = watch(f.dir, () => {
+		const added = readdirSync(f.dir).find((name) => name.startsWith("pi-clipboard-") && !existing.has(name));
+		if (added) created.resolve(join(f.dir, added));
+	});
+	try {
+		window.send(`${label} \x16`);
+		return await Promise.race([
+			created.promise,
+			window.exit.then(() => {
+				throw new Error(`Window closed without a new clipboard file: ${window.output()}`);
+			}),
+		]);
+	} finally {
+		watcher.close();
+	}
+}
+
+it("attaches only images pasted into hosted drafts, including the held queue after reattach", async (ctx) => {
+	const f = await fixture(ctx, { clipboardImage: true });
+	const first = terminal(f, f.path);
+	await first.rendered("answer-saved");
+	const paste = (label: string, window = first) => pasteFixtureImage(f, window, label);
+	const idle = await paste("image idle");
+	first.send("\r");
+	await first.rendered("answer-image idle");
+	await f.wait();
+	const image = `data:image/png;base64,${f.clipboardImage}`;
+	expect(f.promptImages.get(`image idle ${idle}`)).toEqual([image]);
+	first.send("split\r");
+	await first.rendered("stream-first");
+	const steer = await paste("image steer");
+	first.send("\r");
+	await first.rendered("Steering: image steer");
+	const follow = await paste("image follow");
+	first.send("\x1b\r");
+	await first.rendered("Follow-up: image follow");
+	first.send("\x1b[27u");
+	await first.rendered(
+		/(?:2 held inputs|Paused · Send a prompt to resume|Body Timeout Error)[\s\S]*\x1b\[\?2026l/,
+		first.output().indexOf("stream-first"),
+	);
+	expect(first.output()).toContain("2 held inputs");
+	await f.wait();
+	await first.disconnect();
+	const second = terminal(f, f.path);
+	await second.rendered(/(?:2 held inputs|Paused · Send a prompt to resume)[\s\S]*\x1b\[\?2026l/);
+	expect(second.output()).toContain("2 held inputs");
+	second.send(`typed path ${idle}\r`);
+	await second.rendered("answer-typed path");
+	await f.wait();
+	expect(f.promptImages.get(`image steer ${steer}`)).toEqual([image]);
+	expect(f.promptImages.get(`image follow ${follow}`)).toEqual([image]);
+	expect(f.promptImages.get(`typed path ${idle}`)).toEqual([]);
+	expect(f.calls).toEqual([
+		"saved",
+		`image idle ${idle}`,
+		"split",
+		`image steer ${steer}`,
+		`image follow ${follow}`,
+		`typed path ${idle}`,
+	]);
+	const missing = await paste("missing clipboard", second);
+	rmSync(missing);
+	const since = second.output().length;
+	second.send("\r");
+	await second.rendered(/Could not read clipboard image:[\s\S]*\x1b\[\?2026l/, since);
+	// The editor's unchanged lines need not appear in a delta repaint.
+	const repaint = second.output().length;
+	await second.control("resize");
+	await second.rendered(/\x1b\[2J[\s\S]*\x1b\[\?2026l/, repaint);
+	expect(second.output().slice(repaint)).toContain("missing clipboard");
+	expect(f.calls).toHaveLength(6);
+});
+
+it("restores a refused hosted prompt and its image without delivering either until resubmitted", async (ctx) => {
+	const f = await fixture(ctx, { clipboardImage: true });
+	await f.send({ type: "abort", activeSessionId: f.activeSessionId });
+	const window = terminal(f, f.path);
+	await window.rendered(/answer-saved[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("Paused · Send a prompt to resume");
+	window.send("hold input hook \x16");
+	await window.rendered(/pi-clipboard-[\s\S]*\x1b\[\?2026l/);
+	const file = readdirSync(f.dir).find((name) => name.startsWith("pi-clipboard-"));
+	expect(file).toBeDefined();
+	const submitted = `hold input hook ${join(f.dir, file!)}`;
+	window.send("\r");
+	await window.rendered("Waiting in input hook");
+	const before = window.output().length;
+	window.send("\x1b[27u");
+	await window.rendered(/Input interrupted before delivery[\s\S]*\x1b\[\?2026l/, before);
+	const repaint = window.output().length;
+	await window.control("resize");
+	await window.rendered(/\x1b\[2J[\s\S]*\x1b\[\?2026l/, repaint);
+	expect(window.output().slice(repaint)).toContain("hold input hook");
+	f.releaseBeforeStart.resolve();
+	await window.rendered("Released input hook");
+	expect(f.calls).toEqual(["saved"]);
+	const clean = f.transcript();
+	expect(clean).not.toContain('"text":"hold input hook ');
+	window.send("\r");
+	await window.rendered("answer-hold input hook");
+	await f.wait();
+	expect(f.calls).toEqual(["saved", submitted]);
+	expect(f.promptImages.get(submitted)).toEqual([`data:image/png;base64,${f.clipboardImage}`]);
+});
+
+it.for(["plain", "hosted"] as const)("holds an extension context notice until turn end in %s Pi", async (mode, ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "notice-marker.js"),
+		`export default function (pi) {
+		pi.registerCommand("notice-marker", { handler: async (_args, ctx) => {
+			ctx.ui.setWidget("notice-marker", ["Notice command dispatched"]);
+		} });
+	}`,
+	);
+	const { activeSessionId } = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "notice seed",
+	})) as Descriptor;
+	const window =
+		mode === "plain"
+			? cliTerminal(f, ["--no-session", "--model", "local/echo", "plain notice seed"])
+			: terminal(f, f.path, activeSessionId);
+	await window.rendered(mode === "plain" ? "answer-plain notice seed" : "answer-notice seed");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	window.send("/host-notice\r/notice-marker\r");
+	await window.rendered(/(?:Notice command dispatched|Body Timeout Error)[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("Notice command dispatched");
+	expect(window.output()).not.toContain("host-only notice");
+	expect(window.output()).not.toContain("Body Timeout Error");
+	f.releaseStream.resolve();
+	await window.rendered(/host-only notice[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("stream-last");
+});
+
+it.for(["finish", "Escape", "restart"] as const)("owns hosted input during manual compaction: %s", async (end, ctx) => {
+	const f = await fixture(ctx, { holdCompaction: true });
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "compaction history" });
+	await f.wait();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-compaction history");
+	window.send("/compact\r");
+	await f.compactionStarted;
+	await window.rendered("Compacting context");
+	const queued = "typed during compaction";
+	window.send(`${queued}\r`);
+	await window.rendered(
+		/Queued message for after compaction|(?:Queued|Steering): typed during compaction|Cannot submit a prompt while compaction/,
+	);
+	if (end === "finish") {
+		f.releaseCompaction.resolve();
+		await window.rendered(/Compacted from|Compaction failed/);
+		await f.wait();
+	} else if (end === "restart") {
+		await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+		await window.exit;
+		await f.wait();
+		const reopened = terminal(f, f.path);
+		await reopened.rendered(/answer-compaction history|answer-typed during compaction/);
+		reopened.send("restart witness\r");
+		await reopened.rendered("answer-restart witness");
+		await f.wait();
+	} else {
+		const since = window.output().length;
+		window.send("\x1b[27u");
+		await window.rendered(
+			/(?:Compaction cancelled|held input|answer-typed during compaction)[\s\S]*\x1b\[\?2026l/,
+			since,
+		);
+		await f.wait();
+		const path = `${f.root.sessionPath}.held-inputs.json`;
+		expect(existsSync(path), window.output()).toBe(true);
+		expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ paused: true });
+		expect(window.output().slice(since)).toContain("Held: typed during compaction");
+		expect(f.calls).toEqual(["saved", "compaction history"]);
+		return;
+	}
+	expect(f.calls).toEqual(["saved", "compaction history", queued, ...(end === "restart" ? ["restart witness"] : [])]);
+});
+
+it.for(["retry", "model and shell", "shell only"] as const)(
+	"routes hosted Escape during %s to the right stop",
+	async (activity, ctx) => {
+		const f = await fixture(ctx, { ...(activity === "retry" ? { retryWitness: true } : {}) });
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		if (activity === "retry") {
+			window.send("retry witness\r");
+			await window.rendered("Retrying (1/1)");
+		} else if (activity === "model and shell") {
+			window.send("split\r");
+			await window.rendered("stream-first");
+		}
+		if (activity !== "retry") {
+			const script = join(f.dir, "shell-stop.cjs");
+			writeFileSync(
+				script,
+				`process.stdout.write("shell was started\\n"); fetch(${JSON.stringify(f.shellBarrier)}).then((response) => response.text());`,
+			);
+			window.send(`!${process.execPath} ${script}\r`);
+			await window.rendered("shell was started");
+		}
+		const hold = activity !== "shell only";
+		if (hold) {
+			window.send("queued behind active work\x1b\r");
+			await window.rendered(/Follow-up: queued behind active work|answer-queued behind active work/);
+		}
+		const since = window.output().length;
+		window.send("\x1b[27u");
+		await window.rendered(
+			/(?:1 held input|Operation aborted|Retry failed|\(cancelled\)|answer-queued behind active work)[\s\S]*\x1b\[\?2026l/,
+			since,
+		);
+		await f.wait();
+		const held = `${f.root.sessionPath}.held-inputs.json`;
+		if (hold) {
+			expect(existsSync(held), window.output()).toBe(true);
+			expect(JSON.parse(readFileSync(held, "utf8"))).toEqual({ paused: true });
+			expect(window.output().slice(since)).toContain("Held: queued behind active work");
+			expect(f.calls).toEqual(["saved", activity === "retry" ? "retry witness" : "split"]);
+		} else {
+			expect(window.output().slice(since)).toContain("(cancelled)");
+			expect(existsSync(held)).toBe(false);
+			expect(f.calls).toEqual(["saved"]);
+		}
+	},
+);
+
+it.for(["streaming", "paused", "restarted"] as const)(
+	"takes queued hosted prompts back with their image while %s",
+	async (state, ctx) => {
+		const f = await fixture(ctx, { clipboardImage: true });
+		let window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send("split\r");
+		await window.rendered("stream-first");
+		const pasted = await pasteFixtureImage(f, window, "queued image");
+		window.send("\x1b\r");
+		await window.rendered("Follow-up: queued image");
+		const pause = `${f.root.sessionPath}.held-inputs.json`;
+		if (state !== "streaming") {
+			await f.send({ type: "abort", activeSessionId: f.activeSessionId });
+			await f.wait();
+			expect(JSON.parse(readFileSync(pause, "utf8"))).toEqual({ paused: true });
+			if (state === "paused")
+				rmSync(pasted); // In the same worker the original path is still known.
+			else {
+				await window.disconnect();
+				await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+				window = terminal(f, f.path);
+				await window.rendered("Held: queued image");
+			}
+		}
+		const before = window.output().length;
+		window.send("existing draft\x1bp");
+		await window.rendered(
+			/(?:Restored 1 queued message|No queued messages to restore|answer-queued image)[\s\S]*\x1b\[\?2026l/,
+			before,
+		);
+		expect(window.output().slice(before)).toContain("Restored 1 queued message");
+		const files = readdirSync(f.dir).filter((file) => file.startsWith("pi-clipboard-"));
+		const original = pasted.split("/").at(-1)!;
+		expect(files).toContain(original);
+		expect(files).toHaveLength(state === "restarted" ? 2 : 1);
+		const additional = files.find((file) => file !== original);
+		if (state !== "streaming") expect(JSON.parse(readFileSync(pause, "utf8"))).toEqual({ paused: true });
+		else expect(existsSync(pause)).toBe(false);
+		f.releaseStream.resolve();
+		await f.wait();
+		expect(f.calls).toEqual(["saved", "split"]);
+		window.send("\r");
+		await window.rendered("answer-queued image");
+		await f.wait();
+		const resubmitted = `queued image ${pasted}${additional ? ` ${join(f.dir, additional)}` : ""}\n\nexisting draft`;
+		expect(f.calls).toEqual(["saved", "split", resubmitted]);
+		expect(f.promptImages.get(resubmitted)).toEqual([`data:image/png;base64,${f.clipboardImage}`]);
+	},
+);
+
+it("holds busy hosted keyboard input after Escape and resumes it once after reattach", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], {
+		PI_PROGRAM_STATUS: "1",
+	});
+	await window.rendered("answer-saved");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	expect(window.output()).toContain("\x1b]7501;state=working");
+	window.send("typed steering\rtyped follow-up\x1b\r");
+	// The queue has its own paint; a chat message sent during a turn is not a synchronization marker.
+	await window.rendered(/(?:Follow-up: typed follow-up|Body Timeout Error)[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("Steering: typed steering");
+	expect(window.output()).toContain("Follow-up: typed follow-up");
+	window.send("\x1b[27u");
+	await window.rendered(/(?:2 held inputs|Paused · Send a prompt to resume|Body Timeout Error)[\s\S]*\x1b\[\?2026l/);
+	expect(window.output()).toContain("2 held inputs");
+	expect(window.output()).not.toContain("Body Timeout Error");
+	await f.wait();
+	expect(JSON.parse(readFileSync(`${f.root.sessionPath}.held-inputs.json`, "utf8"))).toMatchObject({ paused: true });
+	expect(f.calls).toEqual(["saved", "split"]);
+	await window.disconnect();
+	const second = terminal(f, f.path);
+	await second.rendered(/answer-saved[\s\S]*\x1b\[\?2026l/);
+	expect(second.output()).toContain("2 held inputs");
+	expect(second.output()).toContain("Held: typed steering");
+	expect(second.output()).toContain("Held: typed follow-up");
+	second.send("resume keyboard queue\r");
+	await second.rendered("answer-resume keyboard queue");
+	await f.wait();
+	expect(f.calls).toEqual(["saved", "split", "typed steering", "typed follow-up", "resume keyboard queue"]);
+	expect(JSON.parse(readFileSync(`${f.root.sessionPath}.held-inputs.json`, "utf8"))).toEqual([]);
+});
 
 it("does not stop hosted input when Escape is pressed in an idle window", async (ctx) => {
 	const f = await fixture(ctx);
@@ -984,17 +2755,14 @@ it("can stop a run from a window opened while only a hosted tool is running", as
 	const f = await fixture(ctx);
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "wait-tool" });
 	await f.toolStarted;
-	const client = await f.connect();
-	expect(await attach(client, f.activeSessionId, f.locations)).toMatchObject({ runActive: true });
-	await client.end();
 	const window = terminal(f, f.path);
 	await window.rendered("wait-tool");
 	window.send("\x1b[27u");
-	await window.rendered("Run stopped.");
+	await window.rendered(/Operation aborted|Run stopped\./);
 	await f.wait();
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
-	expect(f.stopNoticeCount()).toBe(1);
+	expect(JSON.parse(readFileSync(`${f.root.sessionPath}.held-inputs.json`, "utf8"))).toMatchObject({ paused: true });
 	expect(f.calls).toEqual(["saved", "wait-tool"]);
 });
 
@@ -1002,55 +2770,37 @@ it("keeps a reading window through a burst and drops only a window above the out
 	const f = await fixture(ctx);
 	const window = await f.connect();
 	const writes = vi.spyOn(Socket.prototype, "write");
-	let bindingId: string;
+	let attached: Awaited<ReturnType<typeof attach>>;
 	let output: Socket;
 	try {
-		({ bindingId } = await attach(window, f.activeSessionId, f.locations));
-		const snapshotWrite = writes.mock.calls.findIndex(
-			([line]) => typeof line === "string" && line.includes(bindingId),
+		attached = await attach(window, f.activeSessionId, f.locations);
+		const reserved = writes.mock.calls.findIndex(
+			([line]) =>
+				typeof line === "string" &&
+				line.includes('"type":"terminal_reserved"') &&
+				line.includes(attached.bindingId),
 		);
-		const socket = writes.mock.contexts[snapshotWrite];
-		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment's output socket");
+		const socket = writes.mock.contexts[reserved];
+		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment output socket");
 		output = socket;
 	} finally {
 		writes.mockRestore();
 	}
-	// Report the queue size at the real socket boundary without filling 64 MiB of buffers in CI.
-	let buffered = 64 * 1024 * 1024;
-	Object.defineProperty(output, "writableLength", { get: () => buffered, configurable: true });
-	ctx.onTestFinished(() => {
-		Reflect.deleteProperty(output, "writableLength");
-	});
-	const prompt = (message: string) =>
-		window.send(
-			message,
-			{ type: "prompt", activeSessionId: f.activeSessionId, bindingId, message },
-			undefined,
-			f.locations,
-		);
-	prompt("burst");
-	const burst = await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
-	expect(burst.flatMap(({ event }) => (event.type === "assistant_delta" ? [event.delta] : []))).toEqual([
-		"one",
-		" two",
-		" three",
-	]);
+	promptInWindow(window, attached, f.locations, "burst");
+	await wirePaint(window, "one two three");
 	await f.wait();
-	prompt("split");
-	await readThrough(window, (event) => event.type === "assistant_delta" && event.delta === "stream-first");
-	window.pause();
-	buffered++;
-	f.releaseStream.resolve();
+	promptInWindow(window, attached, f.locations, "split");
+	await wirePaint(window, "stream-first");
+	Object.defineProperty(output, "writableLength", { get: () => TERMINAL_BACKLOG_BYTES, configurable: true });
+	try {
+		f.releaseStream.resolve();
+		await expect(window.read()).rejects.toThrow("Socket closed before reply");
+	} finally {
+		Reflect.deleteProperty(output, "writableLength");
+	}
 	expect(await f.wait()).toEqual({ text: "stream-first stream-last" });
-	window.resume();
-	await expect(window.read()).rejects.toThrow("Socket closed before reply");
-
-	const reconnected = await f.connect();
-	const { history } = await attach(reconnected, f.activeSessionId, f.locations);
-	expect(history.at(-1)).toMatchObject({
-		role: "assistant",
-		content: [{ type: "text", text: "stream-first stream-last" }],
-	});
+	const reconnected = terminal(f, f.path);
+	await reconnected.rendered("stream-first stream-last");
 	expect(await f.send({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: f.activeSessionId, workerPid: f.root.workerPid }],
 	});
@@ -1062,88 +2812,42 @@ it("can stop compaction before a model run is streaming", async (ctx) => {
 	await f.wait();
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/start-compact" });
 	await f.compactionStarted;
-	const client = await f.connect();
-	expect(await attach(client, f.activeSessionId, f.locations)).toMatchObject({ runActive: true });
-	await client.end();
 	const window = terminal(f, f.path);
 	await window.rendered("answer-more history");
 	window.send("\x1b[27u");
-	await window.rendered("Compaction stopped.");
+	await window.rendered(/Compaction cancelled|Compaction stopped/);
 	window.send("\x04");
 	expect(await window.exit).toEqual([0, null]);
 	expect(f.calls).toEqual(["saved", "more history"]);
 });
 
-function change(
-	client: Client,
-	f: Awaited<ReturnType<typeof fixture>>,
-	binding: { bindingId: string; activeSessionId: string },
-	operation: object,
-) {
-	client.send(
-		"move",
-		{ type: "move", bindingId: binding.bindingId, activeSessionId: binding.activeSessionId, operation },
-		["attach"],
-		f.locations,
-	);
-	return client.read();
-}
-
-function moved(result: unknown) {
-	expect(result).toMatchObject({ id: "move", success: true });
-	if (!Check(reply, result) || !result.success || !Check(attachmentSnapshot, result.data))
-		throw new Error("Move did not return the target snapshot");
-	return result.data;
-}
-
-it("moves the answering window to a new root and back; refuses a target with another window without changing either", async (ctx) => {
-	const f = await fixture(ctx);
-	const client = await f.connect();
-	const original = await attach(client, f.activeSessionId, f.locations);
-	const other = await f.connect();
-	const target = (await f.send({ type: "create", cwd: f.dir, name: "other", message: "other input" })) as Descriptor;
-	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
-	const otherView = await attach(other, target.activeSessionId, f.locations);
+it("moves the answering window to a new root and back without changing the source or answering its dialog", async (ctx) => {
+	const f = await fixture(ctx, { holdSwitch: true });
 	const sourceBytes = f.transcript();
-	await expect(change(client, f, original, { type: "rename", name: "Other" })).resolves.toMatchObject({
-		success: false,
-		code: "session_name_in_use",
-	});
-	await expect(change(client, f, original, { type: "import", path: target.sessionPath })).resolves.toMatchObject({
-		success: false,
-		code: "session_already_active",
-	});
-	expect(f.transcript()).toBe(sourceBytes);
-	await expect(
-		change(client, f, original, { type: "switch", targetId: target.activeSessionId }),
-	).resolves.toMatchObject({ success: false, code: "session_already_active" });
-	await expect(change(other, f, original, { type: "new" })).resolves.toMatchObject({ success: false });
-	const fresh = moved(await change(client, f, original, { type: "new" }));
-	expect(fresh.activeSessionId).not.toBe(original.activeSessionId);
-	expect(fresh.history).toEqual([]);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/fixture-waiting-question\r");
+	await window.rendered("Independent question scheduled");
+	window.send("/new\r");
+	await f.switchEntered;
+	f.releaseBeforeStart.resolve();
+	await window.rendered("Not part of the move");
+	const leaving = window.output().length;
+	f.releaseSwitch.resolve();
+	await window.rendered("Session changed.", leaving);
+	expect(window.output().slice(leaving)).not.toContain("Not part of the move");
+	expect(readFileSync(f.trace, "utf8")).not.toContain("independent answer:");
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const fresh = sessions.find((row) => row.activeSessionId !== f.activeSessionId)!;
+	expect(SessionManager.open(fresh.sessionPath).buildSessionContext().messages).toEqual([]);
+	const changed = window.output().length;
+	window.send(`/resume ${f.activeSessionId}\r`);
+	await window.rendered("Not part of the move", changed);
+	expect(window.output().slice(changed)).toContain("answer-saved");
+	window.send("\r");
+	await window.rendered("Independent question answered: true", changed);
 	await expect(f.wait()).resolves.toEqual({ text: "answer-saved" });
-	const switched = moved(await change(client, f, fresh, { type: "switch", targetId: original.activeSessionId }));
-	expect(switched).toMatchObject({
-		activeSessionId: original.activeSessionId,
-		sessionId: original.sessionId,
-		history: original.history,
-	});
-	expect(switched.bindingId).not.toBe(original.bindingId);
-	other.send(
-		"unmoved",
-		{
-			type: "prompt",
-			activeSessionId: otherView.activeSessionId,
-			bindingId: otherView.bindingId,
-			message: "other still works",
-		},
-		undefined,
-		f.locations,
-	);
-	await readThrough(other, (event) => event.type === "message" && event.message.role === "assistant");
-	expect(await f.send({ type: "wait_for_idle", activeSessionId: otherView.activeSessionId })).toEqual({
-		text: "answer-other still works",
-	});
+	expect(f.transcript()).toBe(sourceBytes);
 });
 
 it("imports the original file using its header identity and cwd, then renames in place", async (ctx) => {
@@ -1158,50 +2862,21 @@ it("imports the original file using its header identity and cwd, then renames in
 	})) as Descriptor;
 	await f.send({ type: "wait_for_idle", activeSessionId: original.activeSessionId });
 	await f.send({ type: "kill", activeSessionId: original.activeSessionId });
-	const window = await f.connect();
-	const source = await attach(window, f.activeSessionId, f.locations);
-	const badPath = join(f.dir, "bad.jsonl");
-	const badText = `${JSON.stringify({ type: "session", id: "bad", cwd: join(f.dir, "missing") })}\n`;
-	writeFileSync(badPath, badText);
-	expect(await change(window, f, source, { type: "import", path: badPath })).toMatchObject({ success: false });
-	expect(readFileSync(badPath, "utf8")).toBe(badText);
-	const imported = moved(await change(window, f, source, { type: "import", path: original.sessionPath }));
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/import "${original.sessionPath}"\r`);
+	await window.rendered("Replace current session with");
+	window.send("\r");
+	await window.rendered("Imported the original session file in place");
+	await window.rendered("answer-foreign history");
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const imported = sessions.find((row) => row.sessionPath === original.sessionPath)!;
+	expect(imported).toMatchObject({ name: "unhosted", cwd: otherCwd });
 	expect(imported.activeSessionId).not.toBe(original.activeSessionId);
-	expect(imported).toMatchObject({ sessionId: original.activeSessionId, name: "unhosted" });
-	expect(await f.send({ type: "list" })).toMatchObject({
-		sessions: [
-			{ activeSessionId: f.activeSessionId },
-			{ activeSessionId: imported.activeSessionId, cwd: otherCwd, sessionPath: original.sessionPath },
-		],
-	});
-	window.send(
-		"move",
-		{
-			type: "move",
-			bindingId: imported.bindingId,
-			activeSessionId: imported.activeSessionId,
-			operation: { type: "rename", name: "renamed original" },
-		},
-		["attach"],
-		f.locations,
-	);
-	const frames = [];
-	for (;;) {
-		const frame = await window.read();
-		frames.push(frame);
-		if (Check(reply, frame) && frame.id === "move") break;
-	}
-	expect(frames).toMatchObject([
-		{ bindingId: imported.bindingId, event: { type: "name", name: "renamed original" } },
-		{ success: true, id: "move" },
-	]);
-	expect(
-		readFileSync(original.sessionPath, "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line))
-			.at(-1),
-	).toMatchObject({ type: "session_info", name: "renamed original" });
+	expect(SessionManager.open(original.sessionPath).getSessionId()).toBe(original.activeSessionId);
+	window.send("/name renamed original\r");
+	await window.rendered("Session name set: renamed original");
+	expect(SessionManager.open(original.sessionPath).getSessionName()).toBe("renamed original");
 	expect(await f.send({ type: "list" })).toMatchObject({
 		sessions: [
 			{ activeSessionId: f.activeSessionId },
@@ -1216,7 +2891,7 @@ it.for(["before any prompt", "before the first user entry", "with an unavailable
 		const f = await fixture(ctx, { hostedModels: true });
 		const meridian = "meridian/claude-opus-5-5";
 		const source = (await f.send({ type: "create", cwd: f.dir, model: meridian, thinking: "high" })) as Descriptor;
-		let operation: object = { type: "fork", position: "at" };
+		let command = "/clone";
 		if (scenario === "before the first user entry") {
 			await f.send({ type: "prompt", activeSessionId: source.activeSessionId, message: "source prompt" });
 			await f.send({ type: "wait_for_idle", activeSessionId: source.activeSessionId });
@@ -1224,15 +2899,21 @@ it.for(["before any prompt", "before the first user entry", "with an unavailable
 				.getBranch()
 				.find((entry) => entry.type === "message" && entry.message.role === "user");
 			if (first?.type !== "message" || first.message.role !== "user") throw new Error("Missing source prompt");
-			operation = { type: "fork", entryId: first.id, position: "before" };
+			command = `/fork ${first.id} before`;
 		}
 		const unavailable = scenario === "with an unavailable saved model";
 		if (unavailable) f.configureMeridian("removed");
-		const window = await f.connect();
-		const before = await attach(window, source.activeSessionId, f.locations);
-		const fork = moved(await change(window, f, before, operation));
+		const window = terminal(f, f.path, source.activeSessionId);
+		await window.rendered("[Extensions]");
+		const opening = window.output().length;
+		window.send(`${command}\r`);
+		await window.rendered(/Forked into an unnamed session|Invalid entry ID for forking/, opening);
+		expect(window.output().slice(opening)).toContain("Forked into an unnamed session");
 		const roster = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
-		const path = roster.sessions.find((row) => row.activeSessionId === fork.activeSessionId)?.sessionPath;
+		const fork = roster.sessions.find(
+			(row) => row.activeSessionId !== f.activeSessionId && row.activeSessionId !== source.activeSessionId,
+		);
+		const path = fork?.sessionPath;
 		if (!path) throw new Error("Missing fork transcript");
 		const context = SessionManager.open(path).buildSessionContext();
 		expect(context.messages.filter((message) => message.role === "user" || message.role === "assistant")).toEqual([]);
@@ -1240,58 +2921,52 @@ it.for(["before any prompt", "before the first user entry", "with an unavailable
 			model: { provider: "meridian", modelId: "claude-opus-5-5" },
 			thinkingLevel: "high",
 		});
-		expect(fork.history).toEqual(unavailable ? [fallbackNotice] : []);
-		if (!unavailable) {
-			promptInWindow(window, fork, f.locations, "fork prompt");
-			await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+		if (unavailable) await window.rendered(fallbackNotice);
+		else {
+			expect(window.output().slice(opening)).not.toContain(fallbackNotice);
+			window.send("\x15fork prompt\r");
+			await window.rendered("meridian answer", opening);
 			expect(f.routed.at(-1)).toEqual({ route: "meridian", model: "claude-opus-5-5", effort: 16_384 });
 		}
 	},
 );
 
-const fallbackNotice = { role: "notice", text: "Could not restore model meridian/claude-opus-5-5. Using local/echo" };
+const fallbackNotice = "Could not restore model meridian/claude-opus-5-5. Using local/echo";
 
-it.for(["bound prompt", "operator model change"])(
-	"retires the startup fallback notice after %s",
+it.for(["reattach", "operator prompt", "operator model change"] as const)(
+	"shows the startup fallback only once and only when still current: %s",
 	async (action, ctx) => {
-		const f = await fixture(ctx, { hostedModels: true });
+		const f = await fixture(ctx, { hostedModels: true, seedHistory: false });
 		const { activeSessionId } = f;
-		await f.send({ type: "prompt", activeSessionId, message: "/fixture-selection meridian/claude-opus-5-5 high" });
+		const send = (message: string) => f.send({ type: "prompt", activeSessionId, message });
+		await send("/fixture-selection meridian/claude-opus-5-5 high");
 		f.configureMeridian("removed");
-		const worker = f.workers.get(f.root.workerPid);
-		if (!worker) throw new Error("Missing fixture worker");
-		const exited = once(worker, "exit");
-		worker.kill("SIGKILL");
-		await exited;
-		writeFileSync(
-			`${f.root.sessionPath}.held-inputs.json`,
-			JSON.stringify([
-				{
-					kind: "local",
-					id: randomUUID(),
-					input: { type: "user", text: "before first attach", behavior: "followUp" },
-				},
-			]),
-		);
 		await f.send({ type: "restart", activeSessionId });
-		await expect(f.wait()).resolves.toEqual({ text: "answer-before first attach" });
-		const first = await f.connect();
-		const snapshot = await attach(first, activeSessionId, f.locations);
-		expect(snapshot.history).toContainEqual(fallbackNotice);
-		if (action === "bound prompt") {
-			promptInWindow(first, snapshot, f.locations, "bound turn");
-			await readThrough(first, (event) => event.type === "message" && event.message.role === "assistant");
-			await first.end();
-		} else {
-			await first.end();
-			await f.send({ type: "prompt", activeSessionId, message: "/fixture-selection codex-lb/gpt-6.2-sol low" });
+		if (action === "operator prompt") {
+			await send("before first attach");
+			await expect(f.wait()).resolves.toEqual({ text: "answer-before first attach" });
+		} else if (action === "operator model change") {
+			await send("/fixture-selection codex-lb/gpt-6.2-sol low");
+			expect(SessionManager.open(f.root.sessionPath).buildSessionContext().model).toEqual({
+				provider: "codex-lb",
+				modelId: "gpt-6.2-sol",
+			});
 		}
-		const second = await f.connect();
-		expect((await attach(second, activeSessionId, f.locations)).history).not.toContainEqual(fallbackNotice);
+		const completePaint = /\[Extensions\][\s\S]*\x1b\[\?2026l/;
+		const first = terminal(f, f.path, activeSessionId);
+		await first.rendered(completePaint);
+		const occurrences = (output: string) => output.match(completePaint)![0].split(fallbackNotice).length - 1;
+		expect(occurrences(first.output())).toBe(action === "reattach" ? 1 : 0);
+		if (action !== "reattach") return;
+		first.send("\x04");
+		expect(await first.exit).toEqual([0, null]);
+		const second = terminal(f, f.path, activeSessionId);
+		await second.rendered(completePaint);
+		expect(occurrences(second.output())).toBe(1);
 	},
 );
 
-it.for(["'~/old transcript.jsonl'", '"./old transcript.jsonl"'])(
+it.for(["'~/old transcript.jsonl'", '"./old transcript.jsonl"', "./old transcript.jsonl"])(
 	"imports %s with the attached terminal",
 	async (argument, ctx) => {
 		const f = await fixture(ctx);
@@ -1299,6 +2974,9 @@ it.for(["'~/old transcript.jsonl'", '"./old transcript.jsonl"'])(
 		const window = terminal(f, f.path);
 		await window.rendered("answer-saved");
 		window.send(`/import ${argument}\r`);
+		await window.rendered(/Replace current session with|Session replacement is not available/);
+		expect(window.output()).toContain("Replace current session with");
+		window.send("\r");
 		await window.rendered(/Imported the original session file in place|ENOENT/);
 		expect(window.output()).toContain("Imported the original session file in place");
 		expect(await f.send({ type: "list" })).toMatchObject({
@@ -1310,70 +2988,67 @@ it.for(["'~/old transcript.jsonl'", '"./old transcript.jsonl"'])(
 	},
 );
 
-it("honors the attached terminal's configured theme and hardware cursor", async (ctx) => {
-	const f = await fixture(ctx);
-	const themeDir = join(f.env[ENV_AGENT_DIR], "themes");
-	mkdirSync(themeDir);
-	const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
-	const theme = JSON.parse(readFileSync(builtIn, "utf8"));
-	writeFileSync(
-		join(themeDir, "fixture.json"),
-		JSON.stringify({
-			...theme,
-			name: "fixture",
-			colors: { ...theme.colors, userMessageBg: "#112233" },
-		}),
-	);
-	const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
-	writeFileSync(
-		settingsPath,
-		JSON.stringify({
-			...JSON.parse(readFileSync(settingsPath, "utf8")),
-			theme: "fixture",
-			showHardwareCursor: true,
-		}),
-	);
-	const window = terminal(f, f.path);
-	await window.rendered("answer-saved");
-	window.send("/host-notice\r");
-	await window.rendered("host-only notice");
-	expect.soft(window.output()).toContain("\x1b[48;2;17;34;51m");
-	expect(window.output()).toContain("\x1b[?25h");
-	window.send("\x04");
-	expect(await window.exit).toEqual([0, null]);
-});
-
-it("warns and falls back to the system theme for a theme from settings only", async (ctx) => {
-	const f = await fixture(ctx);
-	const themePath = join(f.dir, "settings-only.json");
-	const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
-	const theme = JSON.parse(readFileSync(builtIn, "utf8"));
-	writeFileSync(
-		themePath,
-		JSON.stringify({ ...theme, name: "settings-only", colors: { ...theme.colors, userMessageBg: "#112233" } }),
-	);
-	const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
-	writeFileSync(
-		settingsPath,
-		JSON.stringify({
-			...JSON.parse(readFileSync(settingsPath, "utf8")),
-			theme: "settings-only",
-			themes: [themePath],
-		}),
-	);
-
-	const window = terminal(f, f.path);
-	await window.rendered("answer-saved");
-	window.send("/host-notice\r");
-	await window.rendered("host-only notice");
-	expect(window.output()).toContain('Failed to load theme "settings-only"');
-	expect(window.output()).toContain("Fell back to the system theme.");
-	// The PTY cannot report a palette: the system theme uses the terminal's default background.
-	expect(window.output()).toContain("\x1b[49m \x1b[39msaved");
-	expect(window.output()).not.toContain("\x1b[48;2;17;34;51m");
-	window.send("\x04");
-	expect(await window.exit).toEqual([0, null]);
-});
+it.for(["agent theme", "settings path", "missing"] as const)(
+	"matches plain theme startup with a %s",
+	async (themeKind, ctx) => {
+		const f = await fixture(ctx);
+		const themeName = themeKind === "missing" ? "absent-fixture-theme" : "fixture-theme";
+		const themeDir = join(f.env[ENV_AGENT_DIR], "themes");
+		mkdirSync(themeDir);
+		const themePath =
+			themeKind === "settings path" ? join(f.dir, "settings-only.json") : join(themeDir, `${themeName}.json`);
+		if (themeKind !== "missing") {
+			const builtIn = new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url);
+			const theme = JSON.parse(readFileSync(builtIn, "utf8"));
+			writeFileSync(
+				themePath,
+				JSON.stringify({ ...theme, name: themeName, colors: { ...theme.colors, userMessageBg: "#112233" } }),
+			);
+		}
+		const settingsPath = join(f.env[ENV_AGENT_DIR], "settings.json");
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				...JSON.parse(readFileSync(settingsPath, "utf8")),
+				theme: themeName,
+				...(themeKind === "settings path" ? { themes: [themePath] } : {}),
+				showHardwareCursor: true,
+			}),
+		);
+		const trueColor = "\x1b[48;2;17;34;51m";
+		const indexedColor = "\x1b[48;5;17m";
+		const verify = (output: string, label: string, chosenBackground = trueColor) => {
+			if (themeKind === "missing") {
+				expect(output).toContain(`Failed to load theme "${themeName}"`);
+				expect(output).toContain("Fell back to the system theme.");
+				expect(output).not.toContain(chosenBackground);
+			} else {
+				expect(output).toContain(chosenBackground);
+				expect(output).not.toContain("Failed to load theme");
+			}
+			expect(output).toContain(label);
+			expect(output).toContain("\x1b[?25h");
+		};
+		const plain = cliTerminal(f, ["--no-session", "--model", "local/echo", "plain theme seed"]);
+		await plain.rendered("answer-plain theme seed");
+		await plain.rendered("\x1b[?25h");
+		verify(plain.output(), "answer-plain theme seed");
+		plain.send("\x04");
+		expect(await plain.exit).toEqual([0, null]);
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "hosted theme seed" })) as Descriptor;
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		for (const color of themeKind === "missing" ? [true] : [true, false, true]) {
+			const hosted = cliTerminal(f, ["daemon", "attach", target.activeSessionId, "--socket", f.path], {
+				PI_TRUE_COLOR: color ? "1" : "0",
+			});
+			await hosted.rendered("answer-hosted theme seed");
+			await hosted.rendered("\x1b[?25h");
+			verify(hosted.output(), "answer-hosted theme seed", color ? trueColor : indexedColor);
+			hosted.send("\x04");
+			expect(await hosted.exit).toEqual([0, null]);
+		}
+	},
+);
 
 it("keeps the same identity refusal for direct attach and resume of a replaced stopped transcript", async (ctx) => {
 	const f = await fixture(ctx);
@@ -1397,15 +3072,480 @@ it("keeps the same identity refusal for direct attach and resume of a replaced s
 		error: "Target session header differs from the hosted session",
 	};
 	const direct = await f.connect();
-	direct.send("target", { type: "attach", activeSessionId: target.activeSessionId }, undefined, f.locations);
+	direct.send(
+		"target",
+		{ type: "attach", activeSessionId: target.activeSessionId, window: true },
+		undefined,
+		f.locations,
+	);
 	expect(await direct.read()).toMatchObject({ id: "target", ...refused });
-	const window = await f.connect();
-	const source = await attach(window, f.activeSessionId, f.locations);
-	expect(await change(window, f, source, { type: "switch", targetId: target.activeSessionId })).toMatchObject(refused);
-	promptInWindow(window, source, f.locations, "still bound");
-	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/resume ${target.activeSessionId}\r`);
+	await window.rendered(refused.error);
+	window.send("still bound\r");
+	await window.rendered("answer-still bound");
 	expect(f.calls.at(-1)).toBe("still bound");
 });
+
+it("refuses a hosted extension's three replacement APIs before their callbacks", async (ctx) => {
+	const f = await fixture(ctx);
+	const before = f.transcript();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/try-replacement\r");
+	await window.rendered(/Extension replacement:|unexpected success|Cannot replace a session using host storage/);
+	expect(window.output()).toContain("Session replacement is not available in this hosted window.");
+	expect(window.output()).toContain("Extension replacement: cancelled | cancelled | cancelled");
+	expect(readFileSync(f.trace, "utf8")).not.toContain("extension replacement callback ran");
+	expect(f.transcript()).toBe(before);
+	expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
+	window.send("continues after extension refusal\r");
+	await window.rendered("answer-continues after extension refusal");
+});
+
+it("refuses a picker file whose original folder is missing before opening it", async (ctx) => {
+	const f = await fixture(ctx);
+	const old = importTranscript(f, () => {});
+	const path = join(dirname(f.root.sessionPath), "missing-project.jsonl");
+	const rows = old.bytes.trimEnd().split("\n");
+	rows[0] = JSON.stringify({ ...JSON.parse(rows[0]), cwd: join(f.dir, "removed-project") });
+	writeFileSync(path, `${rows.join("\n")}\n`);
+	SessionManager.open(path).appendSessionInfo("missing project picker target");
+	const before = readFileSync(path, "utf8");
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/resume\r");
+	await window.rendered("Resume Session");
+	const opened = window.output().length;
+	window.send("\t");
+	await window.rendered("missing project picker target", opened);
+	window.send("missing project picker target\r");
+	await window.rendered(/Target session project is not available|Imported the original session file/);
+	expect(window.output()).toContain("Target session project is not available");
+	expect(readFileSync(path, "utf8")).toBe(before);
+	expect(f.workers.size).toBe(1);
+	window.send("continues after missing folder\r");
+	await window.rendered("answer-continues after missing folder");
+});
+
+it("refuses a conflicting rename and a move to a target with another answering window", async (ctx) => {
+	const f = await fixture(ctx);
+	const target = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "the occupied target",
+		message: "untouched target",
+	})) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const targetWindow = terminal(f, f.path, target.activeSessionId);
+	await targetWindow.rendered("answer-untouched target");
+	const source = f.transcript(),
+		beforeTarget = readFileSync(target.sessionPath, "utf8");
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/name The Occupied Target\r");
+	await window.rendered(/is already used by top-level session|Session name set:/);
+	expect(window.output()).toContain("is already used by top-level session");
+	window.send("/resume the occupied target\r");
+	await window.rendered(/already attached to the target|Session changed/);
+	expect(window.output()).toContain("already attached to the target");
+	expect(f.transcript()).toBe(source);
+	expect(readFileSync(target.sessionPath, "utf8")).toBe(beforeTarget);
+	window.send("still bound to source\r");
+	await window.rendered("answer-still bound to source");
+	targetWindow.send("still bound to target\r");
+	await targetWindow.rendered("answer-still bound to target");
+});
+
+it.for(["running", "stopped", "crashed", "unowned"] as const)(
+	"resumes a %s transcript in place from the native picker",
+	async (state, ctx) => {
+		const f = await fixture(ctx);
+		const name = "move picker target";
+		let path: string;
+		let owner: string | undefined;
+		if (state === "unowned") {
+			const saved = importTranscript(f, () => {});
+			path = join(dirname(f.root.sessionPath), "picker-unowned.jsonl");
+			writeFileSync(path, saved.bytes);
+			SessionManager.open(path).appendSessionInfo(name);
+		} else {
+			const target = (await f.send({
+				type: "create",
+				cwd: f.dir,
+				name,
+				message: "picker history",
+			})) as Descriptor & { workerPid: number };
+			path = target.sessionPath;
+			owner = target.activeSessionId;
+			await f.send({ type: "wait_for_idle", activeSessionId: owner });
+			if (state !== "running") {
+				const worker = f.workers.get(target.workerPid)!;
+				const exited = once(worker, "exit");
+				worker.kill(state === "stopped" ? "SIGTERM" : "SIGKILL");
+				await exited;
+			}
+		}
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send("/resume\r");
+		await window.rendered(name);
+		window.send(name);
+		window.send("\r");
+		await window.rendered(state === "unowned" ? "Imported the original session file in place" : "Session changed.");
+		window.send("only in picker target\r");
+		await window.rendered("answer-only in picker target");
+		const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+		expect(sessions).toHaveLength(2);
+		const keeper = sessions.find((row) => row.sessionPath === path);
+		expect(keeper).toBeDefined();
+		if (owner) expect(keeper!.activeSessionId).toBe(owner);
+		await f.send({ type: "wait_for_idle", activeSessionId: keeper!.activeSessionId });
+		expect(readFileSync(path, "utf8")).toContain("only in picker target");
+		expect(f.transcript()).not.toContain("only in picker target");
+	},
+);
+
+it("forks before the native picker selection with its text prefilled", async (ctx) => {
+	const f = await fixture(ctx);
+	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "pick this user message" });
+	await f.wait();
+	const initial = f.transcript();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-pick this user message");
+	window.send("/fork\r");
+	await window.rendered("Fork from Message");
+	window.send("\r");
+	await window.rendered("Forked into an unnamed session");
+	window.send(" with edit\r");
+	await window.rendered("answer-pick this user message with edit");
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	const branch = SessionManager.open(target.sessionPath);
+	expect(branch.getHeader()?.parentSession).toBe(f.root.sessionPath);
+	expect(
+		branch.getEntries().filter((entry) => entry.type === "message" && entry.message.role === "user"),
+	).toMatchObject([
+		{ message: { content: [{ text: "saved" }] } },
+		{ message: { content: [{ text: "pick this user message with edit" }] } },
+	]);
+	expect(f.transcript()).toBe(initial);
+});
+
+it("clones at the current leaf from the native window", async (ctx) => {
+	const f = await fixture(ctx);
+	const before = f.transcript();
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/clone\r");
+	await window.rendered(/Forked into an unnamed session|Invalid entry ID for forking/);
+	expect(window.output()).toContain("Forked into an unnamed session");
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+	const target = sessions.find(({ activeSessionId }) => activeSessionId !== f.activeSessionId)!;
+	const source = SessionManager.open(f.root.sessionPath);
+	const forked = SessionManager.open(target.sessionPath);
+	expect(forked.getHeader()?.parentSession).toBe(f.root.sessionPath);
+	expect(forked.buildSessionContext().messages).toEqual(source.buildSessionContext().messages);
+	window.send("only the clone\r");
+	await window.rendered("answer-only the clone");
+	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+	expect(f.transcript()).toBe(before);
+	expect(readFileSync(target.sessionPath, "utf8")).toContain("only the clone");
+});
+
+it("renames the bound session in the native window without moving it", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/name same hosted worker\r");
+	await window.rendered(/Session name set:|Renaming is not available/);
+	expect(window.output()).toContain("Session name set: same hosted worker");
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [{ activeSessionId: f.activeSessionId, workerPid: f.root.workerPid, name: "same hosted worker" }],
+	});
+	expect(SessionManager.open(f.root.sessionPath).getSessionName()).toBe("same hosted worker");
+	window.send("same worker after rename\r");
+	await window.rendered("answer-same worker after rename");
+});
+
+it("renames picker files through their owner without opening a worker", async (ctx) => {
+	const f = await fixture(ctx, { sourceName: "name already taken" });
+	const saved = importTranscript(f, () => {});
+	const unownedPath = join(dirname(f.root.sessionPath), "rename-unowned.jsonl");
+	writeFileSync(unownedPath, saved.bytes);
+	SessionManager.open(unownedPath).appendSessionInfo("unowned old title");
+	const running = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "running old title",
+		message: "running title history",
+	})) as Descriptor & { workerPid: number };
+	const stopped = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		name: "stopped old title",
+		message: "stopped title history",
+	})) as Descriptor & { workerPid: number };
+	await f.send({ type: "wait_for_idle", activeSessionId: running.activeSessionId });
+	await f.send({ type: "wait_for_idle", activeSessionId: stopped.activeSessionId });
+	const child = f.workers.get(stopped.workerPid)!;
+	const exited = once(child, "exit");
+	child.kill("SIGTERM");
+	await exited;
+	const count = f.workers.size;
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/resume\r");
+	await window.rendered(/Resume Session|Session replacement is not available/);
+	expect(window.output()).toContain("Resume Session");
+	async function rename(from: string, to: string, shown: string | RegExp) {
+		const start = window.output().length;
+		window.send(`\x15${from}\x12`);
+		await window.rendered("Rename Session", start);
+		const saving = window.output().length;
+		window.send(`\x15${to}\r`);
+		await window.rendered("Resume Session", saving);
+		await window.rendered(shown, saving);
+	}
+	const before = readFileSync(stopped.sessionPath, "utf8");
+	await window.rendered("stopped old title");
+	await rename("stopped old title", "name already taken", "Resume Session");
+	expect(window.output()).toContain("already used by top-level session");
+	expect(readFileSync(stopped.sessionPath, "utf8")).toBe(before);
+	await rename("stopped old title", "stopped new title", "stopped new title");
+	await rename("running old title", "running new title", "running new title");
+	await rename("unowned old title", "unowned new title", "unowned new title");
+	for (const [path, name] of [
+		[running.sessionPath, "running new title"],
+		[stopped.sessionPath, "stopped new title"],
+		[unownedPath, "unowned new title"],
+	] as const) {
+		expect(SessionManager.open(path).getSessionName()).toBe(name);
+	}
+	expect(f.workers.size).toBe(count);
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: f.activeSessionId },
+			{ activeSessionId: running.activeSessionId, workerPid: running.workerPid, name: "running new title" },
+			{ activeSessionId: stopped.activeSessionId, state: "stopped", name: "stopped new title" },
+		],
+	});
+});
+
+it("refuses picker delete of its own root and stopped or opening roots reached by symlinks", async (ctx) => {
+	const f = await fixture(ctx, { sourceName: "pick current root" });
+	const old = importTranscript(f, () => {});
+	SessionManager.open(old.sessionPath).appendSessionInfo("pick stopped alias");
+	const stopped = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		sessionPath: old.sessionPath,
+		name: "pick stopped alias",
+	})) as Descriptor & { workerPid: number };
+	const child = f.workers.get(stopped.workerPid)!;
+	const settled = once(child, "exit");
+	child.kill("SIGKILL");
+	await settled;
+	const alias = join(dirname(f.root.sessionPath), "stopped-alias.jsonl");
+	symlinkSync(old.sessionPath, alias);
+	const openingPath = join(f.dir, "opening-target.jsonl");
+	writeFileSync(openingPath, old.bytes);
+	SessionManager.open(openingPath).appendSessionInfo("pick opening alias");
+	const openingAlias = join(dirname(f.root.sessionPath), "opening-alias.jsonl");
+	symlinkSync(openingPath, openingAlias);
+	const opening = await f.connect();
+	opening.send(
+		"opening",
+		{ type: "create", cwd: f.dir, sessionPath: openingPath, window: true },
+		["attach"],
+		f.locations,
+	);
+	// Withhold the terminal profile so this reservation remains provisional during picker deletion.
+	expect(await opening.read()).toMatchObject({ type: "terminal_reserved", id: "opening" });
+	const before = [f.transcript(), readFileSync(old.sessionPath, "utf8"), readFileSync(openingPath, "utf8")];
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/resume\r");
+	await window.rendered("pick stopped alias");
+	for (const name of ["pick current root", "pick stopped alias", "pick opening alias"]) {
+		const start = window.output().length;
+		window.send(`\x15${name}\x04`);
+		await window.rendered(/Delete session\?|Cannot delete the currently active session/, start);
+		expect(window.output().slice(start)).toContain("Delete session?");
+		window.send("\r");
+		await window.rendered(/pi-agent daemon delete|Session moved to trash|Session deleted/, start);
+		expect(window.output().slice(start)).toContain("pi-agent daemon delete");
+	}
+	expect([f.transcript(), readFileSync(old.sessionPath, "utf8"), readFileSync(openingPath, "utf8")]).toEqual(before);
+	expect(existsSync(alias)).toBe(true);
+	expect(existsSync(openingAlias)).toBe(true);
+	await opening.end();
+});
+
+it("refuses both picker writes under another process's lease, and deletes only after release", async (ctx) => {
+	const f = await fixture(ctx);
+	const saved = importTranscript(f, () => {});
+	const path = join(dirname(f.root.sessionPath), "leased-picker-file.jsonl");
+	writeFileSync(path, saved.bytes);
+	SessionManager.open(path).appendSessionInfo("leased picker title");
+	const before = readFileSync(path, "utf8");
+	const bin = join(f.dir, "picker-bin");
+	mkdirSync(bin);
+	const trash = join(bin, "trash");
+	writeFileSync(trash, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+	vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+	const leaseModule = new URL("../../dist/daemon/lease.js", import.meta.url);
+	const child = spawn(
+		process.execPath,
+		[
+			"--input-type=module",
+			"-e",
+			`
+		import { acquireSessionLease } from ${JSON.stringify(leaseModule.href)};
+		const lease = acquireSessionLease(${JSON.stringify(path)});
+		process.stdin.on("end", () => lease.release());
+		process.stdin.resume();
+		console.log("ready");
+	`,
+		],
+		{ stdio: ["pipe", "pipe", "inherit"], env: f.env },
+	);
+	const exit = once(child, "close");
+	f.cleanups.push(async () => {
+		child.stdin.end();
+		await exit;
+	});
+	await Promise.race([
+		once(child.stdout, "data"),
+		exit.then(() => {
+			throw new Error("Lease fixture exited early");
+		}),
+	]);
+	const requester = (await f.send({ type: "create", cwd: f.dir, message: "picker lease test" })) as Descriptor;
+	await f.send({ type: "wait_for_idle", activeSessionId: requester.activeSessionId });
+	const window = terminal(f, f.path, requester.activeSessionId);
+	await window.rendered("answer-picker lease test");
+	window.send("/resume\r");
+	await window.rendered("leased picker title");
+	window.send("leased picker title\x12");
+	await window.rendered("Rename Session");
+	const rename = window.output().length;
+	window.send("\x15outside writer title\r");
+	await window.rendered("Resume Session", rename);
+	expect(window.output().slice(rename)).toContain("already active in another process");
+	expect(readFileSync(path, "utf8")).toBe(before);
+	const remove = async (shown: RegExp) => {
+		const start = window.output().length;
+		window.send("\x15leased picker title\x04");
+		await window.rendered("Delete session?", start);
+		window.send("\r");
+		await window.rendered(shown, start);
+		return window.output().slice(start);
+	};
+	expect(await remove(/already active in another process|Session deleted/)).toContain(
+		"already active in another process",
+	);
+	expect(readFileSync(path, "utf8")).toBe(before);
+	child.stdin.end();
+	expect(await exit).toEqual([0, null]);
+	await remove(/Session deleted/);
+	expect(existsSync(path)).toBe(false);
+});
+
+it.for(["during the delete lease", "after the delete"] as const)(
+	"keeps another worker answering while picker trash is blocked, with import %s",
+	async (ordering, ctx) => {
+		const f = await fixture(ctx, { holdSwitch: true });
+		const file = join(dirname(f.root.sessionPath), "blocked-trash.jsonl");
+		writeFileSync(file, importTranscript(f, () => {}).bytes);
+		SessionManager.open(file).appendSessionInfo("slow trash picker file");
+		const started = Promise.withResolvers<void>();
+		const allow = Promise.withResolvers<void>();
+		const server = createServer(async (_req, res) => {
+			started.resolve();
+			await allow.promise;
+			res.end();
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		f.cleanups.push(() => {
+			allow.resolve();
+			server.closeAllConnections();
+			return new Promise<void>((resolve) => server.close(() => resolve()));
+		});
+		const bin = join(f.dir, "trash-gate-bin");
+		mkdirSync(bin);
+		const outcome = join(f.dir, "trash-gate-outcome");
+		writeFileSync(
+			join(bin, "trash"),
+			`#!/usr/bin/env node
+	const { writeFileSync } = require("node:fs");
+	// Bound fixture failure even when the process running the supervisor cannot service HTTP.
+	fetch("http://127.0.0.1:${(server.address() as AddressInfo).port}", { signal: AbortSignal.timeout(5000) }).then(
+		() => writeFileSync(${JSON.stringify(outcome)}, "released"),
+		() => writeFileSync(${JSON.stringify(outcome)}, "supervisor blocked the trash gate"),
+	).finally(() => { process.exitCode = 1; });
+	`,
+			{ mode: 0o700 },
+		);
+		vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+		const requester = (await f.send({
+			type: "create",
+			cwd: f.dir,
+			name: "trash requester",
+			message: "trash session history",
+		})) as Descriptor;
+		await f.send({ type: "wait_for_idle", activeSessionId: requester.activeSessionId });
+		const window = terminal(f, f.path, requester.activeSessionId);
+		await window.rendered("answer-trash session history");
+		window.send("/resume\r");
+		await window.rendered("slow trash picker file");
+		window.send("slow trash picker file\x04");
+		await window.rendered("Delete session?");
+		window.send("\r");
+		const deleted = window.rendered("Session deleted");
+		let importing: ReturnType<typeof terminal>;
+		try {
+			await Promise.race([started.promise, deleted]);
+			await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "unrelated during trash" });
+			await expect(f.wait()).resolves.toEqual({ text: "answer-unrelated during trash" });
+			expect(existsSync(file), existsSync(outcome) ? readFileSync(outcome, "utf8") : undefined).toBe(true);
+			importing = terminal(f, f.path);
+			await importing.rendered("answer-unrelated during trash");
+			importing.send(`/import "${file}"\r`);
+			await importing.rendered("Replace current session with");
+			importing.send("\r");
+			await f.switchEntered;
+			if (ordering === "during the delete lease") {
+				f.releaseSwitch.resolve();
+				await importing.rendered(/already active in another process|Imported the original session file/);
+				expect(importing.output()).toContain("already active in another process");
+				expect(existsSync(file)).toBe(true);
+				expect(await f.send({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: requester.activeSessionId }],
+				});
+			}
+		} finally {
+			allow.resolve();
+		}
+		await deleted;
+		expect(readFileSync(outcome, "utf8")).toBe("released");
+		expect(existsSync(file)).toBe(false);
+		if (ordering === "after the delete") {
+			f.releaseSwitch.resolve();
+			await importing.rendered(/ENOENT|Imported the original session file/);
+			expect(importing.output()).toContain("ENOENT");
+		}
+		expect(existsSync(file)).toBe(false);
+		expect(await f.send({ type: "list" })).toMatchObject({
+			sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: requester.activeSessionId }],
+		});
+		importing.send("after the refused import\r");
+		await importing.rendered("answer-after the refused import");
+	},
+);
 
 it("creates an empty host transcript with /new in the attached terminal", async (ctx) => {
 	const f = await fixture(ctx);
@@ -1473,8 +3613,8 @@ it("refuses an unknown /fork entry in the attached terminal without moving the w
 	const window = terminal(f, f.path);
 	await window.rendered("answer-saved");
 	window.send("/fork missing at\r");
-	await window.rendered(/invalid_session_entry|Forked into an unnamed session/);
-	expect(window.output()).toContain("invalid_session_entry");
+	await window.rendered(/Invalid entry ID for forking|Forked into an unnamed session/);
+	expect(window.output()).toContain("Invalid entry ID for forking");
 	expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
 	expect(readFileSync(f.root.sessionPath)).toEqual(sourceBytes);
 
@@ -1489,42 +3629,48 @@ it("forks a named source before and at an entry without inheriting its name", as
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "second" });
 	await f.wait();
 	const sourceBytes = f.transcript();
-	const selected = sourceBytes
-		.trim()
-		.split("\n")
-		.map((line) => JSON.parse(line))
-		.find(
-			({ type, message }) =>
-				type === "message" && message.role === "user" && JSON.stringify(message.content).includes("second"),
+	const messages = SessionManager.open(f.root.sessionPath)
+		.getEntries()
+		.filter((entry) => entry.type === "message");
+	const atIndex = messages.findLastIndex(({ message }) => message.role === "user");
+	const selected = messages[atIndex];
+	const window = terminal(f, f.path);
+	await window.rendered("answer-second");
+	const created: Descriptor[] = [];
+	for (const position of ["before", "at"] as const) {
+		const start = window.output().length;
+		window.send(`/fork ${selected.id} ${position}\r`);
+		await window.rendered("Forked into an unnamed session", start);
+		const { sessions } = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
+		const target = sessions.find(
+			(row) =>
+				row.activeSessionId !== f.activeSessionId &&
+				!created.some((previous) => previous.activeSessionId === row.activeSessionId),
+		)!;
+		const manager = SessionManager.open(target.sessionPath);
+		expect(manager.getSessionName()).toBeUndefined();
+		expect(manager.getEntries().filter((entry) => entry.type === "message")).toEqual(
+			messages.slice(0, atIndex + (position === "at" ? 1 : 0)),
 		);
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	expect(original.name).toBe("named source");
-	expect(await change(window, f, original, { type: "fork", entryId: "missing", position: "before" })).toMatchObject({
-		success: false,
-	});
-	const before = moved(await change(window, f, original, { type: "fork", entryId: selected.id, position: "before" }));
-	expect(before.history).toEqual(original.history.slice(0, 2));
-	expect(before.name).toBeUndefined();
-	const restored = moved(await change(window, f, before, { type: "switch", targetId: original.activeSessionId }));
-	expect(restored.name).toBe("named source");
-	const at = moved(await change(window, f, restored, { type: "fork", entryId: selected.id, position: "at" }));
-	expect(at.history).toEqual(original.history.slice(0, 3));
-	expect(at.name).toBeUndefined();
-	const list = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
-	const forked = list.sessions.find((row) => row.activeSessionId === at.activeSessionId)!;
-	expect(JSON.parse(readFileSync(forked.sessionPath, "utf8").split("\n")[0])).toMatchObject({
-		id: at.sessionId,
-		parentSession: f.root.sessionPath,
-		rlmDepth: 0,
-	});
-	await window.end();
-	for (const snapshot of [before, at]) {
-		await f.send({ type: "restart", activeSessionId: snapshot.activeSessionId });
-		const after = await f.connect();
-		const opened = await attach(after, snapshot.activeSessionId, f.locations);
-		expect(opened.name).toBeUndefined();
-		expect(opened.history).toEqual(snapshot.history);
+		expect(JSON.parse(readFileSync(target.sessionPath, "utf8").split("\n")[0])).toMatchObject({
+			id: target.activeSessionId,
+			parentSession: f.root.sessionPath,
+			rlmDepth: 0,
+		});
+		created.push(target);
+		if (position === "before") {
+			const resumed = window.output().length;
+			window.send("\x15/resume named source\r");
+			await window.rendered("answer-second", resumed);
+		}
+	}
+	await window.disconnect();
+	for (const target of created) {
+		const before = readFileSync(target.sessionPath, "utf8");
+		await f.send({ type: "restart", activeSessionId: target.activeSessionId });
+		const after = terminal(f, f.path, target.activeSessionId);
+		await after.rendered("answer-saved");
+		expect(readFileSync(target.sessionPath, "utf8")).toBe(before);
 	}
 	expect(f.transcript()).toBe(sourceBytes);
 });
@@ -1535,55 +3681,17 @@ it("marks a hosted fork of a depthless transcript as a root", async (ctx) => {
 	const header = { type: "session", version: 3, id: "depthless", cwd: f.dir, timestamp: new Date(0).toISOString() };
 	writeFileSync(path, `${JSON.stringify(header)}\n`);
 	const source = (await f.send({ type: "create", cwd: f.dir, sessionPath: path })) as Descriptor;
-	const window = await f.connect();
-	const before = await attach(window, source.activeSessionId, f.locations, "depthless");
-	const fork = moved(await change(window, f, before, { type: "fork", position: "at" }));
+	const window = terminal(f, f.path, source.activeSessionId);
+	await window.rendered("[Extensions]");
+	window.send("/clone\r");
+	await window.rendered(/Forked into an unnamed session|Invalid entry ID for forking/);
+	expect(window.output()).toContain("Forked into an unnamed session");
 	const roster = (await f.send({ type: "list" })) as { sessions: Descriptor[] };
-	const forked = roster.sessions.find((row) => row.activeSessionId === fork.activeSessionId)!;
+	const forked = roster.sessions.find(
+		(row) => row.activeSessionId !== f.activeSessionId && row.activeSessionId !== source.activeSessionId,
+	)!;
 	expect(JSON.parse(readFileSync(forked.sessionPath, "utf8").split("\n")[0])).toMatchObject({ rlmDepth: 0 });
 	expect(JSON.parse(readFileSync(path, "utf8").split("\n")[0])).not.toHaveProperty("rlmDepth");
-	await window.end();
-});
-
-it("keeps the source usable when a hook cancels a move or an installed extension requests hosted replacement", async (ctx) => {
-	const f = await fixture(ctx, { cancelSwitch: true });
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	expect(await change(window, f, original, { type: "new" })).toMatchObject({
-		success: false,
-		code: "session_change_cancelled",
-	});
-	window.send(
-		"extension",
-		{
-			type: "prompt",
-			activeSessionId: original.activeSessionId,
-			bindingId: original.bindingId,
-			message: "/try-replacement",
-		},
-		undefined,
-		f.locations,
-	);
-	const notices = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
-	expect(notices.at(-1)).toMatchObject({
-		event: {
-			type: "message",
-			message: { role: "notice", text: Array(3).fill("Cannot replace a session using host storage").join(" | ") },
-		},
-	});
-	window.send(
-		"original",
-		{
-			type: "prompt",
-			activeSessionId: original.activeSessionId,
-			bindingId: original.bindingId,
-			message: "still original",
-		},
-		undefined,
-		f.locations,
-	);
-	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
-	expect(await f.wait()).toEqual({ text: "answer-still original" });
 });
 
 it("refuses import and create of a stopped transcript until its roster owner is removed", async (ctx) => {
@@ -1592,9 +3700,7 @@ it("refuses import and create of a stopped transcript until its roster owner is 
 		workerPid: number;
 	};
 	await f.send({ type: "wait_for_idle", activeSessionId: owner.activeSessionId });
-	const ownerWorker = f.workers.get(owner.workerPid);
-	const sourceWorker = f.workers.get(f.root.workerPid);
-	if (!ownerWorker || !sourceWorker) throw new Error("Missing fixture worker");
+	const ownerWorker = f.workers.get(owner.workerPid)!;
 	const exited = once(ownerWorker, "exit");
 	ownerWorker.kill("SIGKILL");
 	await exited;
@@ -1602,39 +3708,53 @@ it("refuses import and create of a stopped transcript until its roster owner is 
 	expect(before).toMatchObject({
 		sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: owner.activeSessionId, state: "stopped" }],
 	});
-	const client = await f.connect();
-	const source = await attach(client, f.activeSessionId, f.locations);
-	const code = "session_already_active";
-	const message = expect.stringContaining(owner.activeSessionId);
-	expect(
-		await whileWorkersLive(
-			change(client, f, source, { type: "import", path: owner.sessionPath }),
-			"Stopped transcript import",
-			sourceWorker,
-		),
-	).toMatchObject({ id: "move", success: false, code, error: message });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	async function confirmImport() {
+		const start = window.output().length;
+		window.send(`/import "${owner.sessionPath}"\r`);
+		await window.rendered(/Replace current session with[\s\S]*\x1b\[\?2026l/, start);
+		const confirmed = window.output().length;
+		window.send("\r");
+		return confirmed;
+	}
+	const refused = await confirmImport();
+	await window.rendered(/Session file is already hosted by|Imported the original session file/, refused);
+	expect(window.output().slice(refused)).toContain(`Session file is already hosted by ${owner.activeSessionId}`);
 	await expect(f.send({ type: "create", cwd: f.dir, sessionPath: owner.sessionPath })).rejects.toMatchObject({
-		code,
-		message,
+		code: "session_already_active",
+		message: expect.stringContaining(owner.activeSessionId),
 	});
 	expect(await f.send({ type: "list" })).toEqual(before);
-	promptInWindow(client, source, f.locations, "source still works");
-	await whileWorkersLive(
-		readThrough(client, (event) => event.type === "run_state" && !event.active),
-		"Source after ownership refusals",
-		sourceWorker,
-	);
-	expect(await f.wait()).toEqual({ text: "answer-source still works" });
+	window.send("source still works\r");
+	await window.rendered("answer-source still works");
 	await f.send({ type: "kill", activeSessionId: owner.activeSessionId });
-	expect(
-		moved(
-			await whileWorkersLive(
-				change(client, f, source, { type: "import", path: owner.sessionPath }),
-				"Released transcript import",
-				sourceWorker,
-			),
-		).sessionId,
-	).toBe(owner.activeSessionId);
+	// Closing the second confirmation can repaint the old refusal. Correlate this attempt at worker IPC.
+	const source = f.workers.get(f.root.workerPid)!;
+	const result = Promise.withResolvers<Reply>();
+	let requestId: string | undefined;
+	const requestSeen = (frame: WorkerOutbound) => {
+		if (frame.type === "window_move" && frame.operation.type === "import") requestId = frame.id;
+	};
+	const send = source.send.bind(source);
+	source.on("message", requestSeen);
+	const observe = vi.spyOn(source, "send").mockImplementation((data, ...args) => {
+		const frame = data as WorkerInbound;
+		if (frame.type === "family_result" && frame.reply.id === requestId) result.resolve(frame.reply);
+		return send(data, ...args);
+	});
+	try {
+		const confirmed = await confirmImport();
+		expect(await whileWorkersLive(result.promise, "Import after removing the roster owner", source)).toMatchObject({
+			success: true,
+		});
+		await window.rendered(/answer-already hosted[\s\S]*\x1b\[\?2026l/, confirmed);
+		expect(window.output().slice(confirmed)).toContain("Imported the original session file in place");
+	} finally {
+		observe.mockRestore();
+		source.off("message", requestSeen);
+	}
+	expect(SessionManager.open(owner.sessionPath).getSessionId()).toBe(owner.activeSessionId);
 });
 
 it("makes concurrent creates of one transcript name the winner before a second worker opens", async (ctx) => {
@@ -1662,9 +3782,11 @@ it("makes concurrent creates of one transcript name the winner before a second w
 it("refuses an import whose transcript becomes owned during before_switch", async (ctx) => {
 	const f = await fixture(ctx, { holdSwitch: true });
 	const old = importTranscript(f, () => {});
-	const client = await f.connect();
-	const source = await attach(client, f.activeSessionId, f.locations);
-	const moving = change(client, f, source, { type: "import", path: old.sessionPath });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/import "${old.sessionPath}"\r`);
+	await window.rendered("Replace current session with");
+	window.send("\r");
 	await f.switchEntered;
 	const owner = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor & {
 		workerPid: number;
@@ -1675,16 +3797,12 @@ it("refuses an import whose transcript becomes owned during before_switch", asyn
 	worker.kill("SIGKILL");
 	await exited;
 	f.releaseSwitch.resolve();
-	expect(await moving).toMatchObject({
-		success: false,
-		code: "session_already_active",
-		error: expect.stringContaining(owner.activeSessionId),
-	});
+	await window.rendered(`Session file is already hosted by ${owner.activeSessionId}`);
 	expect(await f.send({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: f.activeSessionId }, { activeSessionId: owner.activeSessionId }],
 	});
-	promptInWindow(client, source, f.locations, "after late owner");
-	await readThrough(client, (event) => event.type === "message" && event.message.role === "assistant");
+	window.send("after late owner\r");
+	await window.rendered("answer-after late owner");
 	expect(await f.wait()).toEqual({ text: "answer-after late owner" });
 });
 
@@ -1702,9 +3820,16 @@ it("retains a prompt typed during a pending terminal import instead of sending i
 	const window = terminal(f, f.path);
 	await window.rendered("answer-saved");
 	window.send(`/import ${other.sessionPath}\r`);
+	await window.rendered(/Replace current session with|Session replacement is not available/);
+	expect(window.output()).toContain("Replace current session with");
+	window.send("\r");
 	await f.switchEntered;
-	window.send("kept in editor\r");
+	window.send("/new\r");
 	await window.rendered("Session change pending. Input was not sent.");
+	const typed = window.output().length;
+	window.send("\x15kept in editor\r");
+	await window.rendered("kept in editor", typed);
+	expect(await f.send({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId: f.activeSessionId }] });
 	f.releaseSwitch.resolve();
 	await window.rendered("Imported the original session file in place. No copy was made.");
 	expect(f.calls).toEqual(["saved", "import history"]);
@@ -1723,127 +3848,63 @@ it("retains a prompt typed during a pending terminal import instead of sending i
 	expect(f.calls).toEqual(["saved", "import history", "kept in editor"]);
 });
 
-it("preserves independent session custody when target closes before a provisional snapshot", async (ctx) => {
-	const f = await fixture(ctx);
-	const client = await f.connect();
-	const source = await attach(client, f.activeSessionId, f.locations);
-	const target = (await f.send({ type: "create", cwd: f.dir })) as Descriptor & { workerPid: number };
-	const worker = f.workers.get(target.workerPid);
-	const sourceWorker = f.workers.get(f.root.workerPid);
-	if (!worker || !sourceWorker) throw new Error("Missing fixture worker");
-	const snapshot = Promise.withResolvers<void>();
-	const gate = vi.spyOn(worker, "send").mockImplementationOnce(() => {
-		snapshot.resolve();
-		return true;
-	});
-	// The first read survives the gate race and is consumed by the pending-input check below.
-	const first = change(client, f, source, { type: "switch", targetId: target.activeSessionId });
-	try {
-		await whileWorkersLive(
-			Promise.race([
-				snapshot.promise,
-				first.then((frame) => {
-					throw new Error(`Move replied before provisional snapshot: ${JSON.stringify(frame)}`);
-				}),
-			]),
-			"Provisional snapshot",
-			sourceWorker,
-			worker,
-		);
-	} finally {
-		gate.mockRestore();
-	}
-	client.send(
-		"pending",
-		{
-			type: "prompt",
-			activeSessionId: source.activeSessionId,
-			bindingId: source.bindingId,
-			message: "not dispatched",
-		},
-		undefined,
-		f.locations,
-	);
-	expect(await whileWorkersLive(first, "Pending prompt reply", sourceWorker, worker)).toMatchObject({
-		id: "pending",
-		success: false,
-		code: "session_change_pending",
-	});
-	await f.send({ type: "kill", activeSessionId: target.activeSessionId });
-	expect(await whileWorkersLive(client.read(), "Move reply after target close", sourceWorker)).toMatchObject({
-		id: "move",
-		success: false,
-	});
-	promptInWindow(client, source, f.locations, "kept working");
-	await whileWorkersLive(
-		readThrough(client, (event) => event.type === "message" && event.message.role === "assistant"),
-		"Source after target close",
-		sourceWorker,
-	);
-	expect(await f.wait()).toEqual({ text: "answer-kept working" });
-});
-
 it("reports a rename whose transcript append succeeded but the roster could not be saved", async (ctx) => {
 	const f = await fixture(ctx);
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
 	const disk = join(f.dir, "daemon", "roster.json");
 	const before = readFileSync(disk, "utf8");
 	const save = vi.spyOn(storage, "writeAtomic").mockImplementationOnce(() => {
 		throw new Error("roster write refused");
 	});
 	try {
-		window.send(
-			"rename",
-			{
-				type: "move",
-				activeSessionId: original.activeSessionId,
-				bindingId: original.bindingId,
-				operation: { type: "rename", name: "saved title" },
-			},
-			undefined,
-			f.locations,
-		);
-		expect(await window.read()).toMatchObject({
-			type: "attach_event",
-			bindingId: original.bindingId,
-			event: { type: "name", name: "saved title" },
+		window.send("/name saved title\r");
+		await window.rendered(/roster write refused|Session name set/);
+		expect(window.output()).toContain("roster write refused");
+		expect(JSON.parse(f.transcript().trim().split("\n").at(-1)!)).toMatchObject({
+			type: "session_info",
+			name: "saved title",
 		});
-		expect(await window.read()).toMatchObject({
-			id: "rename",
-			success: false,
-			code: "rename_partial",
-			error: expect.stringContaining("roster write refused"),
-		});
-		const entry = JSON.parse(f.transcript().trim().split("\n").at(-1)!);
-		expect(entry).toMatchObject({ type: "session_info", name: "saved title" });
 		expect(readFileSync(disk, "utf8")).toBe(before);
 	} finally {
 		save.mockRestore();
 	}
 });
 
-it("shows only the newest compaction when its retained range contains an older one", async (ctx) => {
+it("shows the same retained compaction summaries as plain Pi", async (ctx) => {
 	const f = await fixture(ctx);
 	const file = join(f.dir, "compacted.jsonl");
 	const session = SessionManager.open(file);
 	const firstKept = session.appendMessage({ role: "user", content: "retained message", timestamp: 0 });
 	session.appendCompaction("superseded checkpoint", firstKept, 500);
 	session.appendCompaction("latest checkpoint", firstKept, 1000);
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	const snapshot = moved(await change(window, f, original, { type: "import", path: file }));
-	expect(snapshot.history).toEqual([
-		{ role: "notice", text: "latest checkpoint" },
-		{ role: "user", text: "retained message" },
-	]);
-});
+	const plainFile = join(f.dir, "plain-compacted.jsonl");
+	writeFileSync(plainFile, readFileSync(file));
+	const content = async (window: ReturnType<typeof terminal>) => {
+		const expanded = window.output().length;
+		window.send("\x0f");
+		await window.rendered(/Tool output: expanded[\s\S]*\x1b\[\?2026l/, expanded);
+		return window
+			.output()
+			.slice(expanded)
+			.match(/latest checkpoint|retained message|superseded checkpoint/g);
+	};
+	const plain = cliTerminal(f, ["--session", plainFile, "--model", "local/echo"]);
+	// Plain Pi can paint its empty renderer before binding the session and enabling Ctrl+O.
+	await plain.rendered(/Compacted from 500 tokens[\s\S]*\x1b\[\?2026l/);
+	const expected = await content(plain);
+	expect(expected).toEqual(["latest checkpoint", "retained message", "superseded checkpoint"]);
+	plain.send("\x04");
+	expect(await plain.exit).toEqual([0, null]);
 
-function noticeTexts(frames: AttachEventFrame[]) {
-	return frames.flatMap(({ event }) =>
-		event.type === "message" && event.message.role === "notice" ? [event.message.text] : [],
-	);
-}
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/import "${file}"\r`);
+	await window.rendered("Replace current session with");
+	window.send("\r");
+	await window.rendered(/Imported the original session file in place[\s\S]*\x1b\[\?2026l/);
+	expect(await content(window)).toEqual(expected);
+});
 
 it.for(["already attached", "attaches during session_compact"] as const)(
 	"shows a persisted compaction summary exactly once when the window %s",
@@ -1851,93 +3912,63 @@ it.for(["already attached", "attaches during session_compact"] as const)(
 		const f = await fixture(ctx, { finishCompaction: true });
 		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "more history" });
 		await f.wait();
-		const window = await f.connect();
-		let history: ReturnType<typeof moved>["history"] = [];
+		let window: ReturnType<typeof terminal>;
 		if (timing === "already attached") {
-			const source = await attach(window, f.activeSessionId, f.locations);
-			window.send(
-				"compact",
-				{
-					type: "prompt",
-					activeSessionId: source.activeSessionId,
-					bindingId: source.bindingId,
-					message: "/start-compact",
-				},
-				undefined,
-				f.locations,
-			);
+			window = terminal(f, f.path);
+			await window.rendered("answer-more history");
+			window.send("/start-compact\r");
 			await f.compactionCommitted;
 		} else {
 			await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/start-compact" });
 			await f.compactionCommitted;
-			({ history } = await attach(window, f.activeSessionId, f.locations));
+			window = terminal(f, f.path);
+			await window.rendered("Compacted from");
 		}
 		f.releaseCompactionReport.resolve();
-		const frames = await readThrough(
-			window,
-			(event) =>
-				event.type === "message" &&
-				event.message.role === "notice" &&
-				event.message.text === "compact operation finished",
-		);
-		const allNotices = [
-			...history.flatMap((message) => (message.role === "notice" ? [message.text] : [])),
-			...noticeTexts(frames),
-		];
-		expect(allNotices).toEqual(["fixture compaction summary", "compact operation finished"]);
+		await window.rendered("compact operation finished");
+		const expanded = window.output().length;
+		window.send("\x0f");
+		await window.rendered("fixture compaction summary", expanded);
+		expect(
+			window
+				.output()
+				.slice(expanded)
+				.match(/fixture compaction summary/g),
+		).toHaveLength(1);
+		expect(
+			SessionManager.open(f.root.sessionPath)
+				.getEntries()
+				.filter((entry) => entry.type === "compaction"),
+		).toHaveLength(1);
 	},
 );
 
 it("shows a boundary draft and an ordinary custom message once each while the window stays attached", async (ctx) => {
 	const f = await fixture(ctx);
-	const window = await f.connect();
-	const source = await attach(window, f.activeSessionId, f.locations);
-	const prompt = (message: string) =>
-		window.send(
-			message,
-			{ type: "prompt", activeSessionId: source.activeSessionId, bindingId: source.bindingId, message },
-			undefined,
-			f.locations,
-		);
-	prompt("/host-notice");
-	const first = await readThrough(window, (event) => event.type === "message" && event.message.role === "notice");
-	prompt("boundary");
-	const second = await readThrough(window, (event) => event.type === "run_state" && !event.active);
-	expect(noticeTexts([...first, ...second])).toEqual(["host-only notice", "fixture boundary draft"]);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/host-notice\r");
+	await window.rendered("host-only notice");
+	window.send("boundary\r");
+	await window.rendered("fixture boundary draft");
+	await f.wait();
+	const custom = SessionManager.open(f.root.sessionPath)
+		.getEntries()
+		.filter((entry) => entry.type === "custom_message");
+	expect(custom.map((entry) => entry.content)).toEqual(["host-only notice", "fixture boundary draft"]);
 });
 
 it("shows a compaction error without displaying it as a saved summary", async (ctx) => {
 	const f = await fixture(ctx, { finishCompaction: true });
 	const empty = (await f.send({ type: "create", cwd: f.dir })) as Descriptor;
-	const window = await f.connect();
-	const source = await attach(window, empty.activeSessionId, f.locations);
-	window.send(
-		"compact",
-		{
-			type: "prompt",
-			bindingId: source.bindingId,
-			activeSessionId: source.activeSessionId,
-			message: "/start-compact",
-		},
-		undefined,
-		f.locations,
-	);
-	const frames = await readThrough(
-		window,
-		(event) =>
-			event.type === "message" &&
-			event.message.role === "notice" &&
-			event.message.text === "compact operation finished",
-	);
-	expect(noticeTexts(frames)).toEqual([
-		"Compaction failed: Nothing to compact (session too small)",
-		"compact operation finished",
-	]);
+	const window = terminal(f, f.path, empty.activeSessionId);
+	await window.rendered("[Extensions]");
+	window.send("/start-compact\r");
+	await window.rendered("compact operation finished");
+	expect(window.output()).toContain("Nothing to compact (session too small)");
 	expect(
-		readFileSync(empty.sessionPath, "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line))
+		SessionManager.open(empty.sessionPath)
+			.getEntries()
 			.filter(({ type }) => type === "compaction"),
 	).toEqual([]);
 });
@@ -1962,9 +3993,9 @@ it.for(["live", "stopped"] as const)(
 			}),
 		) as Descriptor & { workerPid: number };
 		expect(target.cwd).toBe(cwd);
-		const direct = await f.connect();
-		const directView = await attach(direct, target.activeSessionId, f.locations, original.activeSessionId);
-		await direct.end();
+		const direct = terminal(f, f.path, target.activeSessionId);
+		await direct.rendered("answer-history from another folder");
+		await direct.disconnect();
 		if (state === "stopped") {
 			const worker = f.workers.get(target.workerPid);
 			if (!worker) throw new Error("Target did not start");
@@ -1972,14 +4003,11 @@ it.for(["live", "stopped"] as const)(
 			worker.kill("SIGKILL");
 			await exited;
 		}
-		const window = await f.connect();
-		const source = await attach(window, f.activeSessionId, f.locations);
-		const resumed = moved(await change(window, f, source, { type: "switch", targetId: target.activeSessionId }));
-		expect(resumed).toMatchObject({
-			activeSessionId: target.activeSessionId,
-			sessionId: original.activeSessionId,
-			history: directView.history,
-		});
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send(`/resume ${target.activeSessionId}\r`);
+		await window.rendered("answer-history from another folder");
+		expect(SessionManager.open(target.sessionPath).getSessionId()).toBe(original.activeSessionId);
 		expect(await f.send({ type: "list" })).toMatchObject({
 			sessions: [
 				{ activeSessionId: f.activeSessionId },
@@ -2045,24 +4073,18 @@ it("refuses ambiguous and off-roster names without moving, and gives exact activ
 	writeFileSync(outside, f.transcript());
 	SessionManager.open(outside).appendSessionInfo("Off Roster");
 	const before = await f.send({ type: "list" });
-	const window = await f.connect();
-	const origin = await attach(window, f.activeSessionId, f.locations);
-	const ambiguous = await change(window, f, origin, { type: "switch", targetId: " same name " });
-	expect(ambiguous).toMatchObject({
-		success: false,
-		code: "command_not_dispatched",
-		error: expect.stringContaining("Several sessions match"),
-	});
-	expect(ambiguous).toMatchObject({ error: expect.stringContaining(first.activeSessionId) });
-	expect(ambiguous).toMatchObject({ error: expect.stringContaining(second.activeSessionId) });
-	expect(await change(window, f, origin, { type: "switch", targetId: "Off Roster" })).toMatchObject({
-		success: false,
-		code: "command_not_dispatched",
-		error: expect.stringContaining("No session matches"),
-	});
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/resume  same name \r");
+	await window.rendered("Several sessions match");
+	await window.rendered(first.activeSessionId);
+	await window.rendered(second.activeSessionId);
+	window.send("/resume Off Roster\r");
+	await window.rendered("No session matches");
 	expect(await f.send({ type: "list" })).toEqual(before);
-	const exact = moved(await change(window, f, origin, { type: "switch", targetId: first.activeSessionId }));
-	expect(exact.activeSessionId).toBe(first.activeSessionId);
+	window.send(`/resume ${first.activeSessionId}\r`);
+	await window.rendered("answer-first match");
+	expect(window.output()).not.toContain("answer-shadowed by ID");
 });
 
 it.for([undefined, "local/retained"])(
@@ -2132,11 +4154,12 @@ it.for(routeCases.flatMap((route) => [false, true].map((populated) => ({ ...rout
 		if (populated) await f.restartDaemon();
 		else await f.send({ type: "restart", activeSessionId });
 		await idle();
-		const window = await f.connect();
-		const resumed = await attach(window, activeSessionId, f.locations);
+		const window = terminal(f, f.path, activeSessionId);
+		await window.rendered("[Extensions]");
 		expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
-		promptInWindow(window, resumed, f.locations, "after recovery");
-		await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+		const after = window.output().length;
+		window.send("after recovery\r");
+		await window.rendered(`${route} answer`, after);
 		await expect(idle()).resolves.toEqual({ text: `${route} answer` });
 		expect(f.routed).toEqual(Array.from({ length: populated ? 2 : 1 }, () => ({ route, model, effort: wireEffort })));
 		expect(f.calls).toEqual(["saved"]);
@@ -2165,18 +4188,10 @@ it.for([
 	const reopened = (await restart()) as Descriptor & { workerPid: number };
 	const fallbackWorker = f.workers.get(reopened.workerPid);
 	if (!fallbackWorker) throw new Error("Missing fallback worker");
-	const window = await f.connect();
-	const fallback = await whileWorkersLive(
-		attach(window, activeSessionId, f.locations),
-		"Fallback attach",
-		fallbackWorker,
-	);
-	expect(fallback.history).toContainEqual({
-		role: "notice",
-		text: `Could not restore model ${meridian}. Using local/echo`,
-	});
+	const window = terminal(f, f.path, activeSessionId);
+	await whileWorkersLive(window.rendered(fallbackNotice), "Fallback attach", fallbackWorker);
 	expect(readFileSync(target.sessionPath, "utf8")).toBe(before);
-	await window.end();
+	await window.disconnect();
 	if (next === "fallback prompt") {
 		await send("fallback turn");
 		await expect(idle()).resolves.toEqual({ text: "answer-fallback turn" });
@@ -2220,12 +4235,12 @@ it("restores a metadata-only extension model on import after reserving the trans
 	expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
 	await f.send({ type: "kill", activeSessionId: competing.activeSessionId });
 	const imported = await open();
-	const window = await f.connect();
-	const snapshot = await attach(window, imported.activeSessionId, f.locations, row.activeSessionId);
-	expect(snapshot.name).toBe("Import route");
+	const window = terminal(f, f.path, imported.activeSessionId);
+	await window.rendered("[Extensions]");
+	expect(SessionManager.open(row.sessionPath).getSessionName()).toBe("Import route");
 	expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
-	promptInWindow(window, snapshot, f.locations, "after import");
-	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	window.send("after import\r");
+	await window.rendered("meridian answer");
 	expect(f.routed).toEqual([{ route: "meridian", model: "claude-opus-5-5", effort: 16_384 }]);
 });
 
@@ -2261,275 +4276,122 @@ export default pi => {
 	const diagnostic = f.workerErrors.get(row.workerPid) ?? "";
 	expect(diagnostic.match(/broken-fixture\.ts" error: Provider broken-fixture: "api" is required/g)).toHaveLength(1);
 	expect(diagnostic.match(/models\.json error:/g)).toHaveLength(1);
-	const window = await f.connect();
-	const reopened = await attach(window, activeSessionId, f.locations);
-	promptInWindow(window, reopened, f.locations, "native route");
-	await readThrough(window, (event) => event.type === "message" && event.message.role === "assistant");
+	const window = terminal(f, f.path, activeSessionId);
+	await window.rendered("[Extensions]");
+	window.send("native route\r");
+	await window.rendered("native answer");
 	await expect(f.send({ type: "wait_for_idle", activeSessionId })).resolves.toEqual({ text: "native answer" });
 	expect(f.calls).toEqual(["saved"]);
 	expect(f.routed).toEqual([]);
 });
 
-async function resultFor(client: Client, id: string) {
-	for (;;) {
-		const frame = await client.read();
-		if (Check(reply, frame) && frame.id === id) return frame;
-	}
-}
-
-async function firstQuestion(
-	client: Client,
-	{ activeSessionId, bindingId }: { activeSessionId: string; bindingId: string },
-	locations: Record<string, string>,
+function promptInWindow(
+	window: Client,
+	{ bindingId }: { bindingId: string },
+	_locations: Record<string, string>,
+	message: string,
 ) {
-	client.send("ask", { type: "prompt", activeSessionId, bindingId, message: "ask-dialog" }, undefined, locations);
-	const frames = await readThrough(
-		client,
-		(event) => event.type === "ui_request" && event.request.method === "select",
-	);
-	const requests = frames.flatMap(({ event }) => (event.type === "ui_request" ? [event.request] : []));
-	expect(requests).toEqual([
-		{
-			type: "extension_ui_request",
-			method: "notify",
-			id: expect.any(String),
-			message: expect.stringContaining("Custom UI"),
-			notifyType: "warning",
-		},
-		{
-			type: "extension_ui_request",
-			method: "select",
-			id: expect.any(String),
-			title: "Fixture first question",
-			options: ["Choice A", "Defer"],
-		},
-	]);
-	return requests[1];
+	window.sendFrame({ type: "terminal_input", bindingId, bytes: [Buffer.from(message).toString("base64"), "DQ=="] });
 }
 
-function answerDialog(
-	client: Client,
-	id: string,
-	binding: { activeSessionId: string; bindingId: string },
-	question: string,
-	answer: object,
-) {
-	client.send(id, {
-		type: "extension_ui_response",
-		activeSessionId: binding.activeSessionId,
-		bindingId: binding.bindingId,
-		response: { type: "extension_ui_response", id: question, ...answer },
-	});
-	return resultFor(client, id);
-}
-
-it("attaches native dialogs and rejects competing, malformed and duplicate answers without changing the form", async (ctx) => {
-	const f = await fixture(ctx);
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	expect(original.dialogs).toEqual([]);
-	const first = await firstQuestion(window, original, f.locations);
-	const before = f.transcript();
-	const foreign = await f.connect();
-	foreign.send("claim", { type: "attach", activeSessionId: original.activeSessionId }, undefined, f.locations);
-	expect(await foreign.read()).toMatchObject({ id: "claim", success: false, code: "session_already_active" });
-	expect(await answerDialog(foreign, "foreign", original, first.id, { value: "Choice A" })).toMatchObject({
-		success: false,
-		code: "command_not_dispatched",
-	});
-	for (const [answer, code] of [
-		[{ cancelled: true, value: "Choice A" }, "invalid_command"],
-		[{ confirmed: true }, "invalid_dialog_response"],
-		[{ value: "Not offered" }, "invalid_dialog_response"],
-	] as const) {
-		expect(await answerDialog(window, "invalid", original, first.id, answer)).toMatchObject({ success: false, code });
-	}
-	expect(f.transcript()).toBe(before);
-	window.send("valid", {
-		type: "extension_ui_response",
-		activeSessionId: original.activeSessionId,
-		bindingId: original.bindingId,
-		response: { type: "extension_ui_response", id: first.id, value: "Choice A" },
-	});
-	const events = await readThrough(window, (event) => event.type === "ui_request" && event.request.method === "input");
-	const next = events.at(-1)?.event;
-	if (next?.type !== "ui_request") throw new Error("Expected the next question");
-	expect(events.map(({ event }) => event)).toContainEqual({ type: "ui_dismiss", id: first.id });
-	expect(await answerDialog(window, "duplicate", original, first.id, { value: "Choice A" })).toMatchObject({
-		success: false,
-		code: "dialog_not_pending",
-	});
-	expect(await answerDialog(window, "complete", original, next.request.id, { value: "Edited answer" })).toMatchObject({
-		success: true,
-	});
-	await f.wait();
-	expect(f.transcript()).toContain("Submitted: Choice A; Edited answer");
-	expect(readFileSync(f.trace, "utf8")).not.toContain("factory ran");
-});
-
-it("keeps a pending dialog through move-away, move-back and reconnect without accepting answers under old bindings", async (ctx) => {
-	const f = await fixture(ctx);
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	expect(original.dialogs).toEqual([]);
-	const target = (await f.send({
-		type: "create",
-		cwd: f.dir,
-		model: "local/echo",
-		message: "target history",
-	})) as Descriptor;
-	await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
-	const first = await firstQuestion(window, original, f.locations);
-	const sourceBefore = f.transcript();
-	const targetBefore = readFileSync(target.sessionPath, "utf8");
-	window.send(
-		"away",
-		{
-			type: "move",
-			activeSessionId: original.activeSessionId,
-			bindingId: original.bindingId,
-			operation: { type: "switch", targetId: target.activeSessionId },
-		},
-		undefined,
-		f.locations,
-	);
-	const away = await resultFor(window, "away");
-	if (!away.success || !Check(attachmentSnapshot, away.data)) throw new Error(JSON.stringify(away));
-	expect(away.data.dialogs).toEqual([]);
-	expect(await answerDialog(window, "wrong-session-dialog", away.data, first.id, { value: "Defer" })).toMatchObject({
-		success: false,
-		code: "dialog_not_pending",
-	});
-	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-window-state" });
-	expect(readFileSync(f.trace, "utf8")).toContain("detached context: false; confirm: false");
-	expect(await answerDialog(window, "old-while-away", original, first.id, { value: "Defer" })).toMatchObject({
-		success: false,
-		code: "command_not_dispatched",
-	});
-	expect(f.transcript()).toBe(sourceBefore);
-	expect(readFileSync(target.sessionPath, "utf8")).toBe(targetBefore);
-	window.send(
-		"back",
-		{
-			type: "move",
-			activeSessionId: target.activeSessionId,
-			bindingId: away.data.bindingId,
-			operation: { type: "switch", targetId: original.activeSessionId },
-		},
-		undefined,
-		f.locations,
-	);
-	expect(await resultFor(window, "back")).toMatchObject({ success: true, data: { dialogs: [first] } });
-	await window.end();
-	const reopened = await f.connect();
-	const current = await attach(reopened, original.activeSessionId, f.locations);
-	expect(current.dialogs).toEqual([first]);
-	expect(f.transcript()).toBe(sourceBefore);
-	expect(await answerDialog(reopened, "old-on-new-socket", original, first.id, { value: "Defer" })).toMatchObject({
-		success: false,
-		code: "command_not_dispatched",
-	});
-	expect(await answerDialog(reopened, "defer", current, first.id, { value: "Defer" })).toMatchObject({
-		success: true,
-	});
-	await f.wait();
-	expect(f.transcript()).toContain("Deferred without an answer");
-	expect(f.transcript()).not.toContain("Submitted:");
-	await reopened.end();
-	const fresh = await f.connect();
-	expect((await attach(fresh, original.activeSessionId, f.locations)).dialogs).toEqual([]);
-});
-
-it("does not open new dialogs with no window and clears pending dialogs on abort or teardown", async (ctx) => {
+it("does not open new dialogs without a window, retains an open one on detach and clears it on restart", async (ctx) => {
 	const f = await fixture(ctx);
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "ask-dialog" });
 	await f.wait();
 	expect(f.transcript()).toContain("No window");
-	const window = await f.connect();
-	const original = await attach(window, f.activeSessionId, f.locations);
-	expect(original.dialogs).toEqual([]);
-	const first = await firstQuestion(window, original, f.locations);
-	await f.send({ type: "abort", activeSessionId: f.activeSessionId });
-	await readThrough(window, (event) => event.type === "ui_dismiss" && event.id === first.id);
-	expect(await answerDialog(window, "after-abort", original, first.id, { value: "Defer" })).toMatchObject({
-		success: false,
-		code: "dialog_not_pending",
-	});
-	await firstQuestion(window, original, f.locations);
-	await window.end();
+	const original = terminal(f, f.path);
+	await original.rendered("answer-saved");
+	original.send("ask-dialog\r");
+	await original.rendered("Fixture first question");
+	await original.disconnect();
+	const reopened = terminal(f, f.path);
+	await reopened.rendered("Fixture first question");
+	await reopened.disconnect();
 	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
-	const after = await f.connect();
-	expect((await attach(after, f.activeSessionId, f.locations)).dialogs).toEqual([]);
+	const after = terminal(f, f.path);
+	await after.rendered(completeWindowRepaint);
+	expect(after.output()).toContain("Cancelled");
+	expect(after.output()).not.toContain("Fixture first question");
+	after.send("after teardown\r");
+	await after.rendered("answer-after teardown");
 });
 
-function promptInWindow(
-	window: Client,
-	{ activeSessionId, bindingId }: { activeSessionId: string; bindingId: string },
-	locations: Record<string, string>,
-	message: string,
-) {
-	window.send(message, { type: "prompt", activeSessionId, bindingId, message }, undefined, locations);
-}
-
-async function openStopDialog(f: Awaited<ReturnType<typeof fixture>>, window: Client) {
-	const source = await attach(window, f.activeSessionId, f.locations);
-	promptInWindow(window, source, f.locations, "ask-stop-dialog");
-	const event = (await readThrough(window, (event) => event.type === "ui_request")).at(-1)?.event;
-	if (event?.type !== "ui_request") throw new Error("Missing dialog");
-	expect(event.request).toMatchObject({ method: "select", title: "Stop dialog fixture" });
-	return { source, request: event.request };
-}
-
-async function dismissBeforeNotice(window: Client, message: string, id: string) {
-	const events = await readThrough(
-		window,
-		(event) => event.type === "ui_request" && event.request.method === "notify" && event.request.message === message,
-	);
-	expect(events.flatMap(({ event }) => (event.type === "ui_dismiss" ? [event.id] : []))).toEqual([id]);
-}
-
-it.for(["attached", "detached"])("clears a signal-less dialog on extension abort while %s", async (state, ctx) => {
-	const f = await fixture(ctx);
-	let window = await f.connect();
-	const { source: initial, request } = await openStopDialog(f, window);
-	let source = initial;
-	if (state === "attached") {
-		promptInWindow(window, source, f.locations, "/fixture-abort");
-		await dismissBeforeNotice(window, "Fixture abort requested", request.id);
-		const end = await readThrough(
-			window,
-			(event) => event.type === "ui_request" || (event.type === "run_state" && !event.active),
-		);
-		expect(end.at(-1)?.event).toEqual({ type: "run_state", active: false });
-		expect(end.some(({ event }) => event.type === "ui_dismiss")).toBe(false);
-	} else {
-		await window.end();
-		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-abort" });
-		window = await f.connect();
-		source = await attach(window, f.activeSessionId, f.locations);
-		expect(source.dialogs).toEqual([]);
-	}
-	await f.wait();
-	expect(readFileSync(f.trace, "utf8")).toContain("Stop dialog result: undefined; next: undefined");
-	expect(existsSync(`${f.root.sessionPath}.held-inputs.json`)).toBe(false);
-	const next = await firstQuestion(window, source, f.locations);
-	expect(await answerDialog(window, "next-after-abort", source, next.id, { value: "Defer" })).toMatchObject({
-		success: true,
+it.for(
+	["confirm", "select", "custom"].flatMap((mode) => ["attached", "detached"].map((state) => [mode, state] as const)),
+)("operator stop cancels native %s and blocks new questions while %s", async ([mode, state], ctx) => {
+	const f = await fixture(ctx, { stopDialog: mode as "confirm" | "select" | "custom" });
+	const ui = terminal(f, f.path);
+	const question = `Stop dialog ${mode} fixture`;
+	await ui.rendered("answer-saved");
+	ui.send("ask-stop-dialog\r");
+	await ui.rendered(question);
+	if (state === "detached") await ui.disconnect();
+	const pause = `${f.root.sessionPath}.held-inputs.json`;
+	const saved = Promise.withResolvers<void>();
+	const written = watch(dirname(pause), () => {
+		if (existsSync(pause)) saved.resolve();
 	});
-	await f.wait();
-	expect(f.transcript()).toContain("Deferred without an answer");
+	const stopping = f.send({ type: "abort", activeSessionId: f.activeSessionId });
+	void stopping.catch(() => {});
+	try {
+		await saved.promise;
+	} finally {
+		written.close();
+	}
+	if (state === "attached") await ui.disconnect();
+	const reopened = terminal(f, f.path);
+	await reopened.rendered(completeWindowRepaint);
+	expect(reopened.output()).not.toContain(question);
+	expect(reopened.output()).not.toContain("Must not open while stopping");
+	await expect(stopping).resolves.toEqual({ aborted: true });
+	expect(JSON.parse(readFileSync(pause, "utf8"))).toMatchObject({ paused: true });
+	expect(readFileSync(f.trace, "utf8")).toContain(
+		`Stop dialog result: ${mode === "confirm" ? "false" : "undefined"}; next: undefined`,
+	);
+	reopened.send("input after dialog stop\r");
+	await reopened.rendered("answer-input after dialog stop");
 });
 
-it("dismisses a signal-less dialog before extension compaction proceeds", async (ctx) => {
-	const f = await fixture(ctx, { finishCompaction: true });
+it.for(["attached", "detached"] as const)(
+	"clears signal-less native dialogs and saves the pause on extension abort while %s",
+	async (state, ctx) => {
+		const f = await fixture(ctx, { stopDialogAction: "abort" });
+		let window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send("ask-stop-dialog\r");
+		await window.rendered("Stop dialog select fixture");
+		if (state === "detached") await window.disconnect();
+		f.releaseBeforeStart.resolve();
+		if (state === "attached") await window.rendered(/Operation aborted|Must not open while stopping/);
+		await f.wait();
+		if (state === "detached") {
+			window = terminal(f, f.path);
+			await window.rendered(completeWindowRepaint);
+			expect(window.output()).not.toContain("Stop dialog select fixture");
+		}
+		expect(window.output()).not.toContain("Must not open while stopping");
+		expect(readFileSync(f.trace, "utf8")).toContain("Stop dialog result: undefined; next: undefined");
+		expect(JSON.parse(readFileSync(`${f.root.sessionPath}.held-inputs.json`, "utf8"))).toMatchObject({
+			paused: true,
+		});
+		window.send("after extension abort\r");
+		await window.rendered("answer-after extension abort");
+	},
+);
+
+it("dismisses a signal-less native dialog before extension compaction proceeds", async (ctx) => {
+	const f = await fixture(ctx, { finishCompaction: true, stopDialogAction: "compact" });
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "more history" });
 	await f.wait();
-	const window = await f.connect();
-	const { source, request } = await openStopDialog(f, window);
-	promptInWindow(window, source, f.locations, "/start-compact with-dialog");
-	await dismissBeforeNotice(window, "Fixture compaction requested", request.id);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-more history");
+	window.send("ask-stop-dialog\r");
+	await window.rendered("Stop dialog select fixture");
+	f.releaseBeforeStart.resolve();
 	await f.compactionCommitted;
+	expect(readFileSync(f.trace, "utf8")).toContain("Stop dialog result: undefined; next: undefined");
 	f.releaseCompactionReport.resolve();
+	await window.rendered("Compaction after cancelling dialog");
 	await f.wait();
 	expect(f.transcript()).toContain("fixture compaction summary");
 });
@@ -2538,61 +4400,44 @@ it.for(["NaN", "Infinity"])(
 	"keeps a dialog with timeout %s answerable before and after reconnect",
 	async (timeout, ctx) => {
 		const f = await fixture(ctx);
-		const window = await f.connect();
-		const original = await attach(window, f.activeSessionId, f.locations);
-		async function ask() {
-			promptInWindow(window, original, f.locations, `/fixture-timeout ${timeout}`);
-			const event = (await readThrough(window, (event) => event.type === "ui_request")).at(-1)?.event;
-			if (event?.type !== "ui_request") throw new Error("Missing dialog");
-			expect(event.request).toMatchObject({ method: "select", title: "Timeout fixture" });
-			expect(event.request).not.toHaveProperty("timeout");
-			return event.request;
-		}
-		const answered = (event: AttachEventFrame["event"]) =>
-			event.type === "message" &&
-			event.message.role === "notice" &&
-			event.message.text === "Timeout fixture result: Answer";
-		const first = await ask();
-		expect(await answerDialog(window, "answer-timeout", original, first.id, { value: "Answer" })).toMatchObject({
-			success: true,
-		});
-		await readThrough(window, answered);
-		const pending = await ask();
-		await window.end();
-		const reopened = await f.connect();
-		const current = await attach(reopened, f.activeSessionId, f.locations);
-		expect(current.dialogs).toEqual([pending]);
-		expect(await answerDialog(reopened, "answer-reopened", current, pending.id, { value: "Answer" })).toMatchObject({
-			success: true,
-		});
-		await readThrough(reopened, answered);
+		const first = terminal(f, f.path);
+		await first.rendered("answer-saved");
+		first.send(`/fixture-timeout ${timeout}\r`);
+		await first.rendered("Timeout fixture");
+		first.send("\r");
+		await first.rendered("Timeout fixture result: Answer");
+		const next = first.output().length;
+		first.send(`/fixture-timeout ${timeout}\r`);
+		await first.rendered(/Timeout fixture[^\r\n]*?\x1b\]8;;/, next);
+		await first.disconnect();
+		const reopened = terminal(f, f.path);
+		await reopened.rendered("Timeout fixture");
+		const shown = reopened.output().length;
+		reopened.send("\r");
+		await reopened.rendered("Timeout fixture result: Answer", shown);
+		expect(
+			SessionManager.open(f.root.sessionPath)
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.content === "Timeout fixture result: Answer"),
+		).toHaveLength(2);
 	},
 );
 
 it.for(["-1", "0", "2147483648"])("ignores out-of-range dialog timeout %s", async (timeout, ctx) => {
 	const f = await fixture(ctx);
-	const client = await f.connect();
-	const source = await attach(client, f.activeSessionId, f.locations);
-	promptInWindow(client, source, f.locations, `/fixture-timeout ${timeout}`);
-	const event = (await readThrough(client, (event) => event.type === "ui_request")).at(-1)?.event;
-	if (event?.type !== "ui_request") throw new Error("Missing timeout dialog");
-	expect(event.request).not.toHaveProperty("timeout");
-	expect(await answerDialog(client, "answer-valid", source, event.request.id, { value: "Answer" })).toMatchObject({
-		success: true,
-	});
-	await readThrough(
-		client,
-		(event) =>
-			event.type === "message" &&
-			event.message.role === "notice" &&
-			event.message.text === "Timeout fixture result: Answer",
-	);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send(`/fixture-timeout ${timeout}\r`);
+	await window.rendered(/Timeout fixture|Timeout fixture result: undefined/);
+	window.send("\r");
+	await window.rendered(/Timeout fixture result: (Answer|undefined)/);
+	expect(window.output()).toContain("Timeout fixture result: Answer");
 });
 
 it("ignores a string timeout from a JavaScript extension without disconnecting the window", async (ctx) => {
 	const f = await fixture(ctx);
 	const ui = terminal(f, f.path);
-	await ui.rendered("Attached to");
+	await ui.rendered("answer-saved");
 	ui.send("/fixture-timeout string-500\r");
 	await ui.rendered("Timeout fixture");
 	ui.send("\r");
@@ -2601,27 +4446,18 @@ it("ignores a string timeout from a JavaScript extension without disconnecting t
 
 it("still cancels a dialog with a finite timeout", async (ctx) => {
 	const f = await fixture(ctx);
-	const window = await f.connect();
-	const source = await attach(window, f.activeSessionId, f.locations);
-	promptInWindow(window, source, f.locations, "/fixture-timeout 50");
-	const frames = await readThrough(
-		window,
-		(event) =>
-			event.type === "message" &&
-			event.message.role === "notice" &&
-			event.message.text === "Timeout fixture result: undefined",
-	);
-	const request = frames.map(({ event }) => event).find((event) => event.type === "ui_request");
-	expect(request?.request).toMatchObject({ method: "select", timeout: 50, id: expect.any(String) });
-	expect(frames.filter(({ event }) => event.type === "ui_dismiss").map(({ event }) => event)).toEqual([
-		{ type: "ui_dismiss", id: request?.request.id },
-	]);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/fixture-timeout 50\r");
+	await window.rendered("Timeout fixture result: undefined");
+	window.send("prompt after timeout\r");
+	await window.rendered("answer-prompt after timeout");
 });
 
 it("renders native dialogs in the built terminal and preserves partial progress for an explicit reopen", async (ctx) => {
 	const f = await fixture(ctx);
 	const ui = terminal(f, f.path);
-	await ui.rendered("Attached to");
+	await ui.rendered("answer-saved");
 	ui.send("/fixture-native-dialogs\r");
 	await ui.rendered("Native confirm fixture");
 	ui.send("\r");
@@ -2629,8 +4465,8 @@ it("renders native dialogs in the built terminal and preserves partial progress 
 	ui.send("\r");
 	await ui.rendered("Native editor answered: Prefilled reply");
 	ui.send("ask-dialog\r");
-	await ui.rendered("Custom UI is not available");
 	await ui.rendered("Fixture first question");
+	expect(readFileSync(f.trace, "utf8")).toContain("factory ran");
 	ui.send("\r");
 	await ui.rendered("Fixture second question");
 	ui.send("Defer\r");
@@ -2642,120 +4478,57 @@ it("renders native dialogs in the built terminal and preserves partial progress 
 	ui.send("ask-dialog\r");
 	await ui.rendered("Saved answer: Choice A");
 	await ui.disconnect();
-	const wire = await f.connect();
-	const now = await attach(wire, f.activeSessionId, f.locations);
-	expect(now.dialogs).toEqual([expect.objectContaining({ method: "input", title: "Saved answer: Choice A" })]);
-	expect(await answerDialog(wire, "finish", now, now.dialogs[0].id, { value: "Reopened reply" })).toMatchObject({
-		success: true,
-	});
+	const reopened = terminal(f, f.path);
+	await reopened.rendered("Saved answer: Choice A");
+	reopened.send("Reopened reply\r");
+	await reopened.rendered("Submitted: Choice A; Reopened reply");
 	await f.wait();
 	expect(f.transcript()).toContain("Submitted: Choice A; Reopened reply");
 });
 
-it.for(["answer", "dismiss", "reattach"] as const)("shows the oldest pending dialog (#486): %s", async (mode, ctx) => {
-	const f = await fixture(ctx);
-	const client = await f.connect();
-	const snapshot = await attach(client, f.activeSessionId, f.locations);
-	await client.end();
-	const first = { type: "extension_ui_request", method: "input", id: "one", title: "First pending question" } as const;
-	const second = {
-		type: "extension_ui_request",
-		method: "input",
-		id: "two",
-		title: "Second pending question",
-	} as const;
-	const socketPath = join(f.dir, "dialog-order.sock");
-	const sockets = new Set<Socket>();
-	const attached = Promise.withResolvers<Socket>();
-	const answered = Promise.withResolvers<unknown>();
-	const server = createSocketServer((socket) => {
-		sockets.add(socket);
-		socket.once("close", () => sockets.delete(socket));
-		socket.write(`${JSON.stringify(greeting)}\n`);
-		createInterface({ input: socket }).on("line", (line) => {
-			const frame = JSON.parse(line);
-			if (frame.command.type === "attach") {
-				const dialogs = mode === "reattach" ? [first, second] : [first];
-				socket.write(`${JSON.stringify({ id: frame.id, success: true, data: { ...snapshot, dialogs } })}\n`);
-				attached.resolve(socket);
-			} else if (frame.command.type === "extension_ui_response") {
-				answered.resolve(frame.command.response);
-				socket.write(`${JSON.stringify({ id: frame.id, success: true, data: null })}\n`);
-			}
-		});
-	});
-	server.listen(socketPath);
-	await once(server, "listening");
-	f.cleanups.push(async () => {
-		for (const socket of sockets) socket.destroy();
-		await new Promise<void>((resolve) => server.close(() => resolve()));
-	});
-	const ui = terminal(f, socketPath);
-	const socket = await attached.promise;
-	const send = (event: AttachEventFrame["event"]) =>
-		socket.write(`${JSON.stringify({ type: "attach_event", bindingId: snapshot.bindingId, event })}\n`);
-	if (mode !== "reattach") {
-		await ui.rendered(first.title);
-		ui.send("partial draft");
-		await ui.rendered("partial draft");
-		send({ type: "ui_request", request: second });
-	}
-	// This marker shares the socket with the opening event or reattach snapshot.
-	send({ type: "message", message: { role: "notice", text: "Dialog delivery complete" } });
-	await ui.rendered("Dialog delivery complete");
-	expect(ui.output()).not.toContain(second.title);
-	await ui.rendered(first.title);
-	if (mode === "answer") {
-		ui.send(" completed\r");
-		expect(await answered.promise).toMatchObject({ id: first.id, value: "partial draft completed" });
-	}
-	// The worker sends the same dismissal event for an answer, abort signal, or timeout.
-	send({ type: "ui_dismiss", id: first.id });
-	await ui.rendered(second.title);
-});
+it.for(["answer", "dismiss", "reattach"] as const)(
+	"restores the previous native dialog and its draft after %s",
+	async (mode, ctx) => {
+		const f = await fixture(ctx);
+		let window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send("/fixture-dialog-stack\r");
+		await window.rendered("First pending question");
+		window.send("partial draft");
+		await window.rendered("partial draft");
+		f.releaseBeforeStart.resolve();
+		await window.rendered("Second pending question");
+		if (mode === "reattach") {
+			await window.disconnect();
+			window = terminal(f, f.path);
+			await window.rendered("Second pending question");
+			expect(window.output()).not.toContain("First pending question");
+		}
+		const focused = window.output().length;
+		window.send(mode === "dismiss" ? "\x1b" : "nested answer\r");
+		await window.rendered("First pending question", focused);
+		window.send(" completed\r");
+		await window.rendered("First question answer: partial draft completed");
+		expect(window.output()).toContain(
+			`Second question answer: ${mode === "dismiss" ? "undefined" : "nested answer"}`,
+		);
+	},
+);
 
 it("uses a cached UI context after reattach and returns no answer while detached", async (ctx) => {
 	const f = await fixture(ctx);
-	const first = await f.connect();
-	const old = await attach(first, f.activeSessionId, f.locations);
-	first.send(
-		"cache",
-		{ type: "prompt", activeSessionId: old.activeSessionId, bindingId: old.bindingId, message: "/fixture-cache-ui" },
-		undefined,
-		f.locations,
-	);
-	expect(await resultFor(first, "cache")).toMatchObject({ success: true });
-	await first.end();
+	const first = terminal(f, f.path);
+	await first.rendered("answer-saved");
+	first.send("/fixture-cache-ui\r");
+	await first.rendered("Fixture context cached");
+	await first.disconnect();
 	await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: "/fixture-use-cached-ui" });
-	const traceBefore = readFileSync(f.trace, "utf8");
-	expect(traceBefore).toContain("cached UI answer: undefined");
-	const second = await f.connect();
-	const current = await attach(second, f.activeSessionId, f.locations);
-	second.send(
-		"use-cache",
-		{
-			type: "prompt",
-			activeSessionId: current.activeSessionId,
-			bindingId: current.bindingId,
-			message: "/fixture-use-cached-ui",
-		},
-		undefined,
-		f.locations,
-	);
-	const asking = await second.read();
-	expect(asking).toMatchObject({
-		bindingId: current.bindingId,
-		event: { type: "ui_request", request: { method: "select", title: "Cached UI question" } },
-	});
-	if (!Check(attachEventFrame, asking) || asking.event.type !== "ui_request")
-		throw new Error("Expected live question");
-	second.send("answer-cache", {
-		type: "extension_ui_response",
-		activeSessionId: current.activeSessionId,
-		bindingId: current.bindingId,
-		response: { type: "extension_ui_response", id: asking.event.request.id, value: "From window two" },
-	});
-	expect(await resultFor(second, "use-cache")).toMatchObject({ success: true });
-	const trace = readFileSync(f.trace, "utf8");
-	expect(trace.slice(traceBefore.length)).toContain("cached UI answer: From window two");
+	expect(readFileSync(f.trace, "utf8")).toContain("cached UI answer: undefined");
+	const second = terminal(f, f.path);
+	await second.rendered("Fixture context cached");
+	second.send("/fixture-use-cached-ui\r");
+	await second.rendered("Cached UI question");
+	second.send("\r/host-notice\r");
+	await second.rendered("host-only notice");
+	expect(readFileSync(f.trace, "utf8")).toContain("cached UI answer: From window two");
 });

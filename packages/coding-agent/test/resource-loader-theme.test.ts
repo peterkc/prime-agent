@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resetCapabilitiesCache, setCapabilityOverrides } from "@earendil-works/pi-tui";
+import { resetCapabilitiesCache, setCapabilities, setCapabilityOverrides } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { setThemeJsonValidator } from "../src/modes/interactive/theme/theme.ts";
+import { getThemeByName, setRegisteredThemes, setThemeJsonValidator } from "../src/modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "../src/modes/interactive/theme/theme-schema.ts";
 
 setThemeJsonValidator(validateThemeJson);
@@ -40,6 +40,7 @@ describe("DefaultResourceLoader theme color mode", () => {
 	});
 
 	afterEach(() => {
+		setRegisteredThemes([]);
 		vi.unstubAllEnvs();
 		setCapabilityOverrides({});
 		resetCapabilitiesCache();
@@ -83,6 +84,29 @@ describe("DefaultResourceLoader theme color mode", () => {
 			expect(loadedTheme?.bg("userMessageBg", "x")).toBe(expected);
 		},
 	);
+
+	it("uses the registered theme without reading its source again when the color mode is unchanged", async () => {
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory({ terminal: { trueColor: true } }),
+			additionalThemePaths: [themePath],
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const { themes } = loader.getThemes();
+		const registered = themes.find((theme) => theme.name === themeJson.name);
+		expect(registered?.getColorMode()).toBe("truecolor");
+		setRegisteredThemes(themes);
+		rmSync(themePath);
+		setCapabilities({ images: null, hyperlinks: false, trueColor: true });
+		expect(getThemeByName(themeJson.name)).toBe(registered);
+		setCapabilities({ images: null, hyperlinks: false, trueColor: false });
+		expect(getThemeByName(themeJson.name)).toBeUndefined();
+	});
 
 	it("returns to automatic detection after an explicit setting is removed", async () => {
 		vi.stubEnv("PI_TRUE_COLOR", "1");

@@ -288,6 +288,7 @@ class SessionList implements Component, Focusable {
 	private showPath = false;
 	private confirmingDeletePath: string | null = null;
 	private currentSessionPathKey?: string;
+	private readonly guardCurrentDelete: boolean;
 	public onSelect?: (sessionPath: string) => void;
 	public onCancel?: () => void;
 	public onExit: () => void = () => {};
@@ -318,7 +319,9 @@ class SessionList implements Component, Focusable {
 		nameFilter: NameFilter,
 		keybindings: KeybindingsManager,
 		currentSessionFilePath?: string,
+		guardCurrentDelete = true,
 	) {
+		this.guardCurrentDelete = guardCurrentDelete;
 		this.allSessions = sessions;
 		this.filteredSessions = [];
 		this.searchInput = new Input();
@@ -409,7 +412,7 @@ class SessionList implements Component, Focusable {
 		if (!selected) return;
 
 		// Prevent deleting current session
-		if (this.isCurrentSessionPath(selected.session.path)) {
+		if (this.guardCurrentDelete && this.isCurrentSessionPath(selected.session.path)) {
 			this.onError?.("Cannot delete the currently active session");
 			return;
 		}
@@ -670,7 +673,7 @@ type SessionsLoader = (onProgress?: SessionListProgress, signal?: AbortSignal) =
 /**
  * Delete a session file, trying the `trash` CLI first, then falling back to unlink
  */
-function deleteSessionFile(sessionPath: string): { ok: boolean; method: "trash" | "unlink"; error?: string } {
+export function deleteSessionFile(sessionPath: string): { ok: boolean; method: "trash" | "unlink"; error?: string } {
 	// Try `trash` first (if installed)
 	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
 	const trashResult = spawnSync("trash", trashArgs, { encoding: "utf-8" });
@@ -784,6 +787,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		requestRender: () => void,
 		options?: {
 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
+			deleteSession?: (sessionPath: string) => Promise<ReturnType<typeof deleteSessionFile>>;
 			showRenameHint?: boolean;
 			keybindings?: KeybindingsManager;
 		},
@@ -808,6 +812,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.nameFilter,
 			this.keybindings,
 			currentSessionFilePath,
+			!options?.deleteSession,
 		);
 
 		this.buildBaseLayout(this.sessionList);
@@ -863,9 +868,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.sessionList.onDeleteSession = async (sessionPath: string) => {
 			let result: ReturnType<typeof deleteSessionFile>;
 			try {
-				result = sessionWriteGuard
-					? sessionWriteGuard(sessionPath, () => deleteSessionFile(sessionPath))
-					: deleteSessionFile(sessionPath);
+				result = options?.deleteSession
+					? await options.deleteSession(sessionPath)
+					: sessionWriteGuard
+						? sessionWriteGuard(sessionPath, () => deleteSessionFile(sessionPath))
+						: deleteSessionFile(sessionPath);
 			} catch (error) {
 				this.sessionList.onError?.(`Failed to delete: ${error instanceof Error ? error.message : String(error)}`);
 				return;
