@@ -6751,17 +6751,15 @@ export class AgentSession {
 	): void {
 		const model = this.model;
 		const extensionPrompt = preparation?.result?.systemPrompt;
+		const preparedForModel = preparation !== undefined && modelsAreEqual(preparation.model, model);
 		const hasExtensionPrompt = preserveEmptyExtensionPrompt
 			? extensionPrompt !== undefined
 			: Boolean(extensionPrompt);
 		this.agent.state.systemPrompt =
-			hasExtensionPrompt &&
-			extensionPrompt !== undefined &&
-			preparation !== undefined &&
-			modelsAreEqual(preparation.model, model)
+			hasExtensionPrompt && extensionPrompt !== undefined && preparedForModel
 				? this._refreshExtensionSystemPrompt(extensionPrompt, preparation.basePromptSnapshot)
 				: this._baseSystemPrompt;
-		this._lastPreparedSystemPromptModel = model;
+		this._lastPreparedSystemPromptModel = preparedForModel ? model : undefined;
 	}
 
 	private _canStartSessionActionImmediately(resumeSuspendedInput = false): boolean {
@@ -8577,8 +8575,8 @@ export class AgentSession {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
 						nextTurnMessages = this._takePendingNextTurnMessages();
 					}
-					// A turn that skips the hooks reuses the last prepared prompt, so one must exist.
-					runBeforeAgentStart ||= this._lastPreparedSystemPromptModel === undefined;
+					// A turn that skips the hooks reuses the last prepared prompt, so one must exist for this model.
+					runBeforeAgentStart ||= !modelsAreEqual(this.model, this._lastPreparedSystemPromptModel);
 					if (!runBeforeAgentStart) return undefined;
 					while (activeTurns().some((action) => action.payload.prepared === undefined)) {
 						if (this._isSessionInputHandoffDeferred(epoch)) {
@@ -8670,11 +8668,9 @@ export class AgentSession {
 					if (runBeforeAgentStart) {
 						this._appendBeforeAgentStartMessages(preparedMessages, prepared?.result);
 						this._applyPreparedSystemPrompt(prepared, executionPolicy.preserveEmptyExtensionPrompt);
-					} else if (
-						executionPolicy.nextTurnContextTiming !== "skip" &&
-						!modelsAreEqual(this.model, this._lastPreparedSystemPromptModel)
-					) {
+					} else if (!modelsAreEqual(this.model, this._lastPreparedSystemPromptModel)) {
 						this.agent.state.systemPrompt = this._baseSystemPrompt;
+						this._lastPreparedSystemPromptModel = undefined;
 					}
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();

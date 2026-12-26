@@ -366,48 +366,98 @@ describe("AgentSession prompt characterization", () => {
 		},
 	);
 
-	it("uses only the base prompt for a direct agent message after switching models", async () => {
+	it.each(["agent message", "extension message"])(
+		"prepares the extension prompt for the current model when an idle %s follows a model switch (peterkc/prime-agent#679)",
+		async (kind) => {
+			const harness = await createHarness({
+				models: [{ id: "first-model" }, { id: "second-model" }],
+				extensionFactories: [
+					(pi) => {
+						pi.on("before_agent_start", (event, ctx) => ({
+							systemPrompt: `${event.systemPrompt}\nExtension rule for ${ctx.model?.id}`,
+						}));
+					},
+				],
+			});
+			harnesses.push(harness);
+			const basePrompt = harness.session.agent.state.systemPrompt;
+			const requests: { model: string; prompt: string | undefined }[] = [];
+			harness.setResponses(
+				Array.from({ length: 4 }, () => (context, _options, _state, model) => {
+					requests.push({ model: model.id, prompt: context.systemPrompt });
+					return fauxAssistantMessage("done");
+				}),
+			);
+			const send = async (text: string) => {
+				if (kind === "agent message") await harness.session.acceptAgentMessagePrompt(text);
+				else
+					await harness.session.sendCustomMessage(
+						{ customType: "test", content: text, display: true },
+						{ triggerTurn: true },
+					);
+				await harness.session.waitForIdle();
+			};
+
+			await harness.session.prompt("first");
+			await harness.session.setModel(harness.models[1]);
+			await send("after the switch");
+			await harness.session.setModel(harness.models[0]);
+			await send("after switching back");
+			await send("on the same model");
+
+			expect(requests).toEqual(
+				["first-model", "second-model", "first-model", "first-model"].map((model) => ({
+					model,
+					prompt: `${basePrompt}\nExtension rule for ${model}`,
+				})),
+			);
+		},
+	);
+
+	it("prepares the extension prompt for an idle agent message after a branch switch changes the max depth (peterkc/prime-agent#561)", async () => {
 		const harness = await createHarness({
-			models: [{ id: "first-model" }, { id: "second-model" }],
 			extensionFactories: [
 				(pi) => {
-					pi.on("before_agent_start", (event, ctx) => ({
-						systemPrompt: `${event.systemPrompt}\nExtension rule for ${ctx.model?.id}`,
-					}));
+					pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\nExtension rule` }));
 				},
 			],
 		});
 		harnesses.push(harness);
-		const basePrompt = harness.session.agent.state.systemPrompt;
-		const requests: { model: string; prompt: string | undefined }[] = [];
+		const { session } = harness;
+		const requestHasRule: boolean[] = [];
 		harness.setResponses(
-			["first done", "message done"].map((text) => (context, _options, _state, model) => {
-				requests.push({ model: model.id, prompt: context.systemPrompt });
-				return fauxAssistantMessage(text);
+			Array.from({ length: 3 }, () => (context: Context) => {
+				requestHasRule.push(context.systemPrompt?.endsWith("\nExtension rule") ?? false);
+				return fauxAssistantMessage("done");
 			}),
 		);
 
-		await harness.session.prompt("first");
-		await harness.session.setModel(harness.models[1]);
-		await harness.session.acceptAgentMessagePrompt("direct message");
-		await harness.session.waitForIdle();
+		await session.prompt("before the depth change");
+		const branchPoint = session.sessionManager.getLeafId()!;
+		const originalDepth = session.rlmMaxDepth;
+		await session.setRlmMaxDepth(originalDepth + 1);
+		await session.prompt("with the new depth");
+		await session.navigateTree(branchPoint, { summarize: false });
+		expect(session.rlmMaxDepth).toBe(originalDepth);
+		await session.acceptAgentMessagePrompt("after the branch switch");
+		await session.waitForIdle();
 
-		expect(requests).toEqual([
-			{ model: "first-model", prompt: `${basePrompt}\nExtension rule for first-model` },
-			{ model: "second-model", prompt: basePrompt },
-		]);
+		expect(requestHasRule).toEqual([true, true, true]);
 	});
 
-	it("uses only the base prompt when the model changes before a prepared turn commits (#151)", async () => {
+	it("uses the base prompt when the model changes before a prepared turn commits, then prepares again (#151)", async () => {
 		const paused = createDeferred<{ release(): void }>();
 		const harness = await createHarness({
 			models: [{ id: "first-model" }, { id: "second-model" }],
 			extensionFactories: [
 				(pi) => {
+					let hookRuns = 0;
 					pi.on("before_agent_start", (event, ctx) => {
-						const pause = harness.session.acquireQueuedWorkPause();
-						onTestFinished(() => pause.release());
-						paused.resolve(pause);
+						if (++hookRuns === 1) {
+							const pause = harness.session.acquireQueuedWorkPause();
+							onTestFinished(() => pause.release());
+							paused.resolve(pause);
+						}
 						return { systemPrompt: `${event.systemPrompt}\nExtension rule for ${ctx.model?.id}` };
 					});
 				},
@@ -416,12 +466,12 @@ describe("AgentSession prompt characterization", () => {
 		harnesses.push(harness);
 		const basePrompt = harness.session.agent.state.systemPrompt;
 		const requests: { model: string; prompt: string | undefined }[] = [];
-		harness.setResponses([
-			(context, _options, _state, model) => {
+		harness.setResponses(
+			Array.from({ length: 2 }, () => (context, _options, _state, model) => {
 				requests.push({ model: model.id, prompt: context.systemPrompt });
 				return fauxAssistantMessage("done");
-			},
-		]);
+			}),
+		);
 
 		await harness.session.followUp("prepared turn", undefined, { resumeIfIdle: true });
 		const pause = await paused.promise;
@@ -430,8 +480,13 @@ describe("AgentSession prompt characterization", () => {
 		await harness.session.setModel(harness.models[1]);
 		pause.release();
 		await harness.session.waitForIdle();
+		await harness.session.acceptAgentMessagePrompt("next message");
+		await harness.session.waitForIdle();
 
-		expect(requests).toEqual([{ model: "second-model", prompt: basePrompt }]);
+		expect(requests).toEqual([
+			{ model: "second-model", prompt: basePrompt },
+			{ model: "second-model", prompt: `${basePrompt}\nExtension rule for second-model` },
+		]);
 	});
 
 	it("keeps the extension system prompt when an agent message continues after compaction", async () => {
