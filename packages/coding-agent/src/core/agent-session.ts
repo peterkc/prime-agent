@@ -2771,9 +2771,7 @@ export class AgentSession {
 		this._rlmMaxDepth = resolved.maxDepth;
 		this._rlmMaxDepthSource = resolved.source;
 		if (resolved.maxDepth !== previousMaxDepth) {
-			this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
-			this.agent.state.systemPrompt = this._baseSystemPrompt;
-			this._lastPreparedSystemPromptModel = undefined;
+			this._resetToBaseSystemPrompt(this.getActiveToolNames());
 		}
 	}
 
@@ -6411,9 +6409,7 @@ export class AgentSession {
 		}
 		this.agent.state.tools = tools;
 
-		this._baseSystemPrompt = this._rebuildSystemPrompt(validToolNames);
-		this.agent.state.systemPrompt = this._baseSystemPrompt;
-		this._lastPreparedSystemPromptModel = undefined;
+		this._resetToBaseSystemPrompt(validToolNames);
 	}
 
 	get isCompacting(): boolean {
@@ -6608,6 +6604,12 @@ export class AgentSession {
 			genericMcpServers: this._mcpManager?.getEnabledPersistentGenericServers(),
 		};
 		return buildSystemPrompt(this._baseSystemPromptOptions);
+	}
+
+	private _resetToBaseSystemPrompt(toolNames: string[]): void {
+		this._baseSystemPrompt = this._rebuildSystemPrompt(toolNames);
+		this.agent.state.systemPrompt = this._baseSystemPrompt;
+		this._lastPreparedSystemPromptModel = undefined;
 	}
 
 	private _refreshExtensionSystemPrompt(extensionPrompt: string, baseSnapshot: string): string {
@@ -12381,9 +12383,7 @@ export class AgentSession {
 
 		await this._resourceLoader.snapshotExtensionResources?.(extensionPaths);
 		this._resourceLoader.extendResources(extensionPaths);
-		this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
-		this.agent.state.systemPrompt = this._baseSystemPrompt;
-		this._lastPreparedSystemPromptModel = undefined;
+		this._resetToBaseSystemPrompt(this.getActiveToolNames());
 	}
 
 	private buildExtensionResourcePaths(entries: Array<{ path: string; extensionPath: string }>): Array<{
