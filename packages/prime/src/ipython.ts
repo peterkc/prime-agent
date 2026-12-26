@@ -226,6 +226,8 @@ class IpythonKernelProvisioner {
 				PI_AGENT_KERNEL_PROJECT_SKILL_PATHS: extraPaths.length > 0 ? JSON.stringify(extraPaths) : undefined,
 				PI_AGENT_KERNEL_HEARTBEATS: this.hostHandlers["rlm_heartbeat.list"] ? "1" : "0",
 				PI_AGENT_KERNEL_FAMILY: this.hostHandlers["agent_message.send"] ? "1" : "0",
+				PI_AGENT_KERNEL_BASH_COMPLETION:
+					this.hostHandlers["bash.completed"] && this.hostHandlers["bash.consumed"] ? "1" : "0",
 				...(shellPath ? { PI_AGENT_BASH_SHELL: shellPath } : {}),
 			},
 			snapshot: this.snapshotDir

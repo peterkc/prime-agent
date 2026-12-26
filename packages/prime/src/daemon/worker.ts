@@ -60,6 +60,13 @@ import { RlmHost, sessionDepth } from "./rlm-host.ts";
 import { DaemonStorage } from "./storage.ts";
 import { WorkerTerminalRelay } from "./terminal-relay.ts";
 
+function bashCompletionKey({ pid, command }: Record<string, unknown>) {
+	if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0)
+		throw new Error("Bash completion pid must be a positive integer");
+	if (typeof command !== "string" || !command) throw new Error("Bash completion command must be a non-empty string");
+	return { pid, command };
+}
+
 export async function loadWorkerResources(
 	cwd: string,
 	agentDir: string,
@@ -579,6 +586,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		handlers["agent_message.list_mesh_peers"] = async () => {
 			if (!mesh?.root) throw new Error("Mesh peer discovery is not available in this session");
 			return { peers: listMeshPeers(mesh.root, session.sessionId) };
+		};
+		// Both handlers change queue custody before yielding to the next kernel frame.
+		handlers["bash.completed"] = async (payload) => {
+			const key = bashCompletionKey(payload);
+			const exitCode = payload.exitCode;
+			if (typeof exitCode !== "number" || !Number.isSafeInteger(exitCode))
+				throw new Error("Bash completion exitCode must be an integer");
+			inputController.admitBashCompletion({ ...key, exitCode });
+			return {};
+		};
+		handlers["bash.consumed"] = async (payload) => {
+			inputController.withdrawBashCompletion(bashCompletionKey(payload));
+			return {};
 		};
 		handlers["compact.run"] = async ({ instructions }) => {
 			if (closing) throw new Error("Session is closing");
