@@ -65,6 +65,7 @@ async function fixture(
 		retryWitness?: true;
 		sourceName?: string;
 		hostedModels?: true;
+		echoRoutedPrompt?: true;
 		clipboardImage?: true;
 		holdClipboard?: true;
 		seedHistory?: false;
@@ -119,6 +120,24 @@ async function fixture(
 	const toolLists = new Map<string, string[]>();
 	const promptImages = new Map<string, string[]>();
 	const routed: Array<{ route: string; model: string; effort?: string | number }> = [];
+	const routedPrompts: Array<string | undefined> = [];
+	function routedAnswer(
+		route: string,
+		messages: Array<{ role?: string; content?: string | Array<{ type: string; text?: string }> }>,
+		textType: "text" | "input_text",
+	) {
+		// Earlier user messages are sent as context. Only the last user message is the new request.
+		const content = messages.findLast((item) => item.role === "user")?.content;
+		const prompt =
+			typeof content === "string"
+				? content
+				: content
+						?.filter((part) => part.type === textType)
+						.map((part) => part.text)
+						.join("");
+		routedPrompts.push(prompt);
+		return options.echoRoutedPrompt ? `${route} answer for ${prompt}` : `${route} answer`;
+	}
 	const workerErrors = new Map<number, string>();
 	const provider = createServer(async (incoming, response) => {
 		if (incoming.url === "/clipboard") {
@@ -171,7 +190,11 @@ async function fixture(
 					message: { id: "fixture-meridian", usage: { input_tokens: 1, output_tokens: 0 } },
 				},
 				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "meridian answer" } },
+				{
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "text_delta", text: routedAnswer("meridian", payload.messages, "text") },
+				},
 				{ type: "content_block_stop", index: 0 },
 				{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
 				{ type: "message_stop" },
@@ -188,7 +211,9 @@ async function fixture(
 				id: `msg_${id}`,
 				role: "assistant",
 				status: "completed",
-				content: [{ type: "output_text", text: "codex-lb answer", annotations: [] }],
+				content: [
+					{ type: "output_text", text: routedAnswer("codex-lb", payload.input, "input_text"), annotations: [] },
+				],
 			};
 			const events = [
 				{ type: "response.created", response: { id } },
@@ -451,7 +476,8 @@ export default (pi) => {
         ctx.ui.setWidget("first-result", ["First question answer: " + await first]);
     } });
     pi.registerCommand("fixture-timeout", { handler: async (args, ctx) => {
-        const answer = await ctx.ui.select("Timeout fixture", ["Answer"], { timeout: args === "string-500" ? "500" : Number(args) });
+        const [timeout, choice = "Answer"] = args.split(" ");
+        const answer = await ctx.ui.select("Timeout fixture: choose " + choice, [choice], { timeout: timeout === "string-500" ? "500" : Number(timeout) });
         pi.sendMessage({ customType: "fixture", content: "Timeout fixture result: " + answer, display: true }, { triggerTurn: false });
     } });
     pi.registerCommand("fixture-native-dialogs", { handler: async (_args, ctx) => {
@@ -619,6 +645,7 @@ export default (pi) => {
 		promptImages,
 		clipboardImage,
 		routed,
+		routedPrompts,
 		workerErrors,
 		configureMeridian,
 		stopDaemon,
@@ -4227,7 +4254,7 @@ it("imports the original file using its header identity and cwd, then renames in
 it.for(["before any prompt", "before the first user entry", "with an unavailable saved model"])(
 	"forks %s without replacing the saved model or effort",
 	async (scenario, ctx) => {
-		const f = await fixture(ctx, { hostedModels: true });
+		const f = await fixture(ctx, { hostedModels: true, echoRoutedPrompt: true });
 		const meridian = "meridian/claude-opus-5-5";
 		const source = (await f.send({ type: "create", cwd: f.dir, model: meridian, thinking: "high" })) as Descriptor;
 		let command = "/clone";
@@ -4264,8 +4291,11 @@ it.for(["before any prompt", "before the first user entry", "with an unavailable
 		else {
 			expect(window.output().slice(opening)).not.toContain(fallbackNotice);
 			window.send("\x15fork prompt\r");
-			await window.rendered("meridian answer", opening);
+			await window.rendered("meridian answer for fork prompt");
 			expect(f.routed.at(-1)).toEqual({ route: "meridian", model: "claude-opus-5-5", effort: 16_384 });
+			expect(f.routedPrompts).toEqual(
+				scenario === "before the first user entry" ? ["source prompt", "fork prompt"] : ["fork prompt"],
+			);
 		}
 	},
 );
@@ -4706,11 +4736,12 @@ it("refuses picker delete of its own root and stopped or opening roots reached b
 	// Withhold the terminal profile so this reservation remains provisional during picker deletion.
 	expect(await opening.read()).toMatchObject({ type: "terminal_reserved", id: "opening" });
 	const before = [f.transcript(), readFileSync(old.sessionPath, "utf8"), readFileSync(openingPath, "utf8")];
-	const window = terminal(f, f.path);
-	await window.rendered("answer-saved");
-	window.send("/resume\r");
-	await window.rendered("pick stopped alias");
 	for (const name of ["pick current root", "pick stopped alias", "pick opening alias"]) {
+		// Closing confirmation can repaint the previous refusal before the next delete finishes.
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send("/resume\r");
+		await window.rendered("pick stopped alias");
 		const start = window.output().length;
 		window.send(`\x15${name}\x04`);
 		await window.rendered(/Delete session\?|Cannot delete the currently active session/, start);
@@ -4718,6 +4749,9 @@ it("refuses picker delete of its own root and stopped or opening roots reached b
 		window.send("\r");
 		await window.rendered(/pi-agent daemon delete|Session moved to trash|Session deleted/, start);
 		expect(window.output().slice(start)).toContain("pi-agent daemon delete");
+		// Detach alone preserves the picker in the worker.
+		window.send("\x1b[27u/quit\r");
+		await expect(window.exit, window.output()).resolves.toEqual([0, null]);
 	}
 	expect([f.transcript(), readFileSync(old.sessionPath, "utf8"), readFileSync(openingPath, "utf8")]).toEqual(before);
 	expect(existsSync(alias)).toBe(true);
@@ -4785,9 +4819,8 @@ it("refuses both picker writes under another process's lease, and deletes only a
 		await window.rendered(shown, start);
 		return window.output().slice(start);
 	};
-	expect(await remove(/already active in another process|Session deleted/)).toContain(
-		"already active in another process",
-	);
+	const deleteRefusal = /Failed to delete:[^\r\n]*already active in another process/;
+	expect(await remove(/(?:Failed to delete:|Session deleted)[\s\S]*?\x1b\[\?2026l/)).toMatch(deleteRefusal);
 	expect(readFileSync(path, "utf8")).toBe(before);
 	child.stdin.end();
 	expect(await exit).toEqual([0, null]);
@@ -5469,7 +5502,7 @@ const routeCases = [
 it.for(routeCases.flatMap((route) => [false, true].map((populated) => ({ ...route, populated }))))(
 	"restores $route and its effort (messages present: $populated)",
 	async ({ route, model, populated, wireEffort }, ctx) => {
-		const f = await fixture(ctx, { hostedModels: true });
+		const f = await fixture(ctx, { hostedModels: true, echoRoutedPrompt: true });
 		const row = JSON.parse(
 			await runCli(["daemon", "create", "--model", `${route}/${model}`, "--name", "route fixture"], {
 				cwd: f.dir,
@@ -5489,7 +5522,7 @@ it.for(routeCases.flatMap((route) => [false, true].map((populated) => ({ ...rout
 		});
 		if (populated) {
 			await send("before recovery");
-			await expect(idle()).resolves.toEqual({ text: `${route} answer` });
+			await expect(idle()).resolves.toEqual({ text: `${route} answer for before recovery` });
 		} else expect(entries().some((entry) => entry.type === "message")).toBe(false);
 		const before = readFileSync(row.sessionPath, "utf8");
 		if (populated) await f.restartDaemon();
@@ -5498,10 +5531,11 @@ it.for(routeCases.flatMap((route) => [false, true].map((populated) => ({ ...rout
 		const window = terminal(f, f.path, activeSessionId);
 		await window.rendered("[Extensions]");
 		expect(readFileSync(row.sessionPath, "utf8")).toBe(before);
-		const after = window.output().length;
 		window.send("after recovery\r");
-		await window.rendered(`${route} answer`, after);
-		await expect(idle()).resolves.toEqual({ text: `${route} answer` });
+		const answer = `${route} answer for after recovery`;
+		await window.rendered(answer);
+		await expect(idle()).resolves.toEqual({ text: answer });
+		expect(f.routedPrompts).toEqual(populated ? ["before recovery", "after recovery"] : ["after recovery"]);
 		expect(f.routed).toEqual(Array.from({ length: populated ? 2 : 1 }, () => ({ route, model, effort: wireEffort })));
 		expect(f.calls).toEqual(["saved"]);
 	},
@@ -5747,20 +5781,24 @@ it.for(["NaN", "Infinity"])(
 		await first.rendered("Timeout fixture");
 		first.send("\r");
 		await first.rendered("Timeout fixture result: Answer");
-		const next = first.output().length;
-		first.send(`/fixture-timeout ${timeout}\r`);
-		await first.rendered(/Timeout fixture[^\r\n]*?\x1b\]8;;/, next);
+		first.send(`/fixture-timeout ${timeout} Reopened\r`);
+		await first.rendered("Timeout fixture: choose Reopened");
 		await first.disconnect();
 		const reopened = terminal(f, f.path);
-		await reopened.rendered("Timeout fixture");
-		const shown = reopened.output().length;
+		await reopened.rendered("Timeout fixture: choose Reopened");
 		reopened.send("\r");
-		await reopened.rendered("Timeout fixture result: Answer", shown);
+		await reopened.rendered("Timeout fixture result: Reopened");
 		expect(
 			SessionManager.open(f.root.sessionPath)
 				.getEntries()
-				.filter((entry) => entry.type === "custom_message" && entry.content === "Timeout fixture result: Answer"),
-		).toHaveLength(2);
+				.flatMap((entry) =>
+					entry.type === "custom_message" &&
+					typeof entry.content === "string" &&
+					entry.content.startsWith("Timeout fixture result:")
+						? [entry.content]
+						: [],
+				),
+		).toEqual(["Timeout fixture result: Answer", "Timeout fixture result: Reopened"]);
 	},
 );
 
