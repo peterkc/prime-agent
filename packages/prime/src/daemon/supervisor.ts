@@ -255,13 +255,11 @@ interface Attachment {
 	readonly worker: RootWorker;
 	readonly root: Root;
 	readonly sessionId: string | undefined;
-	readonly native: {
-		committed: boolean;
-		source?: Attachment;
-		question?: number;
-		seen?: number;
-		pauseOpen?: (paused: boolean) => void;
-	};
+	committed: boolean;
+	source?: Attachment;
+	question?: number;
+	seen?: number;
+	pauseOpen?: (paused: boolean) => void;
 	moving?: true;
 }
 interface WindowRequest {
@@ -429,9 +427,9 @@ export async function supervise(
 	function releaseAttachment(attachment: Attachment) {
 		if (attachment.root.attachment !== attachment) return;
 		attachment.root.attachment = undefined;
-		attachment.native.pauseOpen?.(false);
+		attachment.pauseOpen?.(false);
 		// A failed provisional display still points to the committed source until rollback or socket close.
-		if (!attachment.native.source && attachments.get(attachment.socket) === attachment)
+		if (!attachment.source && attachments.get(attachment.socket) === attachment)
 			attachments.delete(attachment.socket);
 		attachment.worker.terminal.retire(attachment.id);
 		if (attachment.worker.child.connected) {
@@ -446,10 +444,10 @@ export async function supervise(
 			const { socket } = attachment;
 			const display = attachments.get(socket);
 			releaseAttachment(attachment);
-			if (display?.native.source === attachment) {
+			if (display?.source === attachment) {
 				attachments.delete(socket);
 				releaseAttachment(display);
-			} else if (display !== attachment || attachment.native.source) return;
+			} else if (display !== attachment || attachment.source) return;
 			if (!closing) return void socket.destroy();
 			const line = `${JSON.stringify({ type: "terminal_closed", bindingId: display.id, reason: closing.reason })}\n`;
 			if (socket.writableLength + Buffer.byteLength(line) > TERMINAL_BACKLOG_BYTES) socket.destroy();
@@ -495,7 +493,8 @@ export async function supervise(
 			worker,
 			root,
 			sessionId,
-			native: { committed: false, source },
+			committed: false,
+			source,
 		};
 		root.attachment = attachment;
 		attachments.set(socket, attachment);
@@ -520,11 +519,10 @@ export async function supervise(
 		move?: { draft: HostedWindowDraft; notice: string },
 	) {
 		assertAttachment(attachment);
-		const { native } = attachment;
-		if (native.source) {
-			assertAttachment(native.source);
-			releaseAttachment(native.source);
-			native.source = undefined;
+		if (attachment.source) {
+			assertAttachment(attachment.source);
+			releaseAttachment(attachment.source);
+			attachment.source = undefined;
 		}
 		// This activation is ordered ahead of input sent after the public acknowledgment.
 		void attachment.worker
@@ -535,7 +533,7 @@ export async function supervise(
 						reason: "Worker could not activate the terminal.",
 					});
 			});
-		native.committed = true;
+		attachment.committed = true;
 		if (id)
 			writeTerminal(attachment, {
 				id,
@@ -573,7 +571,7 @@ export async function supervise(
 			commitNativeWindow(binding, id);
 		} catch (error) {
 			const binding = attachments.get(socket);
-			if (binding?.root === root && !binding.native.committed) releaseAttachment(binding);
+			if (binding?.root === root && !binding.committed) releaseAttachment(binding);
 			throw error;
 		}
 	}
@@ -616,7 +614,7 @@ export async function supervise(
 				if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Worker is not available");
 				if (request.type === "window_move") {
 					const source = root.attachment;
-					if (!source?.native.committed || source.worker !== worker || source.id !== request.bindingId)
+					if (!source?.committed || source.worker !== worker || source.id !== request.bindingId)
 						throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
 					return moveAttachment(source, request.operation, request.id);
 				}
@@ -738,9 +736,9 @@ export async function supervise(
 						return;
 					}
 					if (frame.type === "terminal_question") {
-						if (binding.native.committed) return;
-						binding.native.pauseOpen?.(false);
-						binding.native.question = frame.shown ? frame.sequence : undefined;
+						if (binding.committed) return;
+						binding.pauseOpen?.(false);
+						binding.question = frame.shown ? frame.sequence : undefined;
 					}
 					writeTerminal(binding, frame);
 				}
@@ -768,7 +766,7 @@ export async function supervise(
 					OPEN_MS,
 					"Worker did not open",
 					(setPaused) => {
-						if (provisional) provisional.native.pauseOpen = setPaused;
+						if (provisional) provisional.pauseOpen = setPaused;
 					},
 				);
 				// Queue open before yielding to the terminal profile reply on the socket.
@@ -1124,7 +1122,7 @@ export async function supervise(
 				releaseAttachment(reservation);
 				assertAttachment(source);
 				attachments.set(socket, source);
-				source.native.committed = false;
+				source.committed = false;
 				const ready = source.worker.send({ type: "attach_terminal", bindingId: source.id });
 				writeTerminal(source, failure(id, refused));
 				try {
@@ -1418,8 +1416,7 @@ export async function supervise(
 		const binding = attachments.get(socket);
 		if (!binding) throw new DaemonError("invalid_terminal_frame", "Window is not attached");
 		if (frame.bindingId !== binding.id) return;
-		const { native } = binding;
-		if (native.committed) assertAttachment(binding);
+		if (binding.committed) assertAttachment(binding);
 		else {
 			assertSocketOpen(socket);
 			if (
@@ -1430,16 +1427,16 @@ export async function supervise(
 			)
 				return;
 		}
-		if (frame.type === "terminal_action_result" && !native.committed) return;
+		if (frame.type === "terminal_action_result" && !binding.committed) return;
 		if (frame.type === "terminal_question_seen") {
-			if (native.committed || native.question !== frame.sequence) return;
-			native.seen = frame.sequence;
-			native.pauseOpen?.(true);
+			if (binding.committed || binding.question !== frame.sequence) return;
+			binding.seen = frame.sequence;
+			binding.pauseOpen?.(true);
 		}
 		if (
 			frame.type === "terminal_input" &&
-			!native.committed &&
-			(native.question === undefined || native.question !== native.seen)
+			!binding.committed &&
+			(binding.question === undefined || binding.question !== binding.seen)
 		)
 			return;
 		if (oversized && frame.type === "terminal_action_result") {
@@ -1471,7 +1468,7 @@ export async function supervise(
 			if (!attachment) return;
 			attachments.delete(socket);
 			releaseAttachment(attachment);
-			if (attachment.native.source) releaseAttachment(attachment.native.source);
+			if (attachment.source) releaseAttachment(attachment.source);
 		};
 		socket.on("end", detach);
 		socket.on("close", () => {
@@ -1488,7 +1485,7 @@ export async function supervise(
 				if (typeof frame === "object" && frame !== null && "id" in frame && typeof frame.id === "string")
 					id = frame.id;
 				const { command, locations: clientLocations } = decodeCommand(frame);
-				const currentWindow = attachments.get(socket)?.native;
+				const currentWindow = attachments.get(socket);
 				if (currentWindow && !currentWindow.committed)
 					throw new DaemonError(
 						"command_not_dispatched",
