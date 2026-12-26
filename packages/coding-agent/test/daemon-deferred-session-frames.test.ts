@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,7 +6,11 @@ import { PassThrough } from "node:stream";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
-import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
+import {
+	type ActiveSessionState,
+	type DaemonSocketClient,
+	writeToClientSocket,
+} from "../src/modes/daemon/active-session-state.js";
 import { AgentDaemon, markClientSnapshotStreaming } from "../src/modes/daemon/daemon-mode.js";
 import {
 	DAEMON_PROTOCOL_INFO,
@@ -74,6 +79,13 @@ function sessionEventMessage(sequence: number): DaemonOutbound {
 			emittedAt: "2026-01-01T00:00:00.000Z",
 		},
 	};
+}
+
+/** Leave 64 KiB of the 8 MiB client budget, as if another session had filled the rest. */
+function queueOtherBytes(socket: PassThrough): void {
+	Object.defineProperty(socket, "writableLength", {
+		get: () => 8 * 1024 * 1024 - 64 * 1024 + Reflect.get(PassThrough.prototype, "writableLength", socket),
+	});
 }
 
 function socketClient(socket: PassThrough, extra: Partial<DaemonSocketClient> = {}): DaemonSocketClient {
@@ -898,7 +910,10 @@ describe("deferred session frames during snapshot streams", () => {
 		socket.on("data", (chunk: Buffer) => {
 			const message = JSON.parse(chunk.toString("utf8")) as DaemonOutbound;
 			written.push(message);
-			if (scenario === "backpressure" && message.type === "session_snapshot_end") socket.pause();
+			if (scenario === "backpressure" && message.type === "session_snapshot_end") {
+				socket.pause();
+				queueOtherBytes(socket);
+			}
 		});
 		const write = vi.spyOn(socket, "write");
 		const state = {
@@ -1014,6 +1029,7 @@ describe("deferred session frames during snapshot streams", () => {
 			flushDeferredSessionPayloads(client: DaemonSocketClient, activeSessionId: string): void;
 		};
 		try {
+			queueOtherBytes(socket);
 			const finishOtherSnapshot = internals.reserveSnapshotStream(client, "other-session");
 			const write = vi.spyOn(socket, "write");
 			internals.flushDeferredSessionPayloads(client, activeSessionId);
@@ -1022,6 +1038,47 @@ describe("deferred session frames during snapshot streams", () => {
 			expect(client.backpressured).toBe(true);
 			expect(client.catchupActiveSessionIds?.has(activeSessionId)).toBe(true);
 			expect(client.deferredSessionPayloads?.size ?? 0).toBe(0);
+		} finally {
+			socket.destroy();
+		}
+	});
+
+	it("supervisor: replays every deferred payload when one is over 64 KiB (peterkc/prime-agent#604)", () => {
+		const supervisor = new DaemonSupervisor(join(tmpdir(), "deferred-large-supervisor.sock"), {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			descriptorDir: join(tmpdir(), "deferred-large-state"),
+		});
+		const socket = new PassThrough();
+		const payloads = [Buffer.alloc(128 * 1024), Buffer.from("later")];
+		const client = socketClient(socket, {
+			deferredSessionPayloads: new Map([[activeSessionId, { payloads, bytes: 128 * 1024 + 5 }]]),
+		});
+		const write = vi.spyOn(socket, "write");
+		try {
+			(
+				supervisor as unknown as {
+					flushDeferredSessionPayloads(client: DaemonSocketClient, activeSessionId: string): void;
+				}
+			).flushDeferredSessionPayloads(client, activeSessionId);
+
+			expect(write.mock.calls.map(([chunk]) => chunk)).toEqual(payloads);
+			expect(write).toHaveNthReturnedWith(1, false);
+			expect(client.catchupActiveSessionIds?.size ?? 0).toBe(0);
+		} finally {
+			socket.destroy();
+		}
+	});
+
+	it("marks a client backpressured over 8 MiB and still drains (peterkc/prime-agent#604)", async () => {
+		const socket = new PassThrough();
+		const client = socketClient(socket);
+		try {
+			const drained = once(socket, "drain");
+			writeToClientSocket(client, Buffer.alloc(9 * 1024 * 1024));
+			expect(client.backpressured).toBe(true);
+			socket.resume();
+			await drained;
+			expect(socket.writableLength).toBe(0);
 		} finally {
 			socket.destroy();
 		}

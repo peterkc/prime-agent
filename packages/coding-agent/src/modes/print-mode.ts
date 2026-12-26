@@ -76,6 +76,7 @@ async function runPrintModeWithConnectionInternal(
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let noProgressStop: CompactionOutcomeMessage | undefined;
+	let missedEvents = false;
 	let disposal: Promise<void> | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let signalConnectionClosed = (_error: Error) => {};
@@ -124,6 +125,8 @@ async function runPrintModeWithConnectionInternal(
 					noProgressStop ??= sessionEvent.message;
 				}
 			}
+			// A resync replaces events that the daemon could not deliver with the current state.
+			if (event.type === "session_resynced") missedEvents = true;
 			if (event.type === "closed") signalConnectionClosed(new Error(event.error ?? "Daemon connection closed"));
 			if (event.type === "extension_error") {
 				console.error(`Extension error (${event.extensionPath}): ${event.error}`);
@@ -161,6 +164,12 @@ async function runPrintModeWithConnectionInternal(
 		const finalMessages = await connection.getMessages();
 		noProgressStop ??= finalMessages.filter(isNoProgressStop).find(({ timestamp }) => !savedStops.has(timestamp));
 		if (noProgressStop) exitCode = 1;
+		if (mode === "json" && missedEvents) {
+			console.error(
+				"The JSON output may be missing events: the connection to the daemon fell behind or was restored.",
+			);
+			exitCode = 1;
+		}
 		if (mode === "text") {
 			const { primary, compactionOutcomes } = selectHeadlessTerminalResult(finalMessages);
 			if (primary?.role === "assistant") {

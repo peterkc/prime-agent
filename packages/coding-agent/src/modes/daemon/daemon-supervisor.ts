@@ -107,7 +107,7 @@ import type {
 } from "../agent-connection/types.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../rpc/jsonl.js";
 import type { PrivateFrame } from "../session-worker/private-framing.js";
-import { createActiveSessionId, type DaemonSocketClient } from "./active-session-state.js";
+import { createActiveSessionId, type DaemonSocketClient, writeToClientSocket } from "./active-session-state.js";
 import {
 	AgentRoster,
 	type AgentRosterEntry,
@@ -8087,10 +8087,11 @@ export class DaemonSupervisor {
 			if (client.socket.destroyed) {
 				return;
 			}
-			if (client.backpressured || !this.writeSerialized(client, payload)) {
+			if (client.backpressured) {
 				this.queueCatchup(client, activeSessionId, "resync");
 				return;
 			}
+			this.writeSerialized(client, payload);
 		}
 	}
 
@@ -9011,11 +9012,7 @@ export class DaemonSupervisor {
 		if (client.socket.destroyed) {
 			return false;
 		}
-		const accepted = client.socket.write(line);
-		if (!accepted) {
-			client.backpressured = true;
-		}
-		return accepted;
+		return writeToClientSocket(client, line);
 	}
 
 	private registerSignalHandlers(): void {

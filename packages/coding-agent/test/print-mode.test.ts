@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,7 +21,7 @@ import {
 } from "../src/core/messages.js";
 import type { AgentSessionEventListener, SessionShutdownEvent } from "../src/index.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
-import type { AgentConnectionEventListener } from "../src/modes/agent-connection/types.js";
+import type { AgentConnectionEventListener, AgentConnectionSnapshot } from "../src/modes/agent-connection/types.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import { selectHeadlessTerminalResult } from "../src/modes/headless-completion.js";
 import { runPrintMode, runPrintModeWithConnection } from "../src/modes/print-mode.js";
@@ -414,6 +414,28 @@ describe("runPrintMode exit codes", () => {
 				finish.resolve(runtime.session.getAutonomousStatus());
 				await run;
 			}
+		},
+	);
+
+	it.each([
+		["json", 1],
+		["text", 0],
+	] as const)(
+		"peterkc/prime-agent#604: %s mode exits %i after a resync replaced live events",
+		async (mode, expected) => {
+			const runtime = createRuntimeHost(createAssistantMessage({ text: "Final response." }));
+			const connection = new InProcessAgentConnection(runtime as unknown as AgentSessionRuntime);
+			vi.spyOn(connection, "subscribe").mockImplementation((listener) => {
+				void listener({ type: "session_resynced", snapshot: {} as AgentConnectionSnapshot });
+				return () => {};
+			});
+			const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+			await expect(runPrintModeWithConnection(connection, { mode })).resolves.toBe(expected);
+
+			if (mode === "json") {
+				expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("JSON output may be missing events"));
+			} else expect(error).not.toHaveBeenCalled();
 		},
 	);
 
@@ -938,6 +960,121 @@ describe("runPrintMode with a live session", () => {
 // test-policy: allow conditional-or-disabled-test -- Windows cannot deliver these POSIX signals to a Node child.
 describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () => {
 	useKernelPython();
+
+	it.each(["large prompt", "parallel tools"])(
+		"peterkc/prime-agent#604: JSON stdout has every event around one over 64 KiB (%s)",
+		async (scenario) => {
+			const root = mkdtempSync(join(tmpdir(), "print-json-"));
+			const socketPath = join(root, "d.sock");
+			const events = join(root, "events");
+			const wait = testDeadline(20_000, "Timed out waiting for isolated JSON print CLI");
+			let supervisor: ReturnType<typeof launch> | undefined;
+			let frontend: ReturnType<typeof launch> | undefined;
+			let client: DaemonClient | undefined;
+
+			function launch(args: string[], daemon = false) {
+				const child = spawn(
+					process.execPath,
+					[
+						"--import",
+						resolve(__dirname, "../../../node_modules/tsx/dist/loader.mjs"),
+						...(daemon ? ["--import", resolve(__dirname, "fixtures/print-mode-json-socket.mjs")] : []),
+						resolve(__dirname, "../src/cli.ts"),
+						...args,
+					],
+					{
+						cwd: root,
+						env: {
+							...process.env,
+							HOME: root,
+							[ENV_AGENT_DIR]: join(root, "agent"),
+							PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR: join(root, "owners"),
+							TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
+							TEST_PRINT_JSON_CASE: scenario,
+							TEST_PRINT_JSON_EVENTS: events,
+						},
+						stdio: ["pipe", "pipe", "pipe"],
+					},
+				);
+				const closed = once(child, "close");
+				const listening = createDeferred();
+				let stdout = "";
+				let stderr = "";
+				child.stdout.setEncoding("utf8");
+				child.stderr.setEncoding("utf8");
+				child.stdout.on("data", (text) => {
+					stdout += text;
+				});
+				child.stderr.on("data", (text) => {
+					stderr += text;
+					if (stderr.includes("listening on")) listening.resolve();
+				});
+				const ready = daemon
+					? Promise.race([listening.promise, closed]).then((result) => {
+							if (result) throw new Error(`Supervisor exited before listening: ${stderr}`);
+						})
+					: Promise.resolve();
+				return { child, closed, stdout: () => stdout, stderr: () => stderr, ready };
+			}
+
+			try {
+				supervisor = launch(["--mode", "daemon", "--daemon-socket", socketPath], true);
+				await wait(supervisor.ready);
+				client = new DaemonClient(socketPath);
+				await client.connect();
+				frontend = launch([
+					"--daemon-socket",
+					socketPath,
+					"--offline",
+					"--no-session",
+					"--model",
+					"faux/faux",
+					"--extension",
+					resolve(__dirname, "fixtures/print-mode-json-extension.ts"),
+					"-p",
+					"--mode",
+					"json",
+				]);
+				frontend.child.stdin.end(scenario === "parallel tools" ? "Run the tools." : "x".repeat(200 * 1024));
+				const [exitCode, signal] = await wait(frontend.closed);
+				expect(signal).toBeNull();
+				expect(frontend.stdout(), frontend.stderr()).not.toBe("");
+				const records = frontend
+					.stdout()
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line));
+				const produced = readFileSync(events, "utf8").trim().split("\n");
+				const forwarded = records.flatMap((record) => {
+					if (record.type === "tool_execution_start" || record.type === "tool_execution_end") {
+						return [`${record.type}:${record.toolCallId}`];
+					}
+					if (record.type === "message_start" || record.type === "message_end") {
+						const { role, toolCallId } = record.message;
+						if (role === "custom") return [];
+						return [`${record.type}:${role}${role === "toolResult" ? `:${toolCallId}` : ""}`];
+					}
+					return [];
+				});
+				expect(forwarded, frontend.stderr()).toEqual(produced);
+				expect(exitCode, frontend.stderr()).toBe(0);
+			} finally {
+				frontend?.child.kill("SIGKILL");
+				await frontend?.closed;
+				try {
+					if (client) {
+						await client.request({ type: "shutdown" }, 5000);
+						await Promise.race([supervisor?.closed, once(AbortSignal.timeout(5000), "abort")]);
+					}
+				} finally {
+					client?.close();
+					supervisor?.child.kill("SIGKILL");
+					await supervisor?.closed;
+					rmSync(root, { recursive: true, force: true });
+				}
+			}
+		},
+	);
 
 	it.each([
 		["SIGINT", 130],

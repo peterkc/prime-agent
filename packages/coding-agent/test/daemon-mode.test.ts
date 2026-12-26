@@ -1384,7 +1384,8 @@ describe("daemon mode helpers", () => {
 			writes.push(String(data));
 			return writes.length === 1;
 		});
-		const socket = Object.assign(new EventEmitter(), { destroyed: false, write }) as unknown as Socket;
+		const transport = Object.assign(new EventEmitter(), { destroyed: false, write, writableLength: 1024 * 1024 });
+		const socket = transport as unknown as Socket;
 		const internals = daemon as unknown as {
 			clients: Set<DaemonSocketClient>;
 			sessions: Map<string, ActiveSessionState>;
@@ -1418,13 +1419,24 @@ describe("daemon mode helpers", () => {
 			activeSessionId: state.activeSessionId,
 			extensionPath: "x".repeat(1024 * 1024),
 			event: "load",
-			error: "first",
+			error: "within budget",
+		});
+		expect(write).toHaveLastReturnedWith(false);
+		expect(client.backpressured).toBe(false);
+
+		transport.writableLength = 9 * 1024 * 1024;
+		internals.broadcastToSession(state, {
+			type: "extension_error",
+			activeSessionId: state.activeSessionId,
+			extensionPath: "/tmp/extension.ts",
+			event: "load",
+			error: "over budget",
 		});
 
 		expect(client.backpressured).toBe(true);
 		expect(client.catchupActiveSessionIds).toEqual(new Set());
-		expect(writes).toHaveLength(2);
-		expect(writes[1]).toContain('"error":"first"');
+		expect(writes).toHaveLength(3);
+		expect(writes[2]).toContain('"error":"over budget"');
 
 		internals.broadcastToSession(state, {
 			type: "extension_error",
@@ -1434,21 +1446,22 @@ describe("daemon mode helpers", () => {
 			error: "skipped",
 		});
 
-		expect(writes).toHaveLength(2);
+		expect(writes).toHaveLength(3);
 		expect(client.catchupActiveSessionIds).toEqual(new Set([state.activeSessionId]));
 
 		write.mockImplementation((data: unknown) => {
 			writes.push(String(data));
 			return true;
 		});
+		transport.writableLength = 0;
 		socket.emit("drain");
-		await vi.waitFor(() => expect(writes).toHaveLength(3));
+		await vi.waitFor(() => expect(writes).toHaveLength(4));
 
-		expect(JSON.parse(writes[2] ?? "{}")).toMatchObject({
+		expect(JSON.parse(writes[3] ?? "{}")).toMatchObject({
 			type: "session_resynced",
 			activeSessionId: state.activeSessionId,
-			meta: { sequence: 2, cursor: { generation: "generation-1", sequence: 2 } },
-			snapshot: { lastEventSequence: 2 },
+			meta: { sequence: 3, cursor: { generation: "generation-1", sequence: 3 } },
+			snapshot: { lastEventSequence: 3 },
 		});
 		expect(client.catchupActiveSessionIds).toEqual(new Set());
 	});

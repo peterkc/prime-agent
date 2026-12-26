@@ -8,6 +8,8 @@ Outputs all session events as JSON lines to stdout. Useful for integrating Prime
 
 An `agent_end` event ends a turn, not necessarily the run. The stream stays open for subagents, pending quality gates, continuation turns, and running `bash()` handles. After a terminal provider error, the run skips waiting for its own handles but can still wait for subagents. The wait for a handle has no time limit. Text print mode reports the handle’s process number on stderr; JSON mode does not emit this notice. Use Ctrl-C to end the run and stop its command.
 
+If the daemon has to drop live events, for example because more than 8 MiB are queued for a slow reader, or if the connection is restored during the run, the run prints a warning to stderr and exits with code 1. A drop just before the run ends can go unnoticed.
+
 ## Event Types
 
 Events are defined in [`AgentSessionEvent`](../src/core/agent-session.ts):
