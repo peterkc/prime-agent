@@ -1,0 +1,1 @@
+- Fixed a crash when a command could not start because the process had no file descriptors left. The command now reports the error.

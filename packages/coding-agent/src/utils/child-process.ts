@@ -206,8 +206,9 @@ export function waitForChildProcess(child: ChildProcess): Promise<number | null>
 		let exitCode: number | null = null;
 		let exitSignal: NodeJS.Signals | null = null;
 		let postExitTimer: NodeJS.Timeout | undefined;
-		let stdoutEnded = child.stdout === null || child.stdout.readableEnded;
-		let stderrEnded = child.stderr === null || child.stderr.readableEnded;
+		// A spawn that fails with EMFILE or ENFILE leaves both streams undefined and emits "error" next.
+		let stdoutEnded = !child.stdout || child.stdout.readableEnded;
+		let stderrEnded = !child.stderr || child.stderr.readableEnded;
 
 		const cleanup = () => {
 			if (postExitTimer) {
