@@ -1087,6 +1087,8 @@ describe("MCP event watches", () => {
 			/** The first page's `nextCursor`. */
 			nextCursor?: unknown;
 			listError?: number;
+			/** `events/list` gets no reply while this is set. */
+			listSilent?: boolean;
 			/** Writing a request of this method fails while this is set. */
 			writeError?: "events/poll" | "events/list";
 			/** The `code` of that write error. */
@@ -1142,6 +1144,7 @@ describe("MCP event watches", () => {
 						{ name: "push.only", delivery: ["push"], description: options.description },
 					];
 					options.onList?.();
+					if (options.listSilent) return;
 					if (options.listError !== undefined) void fail(options.listError);
 					else if (options.paged && params.cursor === undefined) {
 						void complete({ events: types.slice(0, 1), nextCursor: "page-2" });
@@ -1430,20 +1433,25 @@ describe("MCP event watches", () => {
 		expect(outsideData(await session.watch("discover", { server: "docs" }))).toHaveLength(2);
 	});
 
-	it("leaves out a server error message that does not fit, and keeps the code and the position note", async () => {
+	it("leaves out a server error message that does not fit, and keeps the code and any position note", async () => {
 		const options: { errorMessage?: string; listError?: number } = {};
 		const docs = eventsServer(options);
 		const session = await open({ docs });
 		await activate(session, docs);
 		await (await pollAfter(docs, 5_000)).reply({ events: [occurrence(1)], cursor: "kept" });
 		options.errorMessage = "SERVER-TEXT".repeat(2_000);
-		options.listError = -32603;
-		for (const action of ["start", "discover"]) {
+		// -32603 keeps the position, which the -32023 start then loses.
+		for (const [action, code] of [
+			["start", -32603],
+			["discover", -32603],
+			["start", -32023],
+		] as const) {
+			options.listError = code;
 			const message = await session.watch(action, session.key()).catch((error: Error) => error.message);
-			expect(message).toContain('MCP server "docs" answered with error -32603.');
+			expect(message).toContain(`MCP server "docs" answered with error ${code}.`);
 			expect(message).not.toContain("SERVER-TEXT");
 			expect(message.length).toBeLessThan(300);
-			if (action === "start") expect(message).toMatch(POSITION_GONE);
+			expect(POSITION_GONE.test(message)).toBe(code === -32023);
 		}
 	});
 
@@ -1468,24 +1476,93 @@ describe("MCP event watches", () => {
 		expect(await started).not.toMatch(POSITION_GONE);
 	});
 
-	it("says when a failed start loses the saved position", async () => {
-		const docs = eventsServer();
+	/** A session whose watch for `key()` has ended and left the position "kept". */
+	async function withKeptPosition() {
+		const options: { listError?: number; listSilent?: boolean } = {};
+		const docs = eventsServer(options);
 		const session = await open({ docs }, { configs: { docs: { command: "unused", timeout: 10 } } });
 		const keep = async () => {
-			await activate(session, docs, {}, session.key());
+			await activate(session, docs);
 			await (await pollAfter(docs, 5_000)).reply({ events: [occurrence(1)], cursor: "kept" });
 		};
-		const failed = () => session.watch("start", session.key()).catch((error: Error) => error.message);
-		for (const fail of [(poll: Poll) => poll.fail(-32603), async () => vi.advanceTimersByTimeAsync(10_000)]) {
-			await keep();
-			const started = failed();
-			const poll = await docs.polls.next();
-			expect(poll.params.cursor).toBe("kept");
-			await fail(poll);
-			expect(await started).toMatch(POSITION_GONE);
-			expect((await activate(session, docs)).params.cursor).toBeNull();
+		await keep();
+		/** Start the watch and wait until its request of `method` is at the server. */
+		const startUpTo = async (method: "events/list" | "events/poll", signal?: AbortSignal) => {
+			options.listSilent = method === "events/list";
+			const result = session.watch("start", session.key(), signal).catch((error: Error) => error.message);
+			await vi.advanceTimersByTimeAsync(0);
+			const poll = method === "events/poll" ? await docs.polls.next() : undefined;
+			options.listSilent = false;
+			return { result, poll };
+		};
+		/** Fail the next start at `method`, with an error code or by letting the request time out. */
+		const failStart = async (method: "events/list" | "events/poll", failure: number | "timeout") => {
+			if (method === "events/list" && failure !== "timeout") {
+				options.listError = failure;
+				const message = await session.watch("start", session.key()).catch((error: Error) => error.message);
+				options.listError = undefined;
+				return message;
+			}
+			const { result, poll } = await startUpTo(method);
+			if (failure === "timeout") await vi.advanceTimersByTimeAsync(10_000);
+			else await poll?.fail(failure);
+			return result;
+		};
+		/** The cursor of the next start's first poll; stops that watch and keeps the position again. */
+		const nextCursor = async () => {
+			const { cursor } = (await activate(session, docs)).params;
 			await session.watch("stop", session.key());
+			return cursor;
+		};
+		return { docs, session, keep, startUpTo, failStart, nextCursor };
+	}
+
+	it.each([
+		["events/list", "timeout"],
+		["events/list", -32603],
+		["events/poll", "timeout"],
+		["events/poll", -32603],
+	] as const)("keeps the position when a start fails in %s with %s", async (method, failure) => {
+		const { docs, failStart, nextCursor } = await withKeptPosition();
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const polls = docs.requests.filter((request) => request.method === "events/poll").length;
+			const message = await failStart(method, failure);
+			expect(message).toMatch(failure === "timeout" ? /timed out/ : /answered with error -32603/);
+			expect(message).not.toMatch(/saved position/);
+			const sent = docs.requests.filter((request) => request.method === "events/poll").slice(polls);
+			expect(sent.map((request) => request.params.cursor)).toEqual(method === "events/poll" ? ["kept"] : []);
 		}
+		expect(await nextCursor()).toBe("kept");
+	});
+
+	it.each(["events/list", "events/poll"] as const)("still forgets the position on -32023 in %s", async (method) => {
+		const { failStart, nextCursor } = await withKeptPosition();
+		expect(await failStart(method, -32023)).toMatch(POSITION_GONE);
+		expect(await nextCursor()).toBeNull();
+	});
+
+	it.each([
+		["events/list", "the caller cancels"],
+		["events/poll", "the caller cancels"],
+		["events/list", "the watch is stopped"],
+		["events/poll", "the watch is stopped"],
+	] as const)("forgets the position when, during %s, %s", async (method, ending) => {
+		const { session, startUpTo, nextCursor } = await withKeptPosition();
+		const call = new AbortController();
+		const { result } = await startUpTo(method, call.signal);
+		if (ending === "the watch is stopped") await session.watch("stop", session.key());
+		else call.abort();
+		expect(await result).toMatch(POSITION_GONE);
+		expect(await nextCursor()).toBeNull();
+	});
+
+	it("says nothing about a position when a start without one fails for a moment", async () => {
+		const { docs, session } = await withKeptPosition();
+		const key = session.key({ pid: 2 });
+		const started = session.watch("start", key).catch((error: Error) => error.message);
+		await (await docs.polls.next()).fail(-32603);
+		expect(await started).not.toMatch(/position/);
+		expect((await activate(session, docs, {}, key)).params.cursor).toBeNull();
 	});
 
 	it("activates and reports nothing when the start call was cancelled before its reply is read", async () => {

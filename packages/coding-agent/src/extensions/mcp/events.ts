@@ -119,6 +119,14 @@ async function request(
 	}
 }
 
+/** A request timeout or the server's internal error, after which the same request may work. */
+function isTemporary(error: unknown): boolean {
+	return (
+		error instanceof McpTimeoutError ||
+		(error instanceof McpError && error.code === JSON_RPC_ERROR_CODES.internalError)
+	);
+}
+
 function matches(key: WatchKey, server: McpEventsServer, event: string, args: Record<string, unknown>): boolean {
 	return key.server === server && key.event === event && isDeepStrictEqual(key.args, args);
 }
@@ -239,7 +247,10 @@ async function listEventTypes(
 export class McpEventWatches {
 	private readonly host: McpEventsHost;
 	private readonly watches = new Set<Watch>();
-	/** Cursors of watches that ended on a report or a lost connection, for an explicit start. */
+	/**
+	 * Cursors for an explicit start, from watches that ended on a report or a lost connection. A start
+	 * that fails with a timeout or the server's internal error keeps the one it took.
+	 */
 	private cursors: (WatchKey & { readonly cursor: string })[] = [];
 
 	constructor(host: McpEventsHost) {
@@ -385,14 +396,15 @@ export class McpEventWatches {
 		} catch (error) {
 			// `current` ends a watch whose connection is gone, as lost when it dropped.
 			const current = this.current(watch);
+			const kept = current && !signal?.aborted && isTemporary(error);
 			if (current && !signal?.aborted && error instanceof McpConnectionClosedError) this.lose(watch);
-			else if (current) this.end(watch, false);
+			else if (current) this.end(watch, kept);
 			if (watch.lost) {
 				throw new Error(
 					`The connection to MCP server "${name}" was lost and the watch ended: ${CONNECTION_CLOSED}`,
 				);
 			}
-			const note = cursor === null ? "" : POSITION_GONE;
+			const note = cursor === null || kept ? "" : POSITION_GONE;
 			throw current
 				? requestError(name, error, note)
 				: new Error(`The watch was ended before its first reply.${note}`);
@@ -498,7 +510,7 @@ export class McpEventWatches {
 				return;
 			}
 			const code = error instanceof McpError ? error.code : undefined;
-			if (error instanceof McpTimeoutError || code === JSON_RPC_ERROR_CODES.internalError) {
+			if (isTemporary(error)) {
 				watch.error = code === undefined ? "timeout" : `server error ${code}`;
 				this.schedule(watch);
 				return;
