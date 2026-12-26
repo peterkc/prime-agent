@@ -150,6 +150,11 @@ async function queryActiveDaemonSessions(
 	return { sessions, busyClientOwnedSessionCount: busyClientOwnedSessionCount ?? 0 };
 }
 
+/** Command that stops one daemon. It does not ask first. */
+export function formatStopDaemonCommand(socketPath: string): string {
+	return formatCurrentCliCommand(["shutdown", "--socket", socketPath]);
+}
+
 /** Thrown when a stale-version daemon can't be replaced. The message is user-facing. */
 export class StaleDaemonError extends Error {
 	constructor(
@@ -166,7 +171,8 @@ export class StaleDaemonError extends Error {
 			`An incompatible Prime Agent daemon is running.\n\n${daemonIdentity}\n` +
 				`Client: v${VERSION}, protocol ${DAEMON_PROTOCOL_VERSION}, schema ${DAEMON_SCHEMA_ID}, build ${client.buildId}, ` +
 				`executable ${client.launcherPath ?? client.entrypointPath ?? client.executablePath}\n\nRun:\n` +
-				`${formatCurrentCliCommand(["shutdown", "--force"])}\n\nThen retry the original command.`,
+				`${formatStopDaemonCommand(socketPath)}\n\n` +
+				"This stops only that daemon. It does not ask first and interrupts any active work. Then retry the original command.",
 		);
 		this.name = "StaleDaemonError";
 	}

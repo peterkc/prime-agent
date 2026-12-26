@@ -218,7 +218,10 @@ test.each([
 			await expect(main(["--no-session", "--mode", "rpc", "--daemon-socket", socket])).rejects.toThrow("exit 1");
 			expect(shutdown).toHaveBeenCalledTimes(agrees ? 1 : 0);
 			expect(ensure).toHaveBeenCalledTimes(launches);
-			expect(report.mock.calls.flat().join("\n")).toContain(message);
+			const output = report.mock.calls.flat().join("\n");
+			expect(output).toContain(message);
+			expect(output).toContain(`shutdown --socket ${socket}\n`);
+			expect(output).toContain("does not ask first and interrupts any active work");
 		} finally {
 			stopThemeWatcher();
 			restoreStdout();

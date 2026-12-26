@@ -15,6 +15,7 @@ import { type Args, type Mode, parseArgs } from "./cli/args.js";
 import { formatTopLevelHelp } from "./cli/command-registry.js";
 import {
 	ensureInteractiveDaemonRunning,
+	formatStopDaemonCommand,
 	isDaemonSessionSummary,
 	listActiveDaemonSessionSummaries,
 	probeRunningDaemonSessions,
@@ -351,7 +352,7 @@ async function promptConfirm(message: string): Promise<boolean> {
 
 // Only busy sessions (streaming, compacting, or pending messages) lose work;
 // idle loaded sessions reload from disk on the fresh daemon.
-const STARTUP_SESSION_LOSS_COPY: DaemonSessionLossCopy = {
+const startupSessionLossCopy = (socketPath: string): DaemonSessionLossCopy => ({
 	busyDetail(count) {
 		const { noun, pronoun } = pluralizeSessions(count);
 		return `A background service from a different Prime Agent version is running with ${count} busy ${noun}. Stopping it will terminate ${pronoun}.`;
@@ -359,8 +360,8 @@ const STARTUP_SESSION_LOSS_COPY: DaemonSessionLossCopy = {
 	unlistableDetail:
 		"A background service from a different Prime Agent version is running and may have active sessions. Stopping it may terminate active sessions.",
 	question: "Stop it and continue?",
-	nonTtyHint: 'Run "prime-agent shutdown" to stop it, then retry.',
-};
+	nonTtyHint: `To stop only this service, run:\n${formatStopDaemonCommand(socketPath)}\nThe command does not ask first and interrupts any active work. Then retry.`,
+});
 
 // The promise to keep after awaiting readiness. Wrapped in an object so it
 // survives `await` (which would otherwise flatten a returned Promise to void).
@@ -374,7 +375,10 @@ async function takeOverStaleDaemonOrExit(socketPath: string): Promise<DaemonRead
 	// Stop the daemon here only with the user's consent. Without a question to ask,
 	// startup checks the daemon again and replaces it only when it is idle.
 	if (mayLoseSessionWork(probe)) {
-		const confirmed = await confirmDaemonSessionLoss(probe, { force: false, copy: STARTUP_SESSION_LOSS_COPY });
+		const confirmed = await confirmDaemonSessionLoss(probe, {
+			force: false,
+			copy: startupSessionLossCopy(socketPath),
+		});
 		if (!confirmed) {
 			// Non-TTY already printed the reason; at a TTY the user declined.
 			if (process.stdin.isTTY) {
@@ -384,7 +388,9 @@ async function takeOverStaleDaemonOrExit(socketPath: string): Promise<DaemonRead
 		}
 		if (!(await shutdownDaemonAndWait(socketPath))) {
 			console.error(
-				chalk.red(`Could not stop the background service on ${socketPath}. Run "prime-agent shutdown" and retry.`),
+				chalk.red(
+					`Could not stop the background service on ${socketPath}. To try again, run:\n${formatStopDaemonCommand(socketPath)}\nThen retry.`,
+				),
 			);
 			process.exit(1);
 		}
