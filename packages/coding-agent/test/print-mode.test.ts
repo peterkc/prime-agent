@@ -1060,6 +1060,17 @@ describe.runIf(process.platform !== "win32")("daemon-backed print shutdown", () 
 					return [];
 				});
 				expect(forwarded, frontend.stderr()).toEqual(produced);
+				const messages = (type: string) =>
+					forwarded.filter((event) => event.startsWith(type)).map((event) => event.slice(type.length));
+				expect(messages("message_start:")).toEqual(messages("message_end:"));
+				for (const id of scenario === "parallel tools" ? ["first", "second", "third"] : []) {
+					expect(forwarded.filter((event) => event.endsWith(`:${id}`)).sort()).toEqual([
+						`message_end:toolResult:${id}`,
+						`message_start:toolResult:${id}`,
+						`tool_execution_end:${id}`,
+						`tool_execution_start:${id}`,
+					]);
+				}
 				expect(exitCode, frontend.stderr()).toBe(0);
 			} finally {
 				frontend?.child.kill("SIGKILL");
