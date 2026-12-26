@@ -237,7 +237,10 @@ async function bashFixture({ onTestFinished }: TestContext) {
 	mkdirSync(agentDir);
 	writeFileSync(
 		join(agentDir, "settings.json"),
-		JSON.stringify({ compaction: { enabled: false }, cacheWarming: "off" }),
+		JSON.stringify({
+			compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 128_000 },
+			cacheWarming: "off",
+		}),
 	);
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
 	vi.stubEnv(`${ENV_PREFIX}_HOME`, join(dir, "product"));
@@ -600,6 +603,155 @@ it.for(["resume", "restart"] as const)("#254: paused Bash notices stay memory-on
 	expect(shellNotices()).toHaveLength(mode === "restart" ? 0 : 1);
 	expect(current.session.getLastAssistantText()).toBe(mode === "restart" ? "Resumed on user input" : "Then Bash");
 });
+
+it.for([
+	{ boundary: "idle preparation", afterStop: "resume", exits: [0] },
+	{ boundary: "idle compaction", afterStop: "restart", exits: [0] },
+	{ boundary: "between-turn compaction", afterStop: "resume", exits: [0, 4] },
+	{ boundary: "between-turn compaction", afterStop: "read", exits: [0] },
+] as const)(
+	"#254: an unwritten Bash notice survives a stop in $boundary ($afterStop)",
+	async ({ boundary, afterStop, exits }, ctx) => {
+		const {
+			faux,
+			session,
+			inputController,
+			stopWindowRun,
+			close,
+			reopen,
+			gate,
+			startHandle,
+			completion,
+			shellNotices,
+			heldPath,
+		} = await bashFixture(ctx);
+		const compactionHeld = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		ctx.onTestFinished(() => release.resolve());
+		const runner = session.extensionRunner;
+		if (boundary === "idle preparation") {
+			const before = runner.emitBeforeAgentStart.bind(runner);
+			vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (...args) => {
+				if (args[0]?.messageType === "custom" && args[0].message.customType === "async_bash_completion") {
+					compactionHeld.resolve();
+					await release.promise;
+				}
+				return before(...args);
+			});
+		} else {
+			const handles = runner.hasHandlers.bind(runner);
+			vi.spyOn(runner, "hasHandlers").mockImplementation(
+				(event) => event === "session_before_compact" || handles(event),
+			);
+			const emit = runner.emit.bind(runner);
+			vi.spyOn(runner, "emit").mockImplementation(async (event) => {
+				if (event.type === "session_before_compact") {
+					compactionHeld.resolve();
+					await release.promise;
+					return { cancel: true };
+				}
+				return emit(event);
+			});
+		}
+		faux.setResponses([fauxAssistantMessage("First answer")]);
+		await session.prompt(`Seed compactable history. ${"earlier context ".repeat(40)}`);
+		const second = exits.length === 2 ? await gate() : undefined;
+		const secondCode =
+			second &&
+			`import socket; s=socket.create_connection(('127.0.0.1', ${second.port})); s.recv(1); raise SystemExit(4)`;
+		const command = await startHandle(
+			secondCode ? `second = bash(join([executable, '-c', ${JSON.stringify(secondCode)}]))` : "",
+		);
+		let busy: Promise<void> | undefined;
+		let cellGate: Socket | undefined;
+		try {
+			if (boundary === "between-turn compaction") {
+				const reader = await gate();
+				faux.setResponses([
+					pythonCell(
+						`r, w = await asyncio.open_connection('127.0.0.1', ${reader.port})\nawait r.read(1)\nw.close()`,
+					),
+				]);
+				busy = session.prompt("Keep this turn open until the notice is queued.");
+				cellGate = await Promise.race([
+					reader.client,
+					busy.then(() => {
+						throw new Error("Busy turn ended before its tool gate");
+					}),
+				]);
+				expect(session.requestCompaction()).toMatchObject({ scheduled: true });
+			} else if (boundary === "idle compaction") {
+				session.setAutoCompactionEnabled(true);
+			}
+			(await command.client).end("x");
+			await completion();
+			if (cellGate) {
+				expect(inputController.queuedCount).toBe(1);
+				cellGate.end("x");
+			}
+			await Promise.race([
+				compactionHeld.promise,
+				inputController.waitForIdle().then(() => {
+					throw new Error("Input settled before the stop boundary");
+				}),
+			]);
+			expect(inputController.queuedCount).toBe(0);
+			expect(shellNotices()).toEqual([]);
+			if (second) {
+				(await second.client).end("x");
+				await completion(4);
+				expect(inputController.queuedCount).toBe(1);
+			}
+			const countAtStop = faux.state.callCount;
+			const stopping = stopWindowRun();
+			release.resolve();
+			await stopping;
+			await inputController.waitForIdle();
+			expect(faux.state.callCount).toBe(countAtStop);
+			expect(shellNotices()).toEqual([]);
+			expect(inputController.windowInput()).toMatchObject({ paused: true, count: exits.length, canRestore: false });
+			session.setAutoCompactionEnabled(false);
+			if (afterStop === "restart") {
+				await close("restart");
+				expect(JSON.parse(readFileSync(heldPath, "utf8"))).toEqual({ paused: true });
+			}
+			const current = afterStop === "restart" ? await reopen() : { session, inputController };
+			faux.setResponses([
+				(context) => {
+					expect(contentText(context.messages.at(-1)!.content)).toBe("Resume with my own input.");
+					return afterStop === "read"
+						? pythonCell("h.output().strip()")
+						: fauxAssistantMessage("User input first");
+				},
+				...(afterStop === "read" ? [fauxAssistantMessage("Handle read")] : []),
+				...(afterStop === "resume" ? exits.map(() => fauxAssistantMessage("Saw one notice")) : []),
+			]);
+			await current.session.prompt("Resume with my own input.");
+			await current.inputController.waitForIdle();
+			const persisted = current.session.sessionManager
+				.getBranch()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "async_bash_completion");
+			expect(persisted).toEqual(
+				afterStop === "resume"
+					? exits.map((exitCode) => expect.objectContaining({ details: expect.objectContaining({ exitCode }) }))
+					: [],
+			);
+			expect(faux.state.callCount - countAtStop).toBe(
+				afterStop === "resume" ? 1 + exits.length : afterStop === "read" ? 2 : 1,
+			);
+			if (afterStop === "read") {
+				expect(current.session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({
+					content: [{ type: "text", text: "'hosted result'" }],
+					isError: false,
+				});
+			}
+		} finally {
+			release.resolve();
+			cellGate?.destroy();
+			await busy;
+		}
+	},
+);
 
 const wait = (activeSessionId: string) => request({ type: "wait_for_idle", activeSessionId });
 

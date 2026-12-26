@@ -621,6 +621,30 @@ export class DaemonInput implements SessionInputController {
 			this.notDelivered(a.input, { error });
 		}
 	}
+	private holdBashAfterStop(action: Action, epoch: number): boolean {
+		if (
+			action.custody.kind !== "bash" ||
+			isWritten(action) ||
+			epoch >= this.lastStopEpoch ||
+			this.actions.get(action.input) !== action
+		)
+			return false;
+		action.phase = { kind: "queued", missedNextTurn: false };
+		// Admission order survives selection and injection. Do not put an older
+		// notice behind a newer one, or reverse multiple notices from one run.
+		let seen = false;
+		for (const pending of this.actions.values()) {
+			if (pending === action) seen = true;
+			else if (seen && pending.custody.kind === "bash") {
+				const index = this.queue.indexOf(pending);
+				if (index < 0) continue;
+				this.queue.splice(index, 0, action);
+				return true;
+			}
+		}
+		this.queue.push(action);
+		return true;
+	}
 	private async run() {
 		while (!this.suspended && !this.paused && !this.port.busy()) {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
@@ -656,21 +680,20 @@ export class DaemonInput implements SessionInputController {
 						continue;
 					}
 					if (this.suspended === "restart" && epoch >= this.lastStopEpoch) return;
-					for (const a of this.injected) this.notDelivered(a.input, { error: inputInterrupted });
+					for (const a of this.injected) {
+						if (!this.holdBashAfterStop(a, epoch)) this.notDelivered(a.input, { error: inputInterrupted });
+					}
 					if (epoch === this.epoch) {
 						if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
-					} else if (trigger.custody.kind === "bash" && this.actions.has(trigger.input)) {
-						// A stop interrupted preparation, not a delivery. Keep the notice behind any resume.
-						const olderThan = this.queue.findIndex((a) => a.custody.kind === "bash");
-						this.queue.splice(olderThan < 0 ? this.queue.length : olderThan, 0, trigger);
-					} else this.notDelivered(trigger.input, { error: inputInterrupted });
+					} else if (!this.holdBashAfterStop(trigger, epoch)) {
+						this.notDelivered(trigger.input, { error: inputInterrupted });
+					}
 					return;
 				}
 				for (const a of [trigger, ...this.injected]) {
-					if (!isWritten(a) && epoch < this.lastStopEpoch) {
-						if (a.custody.kind === "bash") this.notDelivered(a.input, { error: inputInterrupted });
-						else a.delivered.reject(inputInterrupted);
-					} else if (this.suspended === "restart" && !isWritten(a)) continue;
+					if (this.holdBashAfterStop(a, epoch)) continue;
+					if (!isWritten(a) && epoch < this.lastStopEpoch) a.delivered.reject(inputInterrupted);
+					else if (this.suspended === "restart" && !isWritten(a)) continue;
 					else if (a === trigger && a.custody.kind === "broker" && !isWritten(a)) {
 						this.notDelivered(a.input, {
 							error: new DaemonError("input_not_delivered", "Run ended before message delivery"),
@@ -683,7 +706,9 @@ export class DaemonInput implements SessionInputController {
 			} catch (error) {
 				// Pi writes the trigger before the notes. A throw before that write does not charge a miss.
 				chargeMiss ||= isWritten(trigger);
-				for (const a of [trigger, ...this.injected]) this.notDelivered(a.input, { error });
+				for (const a of [trigger, ...this.injected]) {
+					if (!this.holdBashAfterStop(a, epoch)) this.notDelivered(a.input, { error });
+				}
 			} finally {
 				// Restart snapshots still-owned notes from actions; only a live worker puts them back in the queue.
 				const unwritten: Action[] = [];
