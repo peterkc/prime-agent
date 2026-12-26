@@ -165,6 +165,7 @@ import {
 	createActiveSessionId,
 	type DaemonSocketClient,
 	resolveActiveSessionState,
+	writeToClientSocket,
 } from "./active-session-state.js";
 import {
 	passivatedWorkerRosterEntry,
@@ -9061,10 +9062,11 @@ export class AgentDaemon {
 			if (client.socket.destroyed) {
 				return;
 			}
-			if (client.backpressured || !this.write(client, frame)) {
+			if (client.backpressured) {
 				this.queueClientCatchup(client, activeSessionId, "resync");
 				return;
 			}
+			this.write(client, frame);
 		}
 	}
 
@@ -9146,11 +9148,7 @@ export class AgentDaemon {
 						typeof line === "string" ? Buffer.from(line) : line,
 					)
 				: line;
-		const accepted = client.socket.write(wireData);
-		if (!accepted) {
-			client.backpressured = true;
-		}
-		return accepted;
+		return writeToClientSocket(client, wireData);
 	}
 
 	private abortSideQuestionsFor(client: DaemonSocketClient, activeSessionId: string): void {

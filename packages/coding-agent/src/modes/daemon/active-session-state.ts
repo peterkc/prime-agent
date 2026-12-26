@@ -10,6 +10,19 @@ import type {
 } from "./daemon-protocol.js";
 import { formatSessionDisplayId, matchesSessionIdSuffix } from "./daemon-session-id.js";
 
+/**
+ * Most bytes a socket may have queued before its session events are dropped.
+ * socket.write() already returns false at 64 KiB, which one healthy event can exceed.
+ */
+const MAX_QUEUED_CLIENT_BYTES = 8 * 1024 * 1024;
+
+/** Write to a client. False asks bulk writers to wait for "drain"; the data is queued either way. */
+export function writeToClientSocket(client: DaemonSocketClient, data: string | Uint8Array): boolean {
+	const accepted = client.socket.write(data);
+	if (client.socket.writableLength > MAX_QUEUED_CLIENT_BYTES) client.backpressured = true;
+	return accepted;
+}
+
 export interface DaemonSocketClient {
 	id: string;
 	socket: Socket;
@@ -22,6 +35,7 @@ export interface DaemonSocketClient {
 	catchupPromise?: Promise<void>;
 	/** Delayed retry after transient catch-up snapshot preparation failure. */
 	catchupRetryTimer?: NodeJS.Timeout;
+	/** More than MAX_QUEUED_CLIENT_BYTES are queued; cleared on drain. */
 	backpressured?: boolean;
 	rosterSubscribed?: boolean;
 	/** Client has used a scheduled-job command and receives heartbeats_changed pushes. */

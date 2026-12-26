@@ -5118,9 +5118,10 @@ describe("daemon worker supervisor monitoring", () => {
 			writes.push(String(data));
 			return false;
 		});
+		const socket = { destroyed: false, write, writableLength: 1024 * 1024 };
 		const client = {
 			id: "client-1",
-			socket: { destroyed: false, write },
+			socket,
 			attachedActiveSessionIds: new Set([activeSessionId]),
 			catchupActiveSessionIds: new Set<string>(),
 			backpressured: false,
@@ -5150,16 +5151,21 @@ describe("daemon worker supervisor monitoring", () => {
 			),
 		});
 
-		supervisor.handleWorkerFrame(worker, frame("first", "x".repeat(1024 * 1024)));
+		supervisor.handleWorkerFrame(worker, frame("within budget", "x".repeat(1024 * 1024)));
+		expect(write).toHaveLastReturnedWith(false);
+		expect(client.backpressured).toBe(false);
+
+		socket.writableLength = 9 * 1024 * 1024;
+		supervisor.handleWorkerFrame(worker, frame("over budget", "/tmp/extension.ts"));
 
 		expect(client.backpressured).toBe(true);
 		expect(client.catchupActiveSessionIds).toEqual(new Set());
-		expect(writes).toHaveLength(1);
-		expect(writes[0]).toContain('"error":"first"');
+		expect(writes).toHaveLength(2);
+		expect(writes[1]).toContain('"error":"over budget"');
 
 		supervisor.handleWorkerFrame(worker, frame("skipped", "/tmp/extension.ts"));
 
-		expect(writes).toHaveLength(1);
+		expect(writes).toHaveLength(2);
 		expect(client.catchupActiveSessionIds).toEqual(new Set([activeSessionId]));
 		expect(catchUpClient).not.toHaveBeenCalled();
 	});

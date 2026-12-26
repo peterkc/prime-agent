@@ -842,7 +842,7 @@ Private worker connections authenticate with per-worker tokens and are fenced to
 
 Backpressure is attachment-local:
 
-- a blocked client stops receiving incremental events;
+- a client with more than 8 MiB queued on its socket stops receiving incremental events until the socket drains;
 - other clients and workers continue;
 - the supervisor retains no unbounded per-client queue; and
 - after drain, the attachment catches up from its cursor or receives a fresh snapshot.
