@@ -43,11 +43,15 @@ Hosted workers skip automatic release and package update checks and the startup 
 
 In a hosted window, pasting a clipboard image inserts its temporary path and attaches the image when you send the draft with that path still in it. Plain Pi inserts the path only.
 
-Terminal output can queue up to 64 MiB of encoded data at each relay hop. A repaint that exceeds the limit closes the window, not the session. For a large transcript, set `"tuiMode": "fullscreen"` in the session's settings before starting its worker. Fullscreen sends only the visible portion of the transcript, rather than replaying the whole regular-mode scrollback.
+Terminal output can queue up to 64 MiB of encoded data at each relay hop. The socket leaves room to explain why it closed. A repaint that exceeds the limit closes the window, not the session. For a large transcript, set `"tuiMode": "fullscreen"` in the session's settings before starting its worker. Fullscreen sends only the visible portion of the transcript, rather than replaying the whole regular-mode scrollback.
 
 The worker uses the session's loaded settings and themes, including themes loaded through the `themes` setting. A missing theme shows a warning and falls back to the system theme. Reattaching does not reload settings. `/reload` picks up an edited theme setting only if no theme was chosen in that session or set at launch with `--use-theme`. Reattaching during an active turn does not restore the progress indicator until the next turn or compaction starts; detaching during a turn can leave it on.
 
-The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` move the window to another hosted session; `/import` opens the original file in place. `/name` renames the current session. If a move fails, the source keeps its draft and any waiting session dialog. While the target opens, the window drops keystrokes except answers to the target's displayed startup question. If a new target opens but the window cannot move, the target may remain hosted.
+The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` move the window to another hosted session; `/import` opens the original file in place. `/name` renames the current session.
+
+Once the target takes over the window, keys typed before its terminal is ready are discarded without echo or replay. Ctrl+C during that gap closes only the window. A displayed startup question still accepts answers. Keys already accepted by the source stay in order before it hands off its draft.
+
+The target must accept the draft before the window moves. If the move fails, the source keeps its draft and any waiting dialog, and the target keeps its own draft. If a new target opened, it may remain hosted. A target worker crash after the move can lose the moved draft.
 
 The session picker can rename a transcript through its owner or under a transcript lease. It refuses to delete any transcript on the daemon roster, even if its worker is stopped. Use `pi-agent daemon delete` for an eligible hosted root. For an unhosted transcript, the picker uses Pi's ordinary delete action after taking the lease.
 

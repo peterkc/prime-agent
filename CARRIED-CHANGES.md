@@ -1044,13 +1044,17 @@ still needed, including wiring covered by another entry.
 - **Hosted Pi seams:** `packages/coding-agent/src/core/agent-session.ts` separates updating host bindings
   from emitting startup events. `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
   keeps the native interface in its worker across detach and reattach. It seeds the current assistant
-  response before subscribing and shows startup diagnostics once per presentation. The coding-agent
+  response before subscribing and shows startup diagnostics once per presentation. Only hosted views
+  can create an assistant row from an update or end without a start. A move applies the draft before
+  activating the target window and restores the target's prior text if the reservation ends first. The coding-agent
   entry point exposes the terminal interface and the existing settings diagnostic collector to Prime.
   `packages/tui/src/{terminal,tui}.ts` lets an injected terminal defer drawing until its previous paint
-  drains and end only the window on a presentation error. `packages/coding-agent/src/core/settings-manager.ts`
+  drains and end only the window on a presentation error. `ProcessTerminal.stop()` can leave raw
+  input with the foreground discarding reader during a move. `packages/coding-agent/src/core/settings-manager.ts`
   exposes the configured external editor command and a shared fallback, so the window applies its own
   environment. The interactive `theme/theme.ts` uses the attached terminal's color mode for file-backed
-  themes. The theme controller refreshes terminal colors without replacing an in-memory theme on attach.
+  themes. `theme/theme-controller.ts` refreshes colors without replacing an in-memory theme on attach.
+  Failed color updates end only the hosted window that requested the query.
   `program-status-reporter.ts` seeds a running session's status and resends it on each window activation. The interactive `components/session-selector.ts`
   delegates hosted picker writes to the owner. `components/extension-editor.ts` and `external-editor.ts`
   send editor work to the foreground window without settling the extension's editor dialog on detach.
@@ -1072,6 +1076,7 @@ still needed, including wiring covered by another entry.
   Hosted binding, theme parity and terminal-relay coverage also extends:
   - `packages/coding-agent/test/interactive-tui.test.ts`
   - `packages/coding-agent/test/resource-loader-theme.test.ts`
+  - `packages/coding-agent/test/theme-controller.test.ts`
   - `packages/tui/test/terminal.test.ts`
 - **Hosted input parity:** The resident interface attaches clipboard images only when their generated
   paths remain in the submitted draft. Remove this hosted-only attachment path when upstream delivers

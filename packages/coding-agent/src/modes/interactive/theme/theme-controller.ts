@@ -61,6 +61,7 @@ export class InteractiveThemeController {
 	private readonly getSettingsManager: () => SettingsManager;
 	private readonly showError: (message: string) => void;
 	private readonly onChanged: () => void;
+	private readonly windowSignal?: () => AbortSignal | undefined;
 	private currentThemeSetting: string | undefined;
 	// Last reported colors; a query that times out keeps them instead of erasing them.
 	private terminalColors: TerminalColors | undefined;
@@ -76,6 +77,7 @@ export class InteractiveThemeController {
 			getSettingsManager: () => SettingsManager;
 			showError: (message: string) => void;
 			onChanged: () => void;
+			windowSignal?: () => AbortSignal | undefined;
 			initialThemeSetting?: string;
 		},
 	) {
@@ -83,6 +85,7 @@ export class InteractiveThemeController {
 		this.getSettingsManager = options.getSettingsManager;
 		this.showError = options.showError;
 		this.onChanged = options.onChanged;
+		this.windowSignal = options.windowSignal;
 		this.currentThemeSetting = options.initialThemeSetting;
 		this.activeThemeName = this.resolveThemeName();
 		// The system theme starts in grayscale; color follows once the terminal reports its colors.
@@ -197,7 +200,17 @@ export class InteractiveThemeController {
 
 	/** Query the terminal's colors without waiting for them; `waitForTerminalColors()` waits for this query. */
 	private queryTerminalColors(): void {
-		this.terminalColorQuery = requestTerminalColors(this.ui, (colors) => this.applyTerminalColors(colors));
+		const signal = this.windowSignal?.();
+		this.terminalColorQuery = requestTerminalColors(this.ui, (colors) => {
+			if (!this.windowSignal) return this.applyTerminalColors(colors);
+			if (!signal || signal.aborted) return;
+			try {
+				this.applyTerminalColors(colors);
+			} catch (error) {
+				if (!signal.aborted) this.ui.terminal.reportPresentationError?.(error);
+				else console.error("Hosted session presentation failed without a window:", error);
+			}
+		});
 	}
 
 	/**

@@ -895,6 +895,7 @@ export class InteractiveMode {
 			getSettingsManager: () => this.settingsManager,
 			showError: (message) => this.showError(message),
 			onChanged: () => this.updateEditorBorderColor(),
+			windowSignal: options.hosted?.windowSignal,
 			initialThemeSetting: options.initialThemeSetting,
 		});
 	}
@@ -2559,11 +2560,36 @@ export class InteractiveMode {
 		return { text, images: [...this.hostedClipboardPaths].filter(([path]) => text.includes(path)) };
 	}
 
-	/** Apply transferred input only on commit; never submit it or replace a target's existing draft. */
-	commitHostedWindowMove(draft: HostedWindowDraft, notice: string): void {
-		const current = this.getHostedWindowDraft().text;
-		if (draft.text) this.editor.setText(current ? `${current}\n${draft.text}` : draft.text);
-		for (const [path, mimeType] of draft.images) this.hostedClipboardPaths.set(path, mimeType);
+	private undoPreparedHostedMove?: () => void;
+
+	/** Ask the target editor before committing the move, with no paint and no image registration. */
+	prepareHostedWindowMove(text: string): void {
+		const editor = this.editor;
+		const current = editor.getExpandedText?.() ?? editor.getText();
+		this.undoPreparedHostedMove = () => {
+			if ((editor.getExpandedText?.() ?? editor.getText()) !== current) editor.setText(current);
+		};
+		try {
+			editor.setText(current ? `${current}\n${text}` : text);
+		} catch (error) {
+			this.cancelPreparedHostedMove();
+			throw error;
+		}
+	}
+
+	cancelPreparedHostedMove(): void {
+		const undo = this.undoPreparedHostedMove;
+		this.undoPreparedHostedMove = undefined;
+		try {
+			undo?.();
+		} catch (error) {
+			console.error("Could not restore the target editor after a refused move:", error);
+		}
+	}
+
+	commitHostedWindowMove(images: HostedWindowDraft["images"], notice: string): void {
+		this.undoPreparedHostedMove = undefined;
+		for (const [path, mimeType] of images) this.hostedClipboardPaths.set(path, mimeType);
 		this.showStatus(notice);
 	}
 
@@ -4172,7 +4198,7 @@ export class InteractiveMode {
 				break;
 
 			case "message_update":
-				if (event.message.role === "assistant") {
+				if (event.message.role === "assistant" && (this.streamingComponent || this.options.hosted)) {
 					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
 					this.ensureStreamingComponent().updateContent(event.message, true);
@@ -4224,7 +4250,7 @@ export class InteractiveMode {
 						component.updateResult(event.message);
 						this.pendingTools.delete(event.message.toolCallId);
 					}
-				} else if (event.message.role === "assistant") {
+				} else if (event.message.role === "assistant" && (this.streamingComponent || this.options.hosted)) {
 					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;

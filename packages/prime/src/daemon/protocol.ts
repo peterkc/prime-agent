@@ -133,7 +133,8 @@ export type WorkerCommand =
 	  }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }
-	| { type: "activate_terminal"; bindingId: string; move?: { draft: HostedWindowDraft; notice: string } }
+	| { type: "prepare_terminal_move"; bindingId: string; text: string }
+	| { type: "activate_terminal"; bindingId: string; move?: { images: HostedWindowDraft["images"]; notice: string } }
 	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
 	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<HostedWindowOperation, { type: "fork" }>, "type">)
 	| { type: "rename"; bindingId?: string; name: string; file?: SessionFileIdentity }

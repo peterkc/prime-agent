@@ -111,6 +111,46 @@ describe("InteractiveThemeController", () => {
 		expect(theme.colors.error.kind).toBe("rgb");
 	});
 
+	it.for(["reply", "late reply"] as const)("reports a color apply failure to its hosted window: %s", async (when) => {
+		const { ui, queryTerminalColors } = createUi();
+		const reportPresentationError = vi.fn();
+		Object.defineProperty(ui, "terminal", { value: { reportPresentationError } });
+		const requested = new AbortController();
+		const current = new AbortController();
+		let signal = requested.signal;
+		const pending = Promise.withResolvers<TerminalColors>();
+		let lateReply: (colors: TerminalColors) => void = () => {};
+		queryTerminalColors.mockImplementation((options) => {
+			lateReply = options.onLateReply!;
+			return pending.promise;
+		});
+		const failure = new Error("extension invalidate failed");
+		const controller = new InteractiveThemeController(ui, {
+			getSettingsManager: () => SettingsManager.inMemory(),
+			showError: vi.fn(),
+			onChanged: vi.fn(),
+			windowSignal: () => signal,
+		});
+		controller.applyFromSettings();
+		if (when === "late reply") {
+			pending.resolve({});
+			await controller.waitForTerminalColors();
+		}
+		vi.mocked(ui.invalidate).mockImplementation(() => {
+			throw failure;
+		});
+		if (when === "late reply") expect(() => lateReply(LIGHT)).not.toThrow();
+		else {
+			pending.resolve(LIGHT);
+			await expect(controller.waitForTerminalColors()).resolves.toBeUndefined();
+		}
+		expect(reportPresentationError).toHaveBeenCalledExactlyOnceWith(failure);
+		requested.abort();
+		signal = current.signal;
+		lateReply(DARK);
+		expect(reportPresentationError).toHaveBeenCalledTimes(1);
+	});
+
 	it("re-queries the colors on appearance changes and lets them decide", async () => {
 		const { ui, queryTerminalColors, setTerminalColorSchemeNotifications, emitTerminalColorScheme } = createUi();
 		queryTerminalColors.mockResolvedValue(LIGHT);

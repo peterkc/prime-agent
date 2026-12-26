@@ -34,6 +34,9 @@ import {
 	protocol,
 	request,
 	socketPath,
+	TERMINAL_BACKLOG_BYTES,
+	TERMINAL_CLOSE_REASON_CHARS,
+	TERMINAL_OUTPUT_LIMIT_NOTICE,
 	type WorkerRequest,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
@@ -805,6 +808,159 @@ it("refuses picker rename if the selected alias changes under the lease", async 
 	}
 });
 
+it.each(["commit", "refuse", "close"] as const)(
+	"parks accepted source input in order before a move can %s",
+	async (outcome) => {
+		let draft = "";
+		const targetDrafts: string[] = [];
+		const sourceBinder = Promise.withResolvers<void>();
+		const targetAttaching = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<() => void>();
+		let restoring = false;
+		const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "park_terminal") {
+				child.emit("message", { id, success: true, data: { text: draft, images: [] } });
+				return true;
+			}
+			if (command.type === "attach_terminal" && restoring) sourceBinder.resolve();
+			return false;
+		});
+		const send = sourceWorker.send.bind(sourceWorker);
+		const sourceIpc: unknown[] = [];
+		const original = sourceWorker.send;
+		sourceWorker.send = (frame, ...args) => {
+			sourceIpc.push(frame);
+			if (
+				!frame ||
+				typeof frame !== "object" ||
+				!("type" in frame) ||
+				frame.type !== "terminal_input" ||
+				!("bytes" in frame)
+			)
+				return Reflect.apply(send, undefined, [frame, ...args]);
+			const bytes = frame.bytes as string[];
+			const text = bytes.map((value) => Buffer.from(value, "base64").toString()).join("");
+			const flushed = args.at(-1);
+			if (typeof flushed !== "function") throw new Error("Missing terminal IPC send callback");
+			if (text === "first")
+				held.resolve(() => {
+					draft += text;
+					flushed(null);
+				});
+			else {
+				draft += text;
+				queueMicrotask(() => flushed(null));
+			}
+			return true;
+		};
+		const targetWorker = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "attach_terminal") {
+				targetAttaching.resolve();
+				if (outcome === "refuse") {
+					child.emit("message", failure(id, new Error("target refused")));
+					return true;
+				}
+			}
+			if (command.type === "prepare_terminal_move") targetDrafts.push(command.text);
+			return false;
+		});
+		const workers = [sourceWorker, targetWorker];
+		await start(() => workers.shift()!);
+		const source = await openTranscript(transcript("ordered-source"));
+		const target = await openTranscript(transcript("ordered-target"));
+		const client = await wire(socketPath());
+		let flush: (() => void) | undefined;
+		try {
+			const bindingId = await bind(client, source, "ordered-source");
+			const key = (text: string) =>
+				client.sendFrame({
+					type: "terminal_input",
+					bindingId,
+					bytes: [Buffer.from(text).toString("base64")],
+				});
+			key("first");
+			flush = await held.promise;
+			key(" second");
+			key(" third");
+			// A command reply on the same socket proves that both frames reached the supervisor.
+			client.send("accepted", { type: "list" });
+			expect(await client.read()).toMatchObject({ id: "accepted", success: false });
+			restoring = true;
+			const result = moveFrom(sourceWorker, bindingId, "move", { type: "switch", targetId: target.activeSessionId });
+			expect(await client.read()).toMatchObject({ type: "terminal_reserved", id: "move" });
+			await targetAttaching.promise;
+			// An independent reply also lets the target's failure reach the supervisor before we unblock input.
+			await request({ type: "list" });
+			// The source keys are still in flight; neither park nor a rollback attach can pass them.
+			expect
+				.soft(sourceIpc.filter((frame) => (frame as WorkerRequest).command?.type === "park_terminal"))
+				.toEqual([]);
+			expect
+				.soft(sourceIpc.filter((frame) => (frame as WorkerRequest).command?.type === "attach_terminal"))
+				.toHaveLength(1);
+			if (outcome === "close") {
+				await client.end();
+				expect(await result).toMatchObject({ success: false, code: "command_not_dispatched" });
+				return;
+			}
+			flush();
+			flush = undefined;
+			expect(await result).toMatchObject({ success: outcome === "commit" });
+			if (outcome === "commit") expect(targetDrafts).toEqual(["first second third"]);
+			else {
+				await sourceBinder.promise;
+				expect(targetDrafts).toEqual([]);
+				expect(draft).toBe("first second third");
+				key(" usable");
+				client.send("usable", { type: "list" });
+				for (;;) if (((await client.read()) as { id?: string }).id === "usable") break;
+				expect(draft).toBe("first second third usable");
+			}
+		} finally {
+			flush?.();
+			client.close();
+			sourceWorker.send = original;
+		}
+	},
+);
+
+it("bounds the close reason when a refused move cannot restore the source", async () => {
+	const restoreError = `restore source: ${"x".repeat(TERMINAL_CLOSE_REASON_CHARS)}`;
+	let restoring = false;
+	const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal" || !restoring) return false;
+		child.emit("message", failure(id, new Error(restoreError)));
+		return true;
+	});
+	const targetWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal") return false;
+		child.emit("message", failure(id, new Error("target refused")));
+		return true;
+	});
+	const workers = [sourceWorker, targetWorker];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("restore-source"));
+	const target = await openTranscript(transcript("refuse-target"));
+	const client = await wire(socketPath());
+	try {
+		const bindingId = await bind(client, source, "restore-source");
+		restoring = true;
+		const result = moveFrom(sourceWorker, bindingId, "move", { type: "switch", targetId: target.activeSessionId });
+		expect(await client.read()).toMatchObject({ type: "terminal_reserved", id: "move" });
+		expect(await client.read()).toMatchObject({ id: "move", success: false, error: "target refused" });
+		const closed = (await client.read()) as { reason: string };
+		expect(closed).toMatchObject({
+			type: "terminal_closed",
+			bindingId,
+			reason: expect.stringContaining("restore source:"),
+		});
+		expect(closed.reason).toHaveLength(TERMINAL_CLOSE_REASON_CHARS);
+		expect(await result).toMatchObject({ success: false });
+	} finally {
+		client.close();
+	}
+});
+
 it("keeps geometry and capabilities current through a refused move", async () => {
 	const veto = Promise.withResolvers<() => void>();
 	const geometry: object[] = [];
@@ -924,9 +1080,13 @@ it("checks the next terminal output against the socket backlog before enqueueing
 		const context = writes.mock.contexts[snapshotWrite];
 		if (!(context instanceof Socket)) throw new Error("Missing output socket");
 		endpoint = context;
-		Object.defineProperty(endpoint, "writableLength", { get: () => 64 * 1024 * 1024 - 1, configurable: true });
+		// The ordinary frame fits the overall cap, but not the cap with room for a close reason.
+		Object.defineProperty(endpoint, "writableLength", {
+			get: () => TERMINAL_BACKLOG_BYTES - 1024,
+			configurable: true,
+		});
 		worker.emit("message", { type: "terminal_output", bindingId, bytes: "eA==" });
-		expect(endpoint.destroyed).toBe(true);
+		expect(await client.read()).toEqual({ type: "terminal_closed", bindingId, reason: TERMINAL_OUTPUT_LIMIT_NOTICE });
 		await expect(client.read()).rejects.toThrow("Socket closed before reply");
 		expect(
 			writes.mock.calls.some(([line]) => typeof line === "string" && line.includes('"type":"terminal_output"')),

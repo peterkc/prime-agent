@@ -1,6 +1,6 @@
 import { fork, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { type EventEmitter, once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -1246,6 +1246,67 @@ it("queries an image terminal again after committing the window-first open", asy
 	expect(after).toContain(colorQuery);
 });
 
+it("closes only the requesting window when applying queried colors throws", async (ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "color-invalidate.js"),
+		`export default (pi) => pi.registerCommand("arm-color-failure", { handler: (_args, ctx) => {
+			// Keep the exception out of file theme loading, which treats it as a failed load.
+			ctx.ui.setTheme(ctx.ui.getTheme("dark"));
+			ctx.ui.setWidget("invalidate", (tui) => {
+				let reply = true;
+				let fail = false;
+				const original = tui.queryTerminalColors;
+				tui.queryTerminalColors = (options) => {
+					if (!reply) return original(options);
+					reply = false;
+					// Arm after the activation's synchronous invalidation, on the color reply itself.
+					return Promise.resolve().then(() => {
+						fail = true;
+						return { background: { r: 251, g: 249, b: 247 } };
+					});
+				};
+				return {
+					render: () => ["Color fixture widget"],
+					invalidate() {
+						if (!fail) return;
+						fail = false;
+						throw new Error("Color fixture invalidate failed");
+					},
+				};
+			});
+		} });`,
+	);
+	const root = (await f.send({ type: "create", cwd: f.dir, message: "color fixture history" })) as Descriptor & {
+		workerPid: number;
+	};
+	await f.send({ type: "wait_for_idle", activeSessionId: root.activeSessionId });
+	const first = terminal(f, f.path, root.activeSessionId);
+	await first.rendered("answer-color fixture history");
+	first.send("/arm-color-failure\r");
+	await first.rendered("Color fixture widget");
+	await first.disconnect();
+	const failed = terminal(f, f.path, root.activeSessionId);
+	await failed.rendered(/presentation failed:|Session worker disconnected|Color fixture widget/);
+	if (!failed.output().includes("presentation failed:")) {
+		// The ordinary repaint may get to the window before the close reason.
+		failed.send("/quit\r");
+	}
+	expect(await failed.exit).toEqual([1, null]);
+	expect(failed.output()).toContain("presentation failed: Color fixture invalidate failed");
+	expect(failed.output()).toContain("The session still runs.");
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: f.activeSessionId },
+			{ activeSessionId: root.activeSessionId, workerPid: root.workerPid },
+		],
+	});
+	const reopened = terminal(f, f.path, root.activeSessionId);
+	await reopened.rendered("answer-color fixture history");
+	reopened.send("after color failure\r");
+	await reopened.rendered("answer-after color failure");
+});
+
 it.for(["pair", "system", "in-memory", "missing"] as const)(
 	"keeps %s theme behavior across hosted activation",
 	async (kind, ctx) => {
@@ -1743,7 +1804,7 @@ it("closes an over-limit repaint with recovery instructions without stopping the
 
 // Relay the test's piped stdin/stdout through a real PTY and record the actual tty attributes.
 const pty = String.raw`
-import errno, fcntl, os, pty, select, signal, struct, sys, termios
+import base64, errno, fcntl, os, pty, select, signal, struct, sys, termios
 ready_r, ready_w = os.pipe()
 pid, fd = pty.fork()
 if pid == 0:
@@ -1776,6 +1837,10 @@ try:
                 elif command == b"continue":
                     os.write(1, b"PTY foreground continued\n")
                     os.kill(pid, signal.SIGCONT)
+                elif command.startswith(b"keys "):
+                    raw = not termios.tcgetattr(fd)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)
+                    os.write(fd, base64.b64decode(command[5:]))
+                    os.write(1, b"PTY input written raw\n" if raw else b"PTY input written cooked\n")
         if 0 in ready:
             keys = os.read(0, 65536)
             if keys: os.write(fd, keys)
@@ -1868,7 +1933,7 @@ function cliTerminal(
 		get pid() {
 			return rendered(/\d+ PTY pid/).then(() => Number(output.match(/(\d+) PTY pid/)![1]));
 		},
-		control: async (command: "resize" | "continue") => {
+		control: async (command: "resize" | "continue" | `keys ${string}`) => {
 			await new Promise<void>((resolve, reject) =>
 				(child.stdio[3] as Socket).write(`${command}\n`, (error) => (error ? reject(error) : resolve())),
 			);
@@ -2731,6 +2796,95 @@ it("cancels only the move veto when its window is lost", async (ctx) => {
 	expect(f.calls).toEqual(["saved", "after losing veto"]);
 });
 
+it.for(["commit", "refuse", "Ctrl+C", "Kitty Ctrl+C", "modifyOtherKeys Ctrl+C", "SIGTERM"] as const)(
+	"discards keyboard input while a replacement window is held before activation: %s",
+	async (outcome, ctx) => {
+		const f = await fixture(ctx);
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "gap target history" })) as Descriptor & {
+			workerPid: number;
+		};
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		const child = f.workers.get(target.workerPid)!;
+		const send = child.send.bind(child);
+		const events: EventEmitter = child;
+		const emit = events.emit.bind(events);
+		const attached = Promise.withResolvers<Reply>();
+		let attachId: string | undefined;
+		const observe = vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+			if (frame && typeof frame === "object" && "command" in frame) {
+				const request = frame as { id: string; command: { type: string } };
+				if (request.command.type === "attach_terminal") attachId = request.id;
+			}
+			return send(frame, ...args);
+		});
+		const hold = vi.spyOn(events, "emit").mockImplementation((event, ...args: unknown[]) => {
+			const reply = args[0] as Reply | undefined;
+			if (event !== "message" || attachId === undefined || reply?.id !== attachId) return emit(event, ...args);
+			attached.resolve(reply);
+			return true;
+		});
+		const ui = terminal(f, f.path);
+		await ui.rendered("answer-saved");
+		try {
+			ui.send(`/resume ${target.activeSessionId}\r`);
+			const ready = await Promise.race([
+				attached.promise,
+				ui.exit.then(() => {
+					throw new Error(ui.output());
+				}),
+			]);
+			expect(ready).toMatchObject({ success: true });
+			const since = ui.output().length;
+			const keys =
+				outcome === "Ctrl+C"
+					? "\x03"
+					: outcome === "Kitty Ctrl+C"
+						? "\x1b[99;5:1u"
+						: outcome === "modifyOtherKeys Ctrl+C"
+							? "\x1b[27;5;99~"
+							: "gap typing\r";
+			await ui.control(`keys ${Buffer.from(keys).toString("base64")}`);
+			await ui.rendered(/PTY input written (raw|cooked)/, since);
+			expect(ui.output().slice(since)).toContain("PTY input written raw");
+			if (outcome.endsWith("Ctrl+C") || outcome === "SIGTERM") {
+				if (outcome === "SIGTERM") process.kill(await ui.pid, "SIGTERM");
+				expect(await ui.exit).toEqual([0, null]);
+				expect(ui.output()).toContain("PTY attributes restored");
+				const reopened = terminal(f, f.path);
+				await reopened.rendered("answer-saved");
+			} else {
+				hold.mockRestore();
+				emit(
+					"message",
+					outcome === "commit"
+						? ready
+						: {
+								id: ready.id,
+								success: false,
+								code: "command_not_dispatched",
+								error: "fixture refused the move",
+							},
+				);
+				await ui.rendered(outcome === "commit" ? "Session changed." : "fixture refused the move", since);
+				ui.send("after gap\r");
+				await ui.rendered(/answer-(?:gap typing)?after gap/, since);
+				ui.send("\x04");
+				expect(await ui.exit).toEqual([0, null]);
+				expect(ui.output()).toContain("PTY attributes restored");
+			}
+			expect(f.calls).toEqual([
+				"saved",
+				"gap target history",
+				...(outcome === "commit" || outcome === "refuse" ? ["after gap"] : []),
+			]);
+			expect(ui.output().slice(since)).not.toContain("gap typing");
+		} finally {
+			observe.mockRestore();
+			hold.mockRestore();
+		}
+	},
+);
+
 it.for(["answer", "lose window"])(
 	"opens the target's native startup question during a move: %s",
 	async (finish, ctx) => {
@@ -2989,6 +3143,31 @@ function importTranscript(f: Awaited<ReturnType<typeof fixture>>, editEntry: (en
 	writeFileSync(sessionPath, bytes);
 	return { sessionPath, sessionId: rows[0].id as string, bytes };
 }
+
+it("reports the first view initialization error again on a fresh attachment", async (ctx) => {
+	const f = await fixture(ctx);
+	const old = importTranscript(f, (row) => {
+		if (row.type === "message" && row.message.role === "user") {
+			row.message.content = [null] as unknown as typeof row.message.content;
+		}
+	});
+	const imported = (await f.send({ type: "create", cwd: f.dir, sessionPath: old.sessionPath })) as Descriptor;
+	const first = await f.connect();
+	await expect(attach(first, imported.activeSessionId, f.locations, old.sessionId)).rejects.toThrow(
+		/Cannot read properties of null/,
+	);
+	await first.end();
+	const second = await f.connect();
+	await expect(attach(second, imported.activeSessionId, f.locations, old.sessionId)).rejects.toThrow(
+		/Cannot read properties of null/,
+	);
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: [
+			{ activeSessionId: f.activeSessionId },
+			{ activeSessionId: imported.activeSessionId, state: "running" },
+		],
+	});
+});
 
 it("opens attachment history containing U+2028 and U+2029", async (ctx) => {
 	const f = await fixture(ctx);
@@ -3554,6 +3733,141 @@ it("can stop compaction before a model run is streaming", async (ctx) => {
 	expect(await window.exit).toEqual([0, null]);
 	expect(f.calls).toEqual(["saved", "more history"]);
 });
+
+it.for(["refuse", "lose source", "lose window after swap"] as const)(
+	"transfers the draft only after target acceptance: %s",
+	async (outcome, ctx) => {
+		const f = await fixture(ctx, { holdSwitch: true, clipboardImage: true });
+		const arm = join(f.dir, "reject-draft");
+		if (outcome === "refuse") writeFileSync(arm, "armed");
+		writeFileSync(
+			join(f.env[ENV_AGENT_DIR], "extensions", "draft-acceptance.js"),
+			`import { existsSync } from "node:fs";
+			import { CustomEditor } from "@earendil-works/pi-coding-agent";
+			export default (pi) => pi.registerCommand("draft-editor", { handler: (_args, ctx) => {
+				class DraftEditor extends CustomEditor {
+					setText(value) {
+						if (value.includes("move image") && existsSync(${JSON.stringify(arm)})) throw new Error("target refused draft");
+						super.setText(value);
+					}
+				}
+				ctx.ui.setEditorComponent((...args) => new DraftEditor(...args));
+				ctx.ui.setWidget("draft-editor", ["Target editor installed"]);
+			} });`,
+		);
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "draft target history" })) as Descriptor & {
+			workerPid: number;
+		};
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		const targetUi = terminal(f, f.path, target.activeSessionId);
+		await targetUi.rendered("answer-draft target history");
+		targetUi.send("/draft-editor\r");
+		await targetUi.rendered("Target editor installed");
+		const prior = `target paste ${"Z".repeat(1001)}`;
+		targetUi.send(`\x1b[200~${prior}\x1b[201~`);
+		await targetUi.rendered("[paste #");
+		await targetUi.disconnect();
+
+		const window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		window.send(`/resume ${target.activeSessionId}\r`);
+		await f.switchEntered;
+		const imagePath = await pasteFixtureImage(f, window, "move image");
+		await window.rendered("move image");
+		const image = `data:image/png;base64,${f.clipboardImage}`;
+		const draft = `move image ${imagePath}`;
+		const child = f.workers.get(target.workerPid)!;
+		const accepted = Promise.withResolvers<{ type: string; reply: Reply }>();
+		let observing: { type: string; id: string } | undefined;
+		const dispatch = child.send.bind(child);
+		const send = vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+			if (frame && typeof frame === "object" && "command" in frame) {
+				const { id, command } = frame as { id: string; command: { type: string; move?: unknown } };
+				if (command.type === "prepare_terminal_move" || (command.type === "activate_terminal" && command.move)) {
+					observing = { type: command.type, id };
+				}
+			}
+			return dispatch(frame, ...args);
+		});
+		const events: EventEmitter = child;
+		const emit = events.emit.bind(events);
+		const hold = vi.spyOn(events, "emit").mockImplementation((event, ...args: unknown[]) => {
+			const reply = args[0] as Reply | undefined;
+			if (event === "message" && observing && reply?.id === observing.id) {
+				accepted.resolve({ type: observing.type, reply });
+				if (outcome === "lose source") return true;
+			}
+			return emit(event, ...args);
+		});
+		let drop: { mockRestore(): void } | undefined;
+		try {
+			if (outcome === "lose window after swap") {
+				const write = Socket.prototype.write;
+				drop = vi.spyOn(Socket.prototype, "write").mockImplementation(function (
+					this: Socket,
+					data,
+					...args: unknown[]
+				) {
+					if (
+						typeof data === "string" &&
+						data.includes('"success":true') &&
+						data.includes(`"activeSessionId":"${target.activeSessionId}"`) &&
+						data.includes('"bindingId"')
+					) {
+						this.destroy();
+						return false;
+					}
+					return Reflect.apply(write, this, [data, ...args]);
+				});
+			}
+			f.releaseSwitch.resolve();
+			if (outcome === "refuse") {
+				await window.rendered(/target refused draft|Worker could not activate the terminal/);
+				expect(window.output()).toContain("target refused draft");
+				window.send("\r");
+				await window.rendered("answer-move image");
+				expect(f.promptImages.get(draft)).toEqual([image]);
+				rmSync(arm);
+				window.send(`/resume ${target.activeSessionId}\r`);
+				await window.rendered("Session changed.");
+				window.send("\r");
+				await window.rendered("answer-target paste");
+				expect(f.calls.at(-1)).toBe(prior);
+				return;
+			}
+			if (outcome === "lose source") {
+				const transfer = await Promise.race([
+					accepted.promise,
+					window.exit.then(() => {
+						throw new Error(window.output());
+					}),
+				]);
+				expect(transfer).toMatchObject({ type: "prepare_terminal_move", reply: { success: true } });
+				await f.send({ type: "kill", activeSessionId: f.activeSessionId });
+				await window.exit;
+				hold.mockRestore();
+				emit("message", transfer.reply);
+			} else {
+				await window.exit;
+				drop?.mockRestore();
+				const reopenedSource = terminal(f, f.path);
+				await reopenedSource.rendered(/answer-saved[\s\S]*\x1b\[\?2026l/);
+				expect(reopenedSource.output()).not.toContain("move image");
+			}
+			const reopenedTarget = terminal(f, f.path, target.activeSessionId);
+			await reopenedTarget.rendered("answer-draft target history");
+			reopenedTarget.send("\r");
+			await reopenedTarget.rendered("answer-target paste");
+			const expected = outcome === "lose source" ? prior : `${prior}\n${draft}`;
+			expect(f.calls.at(-1)).toBe(expected);
+			expect(f.promptImages.get(expected)).toEqual(outcome === "lose source" ? [] : [image]);
+		} finally {
+			drop?.mockRestore();
+			send.mockRestore();
+			hold.mockRestore();
+		}
+	},
+);
 
 it("moves the answering window to a new root and back without changing the source or answering its dialog", async (ctx) => {
 	const f = await fixture(ctx, { holdSwitch: true });

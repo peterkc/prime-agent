@@ -51,7 +51,11 @@ type StartWindowTerminal = (
 	onInput: (data: string[]) => void,
 	onProfile: (profile: TerminalProfile) => void,
 	onResize: (columns: number, rows: number) => void,
-) => { stop: (sync?: boolean) => void; drain?: () => Promise<void>; status?: (value: ProgramStatus) => void };
+) => {
+	stop: (sync?: boolean, keepRawInput?: boolean) => void;
+	drain?: () => Promise<void>;
+	status?: (value: ProgramStatus) => void;
+};
 
 function terminalProfile(terminal = new ProcessTerminal()): TerminalProfile {
 	return {
@@ -75,14 +79,38 @@ const startWindowTerminal: StartWindowTerminal = (onInput, onProfile, onResize) 
 		throw error;
 	}
 	return {
-		stop: (sync) => {
+		stop: (sync, keepRawInput) => {
 			if (sync) terminal.restoreOnExit("", "", true);
-			else terminal.stop();
+			else terminal.stop(keepRawInput);
 		},
 		drain: () => terminal.drainInput(),
 		status: (value) => terminal.setProgramStatus(value),
 	};
 };
+
+// Only move reservations discard input. The first attachment keeps terminal type-ahead.
+function discardWindowInput(wasRaw: boolean, interrupt: () => void): () => void {
+	const stdin = process.stdin;
+	let tail = "";
+	const discard = (data: string | Buffer) => {
+		const input = tail + data.toString();
+		// The old reader disables Kitty and modifyOtherKeys, but an encoded press can already be in flight.
+		if (/\x03|\x1b\[(?:99(?::\d*){0,2};5(?::[12])?u|27;5;99~)/.test(input)) interrupt();
+		tail = input.slice(-32);
+	};
+	stdin.setRawMode(true);
+	stdin.on("data", discard);
+	stdin.resume();
+	return () => {
+		stdin.off("data", discard);
+		stdin.pause();
+		try {
+			stdin.setRawMode(wasRaw);
+		} catch {
+			// A lost terminal cannot be restored.
+		}
+	};
+}
 
 /** The foreground end of the terminal relay; its caller owns connection and process cleanup. */
 export function createForegroundTerminal(
@@ -92,9 +120,11 @@ export function createForegroundTerminal(
 	start: StartWindowTerminal = startWindowTerminal,
 	profile: () => TerminalProfile = terminalProfile,
 	onStart?: () => void,
+	discardInput?: () => () => void,
 ) {
 	let bindingId: string | undefined;
 	let tty: ReturnType<StartWindowTerminal> | undefined;
+	let stopDiscarding: (() => void) | undefined;
 	let action: AbortController | undefined;
 	let lastAction = 0;
 	let detected: TerminalProfile | undefined;
@@ -108,12 +138,14 @@ export function createForegroundTerminal(
 			peer.destroy();
 		} else peer.write(line);
 	}
-	function release(sync?: boolean) {
+	function release(sync?: boolean, keepRawInput?: boolean) {
 		const active = tty;
 		tty = undefined;
-		active?.stop(sync);
+		active?.stop(sync, keepRawInput);
 	}
 	function startTty(id: string) {
+		stopDiscarding?.();
+		stopDiscarding = undefined;
 		tty ??= start(
 			(data) => {
 				if (bindingId !== id) return;
@@ -207,7 +239,8 @@ export function createForegroundTerminal(
 			action?.abort();
 			action = undefined;
 			lastAction = 0;
-			release();
+			if (bindingId !== undefined) stopDiscarding ??= discardInput?.();
+			release(false, stopDiscarding !== undefined);
 			if (bindingId !== undefined) {
 				if (output.writableLength + Buffer.byteLength(restoreScreen) > TERMINAL_BACKLOG_BYTES)
 					throw new DaemonError("terminal_output_backlog", TERMINAL_OUTPUT_LIMIT_NOTICE);
@@ -269,6 +302,8 @@ export function createForegroundTerminal(
 			bindingId = undefined;
 			action?.abort();
 			action = undefined;
+			stopDiscarding?.();
+			stopDiscarding = undefined;
 			release(sync);
 		},
 	};
@@ -315,6 +350,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 	let closed = false;
 	let reason: string | undefined;
 	let interrupted = false;
+	const wasRaw = !!process.stdin.isRaw;
 	const token = takeProgramResumeToken();
 	const reporter = token
 		? new ProgramResumeReporter(
@@ -344,6 +380,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 		undefined,
 		undefined,
 		() => reporter?.reportAgain(),
+		() => discardWindowInput(wasRaw, interrupt),
 	);
 	function interrupt() {
 		interrupted = true;

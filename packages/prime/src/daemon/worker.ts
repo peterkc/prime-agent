@@ -594,13 +594,32 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			};
 		};
 		inputController.loadPause(lease);
+		const headlessBindings: Parameters<typeof session.bindExtensions>[0] = {
+			mode: "rpc",
+			commandContextActions: {
+				newSession: (options) => hostedRuntime.newSession(options),
+				fork: (entryId, options) => hostedRuntime.fork(entryId, options),
+				switchSession: (path, options) => hostedRuntime.switchSession(path, options),
+				// Keep the existing hosted defaults for commands unrelated to replacing a session.
+				waitForIdle: async () => {},
+				navigateTree: async () => ({ cancelled: false }),
+				reload: async () => {},
+			},
+			onError: (err) => {
+				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
+			},
+		};
+		let initializingPresentation: Promise<void> | undefined;
 		async function showWindow(
 			terminal: WorkerTerminalRelay,
 			{ startupSignal, promptedBeforeAttach }: { startupSignal?: AbortSignal; promptedBeforeAttach?: boolean } = {},
 		): Promise<boolean> {
 			if (!(await terminal.waitForProfile()) || !terminal.hasProfile) return false;
 			terminal.setCapabilityOverrides(session.settingsManager.getTerminalCapabilityOverrides());
-			if (presentation) return true;
+			if (presentation) {
+				await initializingPresentation;
+				return true;
+			}
 			const view = new InteractiveMode(hostedRuntime, {
 				terminal,
 				modelFallbackMessage:
@@ -643,9 +662,41 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			terminal.onOpeningKey = (data) => inSession(() => view.handleHostedStartupInput(data));
 			terminal.onActivate = () => inSession(() => view.setHostedWindowAttached(true));
 			terminal.onCapabilitiesChanged = () => inSession(() => view.handleHostedCapabilitiesChange());
-			terminal.onDetach = () => inSession(() => view.setHostedWindowAttached(false));
-			await view.init();
-			return true;
+			terminal.onDetach = () =>
+				inSession(() => {
+					view.cancelPreparedHostedMove();
+					view.setHostedWindowAttached(false);
+				});
+			try {
+				initializingPresentation = view.init();
+				await initializingPresentation;
+				return true;
+			} catch (error) {
+				presentation = undefined;
+				terminal.onOpeningKey = undefined;
+				terminal.onActivate = undefined;
+				terminal.onCapabilitiesChanged = undefined;
+				terminal.onDetach = undefined;
+				try {
+					view.stop();
+				} catch (cleanupError) {
+					console.error("Could not stop the failed window presentation:", cleanupError);
+				}
+				// Restore host bindings without emitting a second session_start.
+				if (!startupSignal) {
+					session.updateExtensionBindings({
+						...headlessBindings,
+						uiContext: null,
+						abortHandler: () => {
+							void session.abort();
+						},
+						shutdownHandler: () => {},
+					});
+				}
+				throw error;
+			} finally {
+				initializingPresentation = undefined;
+			}
 		}
 		async function stopWindowRun() {
 			const stopping = session.abort({ reason: "user-stop" });
@@ -657,21 +708,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		}
 		const { window } = options;
 		if (!window || !(await showWindow(window.terminal, { startupSignal: window.startupSignal })))
-			await session.bindExtensions({
-				mode: "rpc",
-				commandContextActions: {
-					newSession: (options) => hostedRuntime.newSession(options),
-					fork: (entryId, options) => hostedRuntime.fork(entryId, options),
-					switchSession: (path, options) => hostedRuntime.switchSession(path, options),
-					// Keep the existing hosted defaults for commands unrelated to replacing a session.
-					waitForIdle: async () => {},
-					navigateTree: async () => ({ cancelled: false }),
-					reload: async () => {},
-				},
-				onError: (err) => {
-					console.error(`Extension error (${err.extensionPath}): ${err.error}`);
-				},
-			});
+			await session.bindExtensions(headlessBindings);
 		if (mesh) {
 			meshSessionId = session.sessionId;
 			await mesh.register(
@@ -886,10 +923,17 @@ export async function serveWorker(channel: WorkerChannel) {
 					terminal.retire(command.bindingId);
 					return draft;
 				}
+				case "prepare_terminal_move": {
+					const view = hosted.presentation;
+					if (!view || !terminal?.isOpening(command.bindingId))
+						throw new DaemonError("command_not_dispatched", "Window is not reserved for the move");
+					view.prepareHostedWindowMove(command.text);
+					return;
+				}
 				case "activate_terminal":
 					terminal?.activate(command.bindingId, () => {
 						if (command.move)
-							hosted?.presentation?.commitHostedWindowMove(command.move.draft, command.move.notice);
+							hosted?.presentation?.commitHostedWindowMove(command.move.images, command.move.notice);
 					});
 					return;
 				case "before_switch": {

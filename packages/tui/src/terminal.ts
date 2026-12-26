@@ -505,7 +505,7 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	stop(): void {
+	stop(keepRawInput = false): void {
 		if (this.clearProgressInterval()) {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
@@ -547,6 +547,9 @@ export class ProcessTerminal implements Terminal {
 			process.stdout.removeListener("resize", this.resizeHandler);
 			this.resizeHandler = undefined;
 		}
+
+		// A replacement window can take over raw stdin without a cooked-mode gap.
+		if (keepRawInput) return;
 
 		// Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being
 		// re-interpreted after raw mode is disabled. This fixes a race condition

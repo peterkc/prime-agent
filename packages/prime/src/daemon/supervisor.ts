@@ -54,6 +54,7 @@ import {
 	readSocketLines,
 	requiresMatchingLocations,
 	TERMINAL_BACKLOG_BYTES,
+	TERMINAL_CLOSE_REASON_CHARS,
 	TERMINAL_INPUT_LIMIT_NOTICE,
 	TERMINAL_LINE_BYTES,
 	TERMINAL_OUTPUT_LIMIT_NOTICE,
@@ -68,6 +69,11 @@ import {
 } from "./protocol.ts";
 import { childSessionPath, readChildLedger, writeAtomic } from "./storage.ts";
 import { TerminalWrites } from "./terminal-relay.ts";
+
+// A close reason can contain JSON escapes taking up to six bytes per UTF-16 code unit.
+const TERMINAL_CLOSE_FRAME_BYTES =
+	Buffer.byteLength(`${JSON.stringify({ type: "terminal_closed", bindingId: "0".repeat(36), reason: "" })}\n`) +
+	6 * TERMINAL_CLOSE_REASON_CHARS;
 
 // Startup may initialize an SDK and global extensions before accepting commands.
 const OPEN_MS = 60_000;
@@ -194,10 +200,30 @@ class RootWorker {
 		const id = randomUUID();
 		const waiter = Promise.withResolvers<unknown>();
 		this.pending.set(id, waiter);
+		const request = { id, command };
+		const dispatch = () => {
+			try {
+				this.child.send(request, (error) => {
+					if (error) waiter.reject(new DaemonError("command_result_uncertain", error.message));
+				});
+			} catch (error) {
+				waiter.reject(error);
+			}
+		};
 		try {
-			this.child.send({ id, command }, (error) => {
-				if (error) waiter.reject(new DaemonError("command_result_uncertain", error.message));
-			});
+			if (command.type === "park_terminal") {
+				const enqueued = this.terminal.enqueue(
+					command.bindingId,
+					request,
+					async () => {
+						dispatch();
+						// The command caller gets the error; it must not poison the terminal queue.
+						await waiter.promise.catch(() => {});
+					},
+					() => waiter.reject(new DaemonError("command_not_dispatched", "Window is no longer attached")),
+				);
+				if (!enqueued) throw new DaemonError("command_not_dispatched", "Window terminal input queue is full");
+			} else dispatch();
 			if (command.type !== "family_deliver") return await waiter.promise;
 			return await bounded(
 				waiter.promise,
@@ -268,6 +294,7 @@ interface WindowRequest {
 	readonly source?: Attachment;
 	reservation?: Attachment;
 	draft?: HostedWindowDraft;
+	parking?: Promise<void>;
 }
 interface Root {
 	attachment?: Attachment;
@@ -507,16 +534,22 @@ export async function supervise(
 		});
 		return attachment;
 	}
-	async function parkMoveSource(window: WindowRequest) {
+	function parkMoveSource(window: WindowRequest) {
 		const { source } = window;
 		if (!source) return;
-		window.draft = (await source.worker.send({ type: "park_terminal", bindingId: source.id })) as HostedWindowDraft;
-		assertAttachment(source);
+		window.parking = (async () => {
+			window.draft = (await source.worker.send({
+				type: "park_terminal",
+				bindingId: source.id,
+			})) as HostedWindowDraft;
+			assertAttachment(source);
+		})();
+		return window.parking;
 	}
 	function commitNativeWindow(
 		attachment: Attachment,
 		id?: string,
-		move?: { draft: HostedWindowDraft; notice: string },
+		move?: { images: HostedWindowDraft["images"]; notice: string },
 	) {
 		assertAttachment(attachment);
 		if (attachment.source) {
@@ -1109,7 +1142,19 @@ export async function supervise(
 				: operation.type === "fork"
 					? "Forked into an unnamed session."
 					: "Session changed.";
-			commitNativeWindow(window.reservation!, id, { draft: movedDraft, notice });
+			const reservation = window.reservation!;
+			if (movedDraft.text) {
+				await bounded(
+					reservation.worker.send({
+						type: "prepare_terminal_move",
+						bindingId: reservation.id,
+						text: movedDraft.text,
+					}),
+					OPEN_MS,
+					"Target worker did not accept the window draft",
+				);
+			}
+			commitNativeWindow(reservation, id, { images: movedDraft.images, notice });
 		} catch (error) {
 			const refused = created
 				? new DaemonError(
@@ -1118,6 +1163,9 @@ export async function supervise(
 					)
 				: error;
 			const { reservation } = window;
+			// A target refusal may win Promise.all while the source is still parking. Do not restore
+			// the source until that park has settled; window loss retires it from the terminal queue.
+			await window.parking?.catch(() => {});
 			if (reservation && attachments.get(socket) === reservation) {
 				releaseAttachment(reservation);
 				assertAttachment(source);
@@ -1129,7 +1177,9 @@ export async function supervise(
 					await bounded(ready, OPEN_MS, "Source worker did not restore its window");
 					commitNativeWindow(source);
 				} catch (restoreError) {
-					disconnectAttachment(source.root, source.worker, { reason: String(restoreError) });
+					disconnectAttachment(source.root, source.worker, {
+						reason: String(restoreError).slice(0, TERMINAL_CLOSE_REASON_CHARS),
+					});
 				}
 			}
 			throw refused;
@@ -1405,7 +1455,7 @@ export async function supervise(
 	}
 	function writeTerminal(binding: Attachment, frame: object) {
 		const line = `${JSON.stringify(frame)}\n`;
-		if (binding.socket.writableLength + Buffer.byteLength(line) > TERMINAL_BACKLOG_BYTES)
+		if (binding.socket.writableLength + Buffer.byteLength(line) > TERMINAL_BACKLOG_BYTES - TERMINAL_CLOSE_FRAME_BYTES)
 			disconnectAttachment(binding.root, binding.worker, { reason: TERMINAL_OUTPUT_LIMIT_NOTICE });
 		else binding.socket.write(line);
 	}
@@ -1530,7 +1580,10 @@ export async function supervise(
 			} catch (error) {
 				reply = failure(id, error);
 			}
-			if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+			if (socket.destroyed || socket.writableEnded) return;
+			const binding = attachments.get(socket);
+			if (binding) writeTerminal(binding, reply);
+			else socket.write(`${JSON.stringify(reply)}\n`);
 		}
 		void (async () => {
 			for await (const line of readSocketLines(socket, () => (windowRole ? TERMINAL_LINE_BYTES : undefined))) {

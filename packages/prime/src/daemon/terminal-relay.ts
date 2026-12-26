@@ -24,11 +24,16 @@ import {
 	type TerminalSettings,
 } from "./protocol.ts";
 
-type Write<Frame> = { readonly frame: Frame; readonly bytes: number };
+type Write = {
+	readonly bindingId: string;
+	readonly bytes: number;
+	readonly run: () => Promise<void>;
+	readonly cancel?: () => void;
+};
 
 export class TerminalWrites<Frame extends { readonly bindingId: string }> {
-	private readonly queued = new Set<Write<Frame>>();
-	private inflight?: Write<Frame>;
+	private readonly queued = new Set<Write>();
+	private inflight?: Write;
 	private bytes = 0;
 	private readonly write: (frame: Frame) => Promise<void>;
 	private readonly onError: (bindingId: string) => void;
@@ -40,20 +45,32 @@ export class TerminalWrites<Frame extends { readonly bindingId: string }> {
 
 	/** Refuse before enqueue; keep the byte charge on an in-flight write until it settles. */
 	send(frame: Frame): boolean {
+		return this.enqueue(frame.bindingId, frame, () =>
+			this.write(frame).catch(() => {
+				this.retire(frame.bindingId);
+				this.onError(frame.bindingId);
+			}),
+		);
+	}
+
+	/** Park requests sit behind input already accepted for the source binding. */
+	enqueue(bindingId: string, frame: object, run: () => Promise<void>, cancel?: () => void): boolean {
 		const bytes = Buffer.byteLength(JSON.stringify(frame)) + 1; // Default fork IPC is JSON followed by LF.
 		if (this.bytes + bytes > TERMINAL_BACKLOG_BYTES) return false;
 		this.bytes += bytes;
-		this.queued.add({ frame, bytes });
+		this.queued.add({ bindingId, bytes, run, cancel });
 		this.pump();
 		return true;
 	}
 
 	retire(bindingId: string): void {
 		for (const item of this.queued) {
-			if (item.frame.bindingId !== bindingId) continue;
+			if (item.bindingId !== bindingId) continue;
 			this.bytes -= item.bytes;
 			this.queued.delete(item);
+			item.cancel?.();
 		}
+		if (this.inflight?.bindingId === bindingId) this.inflight.cancel?.();
 	}
 
 	private pump(): void {
@@ -63,17 +80,11 @@ export class TerminalWrites<Frame extends { readonly bindingId: string }> {
 		this.queued.delete(item);
 		this.inflight = item;
 		// One send awaiting its completion callback: never fill Node's hidden IPC send queue.
-		void this.write(item.frame)
-			.catch(() => {
-				const { bindingId } = item.frame;
-				this.retire(bindingId);
-				this.onError(bindingId);
-			})
-			.finally(() => {
-				this.bytes -= item.bytes;
-				this.inflight = undefined;
-				this.pump();
-			});
+		void item.run().finally(() => {
+			this.bytes -= item.bytes;
+			this.inflight = undefined;
+			this.pump();
+		});
 	}
 }
 
@@ -133,6 +144,10 @@ export class WorkerTerminalRelay implements Terminal {
 		return this.bindingId && !this.opening && this.lifetime
 			? { id: this.bindingId, signal: this.lifetime.signal }
 			: undefined;
+	}
+
+	isOpening(bindingId: string): boolean {
+		return this.opening && this.bindingId === bindingId;
 	}
 
 	finishStartup(): void {
