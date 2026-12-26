@@ -39,6 +39,7 @@ import {
 	TERMINAL_BACKLOG_BYTES,
 	type WorkerInbound,
 	type WorkerOutbound,
+	type WorkerRequest,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
@@ -2180,30 +2181,61 @@ it("runs native model, effort, Bash, settings, login and export actions in the h
 	const f = await fixture(ctx, { hostedModels: true });
 	const window = terminal(f, f.path);
 	await window.rendered("answer-saved");
+	const choosingModel = window.output().length;
 	window.send("/model codex-lb/gpt-6.2-sol\r");
-	await window.rendered(/Model: gpt-6.2-sol|Error:/);
+	await window.rendered(/Model: gpt-6.2-sol|Error:/, choosingModel);
+	const choosingEffort = window.output().length;
 	window.send("\x1b[Z");
-	await window.rendered(/Thinking level: .*\x1b/);
+	await window.rendered(/Thinking level: .*\x1b/, choosingEffort);
+	const prompting = window.output().length;
 	window.send("selected model witness\r");
-	await window.rendered(/codex-lb answer|answer-selected model witness/);
+	await window.rendered(/codex-lb answer|answer-selected model witness/, prompting);
 	await f.wait();
 	expect(f.routed).toEqual([{ route: "codex-lb", model: "gpt-6.2-sol", effort: "minimal" }]);
+	const runningBash = window.output().length;
 	window.send("!printf '%s%s' held- bash-witness\r");
-	await window.rendered(/held-bash-witness|Error:/);
-	expect(window.output()).toContain("held-bash-witness");
+	await window.rendered(/held-bash-witness|Error:/, runningBash);
+	expect(window.output().slice(runningBash)).toContain("held-bash-witness");
+	const openingSettings = window.output().length;
 	window.send("/settings\r");
-	await window.rendered(/(?:Auto-compact|answer-\/settings)[\s\S]*\x1b\[\?2026l/);
-	expect(window.output()).toContain("Auto-compact");
-	window.send(" ");
-	await window.rendered(/Auto-compact[^\r\n]*?true[\s\S]*?\x1b\[\?2026l/);
-	window.send("\x1b[27u/login\r");
-	await window.rendered(/Select authentication method:|answer-\/login/);
-	expect(window.output()).toContain("Select authentication method:");
+	await window.rendered(/(?:Auto-compact|answer-\/settings)[\s\S]*?\x1b\[\?2026l/, openingSettings);
+	const compactOn = /Auto-compact(?:[ ]|\x1b\[[0-9;]*m)+true[\s\S]*?\x1b\[\?2026l/;
+	const untoggled = window.output().slice(openingSettings);
+	expect(untoggled).toMatch(/Auto-compact(?:[ ]|\x1b\[[0-9;]*m)+false/);
+	expect(untoggled).not.toMatch(compactOn);
 	const settings = join(f.dir, "agent", "settings.json");
-	expect(JSON.parse(readFileSync(settings, "utf8")).compaction.enabled, window.output()).toBe(true);
+	const persisted = Promise.withResolvers<void>();
+	const checkSetting = () => {
+		try {
+			if (JSON.parse(readFileSync(settings, "utf8")).compaction?.enabled === true) persisted.resolve();
+		} catch (error) {
+			// The writer can be between truncating the file and writing the new JSON.
+			if (!(error instanceof SyntaxError)) persisted.reject(error);
+		}
+	};
+	const watcher = watch(settings, checkSetting);
+	try {
+		const toggling = window.output().length;
+		window.send(" ");
+		await window.rendered(compactOn, toggling);
+		checkSetting();
+		await Promise.race([
+			persisted.promise,
+			window.exit.then(() => {
+				throw new Error(window.output());
+			}),
+		]);
+	} finally {
+		watcher.close();
+	}
+	const loggingIn = window.output().length;
+	window.send("\x1b[27u/login\r");
+	await window.rendered(/Select authentication method:|answer-\/login/, loggingIn);
+	expect(window.output().slice(loggingIn)).toContain("Select authentication method:");
 	const exported = join(f.dir, "disposable-export.jsonl");
+	const exporting = window.output().length;
 	window.send(`\x1b[27u/export ${exported}\r`);
-	await window.rendered(/Session exported to:|Failed to export session:/);
+	await window.rendered(/Session exported to:|Failed to export session:/, exporting);
 	expect(readFileSync(exported, "utf8")).toContain("selected model witness");
 });
 
@@ -3733,6 +3765,114 @@ it("can stop compaction before a model run is streaming", async (ctx) => {
 	expect(await window.exit).toEqual([0, null]);
 	expect(f.calls).toEqual(["saved", "more history"]);
 });
+
+it.for(["answer", "complete before activation", "refuse"] as const)(
+	"keeps the hosted composer through a target custom dialog: %s",
+	async (outcome, ctx) => {
+		const f = await fixture(ctx, { holdSwitch: true, clipboardImage: true });
+		const prior = `custom target paste ${"Z".repeat(1001)}`;
+		const answered = join(f.dir, "custom-dialog-answered");
+		writeFileSync(answered, "pending");
+		writeFileSync(
+			join(f.env[ENV_AGENT_DIR], "extensions", "move-custom.js"),
+			`
+		import { writeFileSync } from "node:fs";
+		export default (pi) => pi.registerCommand("move-custom", { handler: async (_args, ctx) => {
+			ctx.ui.pasteToEditor(${JSON.stringify(prior)});
+			await ctx.ui.custom((_ui, _theme, _keys, done) => {
+				if (${outcome === "complete before activation"}) {
+					void fetch(${JSON.stringify(f.shellBarrier)}).then(() => done(true));
+				}
+				return { render: () => ["Move custom dialog"], invalidate() {}, handleInput: () => done(true) };
+			});
+			writeFileSync(${JSON.stringify(answered)}, "answered");
+		} });`,
+		);
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "custom target history" })) as Descriptor & {
+			workerPid: number;
+		};
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		const targetUi = terminal(f, f.path, target.activeSessionId);
+		await targetUi.rendered("answer-custom target history");
+		targetUi.send("\x1b[200~/move-custom\x1b[201~\r");
+		await targetUi.rendered(/Move custom dialog|Unknown command|Error:/, targetUi.output().length);
+		expect(targetUi.output()).toContain("Move custom dialog");
+		await targetUi.disconnect();
+		const incoming = terminal(f, f.path);
+		await incoming.rendered("answer-saved");
+		incoming.send(`/resume ${target.activeSessionId}\r`);
+		await f.switchEntered;
+		const imagePath = await pasteFixtureImage(f, incoming, "moving custom image");
+		await incoming.rendered("moving custom image");
+		const done = Promise.withResolvers<void>();
+		const checkAnswer = () => {
+			if (readFileSync(answered, "utf8") === "answered") done.resolve();
+		};
+		const witness = watch(answered, checkAnswer);
+		checkAnswer();
+		f.cleanups.push(() => witness.close());
+		const child = f.workers.get(target.workerPid)!;
+		const events: EventEmitter = child;
+		const emit = events.emit.bind(events);
+		const accepted = Promise.withResolvers<Reply>();
+		let preparation: string | undefined;
+		const dispatch = child.send.bind(child);
+		const send = vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+			const request = frame as WorkerRequest;
+			if (request.command?.type === "prepare_terminal_move") preparation = request.id;
+			return dispatch(frame, ...args);
+		});
+		const hold = vi.spyOn(events, "emit").mockImplementation((event, ...args: unknown[]) => {
+			const reply = args[0] as Reply | undefined;
+			if (event === "message" && preparation && reply?.id === preparation && outcome !== "answer") {
+				accepted.resolve(reply);
+				return true;
+			}
+			return emit(event, ...args);
+		});
+		try {
+			f.releaseSwitch.resolve();
+			if (outcome !== "answer") {
+				const answer = await accepted.promise;
+				expect(answer).toMatchObject({ success: true });
+				if (outcome === "complete before activation") {
+					f.releaseBeforeStart.resolve();
+					await done.promise;
+				}
+				hold.mockRestore();
+				emit(
+					"message",
+					outcome === "refuse"
+						? {
+								id: answer.id,
+								success: false,
+								code: "command_not_dispatched",
+								error: "fixture refused the prepared move",
+							}
+						: answer,
+				);
+			}
+			await incoming.rendered(outcome === "refuse" ? "fixture refused the prepared move" : "Session changed.");
+			const targetAfter = outcome === "refuse" ? terminal(f, f.path, target.activeSessionId) : incoming;
+			if (outcome !== "complete before activation") {
+				await targetAfter.rendered("Move custom dialog");
+				targetAfter.send("\r");
+				await done.promise;
+			}
+			targetAfter.send("\r");
+			await targetAfter.rendered("answer-custom target paste");
+			await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+			const expected = outcome === "refuse" ? prior : `${prior}\nmoving custom image ${imagePath}`;
+			expect(f.calls.at(-1)).toBe(expected);
+			expect(f.promptImages.get(expected)).toEqual(
+				outcome === "refuse" ? [] : [`data:image/png;base64,${f.clipboardImage}`],
+			);
+		} finally {
+			send.mockRestore();
+			hold.mockRestore();
+		}
+	},
+);
 
 it.for(["refuse", "lose source", "lose window after swap"] as const)(
 	"transfers the draft only after target acceptance: %s",

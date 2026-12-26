@@ -1046,7 +1046,9 @@ still needed, including wiring covered by another entry.
   keeps the native interface in its worker across detach and reattach. It seeds the current assistant
   response before subscribing and shows startup diagnostics once per presentation. Only hosted views
   can create an assistant row from an update or end without a start. A move applies the draft before
-  activating the target window and restores the target's prior text if the reservation ends first. The coding-agent
+  activating the target window and restores the target's prior text if the reservation ends first. Hosted
+  inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
+  The coding-agent
   entry point exposes the terminal interface and the existing settings diagnostic collector to Prime.
   `packages/tui/src/{terminal,tui}.ts` lets an injected terminal defer drawing until its previous paint
   drains and end only the window on a presentation error. `ProcessTerminal.stop()` can leave raw
@@ -1054,7 +1056,8 @@ still needed, including wiring covered by another entry.
   exposes the configured external editor command and a shared fallback, so the window applies its own
   environment. The interactive `theme/theme.ts` uses the attached terminal's color mode for file-backed
   themes. `theme/theme-controller.ts` refreshes colors without replacing an in-memory theme on attach.
-  Failed color updates end only the hosted window that requested the query.
+  Failed color updates end only the hosted window that requested the query. A hosted detach clears the
+  old terminal’s pending color queries. Plain terminals still accept late replies.
   `program-status-reporter.ts` seeds a running session's status and resends it on each window activation. The interactive `components/session-selector.ts`
   delegates hosted picker writes to the owner. `components/extension-editor.ts` and `external-editor.ts`
   send editor work to the foreground window without settling the extension's editor dialog on detach.
@@ -1078,6 +1081,7 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/resource-loader-theme.test.ts`
   - `packages/coding-agent/test/theme-controller.test.ts`
   - `packages/tui/test/terminal.test.ts`
+  - `packages/tui/test/terminal-colors.test.ts`
 - **Hosted input parity:** The resident interface attaches clipboard images only when their generated
   paths remain in the submitted draft. Remove this hosted-only attachment path when upstream delivers
   clipboard image content on submit with the same refusal and queued-input behavior. The coding-agent
@@ -1085,7 +1089,8 @@ still needed, including wiring covered by another entry.
 - **Reason:** Own long-lived sessions behind a local socket, fence transcript
   writers, restore stopped and restarted workers, and bind the remote terminal
   and its dialogs to one worker. A move commits only after the target is ready
-  and both bindings pass their identity checks. The native interface replaces
+  and both bindings pass their identity checks. A source park timeout closes the window without
+  reattaching that binding. The native interface replaces
   the old projected history and dialog protocol. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
   `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.

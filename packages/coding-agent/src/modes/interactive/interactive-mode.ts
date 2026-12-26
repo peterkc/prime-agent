@@ -2502,7 +2502,7 @@ export class InteractiveMode {
 			this.activateHostedWindow();
 		} else {
 			// stop() disables appearance notifications on this terminal without forgetting the preference.
-			this.ui.stop({ preserveScreen: true });
+			this.ui.stop({ preserveScreen: true, discardTerminalColorQueries: true });
 		}
 	}
 
@@ -3487,7 +3487,8 @@ export class InteractiveMode {
 			blocked?: BlockedStatus;
 		},
 	): Promise<T> {
-		const savedText = this.editor.getExpandedText?.() ?? this.editor.getText();
+		// The hosted composer remains live behind the dialog and may receive a moved draft.
+		const savedText = this.options.hosted ? undefined : (this.editor.getExpandedText?.() ?? this.editor.getText());
 		const isOverlay = options?.overlay ?? false;
 		const signal = this.hostedDialogSignal();
 
@@ -3502,7 +3503,7 @@ export class InteractiveMode {
 
 			const restoreEditor = () => {
 				if (component) this.removeExtensionDialog(component);
-				this.editor.setText(savedText);
+				if (savedText !== undefined) this.editor.setText(savedText);
 				this.ui.requestRender();
 			};
 
@@ -3810,8 +3811,9 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/export" || text.startsWith("/export ")) {
+				if (this.options.hosted) this.editor.setText("");
 				await this.handleExportCommand(text);
-				this.editor.setText("");
+				if (!this.options.hosted) this.editor.setText("");
 				return;
 			}
 			if (text === "/import" || text.startsWith("/import ")) {
@@ -3827,8 +3829,9 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/share") {
+				if (this.options.hosted) this.editor.setText("");
 				await this.handleShareCommand();
-				this.editor.setText("");
+				if (!this.options.hosted) this.editor.setText("");
 				return;
 			}
 			if (text === "/bug" || text.startsWith("/bug ")) {
@@ -3838,8 +3841,9 @@ export class InteractiveMode {
 				return;
 			}
 			if (text === "/copy") {
+				if (this.options.hosted) this.editor.setText("");
 				await this.handleCopyCommand();
-				this.editor.setText("");
+				if (!this.options.hosted) this.editor.setText("");
 				return;
 			}
 			if (text === "/name" || text.startsWith("/name ")) {
@@ -8095,7 +8099,7 @@ export class InteractiveMode {
 			this.unsubscribe();
 		}
 		if (this.isInitialized) {
-			if (this.options.hosted) this.ui.stop({ preserveScreen: true });
+			if (this.options.hosted) this.ui.stop({ preserveScreen: true, discardTerminalColorQueries: true });
 			else this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;
 		}

@@ -164,6 +164,32 @@ describe("InteractiveMode extension dialogs", () => {
 		expect(context.focused).toBe(context.editor);
 	});
 
+	it.each(["plain", "hosted"] as const)("restores the inline custom dialog composer in %s mode", async (mode) => {
+		const context = createContext();
+		if (mode === "hosted")
+			Object.assign(context, {
+				options: {
+					hosted: {
+						signal: new AbortController().signal,
+						runDialogSignal: () => new AbortController().signal,
+						moveDialogSignal: () => undefined,
+					},
+				},
+			});
+		context.editor.setText("original draft");
+		const opened = Promise.withResolvers<(value: boolean) => void>();
+		const result = context.showExtensionCustom<boolean>((_tui, _theme, _keys, done) => {
+			opened.resolve(done);
+			return new Text("custom dialog");
+		});
+		const done = await opened.promise;
+		expect(visible(context)).toContain("custom dialog");
+		context.editor.setText("original draft\nincoming draft");
+		done(true);
+		await expect(result).resolves.toBe(true);
+		expect(context.editor.getText()).toBe(mode === "plain" ? "original draft" : "original draft\nincoming draft");
+	});
+
 	// Regression for #9909: a second inline custom component replaced the first one and the first promise never settled.
 	it("stacks concurrent inline custom components", async () => {
 		const context = createContext();

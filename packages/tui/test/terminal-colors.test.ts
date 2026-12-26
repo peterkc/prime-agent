@@ -201,6 +201,32 @@ describe("TUI.queryTerminalColors", () => {
 		}
 	});
 
+	it("isolates the real color-reply queue across three hosted windows", async () => {
+		const { terminal, tui } = setup();
+		const late: TerminalColors[] = [];
+		try {
+			const old = tui.queryTerminalColors({ timeoutMs: 1000, onLateReply: (colors) => late.push(colors) });
+			terminal.sendInput("\x1b]10;#ffffff\x07");
+			tui.stop({ discardTerminalColorQueries: true });
+			tui.start();
+			const second = tui.queryTerminalColors({ timeoutMs: 1000 });
+			terminal.sendInput("\x1b]11;#ffffff\x07");
+			terminal.sendInput(DA1);
+			tui.stop({ discardTerminalColorQueries: true });
+			tui.start();
+			const third = tui.queryTerminalColors({ timeoutMs: 1000 });
+			terminal.sendInput("\x1b]11;#000000\x07");
+			terminal.sendInput(DA1);
+			assert.deepStrictEqual((await old).foreground, WHITE);
+			assert.deepStrictEqual((await old).background, undefined);
+			assert.deepStrictEqual((await second).background, WHITE);
+			assert.deepStrictEqual((await third).background, BLACK);
+			assert.deepStrictEqual(late, []);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("reports late replies after a timeout and consumes them until DA1", async () => {
 		const { terminal, tui, component } = setup();
 		try {

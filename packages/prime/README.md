@@ -51,7 +51,7 @@ The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `
 
 Once the target takes over the window, keys typed before its terminal is ready are discarded without echo or replay. Ctrl+C during that gap closes only the window. A displayed startup question still accepts answers. Keys already accepted by the source stay in order before it hands off its draft.
 
-The target must accept the draft before the window moves. If the move fails, the source keeps its draft and any waiting dialog, and the target keeps its own draft. If a new target opened, it may remain hosted. A target worker crash after the move can lose the moved draft.
+The target must accept the draft before the window moves. If the move fails, the source keeps its draft and any waiting dialog, and the target keeps its own draft. If a new target opened, it may remain hosted. If the source worker takes too long to hand off its draft, the window closes and the session keeps running. A target worker crash after the move can lose the moved draft.
 
 The session picker can rename a transcript through its owner or under a transcript lease. It refuses to delete any transcript on the daemon roster, even if its worker is stopped. Use `pi-agent daemon delete` for an eligible hosted root. For an unhosted transcript, the picker uses Pi's ordinary delete action after taking the lease.
 

@@ -924,6 +924,63 @@ it.each(["commit", "refuse", "close"] as const)(
 	},
 );
 
+it("closes only the window when a refused move cannot finish parking the source", async () => {
+	const parked = Promise.withResolvers<() => void>();
+	const targetRefused = Promise.withResolvers<void>();
+	const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "park_terminal") return false;
+		parked.resolve(() => child.emit("message", { id, success: true, data: { text: "", images: [] } }));
+		return true;
+	});
+	const targetWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal") return false;
+		child.emit("message", failure(id, new Error("target refused")));
+		targetRefused.resolve();
+		return true;
+	});
+	const workers = [sourceWorker, targetWorker];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("stalled-park"));
+	const target = await openTranscript(transcript("refused-move"));
+	const client = await wire(socketPath());
+	const writes = vi.spyOn(Socket.prototype, "end");
+	let late: (() => void) | undefined;
+	try {
+		const bindingId = await bind(client, source, "stalled-park");
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		const result = moveFrom(sourceWorker, bindingId, "stalled", { type: "switch", targetId: target.activeSessionId });
+		const reserved = (await client.read()) as { bindingId: string };
+		expect(reserved).toMatchObject({ type: "terminal_reserved" });
+		late = await parked.promise;
+		await targetRefused.promise;
+		await vi.advanceTimersByTimeAsync(60_000);
+		const close = writes.mock.calls.find(
+			([line]) => typeof line === "string" && line.includes('"type":"terminal_closed"'),
+		);
+		expect(close?.[0]).toContain("The session still runs.");
+		const closed = await client.read();
+		expect(closed).toMatchObject({ type: "terminal_closed", bindingId: reserved.bindingId });
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(await result).toMatchObject({ success: false });
+		late();
+		late = undefined;
+		const reopened = await wire(socketPath());
+		try {
+			await bind(reopened, source, "stalled-park");
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [{ state: "running" }, { state: "running" }],
+			});
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		late?.();
+		writes.mockRestore();
+		vi.useRealTimers();
+		client.close();
+	}
+});
+
 it("bounds the close reason when a refused move cannot restore the source", async () => {
 	const restoreError = `restore source: ${"x".repeat(TERMINAL_CLOSE_REASON_CHARS)}`;
 	let restoring = false;

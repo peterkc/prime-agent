@@ -542,6 +542,8 @@ export type TuiMode = "regular" | "fullscreen";
 export interface TuiStopOptions {
 	/** Leave renderer output in place for another TUI taking over the same terminal. */
 	preserveScreen?: boolean;
+	/** The next start belongs to another terminal; do not pass its replies to these queries. */
+	discardTerminalColorQueries?: boolean;
 }
 
 export interface TUI extends Component {
@@ -1137,6 +1139,12 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
+		if (options.discardTerminalColorQueries) {
+			for (const query of this.pendingTerminalColorQueries.splice(0)) {
+				// A timer is present only until the first result; never deliver a late reply on detach.
+				if (query.timer !== undefined) this.completeTerminalColorQuery(query);
+			}
+		}
 		process.off("exit", this.exitRestoreHandler);
 		this.cancelRenderTimer();
 		if (this.terminalColorSchemeNotificationsEnabled) {
@@ -1343,6 +1351,7 @@ export abstract class TuiBase extends Container implements TUI {
 		const deliver = query.deliver;
 		query.deliver = undefined;
 		clearTimeout(query.timer);
+		query.timer = undefined;
 		deliver?.(this.terminalColorQueryResult(query));
 	}
 
@@ -1681,6 +1690,7 @@ export abstract class TuiBase extends Container implements TUI {
 			};
 			// Resolve with the replies so far, and keep collecting late replies for `onLateReply`.
 			query.timer = setTimeout(() => {
+				query.timer = undefined;
 				query.deliver = onLateReply;
 				resolve(this.terminalColorQueryResult(query));
 			}, timeoutMs);

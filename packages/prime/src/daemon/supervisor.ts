@@ -538,10 +538,20 @@ export async function supervise(
 		const { source } = window;
 		if (!source) return;
 		window.parking = (async () => {
-			window.draft = (await source.worker.send({
-				type: "park_terminal",
-				bindingId: source.id,
-			})) as HostedWindowDraft;
+			try {
+				window.draft = (await bounded(
+					source.worker.send({ type: "park_terminal", bindingId: source.id }),
+					OPEN_MS,
+					"Source worker did not park its window",
+				)) as HostedWindowDraft;
+			} catch (error) {
+				if (error instanceof DaemonError && error.code === "worker_timeout") {
+					disconnectAttachment(source.root, source.worker, {
+						reason: "Window closed: source worker did not finish parking. The session still runs.",
+					});
+				}
+				throw error;
+			}
 			assertAttachment(source);
 		})();
 		return window.parking;
