@@ -1049,8 +1049,9 @@ still needed, including wiring covered by another entry.
   activating the target window. A failed move restores the prior text only if the target composer has
   not changed since preparation. A successful move clears the source only if it still holds the parked text. Hosted
   inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
-  The coding-agent
-  entry point exposes the terminal interface and the existing settings diagnostic collector to Prime.
+  The coding-agent entry point exposes the terminal interface, `matchesKey`, `isKeyRelease`, and the
+  existing settings diagnostic collector to Prime. While a reservation is pending, the foreground
+  window handles Ctrl+C itself even if its native terminal reader has started.
   `packages/tui/src/{terminal,tui}.ts` lets an injected terminal defer drawing until its previous paint
   drains and end only the window on a presentation error. `ProcessTerminal.stop()` can leave raw
   input with the foreground discarding reader during a move. `packages/coding-agent/src/core/settings-manager.ts`
@@ -1060,8 +1061,10 @@ still needed, including wiring covered by another entry.
   Failed color updates end only the hosted window that requested the query. A hosted detach clears the
   old terminal’s pending color queries. Plain terminals still accept late replies.
   `program-status-reporter.ts` seeds a running session's status and resends it on each window activation. The interactive `components/session-selector.ts`
-  delegates hosted picker writes to the owner. `components/extension-editor.ts` and `external-editor.ts`
-  send editor work to the foreground window without settling the extension's editor dialog on detach.
+  delegates hosted picker writes to the owner. `components/extension-editor.ts`, `external-editor.ts`,
+  and `bug-report.ts` use the foreground window for hosted external edits. An external edit does not
+  settle an extension's editor dialog on detach. The editor updates its warning and redraws after
+  the foreground result.
   Remove these seams when upstream offers equivalents and the plain and hosted lifecycle tests pass.
 - **Upstream tests:** Explicit plain-mode fixture settings and the dialog helpers keep the original
   assertions for plain Pi. Remove these fixture additions with the hosted interfaces that need them.
@@ -1076,8 +1079,12 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/interactive-mode-suspend.test.ts`
   - `packages/coding-agent/test/suite/regressions/5080-signal-shutdown-extension-cleanup.test.ts`
   - `packages/coding-agent/test/suite/regressions/5724-sigterm-signal-exit.test.ts`
+  - `packages/coding-agent/test/suite/regressions/5943-session-start-notify.test.ts`
+  - `packages/coding-agent/test/suite/regressions/7829-invalid-settings-warning.test.ts`
   - `packages/coding-agent/test/suite/regressions/9068-user-bash-fail-closed.test.ts`
+  - `packages/coding-agent/test/suite/regressions/startup-session-rebind-duplicate-subscription.test.ts`
   Hosted binding, theme parity and terminal-relay coverage also extends:
+  - `packages/coding-agent/test/extension-editor.test.ts`
   - `packages/coding-agent/test/interactive-tui.test.ts`
   - `packages/coding-agent/test/resource-loader-theme.test.ts`
   - `packages/coding-agent/test/theme-controller.test.ts`

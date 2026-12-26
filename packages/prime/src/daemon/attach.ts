@@ -7,6 +7,8 @@ import {
 	editInExternalEditor,
 	getCapabilities,
 	getDefaultExternalEditorCommand,
+	isKeyRelease,
+	matchesKey,
 	ProcessTerminal,
 	ProgramResumeReporter,
 	type ProgramStatus,
@@ -121,6 +123,7 @@ export function createForegroundTerminal(
 	profile: () => TerminalProfile = terminalProfile,
 	onStart?: () => void,
 	discardInput?: () => () => void,
+	pendingInterrupt?: { isPending: () => boolean; interrupt: () => void },
 ) {
 	let bindingId: string | undefined;
 	let tty: ReturnType<StartWindowTerminal> | undefined;
@@ -159,6 +162,11 @@ export function createForegroundTerminal(
 				}
 				for (const event of data) {
 					if (!event) continue;
+					if (pendingInterrupt?.isPending() && !isKeyRelease(event) && matchesKey(event, "ctrl+c")) {
+						flush();
+						pendingInterrupt.interrupt();
+						return;
+					}
 					const length = Buffer.byteLength(event);
 					if (
 						event.startsWith("\x1b[200~") ||
@@ -381,6 +389,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 		undefined,
 		() => reporter?.reportAgain(),
 		() => discardWindowInput(wasRaw, interrupt),
+		{ isPending: () => reservation !== undefined, interrupt },
 	);
 	function interrupt() {
 		interrupted = true;

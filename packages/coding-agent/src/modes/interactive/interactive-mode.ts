@@ -7632,6 +7632,7 @@ export class InteractiveMode {
 				editorContainer: this.editorContainer,
 				editor: this.editor,
 				keybindings: this.keybindings,
+				externalEditor: this.options.hosted ? (content) => this.editInForeground(content) : undefined,
 				showStatus: (message) => this.showStatus(message),
 				showError: (message) => this.showError(message),
 			},

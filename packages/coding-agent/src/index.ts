@@ -1,6 +1,8 @@
 // Native terminal primitives for a foreground host.
 export {
 	getCapabilities,
+	isKeyRelease,
+	matchesKey,
 	ProcessTerminal,
 	setCapabilities,
 	setCellDimensions,

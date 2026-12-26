@@ -130,7 +130,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		if (typeof this.externalEditorCommand === "function") {
 			const result = await this.externalEditorCommand(content);
 			if (result?.status === "complete") this.editor.setText(result.content);
-			else if (result) this.externalEditorStatus.setText(theme.fg("warning", result.message));
+			this.externalEditorStatus.setText(result?.status === "failed" ? theme.fg("warning", result.message) : "");
+			this.tui.requestRender();
 			return;
 		}
 		this.tui.stop();

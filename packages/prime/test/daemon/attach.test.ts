@@ -1863,7 +1863,12 @@ control = int(os.environ["PTY_CONTROL_FD"])
 inputs = [fd, 0, control]
 input_lost = False
 def child_stopped(_signal, _frame):
-    if os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG):
+    try:
+        stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOHANG)
+    except ChildProcessError:
+        # Linux can report ECHILD for an exited child when only stop events are requested.
+        return
+    if stopped:
         os.write(1, b"PTY foreground stopped\n")
 signal.signal(signal.SIGCHLD, child_stopped)
 try:
@@ -1988,7 +1993,8 @@ function cliTerminal(
 	};
 }
 
-it.for(["composer", "extension"] as const)("opens the real window-side editor from the %s", async (entry, ctx) => {
+const editorCases = ["composer", "extension", "hosted bug report", "plain bug report"] as const;
+it.for(editorCases)("opens the real window-side editor from the %s", async (entry, ctx) => {
 	const f = await fixture(ctx);
 	const script = join(f.dir, "editor.cjs");
 	const files = join(f.dir, "editor-witness.json");
@@ -2011,36 +2017,67 @@ it.for(["composer", "extension"] as const)("opens the real window-side editor fr
 		} });
 	}`,
 	);
-	const { activeSessionId, workerPid } = (await f.send({
-		type: "create",
-		cwd: f.dir,
-		model: "local/echo",
-		message: "editor seed",
-	})) as Descriptor & { workerPid: number };
-	const ui = cliTerminal(f, ["daemon", "attach", activeSessionId, "--socket", f.path], {
+	const bug = entry.endsWith("bug report");
+	if (bug) {
+		const path = join(f.dir, "agent", "settings.json");
+		writeFileSync(
+			path,
+			JSON.stringify({
+				...JSON.parse(readFileSync(path, "utf8")),
+				externalEditor: `${process.execPath} ${script}`,
+			}),
+		);
+	}
+	const session =
+		entry === "plain bug report"
+			? undefined
+			: ((await f.send({
+					type: "create",
+					cwd: f.dir,
+					model: "local/echo",
+					message: "editor seed",
+				})) as Descriptor & { workerPid: number });
+	const args = session
+		? ["daemon", "attach", session.activeSessionId, "--socket", f.path]
+		: ["--no-session", "--model", "local/echo", "editor seed"];
+	const ui = cliTerminal(f, args, {
 		VISUAL: `${process.execPath} ${script}`,
 		OSC7577_TOKEN: "fixture-only-resume-token",
 	});
 	await ui.rendered("answer-editor seed");
-	await ui.rendered(/\x1b\]7577;pid=\d+;?/);
+	if (session) await ui.rendered(/\x1b\]7577;pid=\d+;?/);
 	if (entry === "extension") {
 		ui.send("/fixture-editor\r");
 		await ui.rendered("Extension editor witness");
+	} else if (bug) {
+		ui.send("/bug bug draft\r");
+		await ui.rendered("Report a bug");
 	} else ui.send("composer draft");
 	ui.send("\x07");
-	await ui.rendered(/fixture editor ran on tty|External editor is not available/);
-	expect(ui.output()).toContain("fixture editor ran on tty");
-	await ui.rendered("edited in foreground");
+	await ui.rendered(/edited in foreground|External editor is not available|Failed to launch external editor/);
 	const record = JSON.parse(readFileSync(files, "utf8"));
-	expect(record).toMatchObject({ before: `${entry} draft`, tty: true, parent: await ui.pid, resumeToken: false });
-	const resumeReport = ui.output().match(/\x1b\]7577;pid=(\d+):[^\x1b]*?argv=([^:]+):mac=/);
-	expect(Number(resumeReport?.[1])).toBe(await ui.pid);
-	expect(resumeReport?.[2]?.split(",").map((token) => Buffer.from(token, "base64").toString())).toContain(
-		activeSessionId,
-	);
-	expect(record.parent).not.toBe(workerPid);
-	ui.send("\r");
-	await ui.rendered(entry === "extension" ? "Received edited in foreground" : "answer-edited in foreground");
+	expect(record).toMatchObject({
+		before: `${bug ? "bug" : entry} draft`,
+		tty: true,
+		parent: await ui.pid,
+		resumeToken: false,
+	});
+	expect(ui.output()).toContain("fixture editor ran on tty");
+	if (session) {
+		const resumeReport = ui.output().match(/\x1b\]7577;pid=(\d+):[^\x1b]*?argv=([^:]+):mac=/);
+		expect(Number(resumeReport?.[1])).toBe(await ui.pid);
+		expect(resumeReport?.[2]?.split(",").map((token) => Buffer.from(token, "base64").toString())).toContain(
+			session.activeSessionId,
+		);
+		expect(record.parent).not.toBe(session.workerPid);
+	}
+	if (bug) {
+		ui.send("\x1b[27u");
+		await ui.rendered("Bug report cancelled");
+	} else {
+		ui.send("\r");
+		await ui.rendered(entry === "extension" ? "Received edited in foreground" : "answer-edited in foreground");
+	}
 	expect(existsSync(record.path)).toBe(false);
 });
 
@@ -2939,7 +2976,9 @@ it.for(["commit", "refuse", "Ctrl+C", "Kitty Ctrl+C", "modifyOtherKeys Ctrl+C", 
 							},
 				);
 				await ui.rendered(outcome === "commit" ? "Session changed." : "fixture refused the move", since);
-				ui.send("after gap\r");
+				ui.send("clear this draft");
+				await ui.rendered("clear this draft", since);
+				ui.send("\x03after gap\r");
 				await ui.rendered(/answer-(?:gap typing)?after gap/, since);
 				ui.send("\x04");
 				expect(await ui.exit).toEqual([0, null]);
@@ -2954,6 +2993,133 @@ it.for(["commit", "refuse", "Ctrl+C", "Kitty Ctrl+C", "modifyOtherKeys Ctrl+C", 
 		} finally {
 			observe.mockRestore();
 			hold.mockRestore();
+		}
+	},
+);
+
+it.for([
+	{ scenario: "move without question: raw press", move: true, question: false, key: "\x03", interrupts: true },
+	{ scenario: "move with question: Kitty press", move: true, question: true, key: "\x1b[99;5:1u", interrupts: true },
+	{ scenario: "first reopen: Kitty repeat", move: false, question: false, key: "\x1b[99;5:2u", interrupts: true },
+	{
+		scenario: "move without question: modifyOtherKeys",
+		move: true,
+		question: false,
+		key: "\x1b[27;5;99~",
+		interrupts: true,
+	},
+	{ scenario: "move with question: ordinary Enter", move: true, question: true, key: "\r", interrupts: false },
+	{
+		scenario: "move without question: paste",
+		move: true,
+		question: false,
+		key: "\x1b[200~paste \x03\x1b[99;5:1u\x1b[201~",
+		interrupts: false,
+	},
+	{
+		scenario: "move without question: Kitty release",
+		move: true,
+		question: false,
+		key: "\x1b[99;5:3u",
+		interrupts: false,
+	},
+] as const)(
+	"handles keys while an opening worker has terminal mode: $scenario",
+	async ({ move, question, key, interrupts }, ctx) => {
+		const f = await fixture(ctx, { holdSwitch: true });
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "opening target history" })) as Descriptor & {
+			workerPid: number;
+		};
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		const oldWorker = f.workers.get(target.workerPid)!;
+		const oldExit = once(oldWorker, "exit");
+		oldWorker.kill("SIGKILL");
+		await oldExit;
+		const answerFile = join(f.dir, "opening-answer");
+		writeFileSync(
+			join(f.dir, "agent", "extensions", "hold-opening.js"),
+			`
+		import { writeFileSync } from "node:fs";
+		export default pi => pi.on("session_start", async (_event, ctx) => {
+			if (ctx.hasUI) {
+				${question ? `const answer = await ctx.ui.select("Opening question", ["Continue"]); writeFileSync(${JSON.stringify(answerFile)}, String(answer));` : `await fetch(${JSON.stringify(f.compactionReportBarrier)});`}
+			}
+		});
+	`,
+		);
+		const seen = Promise.withResolvers<void>();
+		const forwarded = Promise.withResolvers<void>();
+		const remoteClosed = Promise.withResolvers<void>();
+		const sockets = new Set<Socket>();
+		const proxyPath = join(f.dir, "opening-keys.sock");
+		const proxy = createSocketServer((window) => {
+			const daemon = createConnection(f.path);
+			for (const socket of [window, daemon]) {
+				sockets.add(socket);
+				socket.on("close", () => sockets.delete(socket));
+			}
+			daemon.pipe(window);
+			daemon.on("close", () => remoteClosed.resolve());
+			const frames = createInterface({ input: window });
+			frames.on("line", (line) => {
+				const frame = JSON.parse(line);
+				daemon.write(`${line}\n`);
+				if (frame.type === "terminal_question_seen") seen.resolve();
+				if (frame.type === "terminal_input" && frame.bytes.includes(Buffer.from(key).toString("base64")))
+					forwarded.resolve();
+			});
+			frames.on("close", () => daemon.end());
+		});
+		proxy.listen(proxyPath);
+		await once(proxy, "listening");
+		f.cleanups.push(async () => {
+			f.releaseCompactionReport.resolve();
+			for (const socket of sockets) socket.destroy();
+			await new Promise<void>((resolve) => proxy.close(() => resolve()));
+		});
+		const ui = terminal(f, proxyPath, move ? f.activeSessionId : target.activeSessionId);
+		let offset = 0;
+		if (move) {
+			await ui.rendered("answer-saved");
+			ui.send(`/resume ${target.activeSessionId}\r`);
+			await f.switchEntered;
+			ui.send("draft before the window move");
+			await ui.rendered("draft before the window move");
+			offset = ui.output().length;
+			f.releaseSwitch.resolve();
+		}
+		await ui.rendered("\x1b[?2004h", offset); // The window itself has started the native reader for the new binding.
+		const ready = question ? seen.promise : f.compactionCommitted;
+		await Promise.race([
+			ready,
+			ui.exit.then(() => {
+				throw new Error(ui.output());
+			}),
+		]);
+		ui.send(key);
+		if (interrupts) {
+			await expect(
+				Promise.race([ui.exit, forwarded.promise.then(() => "Ctrl+C was relayed before commit")]),
+			).resolves.toEqual([0, null]);
+			await remoteClosed.promise;
+			expect(ui.output()).toContain("PTY attributes restored");
+			if (move) {
+				const reopened = terminal(f, f.path);
+				await reopened.rendered(completeWindowRepaint);
+				expect(reopened.output()).toContain("draft before the window move");
+			}
+		} else {
+			await expect(Promise.race([ui.exit, forwarded.promise.then(() => "input relayed")])).resolves.toBe(
+				"input relayed",
+			);
+			f.releaseCompactionReport.resolve();
+			await ui.rendered("Session changed.", offset);
+			if (question) expect(readFileSync(answerFile, "utf8")).toBe("Continue");
+			ui.send("\x15after opening\r");
+			await ui.rendered("answer-after opening", offset);
+			await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+			expect(readFileSync(target.sessionPath, "utf8")).toContain("answer-after opening");
+			expect(f.calls).toEqual(["saved", "opening target history", "after opening"]);
 		}
 	},
 );
