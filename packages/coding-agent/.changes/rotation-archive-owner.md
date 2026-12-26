@@ -1,0 +1,1 @@
+- Fixed a second copy of a session file in the same folder being able to overwrite the archived history of the original.

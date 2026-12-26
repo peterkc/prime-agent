@@ -3321,6 +3321,8 @@ export class SessionManager {
 			const archivePath = sessionArchivePath(this.sessionFile, this.sessionId, archive.segment);
 			const metadata = statMetadataIfPresent(this.sessionFile)!;
 			step = "archive publication";
+			// Another transcript with this session ID in this directory shares the archive path.
+			assertSessionArchiveOwnerAvailable(this.sessionFile, this.sessionId);
 			mkdirSync(dirname(archivePath), { recursive: true });
 			writeFileAtomicSync(archivePath, readFileChunksSync(this.sessionFile), {
 				mode: metadata.mode,

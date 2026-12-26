@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	appendFileSync,
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -514,6 +515,52 @@ describe("rotation state", () => {
 		expect(readFileSync(archive).equals(bytes)).toBe(true);
 		expect(existsSync(temporary)).toBe(true);
 		expect(result).toMatchObject({ status: "skipped", reason: expect.stringContaining("filename") });
+	});
+
+	it.each(["shorter", "longer"])(
+		"peterkc/prime-agent#562 preserves a committed archive when the %s transcript rotates first",
+		(first) => {
+			const fixture = rotationFixture();
+			const original = readFileSync(fixture.path);
+			if (first === "longer") fixture.manager.appendCustomEntry("copy tail", {});
+			const committed = readFileSync(fixture.path);
+			expect(fixture.manager.rotateAfterCompaction(fixture.compaction, fixture.agentDir).status).toBe("rotated");
+			expect(SessionManager.open(fixture.path).getEntry(fixture.old)).toMatchObject({ type: "message" });
+
+			const sessionId = fixture.manager.getSessionId();
+			const copyPath = join(fixture.manager.getSessionDir(), `2026-01-01_${sessionId}.jsonl`);
+			writeFileSync(copyPath, original);
+			const copy = SessionManager.open(copyPath);
+			const lease = acquireSessionLease(copyPath, fixture.agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+			onTestFinished(() => lease?.release());
+			bindSessionWriterLease(copy, lease);
+			if (first === "shorter") copy.appendCustomEntry("copy tail", {});
+			const copyBytes = readFileSync(copyPath);
+
+			const result = copy.rotateAfterCompaction(fixture.compaction, fixture.agentDir);
+
+			expect(SessionManager.open(fixture.path).getEntry(fixture.old)).toMatchObject({ type: "message" });
+			expect(readFileSync(sessionArchivePath(fixture.path, sessionId, 0)).equals(committed)).toBe(true);
+			expect(result.status).not.toBe("rotated");
+			expect(readFileSync(copyPath).equals(copyBytes)).toBe(true);
+		},
+	);
+
+	it("rotates only while no other transcript in the directory owns the session ID", () => {
+		const fixture = rotationFixture();
+		const sessionId = fixture.manager.getSessionId();
+		const otherPath = join(fixture.manager.getSessionDir(), `2026-01-01_${sessionId}.jsonl`);
+		copyFileSync(fixture.path, otherPath);
+		const before = readFileSync(fixture.path);
+
+		expect(fixture.manager.rotateAfterCompaction(fixture.compaction, fixture.agentDir).status).not.toBe("rotated");
+		expect(readFileSync(fixture.path).equals(before)).toBe(true);
+		expect(existsSync(sessionArchivePath(fixture.path, sessionId, 0))).toBe(false);
+
+		// A symlink to the same transcript is not a second owner.
+		rmSync(otherPath);
+		symlinkSync(fixture.path, otherPath);
+		expect(fixture.manager.rotateAfterCompaction(fixture.compaction, fixture.agentDir).status).toBe("rotated");
 	});
 
 	it("preserves an original ID named __proto__ in the persisted ancestry map", () => {
