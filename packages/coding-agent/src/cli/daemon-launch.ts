@@ -279,13 +279,45 @@ export function isSessionBusy(summary: SessionSummary): boolean {
 	return isSessionSummaryBusy(summary);
 }
 
-export async function probeRunningDaemonSessions(socketPath: string): Promise<RunningDaemonProbe> {
+function hasBusySession(result: { sessions: SessionSummary[]; busyClientOwnedSessionCount: number }): boolean {
+	return result.busyClientOwnedSessionCount !== 0 || result.sessions.some(isSessionBusy);
+}
+
+// The session list can lag behind a session that just started working. The readiness
+// check asks the workers. It cannot see into client-owned sessions, so those count as working.
+async function mayHaveUnlistedWork(client: DaemonClient): Promise<boolean> {
+	if (!client.supportsServerCapability("restart_readiness")) return false;
+	const { parseRestartReadinessReport } = await import("../modes/daemon/restart-readiness.js");
+	const response = await client.request({ type: "restart_readiness", horizonMinutes: 0 });
+	const report = response.success ? parseRestartReadinessReport(response.data) : undefined;
+	return (
+		!report ||
+		report.unknown.length > 0 ||
+		report.sessions.some(
+			({ unknown, busyReasons, waitingOnUser, children }) =>
+				unknown !== undefined ||
+				busyReasons.length > 0 ||
+				waitingOnUser.length > 0 ||
+				children.some(({ status }) => status === "queued" || status === "running"),
+		)
+	);
+}
+
+// With checkUnlistedWork, a daemon that lists no busy session but may still be
+// working is reported like one whose sessions couldn't be listed.
+export async function probeRunningDaemonSessions(
+	socketPath: string,
+	options: { checkUnlistedWork?: boolean } = {},
+): Promise<RunningDaemonProbe> {
 	const client = new DaemonClient(socketPath);
 	if (!(await connectDaemonIfListening(client, 1000))) {
 		return { reachable: false };
 	}
 	try {
 		const result = await queryActiveDaemonSessions(client, { includeClientOwned: true });
+		if (options.checkUnlistedWork && !hasBusySession(result) && (await mayHaveUnlistedWork(client))) {
+			return { reachable: true };
+		}
 		return {
 			reachable: true,
 			activeSessions: result.sessions.filter((summary) => summary.activeSessionId !== undefined),
@@ -315,8 +347,7 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	try {
 		const result = await queryActiveDaemonSessions(client, { includeClientOwned: true });
 		loadedSessionCount = result.sessions.length;
-		hasBusySessions =
-			result.busyClientOwnedSessionCount !== 0 || result.sessions.some((summary) => isSessionBusy(summary));
+		hasBusySessions = hasBusySession(result) || (await mayHaveUnlistedWork(client));
 	} catch {
 		// An unresponsive daemon is not safe to replace.
 	}
@@ -329,7 +360,7 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	}
 	if (hasBusySessions) {
 		client.close();
-		logDaemonLaunch(`refusing to replace stale daemon on ${socketPath}: busy session(s) present`);
+		logDaemonLaunch(`refusing to replace stale daemon on ${socketPath}: sessions are or may be busy`);
 		return "busy";
 	}
 	logDaemonLaunch(

@@ -181,6 +181,44 @@ describe.skipIf(process.platform === "win32")("#175 daemon socket resolution dur
 	});
 });
 
+test("peterkc/prime-agent#476: headless startup leaves a stale daemon with unlisted work running", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "pa476-main-"));
+	const cwd = process.cwd();
+	const isTTY = process.stdin.isTTY;
+	const socket = join(directory, "d.sock");
+	try {
+		vi.stubEnv("PI_OFFLINE", "1");
+		vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
+		process.chdir(directory);
+		process.stdin.isTTY = false;
+		vi.spyOn(daemonLaunch, "ensureInteractiveDaemonRunning").mockRejectedValue(
+			new daemonLaunch.StaleDaemonError(socket),
+		);
+		// The plain list shows no work. Only the extra check finds it.
+		vi.spyOn(daemonLaunch, "probeRunningDaemonSessions").mockImplementation(async (_socket, options) =>
+			options?.checkUnlistedWork ? { reachable: true } : { reachable: true, activeSessions: [] },
+		);
+		const shutdown = vi.spyOn(daemonLaunch, "shutdownDaemonAndWait").mockResolvedValue(true);
+		const report = vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(process, "exit").mockImplementation((code) => {
+			throw new Error(`exit ${code}`);
+		});
+
+		await expect(main(["--no-session", "--mode", "rpc", "--daemon-socket", socket])).rejects.toThrow("exit 1");
+		expect(shutdown).not.toHaveBeenCalled();
+		expect(report.mock.calls.flat().join("\n")).toContain("may have active sessions");
+	} finally {
+		stopThemeWatcher();
+		restoreStdout();
+		setLogSink(undefined);
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		process.stdin.isTTY = isTTY;
+		process.chdir(cwd);
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
 describe("daemon-backed interactive session manager routing", () => {
 	test.each([
 		["default daemon-backed startup", { useDaemonInteractive: true, needsOnboarding: false }, false],

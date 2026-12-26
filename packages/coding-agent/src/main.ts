@@ -352,7 +352,7 @@ const STARTUP_SESSION_LOSS_COPY: DaemonSessionLossCopy = {
 		return `A background service from a different Prime Agent version is running with ${count} busy ${noun}. Stopping it will terminate ${pronoun}.`;
 	},
 	unlistableDetail:
-		"A background service from a different Prime Agent version is running and its sessions could not be listed. Stopping it may terminate active sessions.",
+		"A background service from a different Prime Agent version is running and may have active sessions. Stopping it may terminate active sessions.",
 	question: "Stop it and continue?",
 	nonTtyHint: 'Run "prime-agent shutdown" to stop it, then retry.',
 };
@@ -365,7 +365,7 @@ type DaemonReadyResult = { ready: Promise<void> | undefined };
 // Offer to stop it (default No) and start a fresh daemon, or exit. Returns the
 // fresh ready promise so callers stop re-handling the original rejection.
 async function takeOverStaleDaemonOrExit(socketPath: string): Promise<DaemonReadyResult> {
-	const probe = await probeRunningDaemonSessions(socketPath);
+	const probe = await probeRunningDaemonSessions(socketPath, { checkUnlistedWork: true });
 	const confirmed = await confirmDaemonSessionLoss(probe, { force: false, copy: STARTUP_SESSION_LOSS_COPY });
 	if (!confirmed) {
 		// Non-TTY already printed the reason; at a TTY the user declined.
