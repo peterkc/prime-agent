@@ -547,25 +547,29 @@ export async function supervise(
 				},
 			});
 	}
+	async function reserveAndAttachWindow(root: Root, worker: RootWorker, window: WindowRequest) {
+		const binding = reserveNativeWindow(root, worker, window, root.endpoint?.sessionId);
+		await Promise.all([
+			bounded(worker.send({ type: "attach_terminal", bindingId: binding.id }), OPEN_MS, "Worker did not attach"),
+			parkMoveSource(window),
+		]);
+		return binding;
+	}
 	async function attachNativeWindow(root: Root, socket: Socket, id: string) {
+		if (attachments.has(socket))
+			throw new DaemonError("session_already_active", "An answering window is already attached");
+		const window: WindowRequest = { socket, id };
 		try {
+			let worker: RootWorker;
 			if (!root.worker && !root.opening) {
 				const { sessionId } = checkedSession(root.descriptor.sessionPath);
 				assertTargetIdentity(root, sessionId, "before");
-				await open(root, "reopen", undefined, { checkedHeader: { sessionId } }, { socket, id });
+				worker = await open(root, "reopen", undefined, { checkedHeader: { sessionId } }, window);
 				assertTargetIdentity(root, sessionId, "after");
 			} else {
-				const worker = root.opening ? await root.opening : root.worker!;
-				const binding = reserveNativeWindow(root, worker, { socket, id }, root.endpoint?.sessionId);
-				await bounded(
-					worker.send({ type: "attach_terminal", bindingId: binding.id }),
-					OPEN_MS,
-					"Worker did not attach",
-				);
+				worker = root.opening ? await root.opening : root.worker!;
 			}
-			const binding = attachments.get(socket);
-			if (binding?.root !== root)
-				throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
+			const binding = window.reservation ?? (await reserveAndAttachWindow(root, worker, window));
 			commitNativeWindow(binding, id);
 		} catch (error) {
 			const binding = attachments.get(socket);
@@ -614,16 +618,7 @@ export async function supervise(
 					const source = root.attachment;
 					if (!source?.native.committed || source.worker !== worker || source.id !== request.bindingId)
 						throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
-					return moveAttachment(
-						{
-							activeSessionId: root.descriptor.activeSessionId,
-							bindingId: source.id,
-							operation: request.operation,
-						},
-						source.socket,
-						request.id,
-						workerLocationFrame(locations),
-					);
+					return moveAttachment(source, request.operation, request.id);
 				}
 				if (request.type === "session_name_at_open") {
 					const { name } = request;
@@ -992,37 +987,21 @@ export async function supervise(
 		if (!statSync(path).isFile()) throw new DaemonError("invalid_session", "Target is not a session file");
 		return readSessionHeader(path);
 	}
-	async function moveAttachment(
-		command: {
-			activeSessionId: string;
-			bindingId: string;
-			operation: HostedWindowOperation;
-		},
-		socket: Socket,
-		id: string,
-		clientLocations?: Record<string, string>,
-	) {
-		const display = attachments.get(socket);
-		const source = display?.native.source ?? display;
-		if (
-			!source ||
-			source.id !== command.bindingId ||
-			source.root.descriptor.activeSessionId !== command.activeSessionId
-		)
-			throw new DaemonError("command_not_dispatched", "Window is not bound to this live session");
+	async function moveAttachment(source: Attachment, operation: HostedWindowOperation, id: string) {
+		const { socket } = source;
 		assertAttachment(source);
 		if (source.moving) throw new DaemonError("session_change_pending", "A session change is already pending");
 		source.moving = true;
 		let created: Root | undefined;
 		const window: WindowRequest = { socket, id, source };
 		try {
-			const { operation } = command;
 			if (operation.type === "rename") return await renameSession(source.root, operation.name, source.id);
 			if (operation.type === "rename_file" || operation.type === "delete_file") {
 				const requested = operation.path;
 				const path = canonicalSessionPath(requested);
 				const owner = transcriptOwner(path);
-				if (operation.type === "delete_file" && owner) throw rosteredPickerDelete();
+				if (operation.type === "delete_file" && owner)
+					throw new DaemonError("session_already_active", "This session is hosted. Use pi-agent daemon delete.");
 				const { dev, ino } = statSync(path);
 				const { sessionId } = checkedSession(path);
 				const file = { requested, path, dev, ino, sessionId };
@@ -1053,7 +1032,7 @@ export async function supervise(
 					checkedSession(candidate.descriptor.sessionPath).sessionId;
 				assertTargetIdentity(candidate, sessionId, "before");
 				// One-shot create --session may run from a folder other than the transcript's original cwd.
-				assertLocations(clientLocations, candidate.descriptor.cwd);
+				resolveProjectLocation(locations.project, candidate.descriptor.cwd);
 				if (!statSync(candidate.descriptor.cwd, { throwIfNoEntry: false })?.isDirectory())
 					throw new DaemonError(
 						"invalid_session",
@@ -1088,7 +1067,7 @@ export async function supervise(
 						`Target session project is not available: ${header.cwd ?? path}`,
 					);
 				const checkedHeader = { sessionId: header.sessionId, cwd: resolve(header.cwd) };
-				assertLocations(clientLocations, checkedHeader.cwd);
+				resolveProjectLocation(locations.project, checkedHeader.cwd);
 				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
 				assertAttachment(source);
 				({ root: created } = await createRoot(
@@ -1120,15 +1099,7 @@ export async function supervise(
 				const worker = target.worker;
 				if (!worker || target.opening)
 					throw new DaemonError("command_not_dispatched", "Target session is not available");
-				const binding = reserveNativeWindow(target, worker, window, target.endpoint?.sessionId);
-				await Promise.all([
-					bounded(
-						worker.send({ type: "attach_terminal", bindingId: binding.id }),
-						OPEN_MS,
-						"Worker did not attach",
-					),
-					parkMoveSource(window),
-				]);
+				await reserveAndAttachWindow(target, worker, window);
 			}
 			const typed = window.draft;
 			const movedDraft = {
@@ -1168,28 +1139,6 @@ export async function supervise(
 			source.moving = undefined;
 		}
 	}
-	function rosteredPickerDelete() {
-		return new DaemonError("session_already_active", "This session is hosted. Use pi-agent daemon delete.");
-	}
-	function writePickerFile<T>(
-		file: SessionFileIdentity,
-		owner: Root | undefined,
-		write: (assertCurrent: () => void) => T,
-	): T {
-		const writer = acquireSessionLease(file.path);
-		try {
-			return write(() => {
-				assertSessionFile(writer, file);
-				if (transcriptOwner(file.path) !== owner || readSessionHeader(file.path).sessionId !== file.sessionId)
-					throw new DaemonError(
-						"location_mismatch",
-						"Session ownership or header changed before the picker write",
-					);
-			});
-		} finally {
-			writer.release();
-		}
-	}
 	async function renameSession(
 		root: Root | undefined,
 		requested: string,
@@ -1209,16 +1158,24 @@ export async function supervise(
 			let saved = false;
 			let publicationError: unknown;
 			try {
-				writePickerFile(file, root, (assertCurrent) => {
+				const writer = acquireSessionLease(file.path);
+				try {
 					const write = () => {
-						assertCurrent();
+						assertSessionFile(writer, file);
+						if (transcriptOwner(file.path) !== root || readSessionHeader(file.path).sessionId !== file.sessionId)
+							throw new DaemonError(
+								"location_mismatch",
+								"Session ownership or header changed before the picker write",
+							);
 						SessionManager.open(file.path).appendSessionInfo(name);
 						saved = true;
 					};
 					if (root && transport.kind === "cotal")
 						withMeshName(transport.meshRoot, readSessionHeader(file.path), name, write);
 					else write();
-				});
+				} finally {
+					writer.release();
+				}
 			} catch (error) {
 				if (!saved) throw error;
 				publicationError = error;

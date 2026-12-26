@@ -1043,17 +1043,22 @@ still needed, including wiring covered by another entry.
   `packages/prime/test/daemon/wire.ts`.
 - **Hosted Pi seams:** `packages/coding-agent/src/core/agent-session.ts` separates updating host bindings
   from emitting startup events. `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
-  keeps the native interface in its worker across detach and reattach. The coding-agent entry point
-  exposes the terminal interface to Prime. `packages/tui/src/{terminal,tui}.ts` lets an injected
-  terminal defer drawing until its previous paint drains. `packages/coding-agent/src/core/settings-manager.ts`
-  exposes the selected terminal capabilities. The interactive `theme/theme.ts` uses the attached
-  terminal's color mode for file-backed themes. The interactive `components/session-selector.ts`
+  keeps the native interface in its worker across detach and reattach. It seeds the current assistant
+  response before subscribing and shows startup diagnostics once per presentation. The coding-agent
+  entry point exposes the terminal interface and the existing settings diagnostic collector to Prime.
+  `packages/tui/src/{terminal,tui}.ts` lets an injected terminal defer drawing until its previous paint
+  drains and end only the window on a presentation error. `packages/coding-agent/src/core/settings-manager.ts`
+  exposes the configured external editor command and a shared fallback, so the window applies its own
+  environment. The interactive `theme/theme.ts` uses the attached terminal's color mode for file-backed
+  themes. The theme controller refreshes terminal colors without replacing an in-memory theme on attach.
+  `program-status-reporter.ts` seeds a running session's status and resends it on each window activation. The interactive `components/session-selector.ts`
   delegates hosted picker writes to the owner. `components/extension-editor.ts` and `external-editor.ts`
   send editor work to the foreground window without settling the extension's editor dialog on detach.
   Remove these seams when upstream offers equivalents and the plain and hosted lifecycle tests pass.
 - **Upstream tests:** Explicit plain-mode fixture settings and the dialog helpers keep the original
   assertions for plain Pi. Remove these fixture additions with the hosted interfaces that need them.
   - `packages/coding-agent/test/interactive-mode-clone-command.test.ts`
+  - `packages/coding-agent/test/interactive-mode-compaction.test.ts`
   - `packages/coding-agent/test/interactive-mode-extension-dialogs.test.ts`
   - `packages/coding-agent/test/interactive-mode-import-command.test.ts`
   - `packages/coding-agent/test/interactive-mode-paste.test.ts`

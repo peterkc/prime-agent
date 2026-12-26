@@ -6,6 +6,7 @@ import {
 	APP_NAME,
 	editInExternalEditor,
 	getCapabilities,
+	getDefaultExternalEditorCommand,
 	ProcessTerminal,
 	ProgramResumeReporter,
 	type ProgramStatus,
@@ -44,6 +45,7 @@ import {
 // Native tty cleanup runs even if the worker could not send its final frame.
 const restoreScreen =
 	"\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2031l\x1b[?7h\x1b[?1049l\x1b[?25h\x1b[0m";
+const finishScreen = `\x1b[999;1H\r\n${restoreScreen}`;
 
 type StartWindowTerminal = (
 	onInput: (data: string | string[]) => void,
@@ -171,9 +173,7 @@ export function createForegroundTerminal(
 				const bytes = decodeTerminalBytes(frame.action.bytes);
 				if (bytes.byteLength > TERMINAL_INPUT_BYTES) throw new Error(TERMINAL_INPUT_LIMIT_NOTICE);
 				const outcome = await editInExternalEditor({
-					command:
-						frame.action.command ??
-						(process.env.VISUAL || process.env.EDITOR || (process.platform === "win32" ? "notepad" : "nano")),
+					command: frame.action.command ?? getDefaultExternalEditorCommand(),
 					content: bytes.toString("utf8"),
 					signal: running.signal,
 				});
@@ -351,7 +351,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 		if (!reservation && !committed) return;
 		foreground.stop(true);
 		try {
-			writeSync(process.stdout.fd, restoreScreen);
+			writeSync(process.stdout.fd, finishScreen);
 		} catch {
 			/* A lost tty cannot be restored. */
 		}
@@ -416,7 +416,7 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 		try {
 			await foreground.drain();
 			foreground.stop();
-			if (reservation || committed) process.stdout.write(restoreScreen);
+			if (reservation || committed) process.stdout.write(finishScreen);
 		} finally {
 			process.off("exit", restoreSync);
 			process.off("uncaughtExceptionMonitor", restoreSync);

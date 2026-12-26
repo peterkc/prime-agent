@@ -1,4 +1,4 @@
-import type { RgbColor, TerminalColors, TUI } from "@earendil-works/pi-tui";
+import { getTerminalColorMode, type RgbColor, type TerminalColors, type TUI } from "@earendil-works/pi-tui";
 import type { SettingsManager } from "../../../core/settings-manager.ts";
 import {
 	getTerminalTheme,
@@ -13,6 +13,7 @@ import {
 	setThemeInstance,
 	type TerminalTheme,
 	type Theme,
+	theme,
 } from "./theme.ts";
 
 type ThemeResult = { success: boolean; error?: string };
@@ -183,6 +184,15 @@ export class InteractiveThemeController {
 			this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to the system theme.`);
 		}
 		return result;
+	}
+
+	/** Refresh the same theme for a new terminal, without reapplying the user's setting. */
+	refreshForTerminal(): void {
+		const name = this.activeThemeName;
+		if (name && name !== "<in-memory>" && theme.getColorMode() !== getTerminalColorMode()) {
+			this.applyThemeName(name);
+		}
+		this.queryTerminalColors();
 	}
 
 	/** Query the terminal's colors without waiting for them; `waitForTerminalColors()` waits for this query. */

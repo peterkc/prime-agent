@@ -11,6 +11,7 @@ import {
 	type ForegroundRequest,
 	type ForegroundResult,
 	TERMINAL_BACKLOG_BYTES,
+	TERMINAL_CLOSE_REASON_CHARS,
 	TERMINAL_INPUT_BYTES,
 	TERMINAL_INPUT_LIMIT_NOTICE,
 	TERMINAL_OUTPUT_BYTES,
@@ -126,6 +127,10 @@ export class WorkerTerminalRelay implements Terminal {
 		return this.ready?.promise ?? Promise.resolve(false);
 	}
 
+	get bindingSignal(): AbortSignal | undefined {
+		return this.lifetime?.signal;
+	}
+
 	get liveBinding(): { id: string; signal: AbortSignal } | undefined {
 		return this.bindingId && !this.opening && this.lifetime
 			? { id: this.bindingId, signal: this.lifetime.signal }
@@ -141,6 +146,11 @@ export class WorkerTerminalRelay implements Terminal {
 		prepare?.();
 		this.opening = false;
 		this.painting = true;
+		// A TUI started for the opening question could not receive its first query reply.
+		// A TUI starting at activation will query on start instead.
+		if (this.onKey && (this.overrides.images === undefined ? this.profile?.images : this.overrides.images)) {
+			this.write("\x1b[16t");
+		}
 		this.onActivate?.();
 	}
 
@@ -184,11 +194,16 @@ export class WorkerTerminalRelay implements Terminal {
 				for (const bytes of Array.isArray(frame.bytes) ? frame.bytes : [frame.bytes]) {
 					if (this.foreground || frame.bindingId !== this.bindingId) break;
 					const data = Buffer.from(bytes, "base64").toString("utf8");
-					if (this.opening) {
-						if (this.question !== undefined && this.seenQuestion === this.question) this.onOpeningKey?.(data);
-					} else {
-						this.onKey?.(data);
-						this.onInput?.(data);
+					try {
+						if (this.opening) {
+							if (this.question !== undefined && this.seenQuestion === this.question) this.onOpeningKey?.(data);
+						} else {
+							this.onKey?.(data);
+							this.onInput?.(data);
+						}
+					} catch (error) {
+						this.reportPresentationError(error);
+						return;
 					}
 				}
 				return;
@@ -278,6 +293,14 @@ export class WorkerTerminalRelay implements Terminal {
 				resume();
 			}
 		}
+	}
+
+	reportPresentationError(error: unknown): void {
+		const message = error instanceof Error ? error.message : String(error);
+		const prefix = "Window closed: presentation failed: ";
+		const suffix = ". The session still runs.";
+		const detail = message.split(/[\r\n\u2028\u2029]/u, 1)[0];
+		this.end(`${prefix}${detail.slice(0, TERMINAL_CLOSE_REASON_CHARS - prefix.length - suffix.length)}${suffix}`);
 	}
 
 	end(reason?: string): void {

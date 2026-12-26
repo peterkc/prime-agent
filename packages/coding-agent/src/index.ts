@@ -352,12 +352,14 @@ export {
 	setSessionWriteGuard,
 	type ThinkingLevelChangeEntry,
 } from "./core/session-manager.ts";
+export { collectSettingsDiagnostics } from "./core/settings-diagnostics.ts";
 export {
 	type CacheWarmingMode,
 	type CompactionModelOverride,
 	type CompactionSettings,
 	type DefaultProjectTrust,
 	type FullscreenExitOutput,
+	getDefaultExternalEditorCommand,
 	type ImageSettings,
 	type PackageSource,
 	type QuietStartup,

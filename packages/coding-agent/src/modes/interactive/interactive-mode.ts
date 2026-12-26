@@ -699,6 +699,7 @@ export class InteractiveMode {
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
+	private seededStreamingMessage?: AssistantMessage;
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
@@ -803,6 +804,7 @@ export class InteractiveMode {
 	};
 	private autoTrustOnReloadCwd: string | undefined;
 	private themeController: InteractiveThemeController;
+	private hostedThemeApplied = false;
 
 	// Convenience accessors
 	private get session(): AgentSession {
@@ -1234,7 +1236,10 @@ export class InteractiveMode {
 		this.programResume?.report();
 		this.ensurePngTranscoder();
 
-		if (this.hostedAttached) this.themeController.applyFromSettings();
+		if (this.hostedAttached) {
+			this.themeController.applyFromSettings();
+			this.hostedThemeApplied = this.options.hosted !== undefined;
+		}
 		// The header and startup notices bake theme colors into their text, so build them once the terminal
 		// reported its colors. This ends at the terminal's DA1 reply, or after 100 ms if it answers nothing.
 		if (!this.options.hosted) await this.themeController.waitForTerminalColors();
@@ -1320,13 +1325,34 @@ export class InteractiveMode {
 		// Ensure fd and rg are available after mounting the TUI (downloads if missing, adds to PATH via getBinDir)
 		// so slow downloads do not make startup appear frozen.
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands.
-		const [fdPath] = await Promise.all([
-			ensureTool("fd", (status) => this.showManagedToolStatus(status)),
-			ensureTool("rg", (status) => this.showManagedToolStatus(status)),
-		]);
-		this.fdPath = fdPath;
+		const hosted = this.options.hosted;
+		const showToolStatus = (status: ToolStatus) => {
+			if (!hosted?.signal.aborted) this.showManagedToolStatus(status);
+		};
+		const tools = [ensureTool("fd", showToolStatus), ensureTool("rg", showToolStatus)] as const;
+		if (hosted) {
+			// A tool download cannot hold the window open. Apply its result to this presentation, if it still lives.
+			const showFailure = (error: unknown) =>
+				showToolStatus({
+					type: "warning",
+					message: `Could not set up managed tools: ${error instanceof Error ? error.message : String(error)}`,
+				});
+			void Promise.allSettled(tools)
+				.then(([fd, rg]) => {
+					if (!this.isInitialized || hosted.signal.aborted) return;
+					if (fd.status === "rejected") showFailure(fd.reason);
+					else if (fd.value !== undefined) {
+						this.fdPath = fd.value;
+						this.setupAutocompleteProvider();
+					}
+					if (rg.status === "rejected") showFailure(rg.reason);
+				})
+				.catch(showFailure);
+		} else {
+			[this.fdPath] = await Promise.all(tools);
+		}
 
-		// Enable the remaining input handlers only after managed-tool setup completes.
+		// Hosted startup can enable input while the tools finish. Plain startup still waits.
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
 		this.ui.requestRender();
@@ -1340,10 +1366,13 @@ export class InteractiveMode {
 			if (this.startingHostedExtensions) this.options.hosted?.finishStartup?.();
 			this.startingHostedExtensions = false;
 		}
-		if (this.options.hosted && this.options.modelFallbackMessage) this.showWarning(this.options.modelFallbackMessage);
-
-		// Render initial messages AFTER showing loaded resources
-		this.renderInitialMessages();
+		if (this.options.hosted) {
+			// Long-lived workers skip automatic release, package and catalog network checks; /model still refreshes.
+			this.showStartupWarnings();
+			void this.maybeWarnAboutAnthropicSubscriptionAuth();
+		} else {
+			this.renderInitialMessages(); // Render plain history after showing loaded resources.
+		}
 
 		// Set up theme file watcher
 		onThemeChange(() => {
@@ -1420,27 +1449,17 @@ export class InteractiveMode {
 				}
 			});
 
-		// Check tmux keyboard setup asynchronously
+		// Hosted windows skip this check: it reads the process environment, not the window’s environment.
 		this.checkTmuxKeyboardSetup().then((warning) => {
 			if (warning) {
 				this.showWarning(warning);
 			}
 		});
 
-		// Show startup warnings
-		const { startupDiagnostics, modelFallbackMessage, initialMessage, initialImages, initialMessages } = this.options;
+		const { initialMessage, initialImages, initialMessages } = this.options;
+		this.showStartupWarnings();
 
-		this.showRuntimeDiagnostics(startupDiagnostics ?? []);
-
-		const keybindingsError = this.keybindings.getLoadError();
-		if (keybindingsError) {
-			this.showWarning(keybindingsError);
-		}
-
-		if (modelFallbackMessage) {
-			this.showWarning(modelFallbackMessage);
-		}
-
+		// The crash notice consumes the record shared with plain Pi; the hosted worker does not read it.
 		const crash = takeUnnotifiedCrash();
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
@@ -2401,6 +2420,14 @@ export class InteractiveMode {
 		}
 	}
 
+	private showStartupWarnings(): void {
+		const { startupDiagnostics, modelFallbackMessage } = this.options;
+		this.showRuntimeDiagnostics(startupDiagnostics ?? []);
+		const keybindingsError = this.keybindings.getLoadError();
+		if (keybindingsError) this.showWarning(keybindingsError);
+		if (modelFallbackMessage) this.showWarning(modelFallbackMessage);
+	}
+
 	private showRuntimeDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void {
 		for (const diagnostic of diagnostics) {
 			if (diagnostic.type === "error") {
@@ -2418,7 +2445,7 @@ export class InteractiveMode {
 
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
-		this.programStatus.reset();
+		if (!this.options.hosted) this.programStatus.reset();
 		this.programResume?.report();
 		this.applyRuntimeSettings();
 
@@ -2434,7 +2461,19 @@ export class InteractiveMode {
 		}
 
 		if (!options.renderBeforeBind) {
+			if (this.options.hosted) {
+				this.programStatus.reset(session.isStreaming, session.isCompacting);
+				// No event can arrive between reading saved entries, seeding the current response and subscribing.
+				this.renderInitialMessages();
+				const partial = session.agent.state.streamingMessage;
+				if (partial?.role === "assistant") {
+					this.streamingMessage = partial;
+					this.seededStreamingMessage = partial;
+					this.ensureStreamingComponent().updateContent(partial, true);
+				}
+			}
 			this.subscribeToAgent();
+			if (this.options.hosted) this.setWorkingVisible(this.workingVisible);
 		}
 
 		await this.updateAvailableProviderCount();
@@ -2446,33 +2485,39 @@ export class InteractiveMode {
 	setHostedWindowAttached(attached: boolean): void {
 		if (!this.options.hosted) return;
 		if (this.hostedAttached === attached) {
-			if (attached) {
-				this.updatePendingMessagesDisplay();
-				this.ui.requestRender(true);
-			}
+			if (attached) this.activateHostedWindow();
 			return;
 		}
 		this.hostedAttached = attached;
 		if (this.hostedUI) this.session.updateExtensionBindings({ uiContext: attached ? this.hostedUI : null });
 		if (!this.isInitialized) return;
 		if (attached) {
-			this.updatePendingMessagesDisplay();
 			this.ui.start();
-			this.ensurePngTranscoder();
-			this.programStatus.report();
-			this.themeController.applyFromSettings();
-			this.ui.invalidate();
-			this.ui.requestRender(true);
+			this.activateHostedWindow();
 		} else {
-			this.themeController.disableAutoSync();
+			// stop() disables appearance notifications on this terminal without forgetting the preference.
 			this.ui.stop({ preserveScreen: true });
 		}
+	}
+
+	private activateHostedWindow(): void {
+		this.updatePendingMessagesDisplay();
+		this.ensurePngTranscoder();
+		this.programStatus.reportAgain();
+		this.updateTerminalTitle();
+		if (this.hostedThemeApplied) this.themeController.refreshForTerminal();
+		else {
+			this.themeController.applyFromSettings();
+			this.hostedThemeApplied = true;
+		}
+		this.ui.invalidate();
+		this.ui.requestRender(true);
 	}
 
 	handleHostedCapabilitiesChange(): void {
 		if (!this.hostedAttached) return;
 		this.ensurePngTranscoder();
-		this.themeController.applyFromSettings();
+		if (this.hostedThemeApplied) this.themeController.refreshForTerminal();
 		this.ui.invalidate();
 		this.ui.requestRender(true);
 	}
@@ -2734,7 +2779,8 @@ export class InteractiveMode {
 				// Cast to KeyId - extension shortcuts use the same format
 				if (matchesKey(data, shortcutStr as KeyId)) {
 					// Run handler async, don't block input
-					Promise.resolve(shortcut.handler(createContext())).catch((err) => {
+					const context = this.options.hosted ? extensionRunner.createContext() : createContext();
+					Promise.resolve(shortcut.handler(context)).catch((err) => {
 						this.showError(`Shortcut handler error: ${err instanceof Error ? err.message : String(err)}`);
 					});
 					return true;
@@ -3978,9 +4024,32 @@ export class InteractiveMode {
 	}
 
 	private subscribeToAgent(): void {
+		const hosted = this.options.hosted;
 		this.unsubscribe = this.session.subscribe(async (event) => {
-			await this.handleEvent(event);
+			const signal = hosted?.windowSignal();
+			try {
+				await this.handleEvent(event);
+			} catch (error) {
+				if (!hosted) throw error;
+				if (signal && !signal.aborted) this.ui.terminal.reportPresentationError?.(error);
+				else console.error("Hosted session presentation failed without a window:", error);
+			}
 		});
+	}
+
+	private ensureStreamingComponent(): AssistantMessageComponent {
+		if (!this.streamingComponent) {
+			this.streamingComponent = new AssistantMessageComponent(
+				undefined,
+				this.hideThinkingBlock,
+				this.getMarkdownThemeWithSettings(),
+				this.hiddenThinkingLabel,
+				this.outputPad,
+				this.getMarkdownTransformers(),
+			);
+			this.chatContainer.addChild(this.streamingComponent);
+		}
+		return this.streamingComponent;
 	}
 
 	private async handleEvent(event: AgentSessionEvent): Promise<void> {
@@ -4090,25 +4159,20 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
-					this.streamingComponent = new AssistantMessageComponent(
-						undefined,
-						this.hideThinkingBlock,
-						this.getMarkdownThemeWithSettings(),
-						this.hiddenThinkingLabel,
-						this.outputPad,
-						this.getMarkdownTransformers(),
-					);
+					// A later start can report a run failure without ending the earlier partial response.
+					if (this.seededStreamingMessage !== event.message) this.streamingComponent = undefined;
+					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
-					this.chatContainer.addChild(this.streamingComponent);
-					this.streamingComponent.updateContent(this.streamingMessage, true);
+					this.ensureStreamingComponent().updateContent(event.message, true);
 					this.ui.requestRender();
 				}
 				break;
 
 			case "message_update":
-				if (this.streamingComponent && event.message.role === "assistant") {
+				if (event.message.role === "assistant") {
+					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
-					this.streamingComponent.updateContent(this.streamingMessage, true);
+					this.ensureStreamingComponent().updateContent(event.message, true);
 
 					for (const content of this.streamingMessage.content) {
 						if (content.type === "toolCall") {
@@ -4143,7 +4207,8 @@ export class InteractiveMode {
 
 			case "message_end":
 				if (event.message.role === "user") break;
-				if (this.streamingComponent && event.message.role === "assistant") {
+				if (event.message.role === "assistant") {
+					this.seededStreamingMessage = undefined;
 					this.streamingMessage = event.message;
 					let errorMessage: string | undefined;
 					if (this.streamingMessage.stopReason === "aborted") {
@@ -4154,7 +4219,7 @@ export class InteractiveMode {
 								: "Operation aborted";
 						this.streamingMessage.errorMessage = errorMessage;
 					}
-					this.streamingComponent.updateContent(this.streamingMessage, false);
+					this.ensureStreamingComponent().updateContent(this.streamingMessage, false);
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
@@ -5188,11 +5253,7 @@ export class InteractiveMode {
 
 	private handleDequeue(): void {
 		try {
-			const hosted = this.options.hosted;
-			const restored = hosted
-				? hosted.restoreQueuedInput((inputs) => this.restoreHostedDraft(inputs))
-				: this.restoreQueuedMessagesToEditor();
-			if (hosted) this.updatePendingMessagesDisplay();
+			const restored = this.restoreQueuedMessagesToEditor();
 			if (restored === 0) {
 				this.showStatus("No queued messages to restore");
 			} else {
@@ -5514,6 +5575,12 @@ export class InteractiveMode {
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		const hosted = this.options.hosted;
+		if (hosted) {
+			const restored = hosted.restoreQueuedInput((inputs) => this.restoreHostedDraft(inputs));
+			this.updatePendingMessagesDisplay();
+			return restored;
+		}
 		const { steering, followUp } = this.clearAllQueues();
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
@@ -6401,7 +6468,15 @@ export class InteractiveMode {
 
 					// The user committed to navigating: stop the active response first.
 					if (this.session.isStreaming) {
-						this.restoreQueuedMessagesToEditor();
+						try {
+							this.restoreQueuedMessagesToEditor();
+						} catch (error) {
+							if (!this.options.hosted) throw error;
+							this.showError(
+								`Could not restore queued messages: ${error instanceof Error ? error.message : String(error)}`,
+							);
+							return;
+						}
 						await this.session.abort();
 					}
 

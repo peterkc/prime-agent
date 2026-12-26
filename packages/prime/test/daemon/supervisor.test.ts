@@ -570,6 +570,126 @@ it("relays ordered terminal bytes and refuses oversized input without dropping t
 	}
 });
 
+it("rejects a second attach on a bound connection before opening a stopped root", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const source = await openTranscript(transcript("source"));
+	const stopped = await openTranscript(transcript("stopped"));
+	launch.mock.results[1]!.value.disconnect();
+	const client = await wire(socketPath());
+	try {
+		await bind(client, source, "source");
+		const before = await request({ type: "list" });
+		client.send(
+			"duplicate",
+			{ type: "attach", activeSessionId: stopped.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await client.read()).toMatchObject({ id: "duplicate", success: false, code: "session_already_active" });
+		expect.soft(launch).toHaveBeenCalledTimes(2);
+		expect(await request({ type: "list" })).toEqual(before);
+	} finally {
+		client.close();
+	}
+});
+
+it("attaches after joining a prompt reopening the stopped root during mesh close", async () => {
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot: dir,
+		config: { space: "test", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const held = Promise.withResolvers<void>();
+	const close = vi
+		.spyOn(cotal.CotalMesh.prototype, "close")
+		.mockResolvedValue(undefined)
+		.mockReturnValueOnce(held.promise);
+	const launch = vi.fn(() => sessionChild());
+	let client: Awaited<ReturnType<typeof wire>> | undefined;
+	try {
+		await start(launch);
+		const { activeSessionId } = await openTranscript(transcript("joined"));
+		launch.mock.results[0]!.value.disconnect();
+		client = await wire(socketPath());
+		const locations = workerLocationFrame(resolveLocations());
+		client.send("prompt", { type: "prompt", activeSessionId, message: "open first" }, undefined, locations);
+		client.send("attach", { type: "attach", activeSessionId, window: true }, ["attach"], locations);
+		client.send("ordered", { type: "list" });
+		expect(await client.read()).toMatchObject({ id: "ordered", success: true });
+		expect(launch).toHaveBeenCalledTimes(1);
+		held.resolve();
+		let attached: unknown, prompt: unknown;
+		while (!attached || !prompt) {
+			const frame = (await client.read()) as { type?: string; id: string; bindingId: string };
+			if (frame.type === "terminal_reserved") {
+				client.sendFrame({
+					type: "terminal_capabilities",
+					bindingId: frame.bindingId,
+					columns: 80,
+					rows: 24,
+					kittyProtocolActive: false,
+					modifyOtherKeysActive: false,
+					trueColor: false,
+					hyperlinks: false,
+					images: null,
+				});
+			} else if (frame.id === "prompt") prompt = frame;
+			else if (frame.id === "attach") attached = frame;
+			else throw new Error(`Unexpected frame: ${JSON.stringify(frame)}`);
+		}
+		expect(prompt).toMatchObject({ id: "prompt", success: true });
+		expect(attached).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId: "joined" } });
+		expect(launch).toHaveBeenCalledTimes(2);
+	} finally {
+		held.resolve();
+		client?.close();
+		close.mockRestore();
+		transport.mockRestore();
+	}
+});
+
+it.for(["switch", "rename"] as const)(
+	"uses the established window locations for %s after settings change",
+	async (operation, ctx) => {
+		const settings = join(dir, "selected.json");
+		vi.stubEnv(`${ENV_PREFIX}_SETTINGS_FILE`, settings);
+		ctx.onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		writeFileSync(settings, JSON.stringify({ sessionDir: join(dir, "original") }));
+		const launch = vi.fn(() => sessionChild());
+		await start(launch);
+		const source = await openTranscript(transcript("source"));
+		const target = await openTranscript(transcript("target"));
+		const client = await wire(socketPath());
+		try {
+			const bindingId = await bind(client, source, "source");
+			writeFileSync(settings, operation === "rename" ? "{" : JSON.stringify({ sessionDir: join(dir, "changed") }));
+			const moved = moveFrom(
+				launch.mock.results[0]!.value,
+				bindingId,
+				"operation",
+				operation === "switch"
+					? { type: "switch", targetId: target.activeSessionId }
+					: { type: "rename", name: "renamed" },
+			);
+			if (operation === "switch") {
+				await Promise.all([
+					finishWireMove(client, "operation", "target"),
+					moved.then((frame) => {
+						expect(frame).toMatchObject({ success: true });
+					}),
+				]);
+			}
+			expect(await moved).toMatchObject({ success: true });
+		} finally {
+			client.close();
+		}
+	},
+);
+
 it("pauses the move open budget for the shown target question and drops retired source keys after commit", async () => {
 	const admitted: string[] = [];
 	const targetOpen = Promise.withResolvers<{ child: ChildProcess; id: string; activeSessionId: string }>();

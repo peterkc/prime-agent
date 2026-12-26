@@ -148,6 +148,7 @@ describe("InteractiveMode keeps collapsed paste content when it moves a draft", 
 	test("when queued messages are restored above it", () => {
 		const editor = new Editor(ui, getEditorTheme());
 		const host = {
+			options: {},
 			editor,
 			clearAllQueues: () => ({ steering: [], followUp: ["queued follow-up"] }),
 			updatePendingMessagesDisplay() {},

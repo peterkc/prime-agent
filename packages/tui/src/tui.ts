@@ -654,6 +654,9 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.terminal.beginRender?.() === false) return;
 		try {
 			this.doRender();
+		} catch (error) {
+			if (!this.terminal.reportPresentationError) throw error;
+			this.terminal.reportPresentationError(error);
 		} finally {
 			this.terminal.endRender?.();
 		}

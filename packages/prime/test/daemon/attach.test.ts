@@ -67,6 +67,7 @@ async function fixture(
 		clipboardImage?: true;
 		seedHistory?: false;
 		hostedChild?: true;
+		regular?: true;
 	} = {},
 ) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
@@ -343,6 +344,7 @@ async function fixture(
 		JSON.stringify({
 			...JSON.parse(readFileSync(settingsPath, "utf8")),
 			compaction: { enabled: false, keepRecentTokens: 1 },
+			...(options.regular ? { tuiMode: "regular" } : {}),
 			...(options.retryWitness
 				? { retry: { enabled: true, maxRetries: 1, baseDelayMs: 30_000, provider: { maxRetries: 0 } } }
 				: {}),
@@ -602,6 +604,7 @@ export default (pi) => {
 		releaseBeforeStart,
 		releaseCompaction,
 		shellBarrier: `${origin}/before-start`,
+		messageBarrier: `${origin}/switch-entered`,
 		toolStarted: toolStarted.promise,
 		childTurn: childTurn.promise,
 		parentTurn: parentTurn.promise,
@@ -689,6 +692,488 @@ it("reattaches during streaming with one current partial and displays host exten
 			),
 	).toHaveLength(1);
 });
+
+// The held start is a no-change guard against seeding a duplicate component.
+it.for(["message_start", "message_update", "message_end"] as const)(
+	"presents the headless assistant once when the first window attaches at %s",
+	async (boundary, ctx) => {
+		const f = await fixture(ctx);
+		const text = boundary === "message_end" ? "held answer" : "split";
+		writeFileSync(
+			join(f.env[ENV_AGENT_DIR], "extensions", "held-message.js"),
+			`
+			export default (pi) => {
+				let armed = false;
+				pi.on("before_agent_start", (event) => { armed = event.prompt === ${JSON.stringify(text)}; });
+				pi.on(${JSON.stringify(boundary)}, async ({ message }) => {
+					if (message.role !== "assistant" || !armed) return;
+					armed = false;
+					await fetch(${JSON.stringify(f.messageBarrier)});
+				});
+			};
+		`,
+		);
+		await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+		await f.send({ type: "prompt", activeSessionId: f.activeSessionId, message: text });
+		await f.switchEntered;
+		const window = cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], {
+			PI_PROGRAM_STATUS: "1",
+		});
+		await window.rendered(completeWindowRepaint);
+		if (boundary === "message_update") {
+			const firstPaint = window.output().match(completeWindowRepaint)![0];
+			expect(firstPaint).toContain("stream-first");
+			expect(firstPaint).toContain("Working");
+			expect(window.output()).toContain("state=working");
+		}
+		f.releaseSwitch.resolve();
+		f.releaseStream.resolve();
+		await f.wait();
+		await window.disconnect();
+		const reopened = terminal(f, f.path);
+		await reopened.rendered(completeWindowRepaint);
+		const answer = boundary === "message_end" ? "answer-held answer" : "stream-first stream-last";
+		expect(reopened.output().match(completeWindowRepaint)![0].split(answer)).toHaveLength(2);
+	},
+);
+
+it("shows each hosted startup warning once in each complete paint", async (ctx) => {
+	const f = await fixture(ctx);
+	const agent = f.env[ENV_AGENT_DIR];
+	writeFileSync(join(agent, "models.json"), "{");
+	writeFileSync(join(agent, "settings.json"), "{");
+	writeFileSync(join(agent, "keybindings.json"), "{");
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	for (let visit = 0; visit < 2; visit++) {
+		const window = terminal(f, f.path);
+		await window.rendered(completeWindowRepaint);
+		const paint = window.output().match(completeWindowRepaint)![0];
+		for (const warning of ["Invalid settings file", "models.json error:", "Invalid keybindings file"]) {
+			expect(paint.split(warning), paint).toHaveLength(2);
+		}
+		await window.disconnect();
+	}
+});
+
+it("returns the cursor below the last regular-screen paint on exit", async (ctx) => {
+	const f = await fixture(ctx, { regular: true });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	const before = window.output().length;
+	window.send("/quit\r");
+	await expect(window.exit).resolves.toEqual([0, null]);
+	expect(window.output().slice(before)).toMatch(/\x1b\[999;1H\r+\n[\s\S]*\x1b\[\?1049l/);
+});
+
+it("resends the title and blocked status on a newly attached terminal", async (ctx) => {
+	const f = await fixture(ctx, { sourceName: "named headless window" });
+	const window = terminal(f, f.path);
+	await window.rendered(completeWindowRepaint);
+	expect.soft(window.output()).toContain("\x1b]0;pi-agent - named headless window - ");
+	window.send("ask-dialog\r");
+	await window.rendered("Fixture first question");
+	await window.disconnect();
+	const reopened = cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], {
+		PI_PROGRAM_STATUS: "1",
+	});
+	await reopened.rendered("Fixture first question");
+	expect(reopened.output()).toContain("state=blocked");
+});
+
+it.for(["draw", "key", "opening key"] as const)(
+	"detaches just the window on a hosted %s error",
+	async (boundary, ctx) => {
+		const f = await fixture(ctx);
+		const reason = `fixture ${boundary} failure`;
+		writeFileSync(
+			join(f.env[ENV_AGENT_DIR], "extensions", "error-window.js"),
+			`
+		export default (pi) => {
+			const question = async (event, ctx) => {
+				if (!ctx.hasUI) return;
+				let armed = true;
+				const fail = () => {
+					if (!armed) return;
+					armed = false;
+					throw new Error(${JSON.stringify(`${reason}    ${"x".repeat(300)}\nSECOND LINE`)});
+				};
+				if (${boundary === "opening key"}) {
+					await ctx.ui.custom((_ui, _theme, _keys, done) => ({
+						render: () => ["Fixture opening input"], invalidate() {},
+						handleInput: () => { try { fail(); } finally { done(); } },
+					}));
+				} else {
+					await ctx.ui.custom((_ui, _theme, _keys, done) => ({
+						render: () => { if (${boundary === "draw"}) fail(); return ["Fixture failure input"]; },
+						invalidate() {}, handleInput: () => { fail(); done(); },
+					}));
+					ctx.ui.setWidget("fixture-dialog-done", ["Fixture failure cleared"]);
+				}
+			};
+			if (${boundary === "opening key"}) pi.on("session_start", question);
+			else pi.registerCommand("test-window-failure", { handler: question });
+		};
+	`,
+		);
+		const root = (await f.send({
+			type: "create",
+			cwd: f.dir,
+			model: "local/echo",
+			name: "window-failure",
+		})) as Descriptor & {
+			workerPid: number;
+		};
+		const original = f.workers.get(root.workerPid)!;
+		if (boundary === "opening key") {
+			const exited = once(original, "exit");
+			original.kill("SIGKILL");
+			await exited;
+		}
+		const window = terminal(f, f.path, root.activeSessionId);
+		if (boundary === "opening key") {
+			await window.rendered("Fixture opening input");
+			window.send("\r");
+		} else {
+			await window.rendered(completeWindowRepaint);
+			window.send("/test-window-failure\r");
+			if (boundary === "key") {
+				await window.rendered("Fixture failure input");
+				window.send("\r");
+			}
+		}
+		await window.exit;
+		expect(window.output()).toContain(reason);
+		expect(window.output()).not.toContain("SECOND LINE");
+		expect(window.output()).toContain("The session still runs.");
+		if (boundary === "opening key") return;
+		expect(await f.send({ type: "list" })).toMatchObject({
+			sessions: expect.arrayContaining([
+				expect.objectContaining({
+					activeSessionId: root.activeSessionId,
+					workerPid: root.workerPid,
+					state: "running",
+				}),
+			]),
+		});
+		const reopened = terminal(f, f.path, root.activeSessionId);
+		await reopened.rendered("Fixture failure input");
+		reopened.send("\r");
+		await reopened.rendered("Fixture failure cleared");
+		const since = reopened.output().length;
+		reopened.send("after window error\r");
+		await reopened.rendered("answer-after window error", since);
+	},
+);
+
+it("returns hosted queued input to the draft before aborting for tree navigation", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	window.send("queued tree input\r");
+	await window.rendered("queued tree input");
+	const since = window.output().length;
+	window.send("/tree\r");
+	await window.rendered(/(?:assistant:|No entries in session)[\s\S]*\x1b\[\?2026l/, since);
+	window.send("\x1b[A\r");
+	await window.rendered(/Summarize branch\?|Already at this point/, since);
+	expect(window.output().slice(since)).toContain("Summarize branch?");
+	window.send("\r");
+	const nav = /Navigated to selected point|Navigation cancelled|Navigation failed|Cannot navigate/;
+	await window.rendered(nav, since);
+	await f.wait();
+	expect.soft(window.output().slice(since)).toContain("Navigated to selected point");
+	expect(f.calls).toEqual(["saved", "split"]);
+	await window.disconnect();
+	const reopened = terminal(f, f.path);
+	await reopened.rendered(completeWindowRepaint);
+	expect(reopened.output()).toContain("queued tree input");
+});
+
+it("leaves the hosted run and queue alone when tree navigation cannot restore the draft", async (ctx) => {
+	const f = await fixture(ctx);
+	const arm = join(f.dir, "fail-editor-restore");
+	writeFileSync(arm, "");
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "fixture-restore.js"),
+		`
+		import { existsSync } from "node:fs";
+		import { CustomEditor } from "@earendil-works/pi-coding-agent";
+		export default (pi) => pi.registerCommand("fixture-editor", { handler: (_args, ctx) => {
+			class FailingEditor extends CustomEditor {
+				setText(value) {
+					if (value.includes("queued tree input") && existsSync(${JSON.stringify(arm)})) throw new Error("fixture draft rejected");
+					super.setText(value);
+				}
+			}
+			ctx.ui.setEditorComponent((...args) => new FailingEditor(...args));
+			ctx.ui.setWidget("failure-armed", ["Fixture setter armed"]);
+		} });
+	`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("/fixture-editor\r");
+	await window.rendered("Fixture setter armed");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	window.send("queued tree input\r");
+	await window.rendered("queued tree input");
+	const since = window.output().length;
+	window.send("/tree\r");
+	await window.rendered(/(?:assistant:|No entries in session)[\s\S]*\x1b\[\?2026l/, since);
+	window.send("\x1b[A\r");
+	await window.rendered(/Summarize branch\?|Already at this point/, since);
+	expect(window.output().slice(since)).toContain("Summarize branch?");
+	window.send("\r");
+	const nav =
+		/fixture draft rejected|Navigated to selected point|Navigation cancelled|Navigation failed|Cannot navigate/;
+	await window.rendered(nav, since);
+	expect(window.output().slice(since)).toContain("fixture draft rejected");
+	expect(f.calls).toEqual(["saved", "split"]);
+	expect(SessionManager.open(f.root.sessionPath).getBranch().at(-1)).toMatchObject({
+		type: "message",
+		message: { role: "user" },
+	});
+	rmSync(arm);
+	const retry = window.output().length;
+	window.send("\x1b[1;3A");
+	await window.rendered(/Restored 1 queued message|No queued messages to restore/, retry);
+	expect(window.output().slice(retry)).toContain("Restored 1 queued message");
+	f.releaseStream.resolve();
+	await f.wait();
+	expect(f.calls).toEqual(["saved", "split"]);
+});
+
+it.for(["abort", "shutdown"] as const)("uses the hosted extension shortcut context for %s", async (action, ctx) => {
+	const f = await fixture(ctx);
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "test-shortcut.js"),
+		`
+		export default (pi) => pi.registerShortcut("alt+g", { description: "Hosted shortcut fixture", handler: (ctx) => {
+			ctx.${action}();
+		} });
+	`,
+	);
+	await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+	const window = terminal(f, f.path);
+	await window.rendered("answer-saved");
+	window.send("split\r");
+	await window.rendered("stream-first");
+	if (action === "abort") {
+		window.send("held by shortcut\r");
+		await window.rendered("held by shortcut");
+		window.send("\x1b[103;3u");
+		await window.rendered(/Operation aborted|Run stopped|answer-held by shortcut/);
+		await f.wait();
+		expect.soft(f.calls).toEqual(["saved", "split"]);
+		const hold = `${f.root.sessionPath}.held-inputs.json`;
+		expect(existsSync(hold)).toBe(true);
+		expect(JSON.parse(readFileSync(hold, "utf8"))).toMatchObject({ paused: true });
+	} else {
+		window.send("\x1b[103;3u");
+		// A subsequent input witness orders the shortcut ahead of the provider release, even on the unfixed code.
+		window.send("shortcut sent");
+		await window.rendered(/shortcut sent|PTY attributes restored/);
+		f.releaseStream.resolve();
+		await expect(window.exit).resolves.toEqual([0, null]);
+		await f.wait();
+		const reopened = terminal(f, f.path);
+		await reopened.rendered(completeWindowRepaint);
+		reopened.send("\x15first reopened prompt\r");
+		await reopened.rendered("answer-first reopened prompt");
+		await f.wait();
+		reopened.send("second reopened prompt\r");
+		await reopened.rendered("answer-second reopened prompt");
+	}
+});
+
+it("queries an image terminal again after committing the window-first open", async (ctx) => {
+	const f = await fixture(ctx, { regular: true });
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "opening-colors.js"),
+		`
+		export default (pi) => pi.on("session_start", async (_event, ctx) => {
+			if (ctx.hasUI) await ctx.ui.select("The query fixture can continue", ["Continue"]);
+		});
+	`,
+	);
+	const client = await f.connect();
+	client.send(
+		"window-first",
+		{
+			type: "create",
+			cwd: f.dir,
+			name: "initial profile",
+			model: "local/echo",
+			window: true,
+		},
+		["attach"],
+		f.locations,
+	);
+	const { bindingId } = (await client.read()) as { bindingId: string };
+	client.sendFrame({
+		type: "terminal_capabilities",
+		bindingId,
+		columns: 100,
+		rows: 35,
+		trueColor: true,
+		hyperlinks: false,
+		images: "iterm2",
+		kittyProtocolActive: false,
+		modifyOtherKeysActive: false,
+	});
+	const colorQuery = "\x1b]11;?\x07";
+	const cellQuery = "\x1b[16t";
+	const replyTo = (output: string) => {
+		const bytes = [];
+		if (output.includes(colorQuery)) bytes.push("\x1b]11;rgb:ff/ff/ff\x07", "\x1b[?1;2c");
+		if (output.includes(cellQuery)) bytes.push("\x1b[6;20;10t");
+		const encoded = bytes.map((text) => Buffer.from(text).toString("base64"));
+		if (encoded.length)
+			client.sendFrame({ type: "terminal_input", bindingId, bytes: encoded.length === 1 ? encoded[0] : encoded });
+	};
+	let before = "";
+	for (;;) {
+		const frame = (await client.read()) as WorkerOutbound;
+		if (frame.type === "terminal_question" && frame.shown) {
+			client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: frame.sequence });
+			client.sendFrame({ type: "terminal_input", bindingId, bytes: "DQ==" });
+		} else if (frame.type === "terminal_output") {
+			const output = Buffer.from(frame.bytes, "base64").toString();
+			before += output;
+			replyTo(output);
+		} else if (frame.type === undefined) {
+			expect(frame).toMatchObject({ id: "window-first", success: true });
+			break;
+		}
+	}
+	expect(before).toContain(cellQuery);
+	expect(before).toContain(colorQuery);
+	const after = await wirePaint(client, /\x1b\[\?2026l/);
+	replyTo(after);
+	expect.soft(after).toContain(cellQuery);
+	expect(after).toContain(colorQuery);
+});
+
+it.for(["pair", "system", "in-memory", "missing"] as const)(
+	"keeps %s theme behavior across hosted activation",
+	async (kind, ctx) => {
+		const f = await fixture(ctx);
+		const agent = f.env[ENV_AGENT_DIR];
+		const settings = join(agent, "settings.json");
+		writeFileSync(
+			settings,
+			JSON.stringify({
+				...JSON.parse(readFileSync(settings, "utf8")),
+				theme:
+					kind === "pair"
+						? "activation-light/activation-dark"
+						: kind === "missing"
+							? "missing-activation-theme"
+							: "system",
+			}),
+		);
+		const themes = join(agent, "themes");
+		mkdirSync(themes);
+		const builtin = JSON.parse(
+			readFileSync(new URL("../../../coding-agent/src/modes/interactive/theme/light.json", import.meta.url), "utf8"),
+		);
+		for (const [name, color] of [
+			["activation-light", "#234567"],
+			["activation-dark", "#765432"],
+		]) {
+			writeFileSync(
+				join(themes, `${name}.json`),
+				JSON.stringify({ ...builtin, name, colors: { ...builtin.colors, success: color } }),
+			);
+		}
+		writeFileSync(
+			join(agent, "extensions", "activation-theme.js"),
+			`
+		export default (pi) => {
+			pi.registerCommand("activation-set-memory", { handler: (_args, ctx) => {
+				ctx.ui.setTheme(ctx.ui.getTheme("activation-light"));
+				ctx.ui.setWidget("activation", [ctx.ui.theme.fg("success", "activation memory set")]);
+			} });
+			pi.registerCommand("activation-probe", { handler: (args, ctx) => {
+				ctx.ui.setWidget("activation", [ctx.ui.theme.fg("success", "activation sample " + args)]);
+			} });
+		};
+	`,
+		);
+		await f.send({ type: "restart", activeSessionId: f.activeSessionId });
+		const open = (trueColor = "1") =>
+			cliTerminal(f, ["daemon", "attach", f.activeSessionId, "--socket", f.path], { PI_TRUE_COLOR: trueColor });
+		const colors = (light: boolean) => {
+			const [foreground, background] = light ? ["00/00/00", "ff/ff/ff"] : ["ff/ff/ff", "00/00/00"];
+			return `\x1b]10;rgb:${foreground}\x07\x1b]11;rgb:${background}\x07\x1b[?1;2c`;
+		};
+		const probe = async (window: ReturnType<typeof open>, name: string, before: string) => {
+			// One grouped read can handle a command before the color query's promise continuation runs.
+			// A paint triggered by that read orders the next command after the replies have been processed.
+			const ordered = window.output().length;
+			window.send(`${before}/activation-probe ready-${name}\r`);
+			await window.rendered(`activation sample ready-${name}`, ordered);
+			const since = window.output().length;
+			window.send(`/activation-probe ${name}\r`);
+			const sample = `activation sample ${name}`;
+			await window.rendered(sample, since);
+			return window
+				.output()
+				.slice(since)
+				.match(new RegExp(`\\x1b\\[[0-9;]*m${sample}`))?.[0];
+		};
+		const light = "\x1b[38;2;35;69;103m";
+		const dark = "\x1b[38;2;118;84;50m";
+		const warning = 'Failed to load theme "missing-activation-theme"';
+		const first = open();
+		await first.rendered(completeWindowRepaint);
+		const firstPaint = first.output().match(/\x1b\[\?2026h\x1b\[2J[\s\S]*?\x1b\[\?2026l/)![0];
+		// Answer the foreground keyboard-protocol query before replying to the worker’s color query.
+		first.send("\x1b[?1;2c");
+		if (kind === "in-memory") {
+			first.send("/activation-set-memory\r");
+			await first.rendered("activation memory set");
+		}
+		const firstSample = await probe(first, "first", colors(true));
+		const closeAt = first.output().length;
+		first.send("/quit\r");
+		await expect(first.exit).resolves.toEqual([0, null]);
+		const closing = first.output().slice(closeAt);
+		expect(closing).toContain("\x1b[?2031l");
+		expect(closing).not.toContain("\x1b[?2031h");
+		const second = open(kind === "in-memory" ? "0" : "1");
+		await second.rendered(completeWindowRepaint);
+		const secondPaint = second.output().match(/\x1b\[\?2026h\x1b\[2J[\s\S]*?\x1b\[\?2026l/)![0];
+		// Answer the foreground keyboard-protocol query before replying to the worker’s color query.
+		second.send("\x1b[?1;2c");
+		const secondSample = await probe(second, "second", colors(false));
+		if (kind === "pair") {
+			expect(firstSample).toContain(light);
+			expect(secondSample).toContain(dark);
+		} else if (kind === "in-memory") {
+			expect(firstSample).toContain(light);
+			expect(secondSample).toContain(light);
+		} else if (kind === "missing") {
+			expect(firstPaint.split(warning)).toHaveLength(2);
+			expect(secondPaint.split(warning)).toHaveLength(2);
+		} else {
+			const from = second.output().length;
+			second.send("\x1b[?997;2n");
+			await second.rendered("\x1b]11;?\x07", from);
+			const thirdSample = await probe(second, "third", colors(true));
+			expect(secondSample).toBeDefined();
+			expect(firstSample?.split("activation sample")[0]).toBe(thirdSample?.split("activation sample")[0]);
+			expect(secondSample?.split("activation sample")[0]).not.toBe(thirdSample?.split("activation sample")[0]);
+			// System appearance syncing before and after reattach is an unchanged guard. The activation query
+			// is new; ensure its notification setup precedes the first query to the late-bound window.
+			expect(first.output().indexOf("\x1b[?2031h")).toBeLessThan(first.output().indexOf("\x1b]11;?\x07"));
+		}
+	},
+);
 
 it.for(["create", "reopen"] as const)(
 	"reserves a window before %s and admits only the startup question",

@@ -8,6 +8,7 @@ import {
 	buildSessionContext,
 	builtInExtensions,
 	type CreateAgentSessionOptions,
+	collectSettingsDiagnostics,
 	createAgentSession,
 	createAgentSessionServices,
 	deleteSessionFile,
@@ -408,9 +409,14 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		});
 		const lastModelChange = () => sessionManager.getBranch().findLast((entry) => entry.type === "model_change")?.id;
 		const startupModelChange = modelFallbackMessage && lastModelChange();
-		const hostedRuntime = new AgentSessionRuntime(session, services, async () => {
-			throw new Error("Hosted session replacement is not supported");
-		});
+		const hostedRuntime = new AgentSessionRuntime(
+			session,
+			services,
+			async () => {
+				throw new Error("Hosted session replacement is not supported");
+			},
+			[...services.diagnostics, ...collectSettingsDiagnostics(services.settingsManager)],
+		);
 		runtime = hostedRuntime;
 		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
 			session.setSessionName(descriptor.name);
@@ -608,7 +614,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					signal: presentationLifetime.signal,
 					startupQuestion: (shown) => terminal.showStartupQuestion(shown),
 					finishStartup: () => terminal.finishStartup(),
-					windowSignal: () => terminal.liveBinding?.signal,
+					windowSignal: () => terminal.bindingSignal,
 					moveDialogSignal: () => options.moveDialogSignal?.(),
 					runDialogSignal: () => runDialogs.signal,
 					operate: (operation) => {

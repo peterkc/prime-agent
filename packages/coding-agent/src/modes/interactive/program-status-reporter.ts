@@ -89,9 +89,9 @@ export class ProgramStatusReporter {
 	}
 
 	/** Forget the previous session's run, for example after switching sessions. */
-	reset(): void {
-		this.runActive = false;
-		this.compacting = false;
+	reset(runActive = false, compacting = false): void {
+		this.runActive = runActive;
+		this.compacting = compacting;
 		this.runResult = { state: "done" };
 		this.restingStatus = { state: "idle" };
 		this.report();
@@ -103,6 +103,12 @@ export class ProgramStatusReporter {
 		if (key === this.lastReport) return;
 		this.lastReport = key;
 		this.getTerminal().setProgramStatus(status);
+	}
+
+	/** Send the current state to a different terminal even when the state has not changed. */
+	reportAgain(): void {
+		this.lastReport = undefined;
+		this.report();
 	}
 
 	private currentStatus(): ProgramStatus {

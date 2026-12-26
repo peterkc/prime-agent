@@ -173,6 +173,7 @@ export type FamilyRequest =
 	  };
 export const TERMINAL_INPUT_BYTES = 1024 * 1024;
 export const TERMINAL_INPUT_EVENTS = 4096;
+export const TERMINAL_CLOSE_REASON_CHARS = 256;
 export const TERMINAL_OUTPUT_BYTES = 16 * 1024;
 export const TERMINAL_LINE_BYTES = 2 * 1024 * 1024;
 export const TERMINAL_BACKLOG_BYTES = 64 * 1024 * 1024;
@@ -343,7 +344,7 @@ const terminalClosed = Type.Object(
 	{
 		...terminalBinding,
 		type: Type.Literal("terminal_closed"),
-		reason: Type.Optional(Type.String({ maxLength: 256 })),
+		reason: Type.Optional(Type.String({ maxLength: TERMINAL_CLOSE_REASON_CHARS })),
 	},
 	{ additionalProperties: false },
 );

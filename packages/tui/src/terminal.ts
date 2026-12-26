@@ -89,6 +89,8 @@ export interface Terminal {
 	/** An injected terminal can skip a draw and schedule the current state when it can accept one. */
 	beginRender?(): boolean;
 	endRender?(): void;
+	/** An injected terminal can isolate presentation errors from the session it displays. */
+	reportPresentationError?(error: unknown): void;
 
 	// Start the terminal with input and resize handlers
 	start(onInput: (data: string) => void, onResize: () => void): void;
