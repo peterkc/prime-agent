@@ -66,6 +66,7 @@ async function fixture(
 		sourceName?: string;
 		hostedModels?: true;
 		clipboardImage?: true;
+		holdClipboard?: true;
 		seedHistory?: false;
 		hostedChild?: true;
 		regular?: true;
@@ -94,22 +95,7 @@ async function fixture(
 	const trace = join(dir, "extension.log");
 	const clipboardImage = options.clipboardImage ? testPng(1, 1) : undefined;
 	const clipboardAddon = join(dir, "clipboard-addon.cjs");
-	if (clipboardImage)
-		writeFileSync(
-			clipboardAddon,
-			`
-		const extensions = require("node:module")._extensions;
-		const load = extensions[".node"];
-		extensions[".node"] = (module, file) => {
-			if (!/(?:darwin|win32|linux)-platform(?:-x11)?\\.node$/.test(file)) return load(module, file);
-			module.exports = {
-				getText: async () => null,
-				getFilePaths: async () => null,
-				getImage: async () => Buffer.from(${JSON.stringify(clipboardImage)}, "base64"),
-			};
-		};
-	`,
-		);
+
 	const env = {
 		HOME: dir,
 		TMPDIR: dir,
@@ -128,12 +114,19 @@ async function fixture(
 	const compactionStarted = Promise.withResolvers<void>();
 	const compactionCommitted = Promise.withResolvers<void>();
 	const switchEntered = Promise.withResolvers<void>();
+	const clipboardEntered = Promise.withResolvers<void>();
 	const calls: string[] = [];
 	const toolLists = new Map<string, string[]>();
 	const promptImages = new Map<string, string[]>();
 	const routed: Array<{ route: string; model: string; effort?: string | number }> = [];
 	const workerErrors = new Map<number, string>();
 	const provider = createServer(async (incoming, response) => {
+		if (incoming.url === "/clipboard") {
+			clipboardEntered.resolve();
+			await releaseBeforeStart.promise;
+			response.end();
+			return;
+		}
 		if (incoming.url === "/before-start") {
 			await releaseBeforeStart.promise;
 			response.end();
@@ -311,6 +304,25 @@ async function fixture(
 	});
 	mkdirSync(join(agent, "extensions"), { recursive: true });
 	const origin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
+	if (clipboardImage)
+		writeFileSync(
+			clipboardAddon,
+			`
+		const extensions = require("node:module")._extensions;
+		const load = extensions[".node"];
+		extensions[".node"] = (module, file) => {
+			if (!/(?:darwin|win32|linux)-platform(?:-x11)?\\.node$/.test(file)) return load(module, file);
+			module.exports = {
+				getText: async () => null,
+				getFilePaths: async () => null,
+				getImage: async () => {
+					if (${options.holdClipboard === true}) await fetch(${JSON.stringify(`${origin}/clipboard`)});
+					return Buffer.from(${JSON.stringify(clipboardImage)}, "base64");
+				},
+			};
+		};
+	`,
+		);
 	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
 		agentMessageTransport: "native",
 	});
@@ -631,6 +643,7 @@ export default (pi) => {
 		compactionReportBarrier: `${origin}/compaction-committed`,
 		releaseCompactionReport,
 		switchEntered: switchEntered.promise,
+		clipboardEntered: clipboardEntered.promise,
 		releaseSwitch,
 		workers,
 	};
@@ -3868,6 +3881,143 @@ it.for(["answer", "complete before activation", "refuse"] as const)(
 			expect(f.promptImages.get(expected)).toEqual(
 				outcome === "refuse" ? [] : [`data:image/png;base64,${f.clipboardImage}`],
 			);
+		} finally {
+			send.mockRestore();
+			hold.mockRestore();
+		}
+	},
+);
+
+it.for(["target refusal", "source refusal", "target clipboard", "source clipboard", "uncontended"] as const)(
+	"preserves composer changes across a parked move: %s",
+	async (scenario, ctx) => {
+		const clipboard = scenario.endsWith("clipboard");
+		const targetSide = scenario.startsWith("target");
+		const f = await fixture(ctx, {
+			holdSwitch: true,
+			clipboardImage: true,
+			...(clipboard && { holdClipboard: true }),
+		});
+		const target = (await f.send({ type: "create", cwd: f.dir, message: "park target history" })) as Descriptor & {
+			workerPid: number;
+		};
+		await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+		const refused = scenario === "target refusal" || scenario === "source refusal";
+		const inspectRoot = targetSide ? target.activeSessionId : f.activeSessionId;
+		if (refused) await f.send({ type: "abort", activeSessionId: inspectRoot });
+		const own = "target draft already there";
+		let window = terminal(f, f.path, inspectRoot);
+		await window.rendered(targetSide ? "answer-park target history" : "answer-saved");
+		let refusedText: string | undefined;
+		if (refused) {
+			await window.rendered("Paused · Send a prompt to resume");
+			const path = await pasteFixtureImage(f, window, "hold input hook");
+			refusedText = `hold input hook ${path}`;
+			await window.rendered("pi-clipboard-");
+			window.send("\r");
+			await window.rendered("Waiting in input hook");
+		}
+		if (targetSide) {
+			window.send(own);
+			await window.rendered(own);
+			if (clipboard) {
+				window.send("\x16");
+				await f.clipboardEntered;
+			}
+			await window.disconnect();
+			window = terminal(f, f.path);
+			await window.rendered("answer-saved");
+		}
+		window.send(`/resume ${target.activeSessionId}\r`);
+		await f.switchEntered;
+		// In the clipboard rows the later path ends in the exact text the source parked.
+		const draft = clipboard ? "png" : "parked outgoing draft";
+		window.send(draft);
+		await window.rendered(draft);
+		if (scenario === "source clipboard") {
+			window.send("\x16");
+			await f.clipboardEntered;
+		}
+
+		const targetChild = f.workers.get(target.workerPid)!;
+		const events: EventEmitter = targetChild;
+		const dispatch = targetChild.send.bind(targetChild);
+		const emit = events.emit.bind(events);
+		const prepared = Promise.withResolvers<Reply>();
+		let requestId: string | undefined;
+		const send = vi.spyOn(targetChild, "send").mockImplementation((frame, ...args) => {
+			const request = frame as WorkerRequest;
+			if (request.command?.type === "prepare_terminal_move") requestId = request.id;
+			return dispatch(frame, ...args);
+		});
+		const hold = vi.spyOn(events, "emit").mockImplementation((event, ...args: unknown[]) => {
+			const reply = args[0] as Reply | undefined;
+			if (event === "message" && requestId && reply?.id === requestId) {
+				prepared.resolve(reply);
+				return true;
+			}
+			return emit(event, ...args);
+		});
+		try {
+			f.releaseSwitch.resolve();
+			const acceptance = await Promise.race([
+				prepared.promise,
+				window.exit.then(() => {
+					throw new Error(window.output());
+				}),
+			]);
+			expect(acceptance).toMatchObject({ success: true });
+			if (refused) await f.send({ type: "abort", activeSessionId: inspectRoot });
+			if (clipboard) {
+				const written = Promise.withResolvers<void>();
+				const watcher = watch(f.dir, () => {
+					if (readdirSync(f.dir).some((name) => name.startsWith("pi-clipboard-"))) written.resolve();
+				});
+				try {
+					f.releaseBeforeStart.resolve();
+					await written.promise;
+				} finally {
+					watcher.close();
+				}
+			}
+			if (targetSide) await window.disconnect();
+			hold.mockRestore();
+			emit("message", acceptance);
+			f.releaseBeforeStart.resolve();
+			if (!targetSide) {
+				await window.rendered("Session changed.");
+				window.send("\r");
+				await window.rendered(`answer-${draft}`);
+				await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });
+				expect(f.calls.filter((text) => text === draft)).toEqual([draft]);
+			}
+			const reopened = terminal(f, f.path, inspectRoot);
+			await reopened.rendered(completeWindowRepaint);
+			const screen = reopened.output();
+			const image = `data:image/png;base64,${f.clipboardImage}`;
+			if (scenario === "uncontended") {
+				expect(screen).not.toContain(draft);
+				reopened.send("\x04");
+				expect(await reopened.exit).toEqual([0, null]);
+			} else {
+				expect(screen).toContain(draft);
+				if (targetSide) expect(screen).toContain(own);
+				if (refused) expect(screen).toContain("hold input hook");
+				expect(screen).toContain("pi-clipboard-");
+				const path = readdirSync(f.dir).find((name) => name.startsWith("pi-clipboard-"))!;
+				const kept = [
+					refusedText,
+					targetSide ? own : undefined,
+					clipboard ? `${draft} ${join(f.dir, path)}` : draft,
+				]
+					.filter(Boolean)
+					.join("\n");
+				reopened.send("\r");
+				await reopened.rendered(refused ? "answer-hold input hook" : `answer-${targetSide ? own : draft}`);
+				await f.send({ type: "wait_for_idle", activeSessionId: inspectRoot });
+				expect(f.calls.at(-1)).toBe(kept);
+				expect(f.promptImages.get(kept)).toEqual([image]);
+			}
 		} finally {
 			send.mockRestore();
 			hold.mockRestore();

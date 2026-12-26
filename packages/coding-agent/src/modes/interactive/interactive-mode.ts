@@ -766,7 +766,7 @@ export class InteractiveMode {
 	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
 	private hostedUI?: ExtensionUIContext;
 	private hostedAttached = true;
-	private hostedMoving = false;
+	private hostedMoving?: { parkedText?: string };
 	private startupQuestion?: Component;
 	private startingHostedExtensions = false;
 	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
@@ -2554,41 +2554,54 @@ export class InteractiveMode {
 		return AbortSignal.any(signals);
 	}
 
-	/** The same resident composer survives a failed window move; this reads its draft without consuming it. */
-	getHostedWindowDraft(): HostedWindowDraft {
-		const text = this.editor.getExpandedText?.() ?? this.editor.getText();
+	private hostedComposerText(): string {
+		return this.editor.getExpandedText?.() ?? this.editor.getText();
+	}
+
+	/** Remember exactly what left the source without consuming its draft yet. */
+	parkHostedWindowDraft(): HostedWindowDraft {
+		const text = this.hostedComposerText();
+		if (this.hostedMoving) this.hostedMoving.parkedText = text;
 		return { text, images: [...this.hostedClipboardPaths].filter(([path]) => text.includes(path)) };
 	}
 
-	private undoPreparedHostedMove?: () => void;
+	private preparedHostedDraft?: { before: string; after: string };
+
+	private replaceUnchangedHostedDraft(expected: string, replacement: string): void {
+		if (expected === replacement || this.hostedComposerText() !== expected) return;
+		this.editor.setText(replacement);
+		const remaining = this.hostedComposerText();
+		if (remaining !== expected) {
+			for (const path of this.hostedClipboardPaths.keys()) {
+				if (!remaining.includes(path)) this.hostedClipboardPaths.delete(path);
+			}
+		}
+	}
 
 	/** Ask the target editor before committing the move, with no paint and no image registration. */
 	prepareHostedWindowMove(text: string): void {
-		const editor = this.editor;
-		const current = editor.getExpandedText?.() ?? editor.getText();
-		this.undoPreparedHostedMove = () => {
-			if ((editor.getExpandedText?.() ?? editor.getText()) !== current) editor.setText(current);
-		};
+		const before = this.hostedComposerText();
 		try {
-			editor.setText(current ? `${current}\n${text}` : text);
-		} catch (error) {
-			this.cancelPreparedHostedMove();
-			throw error;
+			this.editor.setText(before ? `${before}\n${text}` : text);
+		} finally {
+			// Keep the editor's normalized result, even if a setter threw after changing it.
+			this.preparedHostedDraft = { before, after: this.hostedComposerText() };
 		}
 	}
 
 	cancelPreparedHostedMove(): void {
-		const undo = this.undoPreparedHostedMove;
-		this.undoPreparedHostedMove = undefined;
+		const prepared = this.preparedHostedDraft;
+		this.preparedHostedDraft = undefined;
+		if (!prepared) return;
 		try {
-			undo?.();
+			this.replaceUnchangedHostedDraft(prepared.after, prepared.before);
 		} catch (error) {
 			console.error("Could not restore the target editor after a refused move:", error);
 		}
 	}
 
 	commitHostedWindowMove(images: HostedWindowDraft["images"], notice: string): void {
-		this.undoPreparedHostedMove = undefined;
+		this.preparedHostedDraft = undefined;
 		for (const [path, mimeType] of images) this.hostedClipboardPaths.set(path, mimeType);
 		this.showStatus(notice);
 	}
@@ -2596,15 +2609,19 @@ export class InteractiveMode {
 	private async moveHostedWindow(
 		operation: Exclude<HostedWindowOperation, { type: "rename" | "rename_file" | "delete_file" }>,
 	): Promise<void> {
-		this.hostedMoving = true;
+		if (this.hostedMoving) {
+			this.showStatus("Session change pending. Input was not sent.");
+			return;
+		}
+		this.hostedMoving = {};
 		try {
 			await this.options.hosted!.operate(operation);
-			this.editor.setText("");
-			this.hostedClipboardPaths.clear();
+			const { parkedText } = this.hostedMoving;
+			if (parkedText !== undefined) this.replaceUnchangedHostedDraft(parkedText, "");
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 		} finally {
-			this.hostedMoving = false;
+			this.hostedMoving = undefined;
 		}
 	}
 

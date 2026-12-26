@@ -981,6 +981,86 @@ it("closes only the window when a refused move cannot finish parking the source"
 	}
 });
 
+it.each(["park times out", "target open fails"] as const)(
+	"keeps a reopened target independent of source parking when %s",
+	async (outcome) => {
+		const parked = Promise.withResolvers<() => void>();
+		const opened = Promise.withResolvers<void>();
+		const source = relayChild(undefined, (child, { id, command }) => {
+			if (command.type !== "park_terminal") return false;
+			const reply = () => child.emit("message", { id, success: true, data: { text: "", images: [] } });
+			if (outcome === "target open fails") reply();
+			parked.resolve(reply);
+			return true;
+		});
+		const stopped = relayChild();
+		let recoveredWork: string | undefined;
+		const reopened = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "open") {
+				expect(command.mode).toBe("reopen");
+				opened.resolve();
+				if (outcome === "target open fails") {
+					child.emit("message", failure(id, new Error("target open failed")));
+					return true;
+				}
+				recoveredWork = "recovered work";
+			}
+			if (command.type === "wait_for_idle") {
+				child.emit("message", { id, success: true, data: { text: recoveredWork } });
+				return true;
+			}
+			return false;
+		});
+		const workers = [source, stopped, reopened];
+		await start(() => workers.shift()!);
+		const from = await openTranscript(transcript("park-source"));
+		const to = await openTranscript(transcript("park-target"));
+		stopped.disconnect();
+		const window = await wire(socketPath());
+		try {
+			const bindingId = await bind(window, from, "park-source");
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			const result = moveFrom(source, bindingId, "park-switch", { type: "switch", targetId: to.activeSessionId });
+			const reservation = (await window.read()) as { bindingId: string };
+			expect(reservation).toMatchObject({ type: "terminal_reserved", id: "park-switch" });
+			const latePark = await parked.promise;
+			await opened.promise;
+			if (outcome === "park times out") {
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(await window.read()).toMatchObject({
+					type: "terminal_closed",
+					bindingId: reservation.bindingId,
+					reason: expect.stringContaining("The session still runs."),
+				});
+				await expect(window.read()).rejects.toThrow("Socket closed before reply");
+				expect(await result).toMatchObject({ success: false });
+				latePark();
+				expect(reopened.connected).toBe(true);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ state: "running" }, { state: "running" }],
+				});
+				expect(await request({ type: "wait_for_idle", activeSessionId: to.activeSessionId })).toEqual({
+					text: "recovered work",
+				});
+			} else {
+				expect(await window.read()).toMatchObject({
+					id: "park-switch",
+					success: false,
+					error: "target open failed",
+				});
+				expect(await result).toMatchObject({ success: false });
+				expect(reopened.connected).toBe(false);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ state: "running" }, { state: "stopped" }],
+				});
+			}
+		} finally {
+			vi.useRealTimers();
+			window.close();
+		}
+	},
+);
+
 it("bounds the close reason when a refused move cannot restore the source", async () => {
 	const restoreError = `restore source: ${"x".repeat(TERMINAL_CLOSE_REASON_CHARS)}`;
 	let restoring = false;

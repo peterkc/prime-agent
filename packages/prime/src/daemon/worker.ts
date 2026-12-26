@@ -919,7 +919,7 @@ export async function serveWorker(channel: WorkerChannel) {
 				case "park_terminal": {
 					if (live?.id !== command.bindingId || !hosted.presentation || !terminal)
 						throw new DaemonError("command_not_dispatched", "Window is no longer attached");
-					const draft = hosted.presentation.getHostedWindowDraft();
+					const draft = hosted.presentation.parkHostedWindowDraft();
 					terminal.retire(command.bindingId);
 					return draft;
 				}

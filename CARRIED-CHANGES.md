@@ -1046,7 +1046,8 @@ still needed, including wiring covered by another entry.
   keeps the native interface in its worker across detach and reattach. It seeds the current assistant
   response before subscribing and shows startup diagnostics once per presentation. Only hosted views
   can create an assistant row from an update or end without a start. A move applies the draft before
-  activating the target window and restores the target's prior text if the reservation ends first. Hosted
+  activating the target window. A failed move restores the prior text only if the target composer has
+  not changed since preparation. A successful move clears the source only if it still holds the parked text. Hosted
   inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
   The coding-agent
   entry point exposes the terminal interface and the existing settings diagnostic collector to Prime.
@@ -1090,7 +1091,7 @@ still needed, including wiring covered by another entry.
   writers, restore stopped and restarted workers, and bind the remote terminal
   and its dialogs to one worker. A move commits only after the target is ready
   and both bindings pass their identity checks. A source park timeout closes the window without
-  reattaching that binding. The native interface replaces
+  reattaching that binding or stopping a target worker that opened successfully. The native interface replaces
   the old projected history and dialog protocol. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
   `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.

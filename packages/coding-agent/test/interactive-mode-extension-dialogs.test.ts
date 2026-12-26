@@ -41,6 +41,8 @@ type DialogMethods = {
 		factory: ((tui: unknown, theme: unknown, keybindings: unknown) => Component) | undefined,
 	): void;
 	resetExtensionUI(): void;
+	prepareHostedWindowMove(text: string): void;
+	cancelPreparedHostedMove(): void;
 };
 
 function createContext(): DialogContext & DialogMethods {
@@ -188,6 +190,31 @@ describe("InteractiveMode extension dialogs", () => {
 		done(true);
 		await expect(result).resolves.toBe(true);
 		expect(context.editor.getText()).toBe(mode === "plain" ? "original draft" : "original draft\nincoming draft");
+	});
+
+	it("does not remove an identical existing tail when the editor refuses the append", () => {
+		const context = createContext();
+		context.editor.setText("target\nmoved");
+		const setter = vi.spyOn(context.editor, "setText").mockImplementation(() => {
+			throw new Error("target refused");
+		});
+		expect(() => context.prepareHostedWindowMove("moved")).toThrow("target refused");
+		context.cancelPreparedHostedMove();
+		expect(setter).toHaveBeenCalledExactlyOnceWith("target\nmoved\nmoved");
+		expect(context.editor.getText()).toBe("target\nmoved");
+	});
+
+	it.each([false, true])("compares the normalized transfer before rollback (concurrent prepend: %s)", (prepend) => {
+		const context = createContext();
+		const write = context.editor.setText;
+		context.editor.setText = (text) => write(text.replaceAll("\t", "    ").replaceAll("\r\n", "\n"));
+		Object.assign(context, { hostedClipboardPaths: new Map() });
+		context.editor.setText("target");
+		context.prepareHostedWindowMove("one\ttwo\r\nthree");
+		expect(context.editor.getText()).toBe("target\none    two\nthree");
+		if (prepend) context.editor.setText(`refused\n${context.editor.getText()}`);
+		context.cancelPreparedHostedMove();
+		expect(context.editor.getText()).toBe(prepend ? "refused\ntarget\none    two\nthree" : "target");
 	});
 
 	// Regression for #9909: a second inline custom component replaced the first one and the first promise never settled.

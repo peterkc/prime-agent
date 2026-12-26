@@ -554,7 +554,8 @@ export async function supervise(
 			}
 			assertAttachment(source);
 		})();
-		return window.parking;
+		// Open owns the target; moveAttachment observes the original park result separately.
+		void window.parking.catch(() => {});
 	}
 	function commitNativeWindow(
 		attachment: Attachment,
@@ -590,10 +591,13 @@ export async function supervise(
 	}
 	async function reserveAndAttachWindow(root: Root, worker: RootWorker, window: WindowRequest) {
 		const binding = reserveNativeWindow(root, worker, window, root.endpoint?.sessionId);
-		await Promise.all([
-			bounded(worker.send({ type: "attach_terminal", bindingId: binding.id }), OPEN_MS, "Worker did not attach"),
-			parkMoveSource(window),
-		]);
+		const ready = bounded(
+			worker.send({ type: "attach_terminal", bindingId: binding.id }),
+			OPEN_MS,
+			"Worker did not attach",
+		);
+		parkMoveSource(window);
+		await ready;
 		return binding;
 	}
 	async function attachNativeWindow(root: Root, socket: Socket, id: string) {
@@ -813,10 +817,8 @@ export async function supervise(
 					},
 				);
 				// Queue open before yielding to the terminal profile reply on the socket.
-				const [result] = await Promise.all([
-					opened as Promise<WorkerOpened>,
-					window?.source && parkMoveSource(window),
-				]);
+				if (window?.source) parkMoveSource(window);
+				const result = (await opened) as WorkerOpened;
 				root.lastError = undefined;
 				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
@@ -1135,13 +1137,17 @@ export async function supervise(
 				({ root: created } = await createRoot({ type: "create", cwd }, undefined, window));
 				target = created;
 			}
-			assertAttachment(source);
 			if (!window.reservation) {
+				assertAttachment(source);
 				const worker = target.worker;
 				if (!worker || target.opening)
 					throw new DaemonError("command_not_dispatched", "Target session is not available");
 				await reserveAndAttachWindow(target, worker, window);
 			}
+			await window.parking;
+			const reservation = window.reservation!;
+			assertAttachment(source);
+			assertAttachment(reservation);
 			const typed = window.draft;
 			const movedDraft = {
 				text: draft && typed?.text ? `${draft}\n${typed.text}` : draft || typed?.text || "",
@@ -1152,7 +1158,6 @@ export async function supervise(
 				: operation.type === "fork"
 					? "Forked into an unnamed session."
 					: "Session changed.";
-			const reservation = window.reservation!;
 			if (movedDraft.text) {
 				await bounded(
 					reservation.worker.send({
@@ -1173,8 +1178,8 @@ export async function supervise(
 					)
 				: error;
 			const { reservation } = window;
-			// A target refusal may win Promise.all while the source is still parking. Do not restore
-			// the source until that park has settled; window loss retires it from the terminal queue.
+			// The target can fail while the source is still parking. Do not restore the source until
+			// that park has settled; window loss retires it from the terminal queue.
 			await window.parking?.catch(() => {});
 			if (reservation && attachments.get(socket) === reservation) {
 				releaseAttachment(reservation);
