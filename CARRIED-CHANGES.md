@@ -1302,8 +1302,10 @@ still needed, including wiring covered by another entry.
   - `packages/prime/test/daemon/attach.test.ts`
   - `packages/prime/test/daemon/events-fixture.ts`
 - **Reason:** The native MCP client can watch stdio servers that support the poll
-  part of MCP Events (SEP-3415) on protocol 2026-07-28. A watch reports once
-  through Pi's follow-up input, then ends; watches live in memory. Stdio clients
+  part of MCP Events (SEP-3415) on protocol 2026-07-28. A watch reports once,
+  then ends: events already there at the first poll are the result of the start
+  call, and later ones arrive through Pi's follow-up input. Watches live in
+  memory. Stdio clients
   declare the `io.modelcontextprotocol/events` capability, also in `initialize`
   for servers of earlier revisions. `packages/mcp` is unchanged.
 - **Kind:** intentional difference.

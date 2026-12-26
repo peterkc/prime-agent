@@ -523,6 +523,16 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const eventWatches = new McpEventWatches({
 			find: findServer,
 			allows: allowsEvents,
+			// The SDK's `session.dispose()` invalidates extensions without `session_shutdown`, and there is
+			// no signal for it: only a call into `pi` shows it.
+			stale: () => {
+				try {
+					pi.getActiveTools();
+					return false;
+				} catch {
+					return true;
+				}
+			},
 			send: (content) =>
 				pi.sendMessage(
 					{ customType: "mcp_event", content, display: true },

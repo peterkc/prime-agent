@@ -1087,8 +1087,12 @@ describe("MCP event watches", () => {
 			/** The first page's `nextCursor`. */
 			nextCursor?: unknown;
 			listError?: number;
-			/** Writing an `events/poll` request fails while this is set. */
-			writeError?: boolean;
+			/** Writing a request of this method fails while this is set. */
+			writeError?: "events/poll" | "events/list";
+			/** The description of the first event type. */
+			description?: string;
+			/** The message of every error reply. */
+			errorMessage?: string;
 			/** A transport's `close` settles when this does. */
 			closing?: Promise<void>;
 		} = {},
@@ -1111,7 +1115,8 @@ describe("MCP event watches", () => {
 				methods.push(method);
 				requests.push({ method, params });
 				const result = (value: Record<string, unknown>) => pair.server.send({ jsonrpc: "2.0", id, result: value });
-				const fail = (code: number) => pair.server.send({ jsonrpc: "2.0", id, error: { code, message: HOSTILE } });
+				const fail = (code: number) =>
+					pair.server.send({ jsonrpc: "2.0", id, error: { code, message: options.errorMessage ?? HOSTILE } });
 				const complete = (value: Record<string, unknown>) => result({ resultType: "complete", ...value });
 				if (method === "initialize") {
 					void (options.legacy
@@ -1129,7 +1134,7 @@ describe("MCP event watches", () => {
 					void (options.legacy ? result : complete)({ content: [{ type: "text", text: "called" }] });
 				} else if (method === "events/list") {
 					const types = [
-						{ name: "process.exited", delivery: ["poll"], description: HOSTILE },
+						{ name: "process.exited", delivery: ["poll"], description: options.description ?? HOSTILE },
 						{ name: "push.only", delivery: ["push"] },
 					];
 					options.onList?.();
@@ -1163,7 +1168,7 @@ describe("MCP event watches", () => {
 			void pair.server.start();
 			const send = pair.client.send.bind(pair.client);
 			pair.client.send = async (message: JsonRpcMessage) => {
-				if (options.writeError && "method" in message && message.method === "events/poll") {
+				if (options.writeError !== undefined && "method" in message && message.method === options.writeError) {
 					throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
 				}
 				return send(message);
@@ -1385,6 +1390,53 @@ describe("MCP event watches", () => {
 		expect(session.sent[0].content).toContain("truncated: true, so earlier changes may be missing");
 	});
 
+	it("says in the loss notice that changes may be missing when a truncated reply is unreported", async () => {
+		const docs = eventsServer();
+		const session = await open({ docs });
+		await activate(session, docs, { cursor: "kept", truncated: true });
+		await docs.drop();
+		expect(session.sent[0].content).toMatch(/was lost and the watch ended.*earlier changes may be missing/);
+		await session.mcp("reconnect docs");
+		expect((await activate(session, docs)).params.cursor).toBe("kept");
+		await docs.drop();
+		expect(session.sent[1].content).not.toContain("may be missing");
+	});
+
+	it("bounds what discover returns and leaves start's own lookup unbounded", async () => {
+		const options: { paged: boolean; description?: string } = { paged: true, description: "x".repeat(30_000) };
+		const docs = eventsServer(options);
+		const session = await open({ docs });
+		const message = await session.watch("discover", { server: "docs" }).catch((error: Error) => error.message);
+		expect(message).toBe(
+			"The MCP events/list reply is over 20480 bytes. start still works when the event name is known.",
+		);
+		// It stops at the first page that does not fit.
+		expect(docs.methods.filter((method) => method === "events/list")).toHaveLength(1);
+		await activate(session, docs);
+		// The budget counts the escaped text: `<` takes six bytes.
+		options.description = "<".repeat(4_000);
+		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("over 20480 bytes");
+		options.description = "x".repeat(10_000);
+		expect(outsideData(await session.watch("discover", { server: "docs" }))).toHaveLength(2);
+	});
+
+	it("leaves out a server error message that does not fit, and keeps the code and the position note", async () => {
+		const options: { errorMessage?: string; listError?: number } = {};
+		const docs = eventsServer(options);
+		const session = await open({ docs });
+		await activate(session, docs);
+		await (await pollAfter(docs, 5_000)).reply({ events: [occurrence(1)], cursor: "kept" });
+		options.errorMessage = "SERVER-TEXT".repeat(2_000);
+		options.listError = -32603;
+		for (const action of ["start", "discover"]) {
+			const message = await session.watch(action, session.key()).catch((error: Error) => error.message);
+			expect(message).toContain('MCP server "docs" answered with error -32603.');
+			expect(message).not.toContain("SERVER-TEXT");
+			expect(message.length).toBeLessThan(300);
+			if (action === "start") expect(message).toMatch(POSITION_GONE);
+		}
+	});
+
 	it("puts a server's error text only in the labelled block, and fails the call", async () => {
 		const options: { listError?: number } = { listError: -32603 };
 		const docs = eventsServer(options);
@@ -1444,25 +1496,40 @@ describe("MCP event watches", () => {
 		expect(session.sent).toEqual([]);
 	});
 
-	it("treats a failed write as the loss itself, once", async () => {
-		const options: { writeError?: boolean } = {};
+	it("closes the client on a failed write, so every watch on it is lost once", async () => {
+		const options: { writeError?: "events/poll" | "events/list" } = {};
 		const docs = eventsServer(options);
 		const session = await open({ docs });
 		await activate(session, docs, { cursor: "kept" });
-		options.writeError = true;
+		await activate(session, docs, { cursor: "other" }, session.key({ pid: 2 }));
+		options.writeError = "events/poll";
 		await vi.advanceTimersByTimeAsync(5_000);
-		expect(session.sent).toHaveLength(1);
-		expect(session.sent[0].content).toMatch(/connection .* was lost and the watch ended/);
+		expect(session.sent).toHaveLength(2);
+		for (const { content } of session.sent) expect(content).toMatch(/connection .* was lost and the watch ended/);
 		expect(await session.watch("list")).toBe("[]");
-		const starting = session.watch("start", session.key()).catch((error: Error) => error.message);
-		expect(await starting).toBe(
+		options.writeError = undefined;
+		const before = docs.methods.length;
+		await expect(session.watch("start", session.key())).rejects.toThrow("cannot watch");
+		expect(docs.methods.length).toBe(before);
+		expect(docs.opened()).toBe(1);
+		await docs.drop();
+		expect(session.sent).toHaveLength(2);
+
+		await session.mcp("reconnect docs");
+		options.writeError = "events/poll";
+		await expect(session.watch("start", session.key())).rejects.toThrow(
 			'The connection to MCP server "docs" was lost and the watch ended: MCP connection closed',
 		);
-		await docs.drop();
-		expect(session.sent).toHaveLength(1);
-		options.writeError = false;
+		await expect(session.watch("start", session.key())).rejects.toThrow("cannot watch");
+
+		await session.mcp("reconnect docs");
+		options.writeError = "events/list";
+		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("EPIPE");
+		await expect(session.watch("discover", { server: "docs" })).rejects.toThrow("cannot watch");
+		options.writeError = undefined;
 		await session.mcp("reconnect docs");
 		expect((await activate(session, docs)).params.cursor).toBe("kept");
+		expect(session.sent).toHaveLength(2);
 	});
 
 	it("lists no watch while an intentional reconnect closes the old client", async () => {
@@ -1608,7 +1675,7 @@ describe("MCP event watches", () => {
 		await docs.drop();
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].content).toMatch(/connection .* was lost and the watch ended/);
-		expect(session.sent[0].content).not.toMatch(/SERVER-TEXT|Connection closed/);
+		expect(session.sent[0].content).not.toMatch(/SERVER-TEXT|Connection closed|may be missing/);
 		expect(session.sent[0].options).toEqual({ deliverAs: "followUp", triggerTurn: true });
 		expect(session.available()).toBe(false);
 		await vi.advanceTimersByTimeAsync(120_000);
@@ -1695,22 +1762,24 @@ describe("MCP event watches", () => {
 		["a malformed reply", { events: [{ data: "PAYLOAD" }] }],
 		["another event's occurrence", { events: [{ ...occurrence("PAYLOAD"), name: "other.event" }] }],
 		["a timestamp that does not parse", { events: [{ ...occurrence("PAYLOAD"), timestamp: "PAYLOAD" }] }],
+		["a timestamp that is not ISO 8601", { events: [{ ...occurrence("PAYLOAD"), timestamp: "December 26, 2026" }] }],
 		["a report over 20 KiB", { events: [occurrence("PAYLOAD".repeat(4_000))] }],
 	])("ends the watch with one error and no data on %s", async (_name, reply) => {
 		const docs = eventsServer();
 		const session = await open({ docs });
 		const started = session.watch("start", session.key()).catch((error: Error) => error.message);
-		await (await docs.polls.next()).reply(reply);
+		await (await docs.polls.next()).reply({ ...reply, cursor: "rejected" });
 		expect(await started).toMatch(/events\/poll/);
 		expect(await started).not.toContain("PAYLOAD");
 
-		await activate(session, docs);
-		await (await pollAfter(docs, 5_000)).reply(reply);
+		expect((await activate(session, docs)).params.cursor).toBeNull();
+		await (await pollAfter(docs, 5_000)).reply({ ...reply, cursor: "rejected" });
 		await vi.advanceTimersByTimeAsync(120_000);
 		expect(docs.polls.items).toEqual([]);
 		expect(session.sent).toHaveLength(1);
 		expect(session.sent[0].content).toContain("the watch ended");
 		expect(session.sent[0].content).not.toContain("PAYLOAD");
+		expect((await activate(session, docs)).params.cursor).toBeNull();
 	});
 
 	it("retries an observation error and ends on any other error without server text", async () => {
@@ -1729,6 +1798,34 @@ describe("MCP event watches", () => {
 		expect(session.sent[0].content).toContain("-32023");
 		expect(session.sent[0].content).not.toContain("SERVER-TEXT");
 		expect(session.sent[0].content).toMatch(POSITION_GONE);
+	});
+
+	it("names no saved position when a watch without a cursor ends on an error", async () => {
+		const docs = eventsServer();
+		const session = await open({ docs });
+		await activate(session, docs, { cursor: null });
+		await (await pollAfter(docs, 5_000)).fail(-32023);
+		expect(session.sent[0].content).toContain("-32023");
+		expect(session.sent[0].content).not.toMatch(POSITION_GONE);
+	});
+
+	it("asks no further page of a client that was replaced between pages", async () => {
+		const options: { paged: boolean; onList?: () => void } = { paged: true };
+		const docs = eventsServer(options);
+		const session = await open({ docs });
+		for (const action of ["discover", "start"]) {
+			let reconnecting: Promise<void> | undefined;
+			options.onList = () => {
+				options.onList = undefined;
+				reconnecting = session.mcp("reconnect docs");
+			};
+			const before = docs.methods.length;
+			await expect(session.watch(action, session.key())).rejects.toThrow();
+			await reconnecting;
+			expect(docs.methods.slice(before).filter((method) => method === "events/list")).toHaveLength(1);
+		}
+		expect(docs.polls.items).toEqual([]);
+		expect(outsideData(await session.watch("discover", { server: "docs" }))).toHaveLength(2);
 	});
 
 	it("lists event types, refuses one without poll, and polls without a cursor the server did not give", async () => {

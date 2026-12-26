@@ -322,7 +322,9 @@ describe("AgentSession MCP integration", () => {
 		expect(registered).not.toContain("mcp__docs__fail");
 	});
 
-	it("reaches the event watch tool from codemode without declaring it to the model", async () => {
+	/** A session with codemode and a stdio server that supports events; `poll` answers each `events/poll`. */
+	async function eventsHarness(poll: (reply: () => void, polls: number) => void) {
+		let polls = 0;
 		const harness = await createHarness({
 			initialActiveToolNames: [],
 			extensionFactories: [
@@ -338,19 +340,24 @@ describe("AgentSession MCP integration", () => {
 						pair.server.onMessage((message) => {
 							if (!("id" in message) || !("method" in message)) return;
 							const occurrence = { eventId: "1", name: "changed", timestamp: "2026-12-26T00:00:00Z", data: 7 };
+							// The first poll of a watch finds nothing, so it stays active.
+							const events = message.method === "events/poll" && ++polls > 1 ? [occurrence] : [];
 							const result = {
 								"server/discover": {
 									supportedVersions: ["2026-07-28"],
 									capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
 								},
 								"events/list": { events: [{ name: "changed", delivery: ["poll"] }] },
-								"events/poll": { events: [occurrence], cursor: "c", truncated: false, hasMore: false },
+								"events/poll": { events, cursor: "c", truncated: false, hasMore: false },
 							}[message.method];
-							void pair.server.send(
-								result === undefined
-									? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }
-									: { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...result } },
-							);
+							const reply = () =>
+								void pair.server.send(
+									result === undefined
+										? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }
+										: { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...result } },
+								);
+							if (message.method === "events/poll") poll(reply, polls);
+							else reply();
 						});
 						void pair.server.start();
 						return pair.client;
@@ -373,11 +380,42 @@ describe("AgentSession MCP integration", () => {
 			),
 			fauxAssistantMessage("done"),
 		]);
+		return { harness, polls: () => polls };
+	}
+
+	it("reaches the event watch tool from codemode without declaring it to the model", async () => {
+		const { harness } = await eventsHarness((reply) => reply());
 		await harness.session.prompt("watch");
 
-		expect(getMessageText(toolResult(harness, "codemode"))).toContain('"data":7');
+		expect(getMessageText(toolResult(harness, "codemode"))).toContain("Watch active");
 		expect(harness.session.getActiveToolNames()).toEqual(["codemode"]);
 	});
+
+	it.each(["before the next poll", "while a poll is in flight"])(
+		"ends event watches quietly after a dispose without session_shutdown, %s",
+		async (when) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				let held: (() => void) | undefined;
+				const { harness, polls } = await eventsHarness((reply, count) => {
+					if (count > 1 && when === "while a poll is in flight") held = reply;
+					else reply();
+				});
+				await harness.session.prompt("watch");
+				if (held === undefined && when === "while a poll is in flight") {
+					await vi.advanceTimersByTimeAsync(5_000);
+				}
+				harness.session.dispose();
+				held?.();
+				// A throw from the watch's timer would be an unhandled rejection, which fails the run.
+				await vi.advanceTimersByTimeAsync(120_000);
+				expect(polls()).toBe(when === "while a poll is in flight" ? 2 : 1);
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
 
 	it("exposes codemode-only MCP tools through codemode and hides them from the model", async () => {
 		const { harness, calls } = await setup("codemode");

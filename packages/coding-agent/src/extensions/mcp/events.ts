@@ -29,6 +29,9 @@ const MIN_POLL_MS = 1_000;
 const MAX_POLL_MS = 60_000;
 /** As many pages as the MCP client follows for its own lists. */
 const MAX_LIST_PAGES = 1_000;
+/** ISO 8601 date and time with a zone, as `events/poll` gives it. */
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const TRUNCATED = " truncated: true, so earlier changes may be missing.";
 const CONNECTION_CLOSED = new McpConnectionClosedError().message;
 const POSITION_GONE = " The saved position is gone, so earlier changes may be missed; check the current state.";
 
@@ -44,6 +47,8 @@ export interface McpEventsHost {
 	find(name: string): McpEventsServer | undefined;
 	/** Whether `server` is still registered, enabled and not hidden. */
 	allows(server: McpEventsServer): boolean;
+	/** Whether the session was disposed or replaced, so nothing may be handed to Pi. */
+	stale(): boolean;
 	/** Hand Pi one follow-up message, which starts a turn when its input rules let it. */
 	send(content: string): void;
 }
@@ -93,11 +98,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isConnectionLost(error: unknown): boolean {
-	// A write to a server that already exited fails before the transport reports the close.
-	return (
-		error instanceof McpConnectionClosedError || (error instanceof Error && "code" in error && error.code === "EPIPE")
-	);
+/**
+ * A failed write means the client is lost, and may come without a close from the transport. Closing
+ * the client here ends every watch on it through the usual connection change, without a reconnect.
+ */
+function closeIfLost(client: McpClient, error: unknown): void {
+	const lost =
+		error instanceof McpConnectionClosedError ||
+		(error instanceof Error && "code" in error && error.code === "EPIPE");
+	if (lost) void client.close().catch(() => undefined);
 }
 
 function matches(key: WatchKey, server: McpEventsServer, event: string, args: Record<string, unknown>): boolean {
@@ -128,9 +137,9 @@ function requestError(server: string, error: unknown, note = ""): Error {
 	if (!(error instanceof McpError)) {
 		return new Error(`${error instanceof Error ? error.message : String(error)}${note}`);
 	}
-	return new Error(
-		`MCP server "${server}" answered with error ${error.code}.${note}\n${outsideData(contained({ message: error.message }))}`,
-	);
+	const detail = contained({ message: error.message });
+	const block = Buffer.byteLength(detail) > MCP_OUTPUT_MAX_BYTES ? "" : `\n${outsideData(detail)}`;
+	return new Error(`MCP server "${server}" answered with error ${error.code}.${note}${block}`);
 }
 
 function report(watch: Watch, reply: PollReply): string {
@@ -138,7 +147,7 @@ function report(watch: Watch, reply: PollReply): string {
 	if (Buffer.byteLength(data) > MCP_OUTPUT_MAX_BYTES) {
 		throw new UnusableReply(`The MCP events/poll reply is over ${MCP_OUTPUT_MAX_BYTES} bytes`);
 	}
-	const gap = watch.truncated ? " truncated: true, so earlier changes may be missing." : "";
+	const gap = watch.truncated ? TRUNCATED : "";
 	return [
 		`MCP event watch report. The watch has ended. hasMore: ${reply.hasMore}.${gap} Start it again to keep watching.`,
 		outsideData(data),
@@ -162,6 +171,7 @@ function readPollReply(value: unknown, name: string): PollReply {
 			typeof event.eventId !== "string" ||
 			event.name !== name ||
 			typeof event.timestamp !== "string" ||
+			!ISO_DATE_TIME.test(event.timestamp) ||
 			Number.isNaN(Date.parse(event.timestamp)) ||
 			!("data" in event)
 		) {
@@ -172,12 +182,18 @@ function readPollReply(value: unknown, name: string): PollReply {
 	return { events: occurrences, cursor, truncated, hasMore, nextPollMs };
 }
 
-/** Every event type of the server, following `nextCursor`. `check` throws when it may not be asked again. */
+/**
+ * Every event type of the server, following `nextCursor`. `check` throws when it may not be asked
+ * again. Collecting stops once the types, escaped as one array, are over `maxBytes`.
+ */
 async function listEventTypes(
 	client: McpClient,
 	options: McpRequestOptions,
 	check: () => void,
+	maxBytes = Number.POSITIVE_INFINITY,
 ): Promise<Record<string, unknown>[]> {
+	// The brackets, less the comma that the first type does not have.
+	let bytes = 1;
 	const types: Record<string, unknown>[] = [];
 	const cursors = new Set<string>();
 	let cursor: string | undefined;
@@ -190,6 +206,12 @@ async function listEventTypes(
 		for (const type of result.events as unknown[]) {
 			if (!isRecord(type) || typeof type.name !== "string" || !Array.isArray(type.delivery)) {
 				throw new UnusableReply("Invalid entry in MCP events/list reply");
+			}
+			if (maxBytes !== Number.POSITIVE_INFINITY) bytes += Buffer.byteLength(contained(type)) + 1;
+			if (bytes > maxBytes) {
+				throw new UnusableReply(
+					`The MCP events/list reply is over ${maxBytes} bytes. start still works when the event name is known.`,
+				);
 			}
 			types.push(type);
 		}
@@ -284,10 +306,12 @@ export class McpEventWatches {
 			}
 		};
 		try {
-			const types = await listEventTypes(client, { signal, timeoutMs: connection.timeoutMs }, check);
+			const options = { signal, timeoutMs: connection.timeoutMs };
+			const types = await listEventTypes(client, options, check, MCP_OUTPUT_MAX_BYTES);
 			check();
 			return outsideData(contained(types));
 		} catch (error) {
+			closeIfLost(client, error);
 			throw requestError(name, error);
 		}
 	}
@@ -347,13 +371,13 @@ export class McpEventWatches {
 			check();
 			return (
 				this.accept(watch, reply) ??
-				`Watch active. It reports the next change as a message.${watch.truncated ? " truncated: true, so earlier changes may be missing." : ""}`
+				`Watch active. It reports the next change as a message.${watch.truncated ? TRUNCATED : ""}`
 			);
 		} catch (error) {
-			// `current` ends a watch whose connection is gone; a failed write shows that before the close does.
+			closeIfLost(client, error);
+			// `current` ends a watch whose connection is gone, as lost when it dropped.
 			const current = this.current(watch);
-			if (current && isConnectionLost(error)) this.lose(watch);
-			else if (current) this.end(watch, false);
+			if (current) this.end(watch, false);
 			if (watch.lost) {
 				throw new Error(
 					`The connection to MCP server "${name}" was lost and the watch ended: ${CONNECTION_CLOSED}`,
@@ -387,6 +411,10 @@ export class McpEventWatches {
 	 */
 	private current(watch: Watch): boolean {
 		if (!this.watches.has(watch)) return false;
+		if (this.host.stale()) {
+			this.close();
+			return false;
+		}
 		const allowed = this.host.allows(watch.server);
 		const connection = watch.server.connection;
 		if (allowed && connection?.eventsClient === watch.client) return true;
@@ -400,8 +428,9 @@ export class McpEventWatches {
 		this.end(watch, true);
 		// A starting watch returns the loss from `start` instead.
 		if (watch.status !== "active") return;
+		const gap = watch.truncated ? TRUNCATED : "";
 		this.host.send(
-			`MCP event watch: the connection to the server was lost and the watch ended. Start it again to keep watching.\n${contained(describeWatch(watch))}`,
+			`MCP event watch: the connection to the server was lost and the watch ended.${gap} Start it again to keep watching.\n${contained(describeWatch(watch))}`,
 		);
 	}
 
@@ -454,11 +483,8 @@ export class McpEventWatches {
 			if (!this.current(watch)) return;
 			message = this.accept(watch, reply);
 		} catch (error) {
+			closeIfLost(watch.client, error);
 			if (!this.current(watch)) return;
-			if (isConnectionLost(error)) {
-				this.lose(watch);
-				return;
-			}
 			const code = error instanceof McpError ? error.code : undefined;
 			if (error instanceof McpTimeoutError || code === JSON_RPC_ERROR_CODES.internalError) {
 				watch.error = code === undefined ? "timeout" : `server error ${code}`;

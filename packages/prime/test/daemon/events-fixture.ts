@@ -14,17 +14,30 @@ export const WATCH_TOOL = "watch_mcp_event";
 /** Sends each client line to the test, and forwards it, answers it or exits as the test says. */
 const WIRE = `
 import { spawn } from "node:child_process";
+import { request } from "node:http";
 import { createInterface } from "node:readline";
 const [url, entry] = process.argv.slice(2);
 const child = entry ? spawn(process.execPath, [entry], { stdio: ["pipe", "pipe", "inherit"] }) : undefined;
 const ask = async (from, message) =>
 	(await fetch(url, { method: "POST", body: JSON.stringify({ from, pid: process.pid, message }) })).json();
+// Left open: the test fails its waits when it closes without a "bye", so this process or its service died.
+request(url, { method: "POST" }).on("error", () => {}).end(JSON.stringify({ from: "alive", pid: process.pid }));
+let leaving = false;
+const leave = (code) => {
+	leaving = true;
+	return ask("bye").finally(() => process.exit(code));
+};
+// SIGTERM is how the client ends the process group.
+process.on("SIGTERM", () => leave(143));
+child?.on("exit", (_code, signal) => {
+	if (!leaving && signal !== "SIGTERM") process.exit(1);
+});
 createInterface({ input: process.stdin }).on("line", async (line) => {
 	const message = JSON.parse(line);
 	const answer = await ask("client", message);
 	if (answer.exit !== undefined) {
 		process.stderr.write(answer.exit);
-		process.exit(1);
+		return leave(1);
 	}
 	if (answer.reply) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...answer.reply }) + "\\n");
 	else child?.stdin.write(line + "\\n");
@@ -37,7 +50,7 @@ if (child) createInterface({ input: child.stdout }).on("line", (line) => {
 		process.stdout.write(line + "\\n");
 	});
 });
-process.stdin.on("end", () => process.exit(0));
+process.stdin.on("end", () => leave(0));
 `;
 
 /** The built-in watcher of the state file, with the contract of the service-watch server. */
@@ -58,6 +71,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	const state = JSON.parse(readFileSync(process.env.EVENTS_STATE, "utf8"));
 	const { label, pid } = params.arguments;
 	const now = label === undefined ? (state.processes[pid] ?? null) : (state.labels[label] ?? null);
+	if (now === "exit") process.exit(1);
 	const seen = params.cursor ? JSON.parse(params.cursor) : undefined;
 	if (seen === undefined && now === null) return fail(-32023);
 	if (seen !== undefined && label === undefined && seen.now === null) return fail(-32023);
@@ -132,7 +146,8 @@ export interface PollRequest {
 }
 
 interface Wire {
-	from: "client" | "server";
+	/** "alive" and "bye" are the relay's own, and carry no message. */
+	from: "client" | "server" | "alive" | "bye";
 	pid: number;
 	message: {
 		id?: number;
@@ -150,11 +165,17 @@ export function eventsRig(options: {
 	registered?: true;
 }) {
 	let workers: ReadonlyMap<number, ChildProcess> = new Map();
-	/** A wait that fails when a worker it depends on is gone; rows run without a time limit. */
+	/** Rejected when a relay ends without having said it would. */
+	const died = Promise.withResolvers<never>();
+	died.promise.catch(() => {});
+	/** Relays that are meant to end. */
+	const left = new Set<number>();
+	const held: ServerResponse[] = [];
+	/** A wait that fails when a worker or a server it depends on is gone; rows run without a time limit. */
 	const guard: Guard = async (pending, label) => {
 		const live = [...workers.values()].filter((worker) => worker.exitCode === null && worker.signalCode === null);
 		if (workers.size > 0 && live.length === 0) throw new Error(`${label}: no worker is running`);
-		return whileWorkersLive(pending, label, ...live);
+		return Promise.race([died.promise, whileWorkersLive(pending, label, ...live)]);
 	};
 	const requests = queue<ModelRequest>(guard, "model request");
 	const polls = queue<PollRequest>(guard, "events/poll request");
@@ -217,6 +238,17 @@ export function eventsRig(options: {
 	}
 
 	function serveWire(body: Wire, response: ServerResponse) {
+		if (body.from === "alive") {
+			response.on("close", () => {
+				if (!left.has(body.pid)) died.reject(new Error(`relay ${body.pid} or its service ended unexpectedly`));
+			});
+			return;
+		}
+		if (body.from === "bye") {
+			left.add(body.pid);
+			response.end("{}");
+			return;
+		}
 		wire.push(body);
 		if (body.message.method === "server/discover") discoveries.push(body.pid);
 		const answer = (value: object) => response.end(JSON.stringify(value));
@@ -336,8 +368,10 @@ export function eventsRig(options: {
 			if (url === "/mcp-reloaded") {
 				reloaded.push(true);
 				response.end();
-			} else if (url === "/mcp-settled") settled.push(() => response.end());
-			else if (url === "/mcp-wire") serveWire(payload as Wire, response);
+			} else if (url === "/mcp-settled") {
+				held.push(response);
+				settled.push(() => response.end());
+			} else if (url === "/mcp-wire") serveWire(payload as Wire, response);
 			else model(payload as Parameters<typeof model>[0], response);
 		},
 		/** Answer every later model request with text, or hold them again. */
@@ -356,6 +390,15 @@ export function eventsRig(options: {
 			wire.findLast((line) => line.from === "server" && line.message.result?.cursor !== undefined)?.message.result
 				?.cursor,
 		serverPid: () => wire.at(-1)!.pid,
+		/** Kill a relay as part of the test, so its end fails no wait. */
+		kill(pid: number) {
+			left.add(pid);
+			process.kill(pid, "SIGKILL");
+		},
+		/** Answer the held `agent_settled` handlers, so that a failed test can still shut down. */
+		releaseHeld() {
+			for (const response of held) response.end();
+		},
 	};
 }
 

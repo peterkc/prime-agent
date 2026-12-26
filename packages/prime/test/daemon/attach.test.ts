@@ -88,6 +88,7 @@ async function fixture(
 		releaseBeforeStart.resolve();
 		releaseCompactionReport.resolve();
 		releaseCompaction.resolve();
+		options.events?.releaseHeld();
 		try {
 			for (const cleanup of cleanups.reverse()) await cleanup();
 		} finally {
@@ -6718,7 +6719,7 @@ it("MCP Events compatible: reports a lost server once and resumes from the kept 
 	const accepted = rig.lastCursor();
 	// The next poll is held before the server sees it, so the server ends with no request inside it.
 	await rig.polls.next();
-	process.kill(server, "SIGKILL");
+	rig.kill(server);
 	const notice = await rig.requests.next();
 	expect(notice.text).toMatch(/connection to the server was lost and the watch ended/);
 	expect(notice.tools).not.toContain(WATCH_TOOL);
@@ -6858,6 +6859,25 @@ it("MCP Events compatible: starts a second watch within a turn while the first r
 	report.say();
 	await s.wait();
 	expect(s.delivered("MCP event watch report")).toBe(1);
+});
+
+it.for(["relay", "service child"])("MCP Events fixture: fails a wait when the %s dies", async (which, ctx) => {
+	const rig = eventsRig({ server: "built-in" });
+	const s = await eventsSession(ctx, rig);
+	await s.start(label("a"));
+	const poll = await rig.polls.next();
+	// Nothing more would come, so without the failure this wait would never end.
+	const waiting = rig.reported.next();
+	if (which === "relay") process.kill(rig.serverPid(), "SIGKILL");
+	else {
+		rig.change((state) => {
+			state.labels["com.example.a"] = "exit";
+		});
+		poll.forward();
+	}
+	await expect(waiting).rejects.toThrow("ended unexpectedly");
+	// Answer the loss notice, so that shutdown does not wait for the model.
+	rig.answerAll(true);
 });
 
 it("MCP Events fixture: keeps hostile event data inside the labelled block", async (ctx) => {
