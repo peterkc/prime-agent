@@ -1,0 +1,1 @@
+- Added a `watch_mcp_event` tool that watches stdio MCP servers supporting MCP Events: a watch reports the next change once, then ends.

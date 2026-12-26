@@ -1,0 +1,336 @@
+// The MCP Events rows of attach.test.ts: a scripted model, and a stdio MCP server whose traffic the test
+// sees and holds. The server is the test's own answers, a small built-in service watcher, or a given
+// server entry run against stub `launchctl` and `ps` commands.
+
+import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
+import type { ServerResponse } from "node:http";
+import { basename, dirname, join } from "node:path";
+
+export const SERVICE = "service";
+export const WATCH_TOOL = "watch_mcp_event";
+
+/** Sends each client line to the test, and forwards it, answers it or exits as the test says. */
+const WIRE = `
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+const [url, entry] = process.argv.slice(2);
+const child = entry ? spawn(process.execPath, [entry], { stdio: ["pipe", "pipe", "inherit"] }) : undefined;
+const ask = async (from, message) =>
+	(await fetch(url, { method: "POST", body: JSON.stringify({ from, pid: process.pid, message }) })).json();
+createInterface({ input: process.stdin }).on("line", async (line) => {
+	const message = JSON.parse(line);
+	const answer = await ask("client", message);
+	if (answer.exit !== undefined) {
+		process.stderr.write(answer.exit);
+		process.exit(1);
+	}
+	if (answer.reply) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...answer.reply }) + "\\n");
+	else child?.stdin.write(line + "\\n");
+});
+// One at a time, so replies reach the client in the order the server wrote them.
+let replies = Promise.resolve();
+if (child) createInterface({ input: child.stdout }).on("line", (line) => {
+	replies = replies.then(async () => {
+		await ask("server", JSON.parse(line));
+		process.stdout.write(line + "\\n");
+	});
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+/** The built-in watcher of the state file, with the contract of the service-watch server. */
+const SERVER = `
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+const types = ["launchd.state_changed", "process.exited"].map((name) => ({ name, delivery: ["poll"] }));
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const { id, method, params } = JSON.parse(line);
+	if (id === undefined) return;
+	const complete = (result) => send({ id, result: { resultType: "complete", ...result } });
+	const fail = (code) => send({ id, error: { code, message: "No such target" } });
+	if (method === "server/discover")
+		return complete({ supportedVersions: ["2026-07-28"], capabilities: { extensions: { "io.modelcontextprotocol/events": {} } } });
+	if (method === "events/list") return complete({ events: types });
+	if (method !== "events/poll") return fail(-32601);
+	const state = JSON.parse(readFileSync(process.env.EVENTS_STATE, "utf8"));
+	const { label, pid } = params.arguments;
+	const now = label === undefined ? (state.processes[pid] ?? null) : (state.labels[label] ?? null);
+	const seen = params.cursor ? JSON.parse(params.cursor) : undefined;
+	if (seen === undefined && now === null) return fail(-32023);
+	if (seen !== undefined && label === undefined && seen.now === null) return fail(-32023);
+	const changed = seen !== undefined && seen.now !== now;
+	const data = label === undefined ? { pid } : { label, state: now ?? "not loaded" };
+	const events = changed
+		? [{ eventId: "e" + Date.now(), name: params.name, timestamp: new Date().toISOString(), data }]
+		: [];
+	complete({ events, cursor: JSON.stringify({ now }), truncated: false, hasMore: false, nextPollMs: 0 });
+});
+`;
+
+const LAUNCHCTL = `
+const state = JSON.parse(require("node:fs").readFileSync(process.env.EVENTS_STATE, "utf8"));
+const value = state.labels[process.argv[3].split("/").at(-1)];
+if (value === undefined) process.exit(113);
+process.stdout.write("fixture = {\\n\\tstate = " + value + "\\n}\\n");
+`;
+
+const PS = `
+const state = JSON.parse(require("node:fs").readFileSync(process.env.EVENTS_STATE, "utf8"));
+const value = state.processes[process.argv.at(-1)];
+if (value === undefined) process.exit(1);
+process.stdout.write(value + "\\n");
+`;
+
+function queue<T>() {
+	const items: T[] = [];
+	const waiting: ((item: T) => void)[] = [];
+	return {
+		items,
+		push(item: T) {
+			const waiter = waiting.shift();
+			if (waiter) waiter(item);
+			else items.push(item);
+		},
+		next(): Promise<T> {
+			const item = items.shift();
+			return item === undefined ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve(item);
+		},
+	};
+}
+
+interface Message {
+	role: string;
+	content: string | { type: string; text?: string }[];
+}
+
+/** One held model request. */
+export interface ModelRequest {
+	role: string;
+	/** Text of the last message. */
+	text: string;
+	tools: string[];
+	say(text?: string): void;
+	call(input: Record<string, unknown>, promptTokens?: number): void;
+}
+
+/** One held `events/poll` request. */
+export interface PollRequest {
+	cursor: unknown;
+	arguments: Record<string, unknown>;
+	/** Let the server answer it. */
+	forward(): void;
+	reply(result?: Record<string, unknown>): void;
+	/** End the server process, writing `stderr` first. */
+	exit(stderr?: string): void;
+}
+
+interface Wire {
+	from: "client" | "server";
+	pid: number;
+	message: {
+		id?: number;
+		method?: string;
+		params?: { cursor?: unknown; arguments?: Record<string, unknown> };
+		result?: { cursor?: unknown; events?: unknown[] };
+		error?: { code: number };
+	};
+}
+
+export function eventsRig(options: {
+	server: "test" | "built-in" | string;
+	compaction?: true;
+	/** Register the server from an extension, whose `/fixture-replace-server` registers it anew. */
+	registered?: true;
+}) {
+	const requests = queue<ModelRequest>();
+	const polls = queue<PollRequest>();
+	/** Process IDs of the servers a client has asked to discover. */
+	const discoveries = queue<number>();
+	/** Server replies that carry occurrences. */
+	const reported = queue<true>();
+	const wire: Wire[] = [];
+	let statePath = "";
+	let state = {
+		labels: { "com.example.a": "running", "com.example.b": "running" } as Record<string, string>,
+		processes: { "4242": "Fri Dec 25 10:00:00 2026", "4243": "Fri Dec 25 10:00:00 2026" } as Record<string, string>,
+	};
+	let auto = false;
+	let calls = 0;
+
+	function write() {
+		writeFileSync(statePath, JSON.stringify(state));
+	}
+
+	function stream(response: ServerResponse, delta: object, finish: string, promptTokens = 1) {
+		response.setHeader("content-type", "text/event-stream");
+		const chunk = {
+			id: "local",
+			object: "chat.completion.chunk",
+			model: "echo",
+			choices: [{ index: 0, delta, finish_reason: finish }],
+			usage: { prompt_tokens: promptTokens, completion_tokens: 1, total_tokens: promptTokens + 1 },
+		};
+		response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+	}
+
+	function model(
+		payload: { messages: Message[]; tools?: { function: { name: string } }[] },
+		response: ServerResponse,
+	) {
+		const last = payload.messages.at(-1)!;
+		const text =
+			typeof last.content === "string" ? last.content : last.content.map((part) => part.text ?? "").join("");
+		const request: ModelRequest = {
+			role: last.role,
+			text,
+			tools: (payload.tools ?? []).map((tool) => tool.function.name),
+			say: (answer = "ok") => stream(response, { content: answer }, "stop"),
+			call: (input, promptTokens) => {
+				const call = {
+					index: 0,
+					id: `call-${++calls}`,
+					type: "function",
+					function: { name: WATCH_TOOL, arguments: JSON.stringify(input) },
+				};
+				stream(response, { tool_calls: [call] }, "tool_calls", promptTokens);
+			},
+		};
+		if (auto || text === "saved") request.say();
+		else requests.push(request);
+	}
+
+	function serveWire(body: Wire, response: ServerResponse) {
+		wire.push(body);
+		if (body.message.method === "server/discover") discoveries.push(body.pid);
+		const answer = (value: object) => response.end(JSON.stringify(value));
+		const { from, message } = body;
+		if (from === "server" && message.result?.events?.length && message.result.cursor !== undefined)
+			reported.push(true);
+		if (from === "server" || message.id === undefined) return answer({});
+		if (message.method === "events/poll") {
+			polls.push({
+				cursor: message.params?.cursor,
+				arguments: message.params?.arguments ?? {},
+				forward: () => answer({}),
+				reply: (result = {}) =>
+					answer({
+						reply: {
+							result: { resultType: "complete", events: [], truncated: false, hasMore: false, ...result },
+						},
+					}),
+				exit: (stderr = "") => answer({ exit: stderr }),
+			});
+			return;
+		}
+		if (options.server !== "test") return answer({});
+		const complete = (result: object) => answer({ reply: { result: { resultType: "complete", ...result } } });
+		if (message.method === "server/discover") {
+			complete({
+				supportedVersions: ["2026-07-28"],
+				capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
+			});
+		} else if (message.method === "events/list") {
+			complete({ events: [{ name: "process.exited", delivery: ["poll"] }] });
+		} else answer({ reply: { error: { code: -32601, message: "Method not found" } } });
+	}
+
+	return {
+		requests,
+		polls,
+		discoveries,
+		reported,
+		wire,
+		/** Write the server, its stubs and `mcp.json` into the test's private folders. */
+		install(dir: string, agent: string, origin: string) {
+			statePath = join(dir, "events-state.json");
+			write();
+			const script = (name: string, source: string) => {
+				writeFileSync(join(dir, name), source, { mode: 0o755 });
+				return join(dir, name);
+			};
+			const relay = script("wire.mjs", WIRE);
+			const entry =
+				options.server === "test"
+					? undefined
+					: options.server === "built-in"
+						? script("service.mjs", SERVER)
+						: options.server;
+			script("launchctl", `#!${process.execPath}${LAUNCHCTL}`);
+			script("ps", `#!${process.execPath}${PS}`);
+			const config = {
+				command: process.execPath,
+				args: [relay, `${origin}/mcp-wire`, ...(entry ? [entry] : [])],
+				env: { EVENTS_STATE: statePath, PATH: `${dir}:${process.env.PATH}` },
+				exposure: "direct",
+			};
+			if (options.registered) {
+				const replaced = { ...config, env: { ...config.env, REPLACED: "1" } };
+				writeFileSync(
+					join(agent, "extensions", "events-server.js"),
+					`export default function (pi) {
+	pi.registerMcpServer(${JSON.stringify(SERVICE)}, ${JSON.stringify(config)});
+	pi.registerCommand("fixture-replace-server", { handler: async () => {
+		pi.registerMcpServer(${JSON.stringify(SERVICE)}, ${JSON.stringify(replaced)});
+	} });
+}`,
+				);
+			} else writeFileSync(join(agent, "mcp.json"), JSON.stringify({ mcpServers: { [SERVICE]: config } }));
+			writeFileSync(
+				join(agent, "extensions", "events-reload.js"),
+				`export default function (pi) {
+	pi.on("session_start", (event, ctx) => {
+		if (event.reason === "reload") ctx.ui.setWidget("events-reload", ["Events reload initialized"]);
+	});
+}`,
+			);
+			if (options.compaction) {
+				const settings = join(agent, "settings.json");
+				writeFileSync(
+					settings,
+					JSON.stringify({
+						...JSON.parse(readFileSync(settings, "utf8")),
+						compaction: { enabled: true, keepRecentTokens: 1 },
+					}),
+				);
+			}
+		},
+		serve(url: string, payload: unknown, response: ServerResponse) {
+			if (url === "/mcp-wire") serveWire(payload as Wire, response);
+			else model(payload as Parameters<typeof model>[0], response);
+		},
+		/** Answer every later model request with text, or hold them again. */
+		answerAll(on: boolean) {
+			auto = on;
+			if (on) for (const request of requests.items.splice(0)) request.say();
+		},
+		/** Change what `launchctl` and `ps` report. */
+		change(edit: (next: typeof state) => void) {
+			state = structuredClone(state);
+			edit(state);
+			write();
+		},
+		/** The last cursor a relayed server replied with. */
+		lastCursor: () =>
+			wire.findLast((line) => line.from === "server" && line.message.result?.cursor !== undefined)?.message.result
+				?.cursor,
+		serverPid: () => wire.at(-1)!.pid,
+	};
+}
+
+/** Resolves once the file at `path` holds what `matches` looks for, woken by its folder's changes. */
+export async function fileHolds(path: string, matches: (text: string) => boolean): Promise<void> {
+	const found = Promise.withResolvers<void>();
+	const check = () => {
+		if (existsSync(path) && matches(readFileSync(path, "utf8"))) found.resolve();
+	};
+	const watcher = watch(dirname(path), (_event, file) => {
+		if (file === null || file.startsWith(basename(path))) check();
+	});
+	try {
+		check();
+		await found.promise;
+	} finally {
+		watcher.close();
+	}
+}

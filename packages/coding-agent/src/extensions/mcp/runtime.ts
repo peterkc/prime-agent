@@ -42,6 +42,7 @@ import { VERSION } from "../../config.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import type { McpServerEntry } from "./config.ts";
+import { MCP_EVENTS_EXTENSION } from "./events.ts";
 import type { McpServerLog } from "./log.ts";
 import { createMcpAuthProvider, type McpOAuthCredentialStore } from "./oauth.ts";
 import type { McpResourceServer } from "./resources.ts";
@@ -251,6 +252,17 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		};
 	}
 
+	/**
+	 * The current connection's client when it can serve MCP Events: a stdio server on the stateless
+	 * revision that declares them. Never connects.
+	 */
+	get eventsClient(): McpClient | undefined {
+		const client = this.client;
+		if (!client || this.state !== "connected" || client.connectionState !== "connected") return undefined;
+		if ("url" in this.entry.config || client.protocolVersion !== STATELESS_PROTOCOL_VERSION) return undefined;
+		return client.serverCapabilities?.extensions?.[MCP_EVENTS_EXTENSION] ? client : undefined;
+	}
+
 	getClient(): Promise<McpClient> {
 		if (this.closed) return Promise.reject(new Error(`MCP server "${this.entry.name}" is shut down`));
 		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
@@ -401,6 +413,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			requestTimeoutMs: this.timeoutMs,
 			...(connectTimeoutMs === undefined ? {} : { connectTimeoutMs: Math.min(connectTimeoutMs, this.timeoutMs) }),
 			roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }],
+			...("url" in this.entry.config ? {} : { capabilities: { extensions: { [MCP_EVENTS_EXTENSION]: {} } } }),
 			// Servers on the stateless revision send log messages only for requests that ask for them.
 			...(log ? { logLevel: "info" as const } : {}),
 		});
