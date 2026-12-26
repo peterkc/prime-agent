@@ -2130,6 +2130,7 @@ export class AgentSession {
 
 	private _baseSystemPrompt = "";
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
+	/** Unset while the live prompt is a base prompt that no before_agent_start hook has seen. */
 	private _lastPreparedSystemPromptModel?: Model<string>;
 	private _assistantTurnsSinceAutoRefine = 0;
 	private _lastAutoRefineReviewAt = 0;
@@ -2770,8 +2771,7 @@ export class AgentSession {
 		this._rlmMaxDepth = resolved.maxDepth;
 		this._rlmMaxDepthSource = resolved.source;
 		if (resolved.maxDepth !== previousMaxDepth) {
-			this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
-			this.agent.state.systemPrompt = this._baseSystemPrompt;
+			this._resetToBaseSystemPrompt(this.getActiveToolNames());
 		}
 	}
 
@@ -6409,8 +6409,7 @@ export class AgentSession {
 		}
 		this.agent.state.tools = tools;
 
-		this._baseSystemPrompt = this._rebuildSystemPrompt(validToolNames);
-		this.agent.state.systemPrompt = this._baseSystemPrompt;
+		this._resetToBaseSystemPrompt(validToolNames);
 	}
 
 	get isCompacting(): boolean {
@@ -6607,6 +6606,12 @@ export class AgentSession {
 		return buildSystemPrompt(this._baseSystemPromptOptions);
 	}
 
+	private _resetToBaseSystemPrompt(toolNames: string[]): void {
+		this._baseSystemPrompt = this._rebuildSystemPrompt(toolNames);
+		this.agent.state.systemPrompt = this._baseSystemPrompt;
+		this._lastPreparedSystemPromptModel = undefined;
+	}
+
 	private _refreshExtensionSystemPrompt(extensionPrompt: string, baseSnapshot: string): string {
 		if (this._baseSystemPrompt === baseSnapshot) {
 			return extensionPrompt;
@@ -6746,17 +6751,15 @@ export class AgentSession {
 	): void {
 		const model = this.model;
 		const extensionPrompt = preparation?.result?.systemPrompt;
+		const preparedForModel = preparation !== undefined && modelsAreEqual(preparation.model, model);
 		const hasExtensionPrompt = preserveEmptyExtensionPrompt
 			? extensionPrompt !== undefined
 			: Boolean(extensionPrompt);
 		this.agent.state.systemPrompt =
-			hasExtensionPrompt &&
-			extensionPrompt !== undefined &&
-			preparation !== undefined &&
-			modelsAreEqual(preparation.model, model)
+			hasExtensionPrompt && extensionPrompt !== undefined && preparedForModel
 				? this._refreshExtensionSystemPrompt(extensionPrompt, preparation.basePromptSnapshot)
 				: this._baseSystemPrompt;
-		this._lastPreparedSystemPromptModel = model;
+		this._lastPreparedSystemPromptModel = preparedForModel ? model : undefined;
 	}
 
 	private _canStartSessionActionImmediately(resumeSuspendedInput = false): boolean {
@@ -8532,6 +8535,7 @@ export class AgentSession {
 		const firstTurn = activeTurns()[0];
 		if (!firstTurn) return;
 		const executionPolicy = firstTurn.payload.executionPolicy;
+		let runBeforeAgentStart = executionPolicy.runBeforeAgentStart;
 		const preparation = executionPolicy.preparation;
 		// Idle agent messages normally skip this work. Reopen compaction before
 		// their first request if the governor stopped the preceding run.
@@ -8571,7 +8575,9 @@ export class AgentSession {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
 						nextTurnMessages = this._takePendingNextTurnMessages();
 					}
-					if (!executionPolicy.runBeforeAgentStart) return undefined;
+					// A turn that skips the hooks reuses the last prepared prompt, so one must exist for this model.
+					runBeforeAgentStart ||= !modelsAreEqual(this.model, this._lastPreparedSystemPromptModel);
+					if (!runBeforeAgentStart) return undefined;
 					while (activeTurns().some((action) => action.payload.prepared === undefined)) {
 						if (this._isSessionInputHandoffDeferred(epoch)) {
 							throw new DeferredSessionInputError("Session input paused before preparation");
@@ -8659,14 +8665,12 @@ export class AgentSession {
 							this._markAutonomousContinuationSuppressed(primaryDeliveryRecord(action).message);
 						}
 					}
-					if (executionPolicy.runBeforeAgentStart) {
+					if (runBeforeAgentStart) {
 						this._appendBeforeAgentStartMessages(preparedMessages, prepared?.result);
 						this._applyPreparedSystemPrompt(prepared, executionPolicy.preserveEmptyExtensionPrompt);
-					} else if (
-						executionPolicy.nextTurnContextTiming !== "skip" &&
-						!modelsAreEqual(this.model, this._lastPreparedSystemPromptModel)
-					) {
+					} else if (!modelsAreEqual(this.model, this._lastPreparedSystemPromptModel)) {
 						this.agent.state.systemPrompt = this._baseSystemPrompt;
+						this._lastPreparedSystemPromptModel = undefined;
 					}
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();
@@ -12375,8 +12379,7 @@ export class AgentSession {
 
 		await this._resourceLoader.snapshotExtensionResources?.(extensionPaths);
 		this._resourceLoader.extendResources(extensionPaths);
-		this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
-		this.agent.state.systemPrompt = this._baseSystemPrompt;
+		this._resetToBaseSystemPrompt(this.getActiveToolNames());
 	}
 
 	private buildExtensionResourcePaths(entries: Array<{ path: string; extensionPath: string }>): Array<{
