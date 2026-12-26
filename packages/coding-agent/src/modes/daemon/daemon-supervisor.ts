@@ -3438,7 +3438,7 @@ export class DaemonSupervisor {
 				return this.moveSavedSession(command);
 			case "delete_saved_session": {
 				if (!command.activeSessionId) {
-					const deletedSession = this.mesh ? await readSessionInfo(command.sessionPath) : undefined;
+					const enrolled = await this.meshSessionsDeletedWith(command.sessionPath);
 					const deletedPath = canonicalSessionPath(command.sessionPath);
 					const entry = this.roster().bySessionFile(deletedPath);
 					if (entry?.summary.activeSessionId !== undefined) {
@@ -3450,8 +3450,8 @@ export class DaemonSupervisor {
 						this.assertWorkerAccessibleToClient(client, owner, command.sessionPath);
 						if (owner.client && !this.isWorkerStopping(owner)) {
 							const response = await this.forwardToWorker(owner, command);
-							if (this.mesh && response.success && (response.data as { ok?: boolean } | undefined)?.ok)
-								await this.unenrollMeshSession(deletedSession, deletedPath);
+							if (response.success && (response.data as { ok?: boolean } | undefined)?.ok)
+								await this.unenrollMeshSessions(enrolled);
 							return response;
 						}
 						if (
@@ -3496,7 +3496,7 @@ export class DaemonSupervisor {
 						// snapshot too; their rows would otherwise linger until the TTL.
 						if (result.ok) {
 							this.invalidatePassiveScheduledJobs();
-							if (this.mesh) await this.unenrollMeshSession(deletedSession, deletedPath);
+							await this.unenrollMeshSessions(enrolled);
 						}
 						return success(command.id, command.type, result);
 					} finally {
@@ -3741,22 +3741,13 @@ export class DaemonSupervisor {
 						this.reloadRequesters.set(activeSessionId, requesters);
 					}
 					try {
-						const deletedSession =
-							command.type === "delete_saved_session" && this.mesh
-								? await readSessionInfo(command.sessionPath)
-								: undefined;
-						const deletedPath =
-							command.type === "delete_saved_session" && this.mesh
-								? canonicalSessionPath(command.sessionPath)
-								: undefined;
+						const enrolled =
+							command.type === "delete_saved_session"
+								? await this.meshSessionsDeletedWith(command.sessionPath)
+								: [];
 						const response = await this.forwardToWorker(match.worker, resolvedCommand);
-						if (
-							deletedPath !== undefined &&
-							this.mesh &&
-							response.success &&
-							(response.data as { ok?: boolean } | undefined)?.ok
-						)
-							await this.unenrollMeshSession(deletedSession, deletedPath);
+						if (enrolled.length > 0 && response.success && (response.data as { ok?: boolean } | undefined)?.ok)
+							await this.unenrollMeshSessions(enrolled);
 						if (admission && response.success) admission.status = "owned";
 						return response;
 					} finally {
@@ -6015,12 +6006,24 @@ export class DaemonSupervisor {
 		return worker === undefined || this.isVisibleWorker(worker);
 	}
 
-	private async unenrollMeshSession(session: SessionInfo | null | undefined, deletedPath: string): Promise<void> {
-		if (!this.mesh || !session) return;
-		try {
-			await this.mesh.unenroll(session.id, deletedPath);
-		} catch (error) {
-			this.log(`Mesh session ${session.id}: unenrollment failed: ${redactMeshError(error)}`);
+	/** The saved session and the enrolled descendants in its artifact folder. Read before the delete. */
+	private async meshSessionsDeletedWith(sessionPath: string): Promise<Array<{ id: string; path: string }>> {
+		if (!this.mesh) return [];
+		const session = await readSessionInfo(sessionPath);
+		return [
+			...(session ? [{ id: session.id, path: canonicalSessionPath(sessionPath) }] : []),
+			...this.mesh.enrolledBelow(getSessionArtifactPathForFile(sessionPath)),
+		];
+	}
+
+	/** Unenrolling skips a session whose transcript still exists. */
+	private async unenrollMeshSessions(sessions: ReadonlyArray<{ id: string; path: string }>): Promise<void> {
+		for (const { id, path } of sessions) {
+			try {
+				await this.mesh?.unenroll(id, path);
+			} catch (error) {
+				this.log(`Mesh session ${id}: unenrollment failed: ${redactMeshError(error)}`);
+			}
 		}
 	}
 

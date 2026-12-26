@@ -17,12 +17,13 @@ import {
 } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import * as core from "@cotal-ai/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
+import { deleteSessionFile } from "../src/core/session-file-actions.js";
 import { canonicalSessionPath, hasSessionLease } from "../src/core/session-lease.js";
-import { SessionManager } from "../src/core/session-manager.js";
+import { getSessionArtifactPathForFile, SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import * as enrollment from "../src/modes/daemon/cotal/enrollment.js";
 import {
@@ -52,6 +53,7 @@ import {
 	parseMeshPrincipalKey,
 	readDirectoryAsync,
 } from "../src/modes/daemon/cotal/mesh-shared.js";
+import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
 import type { DaemonCommand } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import * as rlmLedger from "../src/modes/daemon/rlm-ledger.js";
@@ -554,6 +556,107 @@ describe("mesh enrollment", () => {
 		} finally {
 			release.resolve();
 			await enrolling.catch(() => undefined);
+		}
+	});
+
+	async function deletionFixture() {
+		const f = await fixture();
+		const { root, meshRoot, sessionFile, session, mesh } = f;
+		session.flushNow();
+		const add = async (directory: string, parentSession?: string) => {
+			const created = SessionManager.create(root, directory);
+			if (parentSession) created.newSession({ parentSession, rlmDepth: 1 });
+			created.appendSessionInfo("session");
+			created.flushNow();
+			const path = canonicalSessionPath(created.getSessionFile()!);
+			await mesh.enroll(created.getSessionId(), path);
+			return { id: created.getSessionId(), path };
+		};
+		await mesh.enroll(f.sessionId, sessionFile);
+		const artifacts = getSessionArtifactPathForFile(sessionFile);
+		const child = await add(join(artifacts, "sub-child"), sessionFile);
+		const grandchild = await add(join(artifacts, "sub-child", "sub-grandchild"), child.path);
+		// A child that lives elsewhere, and a folder whose name only starts the same.
+		const outside = await add(join(root, "elsewhere"), sessionFile);
+		const lookalike = await add(join(`${artifacts}-copy`, "sub-child"), sessionFile);
+		vi.spyOn(core, "deprovisionAgent").mockResolvedValue({} as core.DeprovisionResourceAccounting);
+		// Run the catalog's real delete without a subprocess or access to the host trash.
+		const remove = vi.spyOn(DaemonCatalogClient.prototype, "delete").mockImplementation(deleteSessionFile);
+		vi.stubEnv("PATH", root);
+		const supervisor = Object.assign(
+			new DaemonSupervisor(join(root, "daemon.sock"), {
+				defaultSessionConfig: { cwd: root, agentDir: root, sessionDir: join(root, "sessions") },
+			}),
+			{ mesh },
+		) as unknown as {
+			handleCommand(client: object, command: DaemonCommand): Promise<unknown>;
+			cleanupSupervisorResources(): Promise<void>;
+			findWorkerBySessionFile(path: string): unknown;
+			findWorkerForClient(client: object, id: string): Promise<unknown>;
+			assertWorkerAccessibleToClient(): void;
+			forwardToWorker(worker: unknown, command: { sessionPath: string }): Promise<unknown>;
+		};
+		const enrolled = (id: string) => existsSync(enrollmentPath(meshRoot, id));
+		return { ...f, supervisor, remove, enrolled, child, grandchild, outside, lookalike };
+	}
+
+	it.each(["the supervisor", "the worker that owns the file", "the client's worker"])(
+		"peterkc/prime-agent#560 removes the enrollment of every session deleted with its root by %s",
+		async (route) => {
+			const f = await deletionFixture();
+			const { supervisor, enrolled } = f;
+			if (route !== "the supervisor") {
+				const worker = { client: {}, descriptor: {} };
+				if (route === "the worker that owns the file")
+					vi.spyOn(supervisor, "findWorkerBySessionFile").mockReturnValue(worker);
+				vi.spyOn(supervisor, "assertWorkerAccessibleToClient").mockReturnValue();
+				vi.spyOn(supervisor, "findWorkerForClient").mockResolvedValue({ worker, summary: { id: "active" } });
+				vi.spyOn(supervisor, "forwardToWorker").mockImplementation(async (_worker, { sessionPath }) => ({
+					success: true,
+					data: await deleteSessionFile(sessionPath),
+				}));
+			}
+			try {
+				expect(
+					await supervisor.handleCommand(
+						{},
+						{
+							type: "delete_saved_session",
+							sessionPath: f.sessionFile,
+							...(route === "the client's worker" ? { activeSessionId: "active" } : {}),
+						},
+					),
+				).toMatchObject({ success: true, data: { ok: true } });
+				expect([f.sessionId, f.child.id, f.grandchild.id].map(enrolled)).toEqual([false, false, false]);
+				expect([f.outside.id, f.lookalike.id].map(enrolled)).toEqual([true, true]);
+			} finally {
+				await supervisor.cleanupSupervisorResources();
+			}
+		},
+	);
+
+	it.each([
+		["the delete fails after it removed the child", false, [true, true, true]],
+		["the delete leaves the child's transcript", true, [false, true, false]],
+	] as const)("peterkc/prime-agent#560 keeps an enrollment when %s", async (_name, ok, expected) => {
+		const f = await deletionFixture();
+		const { supervisor, enrolled } = f;
+		f.remove.mockImplementation(async (path) => {
+			if (!ok) {
+				rmSync(f.child.path);
+				return { ok: false, error: "disk error" };
+			}
+			const text = readFileSync(f.child.path);
+			const result = await deleteSessionFile(path);
+			mkdirSync(dirname(f.child.path), { recursive: true });
+			writeFileSync(f.child.path, text);
+			return result;
+		});
+		try {
+			await supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			expect([f.sessionId, f.child.id, f.grandchild.id].map(enrolled)).toEqual(expected);
+		} finally {
+			await supervisor.cleanupSupervisorResources();
 		}
 	});
 
