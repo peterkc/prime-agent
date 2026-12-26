@@ -1,8 +1,22 @@
-import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { getModel } from "@earendil-works/pi-ai/compat";
+import type { AutocompleteProvider, Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionRuntime,
+	createAgentSessionServices,
+} from "../src/core/agent-session-runtime.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { ModelRuntime } from "../src/core/model-runtime.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -18,6 +32,7 @@ import {
 	InteractiveMode,
 } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import * as managedTools from "../src/utils/tools-manager.ts";
 
 const clipboardMocks = vi.hoisted(() => ({
 	copyToClipboard: vi.fn<(text: string) => Promise<void>>(),
@@ -47,6 +62,317 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 		super.stop();
 	}
 }
+
+async function scenarioView(
+	ctx: TestContext,
+	terminal: Terminal,
+	extensionFactories: ExtensionFactory[] = [],
+	mode: "hosted" | "plain" = "hosted",
+) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-hosted-tui-")));
+	const lifetime = new AbortController();
+	let binding = new AbortController();
+	const detach = () => {
+		binding.abort();
+		view.setHostedWindowAttached(false);
+	};
+	const credentials = AuthStorage.inMemory();
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(dir, "models.json") });
+	const runtime = await createAgentSessionRuntime(
+		async ({ cwd, sessionManager, sessionStartEvent }) => {
+			const services = await createAgentSessionServices({
+				cwd,
+				agentDir: dir,
+				modelRuntime,
+				resourceLoaderOptions: { extensionFactories },
+			});
+			return {
+				...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })),
+				services,
+				diagnostics: services.diagnostics,
+			};
+		},
+		{ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir) },
+	);
+	const view = new InteractiveMode(runtime, {
+		terminal,
+		hosted:
+			mode === "hosted"
+				? {
+						startExtensions: true,
+						signal: lifetime.signal,
+						windowSignal: () => (binding.signal.aborted ? undefined : binding.signal),
+						moveDialogSignal: () => undefined,
+						runDialogSignal: () => lifetime.signal,
+						operate: async () => {},
+						detach,
+						stop: async () => {},
+						terminalSettings: () => {},
+						queuedInput: () => ({ busy: false, paused: false, count: 0, canRestore: false, user: [] }),
+						restoreQueuedInput: () => 0,
+						foreground: async () => undefined,
+					}
+				: undefined,
+	});
+	ctx.onTestFinished(async () => {
+		lifetime.abort();
+		view.stop();
+		try {
+			await runtime.dispose();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+	const reattach = () => {
+		binding = new AbortController();
+		view.setHostedWindowAttached(true);
+	};
+	return { dir, runtime, view, credentials, detach, reattach };
+}
+
+it.for([true, false])(
+	"shows the hosted Anthropic billing notice on initial attach only when enabled (%s)",
+	async (enabled, ctx) => {
+		const terminal = new RecordingTerminal(120, 35);
+		const { credentials, runtime, view, detach, reattach } = await scenarioView(ctx, terminal);
+		await credentials.modify("anthropic", async () => ({
+			type: "oauth",
+			access: "fixture-access",
+			refresh: "fixture-refresh",
+			expires: Date.now() + 60_000,
+		}));
+		await runtime.session.setModel(getModel("anthropic", "claude-sonnet-4-6")!);
+		runtime.session.settingsManager.setWarnings({ anthropicExtraUsage: enabled });
+		const auth = vi.spyOn(runtime.session.modelRuntime, "checkAuth");
+		const write = terminal.write.bind(terminal);
+		async function warningCountAfterPaint(activate: () => void) {
+			const repaint = Promise.withResolvers<void>();
+			const screen = vi.spyOn(terminal, "write").mockImplementation((data) => {
+				write(data);
+				if (data.includes("\x1b[2J")) repaint.resolve();
+			});
+			try {
+				activate();
+				await repaint.promise;
+				return (
+					(await terminal.flushAndGetViewport()).join("\n").split("Anthropic subscription auth is active.")
+						.length - 1
+				);
+			} finally {
+				screen.mockRestore();
+			}
+		}
+		try {
+			await view.init();
+			// The warning does not hold init open. Observe the result before asking the active view to repaint.
+			const startupCheck = auth.mock.results[0];
+			if (startupCheck?.type === "return") await startupCheck.value;
+			expect(await warningCountAfterPaint(() => view.setHostedWindowAttached(true))).toBe(enabled ? 1 : 0);
+			detach();
+			expect(await warningCountAfterPaint(reattach)).toBe(enabled ? 1 : 0);
+			expect(auth).toHaveBeenCalledTimes(enabled ? 1 : 0);
+		} finally {
+			auth.mockRestore();
+		}
+	},
+);
+
+it("finishes hosted startup with fd held and enables file completion when it arrives", async (ctx) => {
+	const terminal = new RecordingTerminal();
+	const fd = Promise.withResolvers<string | undefined>();
+	const restored = Promise.withResolvers<AutocompleteProvider>();
+	let initial: AutocompleteProvider | undefined;
+	let readyForFd = false;
+	const { dir, view } = await scenarioView(ctx, terminal, [
+		(pi) => {
+			pi.on("session_start", (_event, context) =>
+				context.ui.addAutocompleteProvider((provider) => {
+					if (readyForFd) restored.resolve(provider);
+					else initial = provider;
+					return provider;
+				}),
+			);
+		},
+	]);
+	const tool = vi
+		.spyOn(managedTools, "ensureTool")
+		.mockImplementation((name) => (name === "fd" ? fd.promise : Promise.resolve(undefined)));
+	try {
+		await view.init();
+		const file = join(dir, "fd-fixture");
+		writeFileSync(file, "#!/bin/sh\nprintf '%s\\n' 'completion-witness.txt'\n", { mode: 0o700 });
+		const query = (provider: AutocompleteProvider) =>
+			provider.getSuggestions(["@completion"], 0, 11, { signal: new AbortController().signal });
+		await expect(query(initial!)).resolves.toBeNull();
+		readyForFd = true;
+		fd.resolve(file);
+		await expect(query(await restored.promise)).resolves.toMatchObject({
+			items: [{ value: "@completion-witness.txt" }],
+		});
+	} finally {
+		fd.resolve(undefined);
+		tool.mockRestore();
+	}
+});
+
+it("reports a hosted managed-tool rejection without rejecting startup", async (ctx) => {
+	const terminal = new RecordingTerminal();
+	const { view } = await scenarioView(ctx, terminal);
+	const requested = new Error("fixture managed tool failed");
+	const tool = vi
+		.spyOn(managedTools, "ensureTool")
+		.mockImplementation((name) => (name === "fd" ? Promise.reject(requested) : Promise.resolve(undefined)));
+	try {
+		await expect(view.init()).resolves.toBeUndefined();
+		await terminal.waitForRender();
+		expect(terminal.writes.join("")).toContain(requested.message);
+	} finally {
+		tool.mockRestore();
+	}
+});
+
+it("routes a rejected hosted session listener to the active terminal only", async (ctx) => {
+	const reported = vi.fn<(error: unknown) => void>();
+	const terminal = Object.assign(new RecordingTerminal(), { reportPresentationError: reported });
+	const { runtime, view } = await scenarioView(ctx, terminal);
+	const listen = vi.spyOn(runtime.session, "subscribe");
+	try {
+		await view.init();
+		const listener = listen.mock.lastCall?.[0];
+		expect(listener).toBeDefined();
+		const failure = new Error("fixture session UI failed");
+		const status = vi.spyOn(terminal, "setProgramStatus").mockImplementationOnce(() => {
+			throw failure;
+		});
+		try {
+			await expect(Promise.resolve(listener!({ type: "agent_start" }))).resolves.toBeUndefined();
+			expect(reported).toHaveBeenCalledWith(failure);
+		} finally {
+			status.mockRestore();
+		}
+	} finally {
+		listen.mockRestore();
+	}
+});
+
+it.for(["plain", "hosted"] as const)("keeps the partial answer above a later failure in %s Pi", async (mode, ctx) => {
+	const terminal = new RecordingTerminal(100, 30);
+	const { runtime, view } = await scenarioView(ctx, terminal, [], mode);
+	const listen = vi.spyOn(runtime.session, "subscribe");
+	try {
+		await view.init();
+		const listener = listen.mock.lastCall?.[0];
+		expect(listener).toBeDefined();
+		const partial = fauxAssistantMessage("partial answer witness");
+		const failure = fauxAssistantMessage("", { stopReason: "error", errorMessage: "run failure witness" });
+		await listener!({ type: "message_start", message: partial });
+		await listener!({
+			type: "message_update",
+			message: partial,
+			assistantMessageEvent: {
+				type: "text_delta",
+				contentIndex: 0,
+				delta: "partial answer witness",
+				partial,
+			},
+		});
+		await listener!({ type: "message_start", message: failure });
+		await listener!({ type: "message_end", message: failure });
+		await terminal.waitForRender();
+		const display = terminal.getViewport().join("\n");
+		expect(display).toMatch(/partial answer witness[\s\S]*run failure witness/);
+	} finally {
+		listen.mockRestore();
+	}
+});
+
+it("logs a failed hosted session event after detach without closing a window", async (ctx) => {
+	const reported = vi.fn<(error: unknown) => void>();
+	const terminal = Object.assign(new RecordingTerminal(), { reportPresentationError: reported });
+	const { runtime, view, detach } = await scenarioView(ctx, terminal);
+	const listen = vi.spyOn(runtime.session, "subscribe");
+	const stderr = vi.spyOn(console, "error").mockImplementation(() => {});
+	try {
+		await view.init();
+		detach();
+		const listener = listen.mock.lastCall?.[0];
+		expect(listener).toBeDefined();
+		const failure = new Error("fixture detached session UI failed");
+		const status = vi.spyOn(terminal, "setProgramStatus").mockImplementationOnce(() => {
+			throw failure;
+		});
+		try {
+			await expect(Promise.resolve(listener!({ type: "agent_start" }))).resolves.toBeUndefined();
+			expect(stderr.mock.calls.flat().map(String).join("\n")).toContain(failure.message);
+			expect(reported).not.toHaveBeenCalled();
+		} finally {
+			status.mockRestore();
+		}
+	} finally {
+		stderr.mockRestore();
+		listen.mockRestore();
+	}
+});
+
+it("emits plain startup extension events once and in order", async () => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-tui-start-")));
+	const events: string[] = [];
+	const terminal = new RecordingTerminal();
+	try {
+		const modelRuntime = await ModelRuntime.create({
+			credentials: AuthStorage.inMemory(),
+			modelsPath: join(dir, "models.json"),
+		});
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd, sessionManager, sessionStartEvent }) => {
+				const services = await createAgentSessionServices({
+					cwd,
+					agentDir: dir,
+					modelRuntime,
+					resourceLoaderOptions: {
+						extensionFactories: [
+							(pi) => {
+								pi.on("session_start", (event, ctx) => {
+									events.push(`${event.reason}:${ctx.hasUI}`);
+									ctx.ui.setWidget("test", ["startup widget"]);
+								});
+								pi.on("resources_discover", (event, ctx) => {
+									events.push(`resources:${event.reason}:${ctx.hasUI}`);
+								});
+							},
+						],
+					},
+				});
+				return {
+					...(await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent })),
+					services,
+					diagnostics: services.diagnostics,
+				};
+			},
+			{ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(dir) },
+		);
+		const view = new InteractiveMode(runtime, { terminal });
+		try {
+			await view.init();
+			await view.init();
+			expect(events).toEqual(["startup:true", "resources:startup:true"]);
+			expect(terminal.writes.join("")).toContain("startup widget");
+		} finally {
+			view.stop();
+			await runtime.dispose();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("does not query terminal colors when an injected terminal is detached", async () => {
+	const terminal = Object.assign(new RecordingTerminal(), { isAvailable: false });
+	const ui = createInteractiveTui({ tuiMode: "regular", showHardwareCursor: false, logDirectory: "/tmp", terminal });
+	const pending = ui.queryTerminalColors({ timeoutMs: 100 });
+	expect(terminal.writes).toEqual([]);
+	await expect(pending).resolves.toEqual({});
+});
 
 describe("createInteractiveTui", () => {
 	it("selects the alternate-screen renderer only when requested", async () => {

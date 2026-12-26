@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 
 type CloneCommandContext = {
+	readonly options: InteractiveModeOptions;
 	sessionManager: { getLeafId: () => string | null };
 	runtimeHost: {
 		fork: (entryId: string, options?: { position?: "before" | "at" }) => Promise<{ cancelled: boolean }>;
@@ -29,6 +30,7 @@ describe("InteractiveMode /clone", () => {
 		const requestRender = vi.fn();
 
 		const context: CloneCommandContext = {
+			options: {},
 			sessionManager: { getLeafId: () => "leaf-123" },
 			runtimeHost: { fork },
 			renderCurrentSessionState,
@@ -54,6 +56,7 @@ describe("InteractiveMode /clone", () => {
 		const showError = vi.fn();
 
 		const context: CloneCommandContext = {
+			options: {},
 			sessionManager: { getLeafId: () => null },
 			runtimeHost: { fork },
 			renderCurrentSessionState: vi.fn(),

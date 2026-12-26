@@ -1,0 +1,1 @@
+- Added the full Pi interface to hosted Prime sessions, with window-side editing and the attached terminal’s color mode.

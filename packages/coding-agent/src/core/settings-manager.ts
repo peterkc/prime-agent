@@ -35,6 +35,11 @@ import type {
 	WarningSettings,
 } from "./settings-schema.ts";
 
+/** Resolve the editor fallback in the process that owns the terminal. */
+export function getDefaultExternalEditorCommand(): string {
+	return process.env.VISUAL || process.env.EDITOR || (process.platform === "win32" ? "notepad" : "nano");
+}
+
 export type {
 	BranchSummarySettings,
 	CacheWarmingMode,
@@ -1114,16 +1119,13 @@ export class SettingsManager {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
+	getConfiguredExternalEditorCommand(): string | undefined {
+		const configured = this.settings.externalEditor;
+		return typeof configured === "string" && configured.trim() !== "" ? configured : undefined;
+	}
+
 	getExternalEditorCommand(): string {
-		const configuredEditor = this.settings.externalEditor;
-		if (typeof configuredEditor === "string" && configuredEditor.trim() !== "") {
-			return configuredEditor;
-		}
-		const environmentEditor = process.env.VISUAL || process.env.EDITOR;
-		if (environmentEditor) {
-			return environmentEditor;
-		}
-		return process.platform === "win32" ? "notepad" : "nano";
+		return this.getConfiguredExternalEditorCommand() || getDefaultExternalEditorCommand();
 	}
 
 	setHideThinkingBlock(hide: boolean): void {

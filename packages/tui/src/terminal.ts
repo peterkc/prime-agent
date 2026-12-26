@@ -84,6 +84,14 @@ export function normalizeAppleTerminalInput(data: string, isAppleTerminal: boole
  * Minimal terminal interface for TUI
  */
 export interface Terminal {
+	/** False while an injected presentation has no physical terminal. */
+	readonly isAvailable?: boolean;
+	/** An injected terminal can skip a draw and schedule the current state when it can accept one. */
+	beginRender?(): boolean;
+	endRender?(): void;
+	/** An injected terminal can isolate presentation errors from the session it displays. */
+	reportPresentationError?(error: unknown): void;
+
 	// Start the terminal with input and resize handlers
 	start(onInput: (data: string) => void, onResize: () => void): void;
 
@@ -181,6 +189,9 @@ export class ProcessTerminal implements Terminal {
 	private programStatusSupported = false;
 	/** The support query was sent and its DA1 sentinel has not arrived yet. */
 	private programStatusQueryPending = false;
+	private readonly onKeyboardProtocolChange?: () => void;
+	private readonly onInputBatch?: (events: string[]) => void;
+	private inputBatch?: string[];
 	private writeLogPath = (() => {
 		const env = process.env.PI_TUI_WRITE_LOG || "";
 		if (!env) return "";
@@ -195,6 +206,11 @@ export class ProcessTerminal implements Terminal {
 		}
 		return env;
 	})();
+
+	constructor(onKeyboardProtocolChange?: () => void, onInputBatch?: (events: string[]) => void) {
+		this.onKeyboardProtocolChange = onKeyboardProtocolChange;
+		this.onInputBatch = onInputBatch;
+	}
 
 	get kittyProtocolActive(): boolean {
 		return this._kittyProtocolActive;
@@ -272,14 +288,21 @@ export class ProcessTerminal implements Terminal {
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
-			if (this.inputHandler) {
-				this.inputHandler(`\x1b[200~${content}\x1b[201~`);
-			}
+			this.deliverInput(`\x1b[200~${content}\x1b[201~`);
 		});
 
 		// Handler that pipes stdin data through the buffer
 		this.stdinDataHandler = (data: string) => {
-			this.stdinBuffer!.process(data);
+			if (!this.onInputBatch) return this.stdinBuffer!.process(data);
+			// Match the plain TUI's synchronous delivery inside one read, including parsed control sequences.
+			const batch: string[] = [];
+			this.inputBatch = batch;
+			try {
+				this.stdinBuffer!.process(data);
+			} finally {
+				this.inputBatch = undefined;
+			}
+			if (batch.length) this.onInputBatch(batch);
 		};
 	}
 
@@ -324,22 +347,19 @@ export class ProcessTerminal implements Terminal {
 			// replies belong to queries from before a restart.
 			if (this.pendingKeyboardProtocolDeviceAttributes === 0) this.programStatusQueryPending = false;
 		}
-		if (negotiationSequence.type === "kitty-flags") {
-			if (negotiationSequence.flags !== 0) {
-				this.disableModifyOtherKeys();
-				if (!this._kittyProtocolActive) {
-					this._kittyProtocolActive = true;
-					setKittyProtocolActive(true);
-				}
-			} else {
-				this.enableModifyOtherKeys();
+		const wasKitty = this._kittyProtocolActive;
+		const wasModifyOtherKeys = this._modifyOtherKeysActive;
+		if (negotiationSequence.type === "kitty-flags" && negotiationSequence.flags !== 0) {
+			this.disableModifyOtherKeys();
+			if (!this._kittyProtocolActive) {
+				this._kittyProtocolActive = true;
+				setKittyProtocolActive(true);
 			}
-			return true;
-		}
-
-		if (!this._kittyProtocolActive) {
+		} else if (!this._kittyProtocolActive) {
 			this.enableModifyOtherKeys();
 		}
+		if (wasKitty !== this._kittyProtocolActive || wasModifyOtherKeys !== this._modifyOtherKeysActive)
+			this.onKeyboardProtocolChange?.();
 		return true;
 	}
 
@@ -410,7 +430,14 @@ export class ProcessTerminal implements Terminal {
 			shouldDetectNativeShiftEnter,
 			shouldDetectNativeShiftEnter && isNativeModifierPressed("shift"),
 		);
-		this.inputHandler(input);
+		this.deliverInput(input);
+	}
+
+	private deliverInput(input: string): void {
+		if (!this.inputHandler) return;
+		if (this.inputBatch) this.inputBatch.push(input);
+		else if (this.onInputBatch) this.onInputBatch([input]);
+		else this.inputHandler(input);
 	}
 
 	private enableModifyOtherKeys(): void {
@@ -478,7 +505,7 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	stop(): void {
+	stop(keepRawInput = false): void {
 		if (this.clearProgressInterval()) {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
@@ -521,6 +548,9 @@ export class ProcessTerminal implements Terminal {
 			this.resizeHandler = undefined;
 		}
 
+		// A replacement window can take over raw stdin without a cooked-mode gap.
+		if (keepRawInput) return;
+
 		// Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being
 		// re-interpreted after raw mode is disabled. This fixes a race condition
 		// where Ctrl+D could close the parent shell over SSH.
@@ -532,7 +562,14 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	restoreOnExit(before: string, after: string): void {
+	restoreOnExit(before: string, after: string, restoreRaw = false): void {
+		if (restoreRaw) {
+			try {
+				process.stdin.setRawMode?.(this.wasRaw);
+			} catch {
+				// A lost terminal cannot be restored.
+			}
+		}
 		let sequence = before;
 		if (this.progressInterval) sequence += TERMINAL_PROGRESS_CLEAR_SEQUENCE;
 		sequence += "\x1b[?2004l";

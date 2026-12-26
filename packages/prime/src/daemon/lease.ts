@@ -25,6 +25,28 @@ export interface SessionLease {
 	release(): void;
 }
 
+export interface SessionFileIdentity {
+	readonly requested: string;
+	readonly sessionId: string;
+	readonly path: string;
+	readonly dev: number;
+	readonly ino: number;
+}
+
+/** Recheck the selected file and path under its writer lease immediately before a picker write. */
+export function assertSessionFile(lease: SessionLease, expected: SessionFileIdentity): void {
+	lease.assertHeld();
+	const file = lstatSync(expected.path, { throwIfNoEntry: false });
+	if (
+		lease.sessionPath !== expected.path ||
+		canonicalSessionPath(expected.requested) !== expected.path ||
+		!file?.isFile() ||
+		file.dev !== expected.dev ||
+		file.ino !== expected.ino
+	)
+		throw new Error("Session file changed before the picker write");
+}
+
 interface SessionLeaseOwner {
 	version: 1;
 	token: string;

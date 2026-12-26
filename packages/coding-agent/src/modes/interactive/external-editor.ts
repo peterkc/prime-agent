@@ -7,6 +7,7 @@ import { stripBom } from "../../utils/text.ts";
 export interface ExternalEditorOptions {
 	command: string;
 	content: string;
+	signal?: AbortSignal;
 }
 
 export type ExternalEditorResult = { status: "complete"; content: string } | { status: "failed"; message: string };
@@ -14,6 +15,7 @@ export type ExternalEditorResult = { status: "complete"; content: string } | { s
 export async function editInExternalEditor(options: ExternalEditorOptions): Promise<ExternalEditorResult> {
 	let directory: string | undefined;
 	try {
+		options.signal?.throwIfAborted();
 		directory = mkdtempSync(join(tmpdir(), "pi-editor-"));
 		const filePath = join(directory, "prompt.md");
 		writeFileSync(filePath, options.content, "utf-8");
@@ -33,6 +35,8 @@ export async function editInExternalEditor(options: ExternalEditorOptions): Prom
 			const child = spawn(editor, [...editorArgs, filePath], {
 				stdio: "inherit",
 				shell: process.platform === "win32",
+				signal: options.signal,
+				...(options.signal ? { killSignal: "SIGKILL" as const } : {}),
 			});
 			child.on("error", () => resolve(null));
 			child.on("close", (code, signal) => resolve(code ?? signal));

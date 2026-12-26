@@ -14,7 +14,7 @@ import {
 	type TUI,
 } from "@earendil-works/pi-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
-import { editInExternalEditor } from "../external-editor.ts";
+import { type ExternalEditorResult, editInExternalEditor } from "../external-editor.ts";
 import { getEditorTheme, theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -29,7 +29,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	private onCancelCallback: () => void;
 	private tui: TUI;
 	private keybindings: KeybindingsManager;
-	private externalEditorCommand: string;
+	private externalEditorCommand: string | ((content: string) => Promise<ExternalEditorResult | undefined>);
 	/** Shows external editor failures; renders nothing while empty. */
 	private externalEditorStatus = new Text("", 1, 0);
 
@@ -50,7 +50,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		onSubmit: (value: string) => void,
 		onCancel: () => void,
 		options?: ExtensionEditorOptions,
-		externalEditorCommand?: string,
+		externalEditorCommand?: string | ((content: string) => Promise<ExternalEditorResult | undefined>),
 	) {
 		super();
 
@@ -127,6 +127,13 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 	private async handleOpenExternalEditor(): Promise<void> {
 		const content = this.editor.getText();
+		if (typeof this.externalEditorCommand === "function") {
+			const result = await this.externalEditorCommand(content);
+			if (result?.status === "complete") this.editor.setText(result.content);
+			this.externalEditorStatus.setText(result?.status === "failed" ? theme.fg("warning", result.message) : "");
+			this.tui.requestRender();
+			return;
+		}
 		this.tui.stop();
 		try {
 			const result = await editInExternalEditor({

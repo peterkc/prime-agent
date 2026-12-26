@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { SessionImportFileNotFoundError, SessionReplacementRefusedError } from "../src/core/agent-session-runtime.ts";
 import { type MissingSessionCwdChoice, MissingSessionCwdError } from "../src/core/session-cwd.ts";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 
 type PathCommand = "/export" | "/import";
 
@@ -11,6 +11,7 @@ type InteractiveModePrototype = {
 };
 
 type ImportCommandContext = {
+	readonly options: InteractiveModeOptions;
 	clearStatusIndicator: () => void;
 	runtimeHost: { importFromJsonl: (inputPath: string, cwdOverride?: string) => Promise<{ cancelled: boolean }> };
 	showError: (message: string) => void;
@@ -58,6 +59,7 @@ describe("InteractiveMode /import parsing", () => {
 		const showError = vi.fn();
 
 		const context: ImportCommandContext = {
+			options: {},
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { importFromJsonl },
 			showError,
@@ -90,6 +92,7 @@ describe("InteractiveMode /import parsing", () => {
 		const showError = vi.fn();
 
 		const context: ImportCommandContext = {
+			options: {},
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { importFromJsonl },
 			showError,
@@ -138,6 +141,7 @@ describe("InteractiveMode /import parsing", () => {
 			throw handledFatal;
 		});
 		const context: ImportCommandContext & { switchToForkedSession: typeof switchToForkedSession } = {
+			options: {},
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { importFromJsonl },
 			showError: vi.fn(),
@@ -181,6 +185,7 @@ describe("InteractiveMode /import parsing", () => {
 		});
 
 		const context: ImportCommandContext = {
+			options: {},
 			clearStatusIndicator: vi.fn(),
 			runtimeHost: { importFromJsonl },
 			showError,

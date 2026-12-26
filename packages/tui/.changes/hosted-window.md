@@ -1,0 +1,1 @@
+- Added support for a remote terminal to finish writing a repaint before drawing the next one.

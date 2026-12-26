@@ -5,7 +5,7 @@ import chalk from "chalk";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { APP_NAME } from "../../../src/config.ts";
 import type { SessionManager } from "../../../src/core/session-manager.ts";
-import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../../../src/modes/interactive/interactive-mode.ts";
 
 // Regression for https://github.com/earendil-works/pi/issues/5080
 //
@@ -17,6 +17,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 // the final TUI frame.
 
 type ShutdownThis = {
+	readonly options: InteractiveModeOptions;
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
 	runtimeHost: { dispose: () => Promise<void> };
@@ -74,6 +75,7 @@ function restoreStdoutIsTTY(): void {
 
 function createContext(order: string[], sessionManager = createSessionManager()): ShutdownThis {
 	return {
+		options: {},
 		isShuttingDown: false,
 		unregisterSignalHandlers: vi.fn(),
 		runtimeHost: {
@@ -357,6 +359,7 @@ describe("lost terminal", () => {
 });
 
 type SigintContext = {
+	readonly options: InteractiveModeOptions;
 	isShuttingDown: boolean;
 	isSuspended: boolean;
 	signalCleanupHandlers: Array<() => void>;
@@ -388,6 +391,7 @@ describe("InteractiveMode external SIGINT shutdown (#312)", () => {
 
 	function createSigintContext(): SigintContext {
 		const ctx: SigintContext = {
+			options: {},
 			isShuttingDown: false,
 			isSuspended: false,
 			signalCleanupHandlers: [],

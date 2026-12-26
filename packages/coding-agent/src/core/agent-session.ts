@@ -2963,7 +2963,12 @@ export class AgentSession {
 			}
 		}
 
-		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
+		// The hosted interactive controller can hold inputs until manual compaction settles.
+		if (
+			(this._compactionAbortController !== undefined &&
+				!(this._inputController && options?.source === "interactive")) ||
+			this._branchSummaryAbortController !== undefined
+		) {
 			throw new Error(
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
 			);
@@ -4532,9 +4537,12 @@ export class AgentSession {
 		return this.settingsManager.getCompactionEnabled();
 	}
 
-	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
+	/** Update a resident session's host bindings without replaying startup. Null clears the live UI. */
+	updateExtensionBindings(
+		bindings: Omit<ExtensionBindings, "uiContext"> & { uiContext?: ExtensionUIContext | null },
+	): void {
 		if (bindings.uiContext !== undefined) {
-			this._extensionUIContext = bindings.uiContext;
+			this._extensionUIContext = bindings.uiContext ?? undefined;
 		}
 		if (bindings.mode !== undefined) {
 			this._extensionMode = bindings.mode;
@@ -4552,8 +4560,12 @@ export class AgentSession {
 			this._extensionErrorListener = bindings.onError;
 		}
 
-		this._extensionsBound = true;
 		this._applyExtensionBindings(this._extensionRunner);
+	}
+
+	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
+		this._extensionsBound = true;
+		this.updateExtensionBindings(bindings);
 		await this._extensionRunner.emit(this._sessionStartEvent);
 		this._extensionRunner.reportUnhandledMcpServers();
 		await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");

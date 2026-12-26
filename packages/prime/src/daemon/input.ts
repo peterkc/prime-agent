@@ -140,6 +140,18 @@ function isWritten(a: Action): boolean {
 	return a.phase.kind === "written";
 }
 
+type QueuedUserAction = Action & { input: Extract<SessionInput, { type: "user" }> };
+
+function canReturnToEditor(action: Action): action is QueuedUserAction {
+	return (
+		action.phase.kind === "queued" &&
+		!action.preparingResume &&
+		action.custody.kind === "local" &&
+		action.input.type === "user" &&
+		action.input.source !== "extension"
+	);
+}
+
 function markStarted(phase: ActionPhase): ActionPhase {
 	switch (phase.kind) {
 		case "queued":
@@ -247,6 +259,34 @@ export class DaemonInput implements SessionInputController {
 	get queuedCount(): number {
 		return this.queue.length;
 	}
+	/** A view of host-held work, never an admission or a copy that can be resubmitted. */
+	windowInput() {
+		return {
+			busy: this.busy,
+			paused: this.paused,
+			count: this.queue.length,
+			canRestore: this.queue.some(canReturnToEditor),
+			user: this.queue.flatMap(({ input, preparingResume }) =>
+				input.type === "user" && !preparingResume ? [{ text: input.text, behavior: input.behavior }] : [],
+			),
+		};
+	}
+	/** Move only unstarted local user input to the editor, without changing pause or note custody. */
+	restoreWindowInput(restore: (inputs: readonly QueuedUserAction["input"][]) => void): number {
+		const previous = this.queue;
+		const selected = previous.filter(canReturnToEditor);
+		if (selected.length === 0) return 0;
+		this.queue = previous.filter((action) => !canReturnToEditor(action));
+		try {
+			restore(selected.map(({ input }) => input));
+		} catch (error) {
+			this.queue = previous;
+			throw error;
+		}
+		for (const { input } of selected) this.notDelivered(input, { handled: true });
+		return selected.length;
+	}
+
 	private pendingAgentMessages(message: Extract<SessionInput, { type: "custom" }>["message"]) {
 		const ids = new Set<string>();
 		let triggers = 0;

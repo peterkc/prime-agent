@@ -1,4 +1,5 @@
 import { ChildProcess, fork } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import {
 	chmodSync,
@@ -18,11 +19,14 @@ import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { ENV_AGENT_DIR, ENV_PREFIX, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { ENV_AGENT_DIR, ENV_PREFIX, getCapabilities, resolveLocations } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { Check } from "typebox/value";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as cotal from "../../src/daemon/cotal.ts";
 import { readSessionHeader } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
+import * as leases from "../../src/daemon/lease.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
 	type Descriptor,
@@ -30,14 +34,18 @@ import {
 	protocol,
 	request,
 	socketPath,
+	TERMINAL_BACKLOG_BYTES,
+	TERMINAL_CLOSE_REASON_CHARS,
+	TERMINAL_OUTPUT_LIMIT_NOTICE,
 	type WorkerRequest,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
+import type { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
-import { whileWorkersLive, wire } from "./wire.ts";
+import { attachWireWindow, whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
@@ -67,15 +75,50 @@ function childFor(receive?: Receive) {
 		Object.assign(child, { connected: false });
 		child.emit("exit", 0, null);
 	};
-	child.send = (frame) => {
+	child.send = (frame, ...args) => {
 		const r = frame as unknown as WorkerRequest;
+		const inbound = frame as { type?: string; reply?: unknown };
 		queueMicrotask(() => {
-			if (!receive?.(child, r)) child.emit("message", { id: r.id, success: true, data: {} });
+			if (inbound.type === "family_result") child.emit("family-result", inbound.reply);
+			else if (inbound.type === undefined && !receive?.(child, r))
+				child.emit("message", { id: r.id, success: true, data: {} });
+			const callback = args.at(-1);
+			if (typeof callback === "function") callback(null);
 		});
 		return true;
 	};
 	return child;
 }
+async function moveFrom(child: ChildProcess, bindingId: string, id: string, operation: object) {
+	const result = Promise.withResolvers<unknown>();
+	function seen(frame: { id: string }) {
+		if (frame.id === id) result.resolve(frame);
+	}
+	child.on("family-result", seen);
+	child.emit("message", { type: "window_move", id, bindingId, operation });
+	try {
+		return await result.promise;
+	} finally {
+		child.off("family-result", seen);
+	}
+}
+async function finishWireMove(client: Awaited<ReturnType<typeof wire>>, id: string, sessionId: string) {
+	const reserved = await client.read();
+	expect(reserved).toMatchObject({ type: "terminal_reserved", id });
+	const { bindingId } = reserved as { bindingId: string };
+	client.sendFrame({
+		type: "terminal_capabilities",
+		bindingId,
+		columns: 120,
+		rows: 24,
+		kittyProtocolActive: false,
+		trueColor: false,
+		hyperlinks: false,
+		images: null,
+	});
+	expect(await client.read()).toMatchObject({ id, success: true, data: { bindingId, sessionId } });
+}
+
 async function start(launch = () => childFor()) {
 	const ready = Promise.withResolvers<void>();
 	running = supervise(launch, () => ready.resolve());
@@ -129,15 +172,13 @@ it("advertises commands and optional features and rejects unsupported requests b
 	try {
 		expect(c.hello).toEqual({
 			type: "hello",
-			protocol: { name: "prime.sdk.daemon", version: 1 },
+			protocol: { name: "prime.sdk.daemon", version: 2 },
 			capabilities: [
 				"list",
 				"create",
 				"prompt",
 				"notify",
 				"attach",
-				"extension_ui_response",
-				"move",
 				"abort",
 				"wait_for_idle",
 				"kill",
@@ -147,10 +188,24 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"create_thinking",
 				"list_children",
 				"matching_locations",
+				"terminal_relay",
 			],
 		});
-		c.send("unknown", { type: "invalid" });
-		expect(await c.read()).toMatchObject({ id: "unknown", code: "unknown_command" });
+		for (const type of ["invalid", "move", "extension_ui_response"]) {
+			c.send(type, { type });
+			expect(await c.read()).toMatchObject({ id: type, code: "unknown_command" });
+		}
+		c.send("legacy-attach", { type: "attach", activeSessionId: "missing" });
+		expect(await c.read()).toMatchObject({ id: "legacy-attach", code: "invalid_command" });
+		for (const type of ["prompt", "abort"]) {
+			c.send(type, {
+				type,
+				activeSessionId: "missing",
+				bindingId: "old",
+				...(type === "prompt" && { message: "old" }),
+			});
+			expect(await c.read()).toMatchObject({ id: type, code: "invalid_command" });
+		}
 		c.send("cap", { type: "create", cwd: dir }, ["missing"]);
 		expect(await c.read()).toMatchObject({ id: "cap", code: "unsupported_capability" });
 		c.send("missing", { type: "prompt", activeSessionId: "missing", message: "missing" });
@@ -317,90 +372,40 @@ it("clears a provisional startup name conflict without losing the real worker er
 it("refuses a second rename while the disconnected window's rename is pending", async () => {
 	const firstRename = Promise.withResolvers<() => void>();
 	const detached = Promise.withResolvers<void>();
-	let activeSessionId: string;
-	await start(() =>
-		childFor((child, { id, command }) => {
-			switch (command.type) {
-				case "open":
-					activeSessionId = command.descriptor.activeSessionId;
-					child.emit("message", {
-						id,
-						success: true,
-						data: { opened: true, endpoint: { activeSessionId, sessionId: "root" } },
-					});
-					return true;
-				case "attach_snapshot":
-					child.emit("message", {
-						id,
-						success: true,
-						data: {
-							bindingId: command.bindingId,
-							activeSessionId,
-							sessionId: "root",
-							history: [],
-							runActive: false,
-							dialogs: [],
-						},
-					});
-					return true;
-				case "detach":
-					detached.resolve();
-					return;
-				case "rename":
-					if (command.name !== "first title") return;
-					firstRename.resolve(() => child.emit("message", { id, success: true, data: { name: command.name } }));
-					return true;
-			}
-		}),
-	);
-	const root = await create();
-	const locations = workerLocationFrame(resolveLocations());
+	const worker = sessionChild((child, { id, command }) => {
+		if (command.type === "detach") detached.resolve();
+		if (command.type !== "rename" || command.name !== "first title") return;
+		firstRename.resolve(() => child.emit("message", { id, success: true, data: { name: command.name } }));
+		return true;
+	});
+	await start(() => worker);
+	const root = await openTranscript(transcript("root"));
 	const first = await wire(socketPath());
 	const second = await wire(socketPath());
 	try {
-		first.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
-		const a = (await first.read()) as { success: boolean; data: { bindingId: string } };
-		expect(a).toMatchObject({ success: true });
-		first.send(
-			"rename",
-			{
-				type: "move",
-				activeSessionId: root.activeSessionId,
-				bindingId: a.data.bindingId,
-				operation: { type: "rename", name: "first title" },
-			},
-			["attach"],
-			locations,
-		);
+		const id = await bind(first, root, "root");
+		const naming = moveFrom(worker, id, "first", { type: "rename", name: "first title" });
 		const finish = await firstRename.promise;
 		try {
 			await first.end();
 			await detached.promise;
-			second.send("attach", { type: "attach", activeSessionId: root.activeSessionId }, ["attach"], locations);
-			const b = (await second.read()) as { success: boolean; data: { bindingId: string } };
-			expect(b).toMatchObject({ success: true });
-			second.send(
-				"rename",
-				{
-					type: "move",
-					activeSessionId: root.activeSessionId,
-					bindingId: b.data.bindingId,
-					operation: { type: "rename", name: "second title" },
-				},
-				["attach"],
-				locations,
-			);
-			expect(await second.read()).toMatchObject({ id: "rename", success: false, code: "session_change_pending" });
+			const next = await bind(second, root, "root");
+			expect(await moveFrom(worker, next, "second", { type: "rename", name: "second title" })).toMatchObject({
+				id: "second",
+				success: false,
+				code: "session_change_pending",
+			});
 		} finally {
 			finish();
 		}
+		expect(await naming).toMatchObject({ id: "first", success: true });
 	} finally {
 		first.close();
 		second.close();
 	}
 });
 
-function snapshotChild(receive?: Receive) {
+function sessionChild(receive?: Receive) {
 	let activeSessionId: string, sessionId: string;
 	return childFor((child, frame) => {
 		if (receive?.(child, frame)) return true;
@@ -416,19 +421,8 @@ function snapshotChild(receive?: Receive) {
 			child.emit("message", { id, success: true, data: { opened: true, endpoint: { activeSessionId, sessionId } } });
 			return true;
 		}
-		if (command.type === "attach_snapshot") {
-			child.emit("message", {
-				id,
-				success: true,
-				data: {
-					bindingId: command.bindingId,
-					activeSessionId,
-					sessionId,
-					history: [],
-					runActive: false,
-					dialogs: [],
-				},
-			});
+		if (command.type === "park_terminal") {
+			child.emit("message", { id, success: true, data: { text: "", images: [] } });
 			return true;
 		}
 	});
@@ -440,24 +434,1080 @@ function transcript(name: string) {
 	return sessionPath;
 }
 
+function relayChild(
+	receive?: (frame: { bindingId: string; bytes: string }) => void,
+	command?: Receive,
+	geometry?: (frame: object) => void,
+) {
+	const child = sessionChild(command);
+	const send = child.send.bind(child);
+	vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+		if (typeof frame === "object" && frame !== null && "type" in frame && frame.type === "terminal_input") {
+			const { bindingId, bytes: events } = frame as unknown as { bindingId: string; bytes: string[] };
+			for (const event of events) {
+				receive?.({ bindingId, bytes: event });
+				const bytes = event.length > 16 * 1024 ? "bGFyZ2UtcGFzdGU=" : event;
+				queueMicrotask(() => child.emit("message", { type: "terminal_output", bindingId, bytes }));
+			}
+			const done = args.at(-1);
+			if (typeof done === "function") queueMicrotask(() => done(null));
+			return true;
+		}
+		if (
+			typeof frame === "object" &&
+			frame !== null &&
+			"type" in frame &&
+			(frame.type === "terminal_resize" ||
+				frame.type === "terminal_capabilities" ||
+				frame.type === "terminal_question_seen")
+		) {
+			geometry?.(frame);
+			const done = args.at(-1);
+			if (typeof done === "function") queueMicrotask(() => done(null));
+			return true;
+		}
+		return send(frame);
+	});
+	return child;
+}
+
+it.each(["shown", "unacknowledged", "none"] as const)(
+	"applies the open budget to a %s startup question",
+	async (question) => {
+		const opened = Promise.withResolvers<{ child: ChildProcess; id: string; bindingId: string }>();
+		await start(() =>
+			childFor((child, { id, command }) => {
+				if (!command) return true; // Terminal profile and question acknowledgment are not IPC requests.
+				if (command.type !== "open") return false;
+				opened.resolve({ child, id, bindingId: command.windowBinding! });
+				return true;
+			}),
+		);
+		const client = await wire(socketPath());
+		try {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			client.send(
+				"window",
+				{ type: "create", cwd: dir, window: true },
+				["attach"],
+				workerLocationFrame(resolveLocations()),
+			);
+			const reserved = (await client.read()) as { type: string; bindingId: string; activeSessionId: string };
+			expect(reserved).toMatchObject({ type: "terminal_reserved", id: "window" });
+			const { child, id, bindingId } = await opened.promise;
+			expect(bindingId).toBe(reserved.bindingId);
+			await vi.advanceTimersByTimeAsync(10_000);
+			if (question !== "none") {
+				const frame = { type: "terminal_question", bindingId, shown: true, sequence: 1 };
+				child.emit("message", frame);
+				expect(await client.read()).toEqual(frame);
+			}
+			if (question === "shown") {
+				client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: 1 });
+				client.send("before", { type: "list" });
+				expect(await client.read()).toMatchObject({ id: "before", success: false });
+				await vi.advanceTimersByTimeAsync(65_000);
+				client.send("still-opening", { type: "list" });
+				expect(await client.read()).toMatchObject({ id: "still-opening", success: false });
+				const clear = { type: "terminal_question", bindingId, shown: false, sequence: 2 };
+				child.emit("message", clear);
+				expect(await client.read()).toEqual(clear);
+				await vi.advanceTimersByTimeAsync(49_999);
+				client.send("time-left", { type: "list" });
+				expect(await client.read()).toMatchObject({ id: "time-left", success: false });
+				await vi.advanceTimersByTimeAsync(1);
+			} else await vi.advanceTimersByTimeAsync(50_000);
+			expect(await client.read()).toMatchObject({
+				id: "window",
+				success: false,
+				code: "worker_timeout",
+				error: "Worker did not open",
+			});
+			expect(child.connected).toBe(false);
+			// Late IPC cannot resurrect a reservation or publish a row.
+			child.emit("message", { id, success: true, data: {} });
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		} finally {
+			client.close();
+			vi.useRealTimers();
+		}
+	},
+);
+
+it("relays ordered terminal bytes and refuses oversized input without dropping the current window", async () => {
+	const admitted: string[] = [];
+	const worker = relayChild(({ bytes }) => admitted.push(bytes));
+	await start(() => worker);
+	const root = await openTranscript(transcript("relay"));
+	const client = await wire(socketPath());
+	const competing = await wire(socketPath());
+	try {
+		const bindingId = await bind(client, root, "relay");
+		competing.send(
+			"occupied",
+			{ type: "attach", activeSessionId: root.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await competing.read()).toMatchObject({ id: "occupied", code: "session_already_active" });
+		const input = (bytes: string) => ({ type: "terminal_input", bindingId, bytes: [bytes] });
+		const encoded = (input: string) => Buffer.from(input).toString("base64");
+		const keys = [encoded("α\x1b[200~β"), encoded("💡\x1b[201~"), encoded("\x1b[13u")];
+		for (const bytes of keys) client.sendFrame(input(bytes));
+		for (const bytes of keys) expect(await client.read()).toEqual({ type: "terminal_output", bindingId, bytes });
+		const paste = (length: number) => encoded(`\x1b[200~${"x".repeat(length - 12)}\x1b[201~`);
+		const atLimit = paste(1024 * 1024);
+		client.sendFrame(input(atLimit));
+		expect(await client.read()).toEqual({ type: "terminal_output", bindingId, bytes: encoded("large-paste") });
+		client.sendFrame(input(paste(1024 * 1024 + 1)));
+		expect(await client.read()).toMatchObject({
+			type: "terminal_notice",
+			bindingId,
+			code: "terminal_input_too_large",
+		});
+		client.sendFrame(input(keys[0]!));
+		expect(await client.read()).toEqual({ type: "terminal_output", bindingId, bytes: keys[0] });
+		expect(admitted).toEqual([...keys, atLimit, keys[0]]);
+	} finally {
+		competing.close();
+		client.close();
+	}
+});
+
+it("rejects a second attach on a bound connection before opening a stopped root", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const source = await openTranscript(transcript("source"));
+	const stopped = await openTranscript(transcript("stopped"));
+	launch.mock.results[1]!.value.disconnect();
+	const client = await wire(socketPath());
+	try {
+		await bind(client, source, "source");
+		const before = await request({ type: "list" });
+		client.send(
+			"duplicate",
+			{ type: "attach", activeSessionId: stopped.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await client.read()).toMatchObject({ id: "duplicate", success: false, code: "session_already_active" });
+		expect.soft(launch).toHaveBeenCalledTimes(2);
+		expect(await request({ type: "list" })).toEqual(before);
+	} finally {
+		client.close();
+	}
+});
+
+it("attaches after joining a prompt reopening the stopped root during mesh close", async () => {
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot: dir,
+		config: { space: "test", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const held = Promise.withResolvers<void>();
+	const close = vi
+		.spyOn(cotal.CotalMesh.prototype, "close")
+		.mockResolvedValue(undefined)
+		.mockReturnValueOnce(held.promise);
+	const launch = vi.fn(() => sessionChild());
+	let client: Awaited<ReturnType<typeof wire>> | undefined;
+	try {
+		await start(launch);
+		const { activeSessionId } = await openTranscript(transcript("joined"));
+		launch.mock.results[0]!.value.disconnect();
+		client = await wire(socketPath());
+		const locations = workerLocationFrame(resolveLocations());
+		client.send("prompt", { type: "prompt", activeSessionId, message: "open first" }, undefined, locations);
+		client.send("attach", { type: "attach", activeSessionId, window: true }, ["attach"], locations);
+		client.send("ordered", { type: "list" });
+		expect(await client.read()).toMatchObject({ id: "ordered", success: true });
+		expect(launch).toHaveBeenCalledTimes(1);
+		held.resolve();
+		let attached: unknown, prompt: unknown;
+		while (!attached || !prompt) {
+			const frame = (await client.read()) as { type?: string; id: string; bindingId: string };
+			if (frame.type === "terminal_reserved") {
+				client.sendFrame({
+					type: "terminal_capabilities",
+					bindingId: frame.bindingId,
+					columns: 80,
+					rows: 24,
+					kittyProtocolActive: false,
+					trueColor: false,
+					hyperlinks: false,
+					images: null,
+				});
+			} else if (frame.id === "prompt") prompt = frame;
+			else if (frame.id === "attach") attached = frame;
+			else throw new Error(`Unexpected frame: ${JSON.stringify(frame)}`);
+		}
+		expect(prompt).toMatchObject({ id: "prompt", success: true });
+		expect(attached).toMatchObject({ id: "attach", success: true, data: { activeSessionId, sessionId: "joined" } });
+		expect(launch).toHaveBeenCalledTimes(2);
+	} finally {
+		held.resolve();
+		client?.close();
+		close.mockRestore();
+		transport.mockRestore();
+	}
+});
+
+it.for(["switch", "rename"] as const)(
+	"uses the established window locations for %s after settings change",
+	async (operation, ctx) => {
+		const settings = join(dir, "selected.json");
+		vi.stubEnv(`${ENV_PREFIX}_SETTINGS_FILE`, settings);
+		ctx.onTestFinished(() => {
+			vi.unstubAllEnvs();
+		});
+		writeFileSync(settings, JSON.stringify({ sessionDir: join(dir, "original") }));
+		const launch = vi.fn(() => sessionChild());
+		await start(launch);
+		const source = await openTranscript(transcript("source"));
+		const target = await openTranscript(transcript("target"));
+		const client = await wire(socketPath());
+		try {
+			const bindingId = await bind(client, source, "source");
+			writeFileSync(settings, operation === "rename" ? "{" : JSON.stringify({ sessionDir: join(dir, "changed") }));
+			const moved = moveFrom(
+				launch.mock.results[0]!.value,
+				bindingId,
+				"operation",
+				operation === "switch"
+					? { type: "switch", targetId: target.activeSessionId }
+					: { type: "rename", name: "renamed" },
+			);
+			if (operation === "switch") {
+				await Promise.all([
+					finishWireMove(client, "operation", "target"),
+					moved.then((frame) => {
+						expect(frame).toMatchObject({ success: true });
+					}),
+				]);
+			}
+			expect(await moved).toMatchObject({ success: true });
+		} finally {
+			client.close();
+		}
+	},
+);
+
+it("pauses the move open budget for the shown target question and drops retired source keys after commit", async () => {
+	const admitted: string[] = [];
+	const targetOpen = Promise.withResolvers<{ child: ChildProcess; id: string; activeSessionId: string }>();
+	const first = relayChild(undefined, (child, { id, command }) => {
+		if (command?.type !== "park_terminal") return false;
+		child.emit("message", { id, success: true, data: { text: "", images: [] } });
+		return true;
+	});
+	const target = relayChild(
+		({ bytes }) => admitted.push(bytes),
+		(child, { id, command }) => {
+			if (command?.type !== "open") return false;
+			targetOpen.resolve({ child, id, activeSessionId: command.descriptor.activeSessionId });
+			return true;
+		},
+	);
+	const workers = [first, target];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("old"));
+	const client = await wire(socketPath());
+	try {
+		client.send(
+			"attach",
+			{ type: "attach", activeSessionId: source.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		const { bindingId } = (await client.read()) as { bindingId: string };
+		expect(await client.read()).toMatchObject({ id: "attach", success: true, data: { bindingId } });
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		first.emit("message", { id: "move", type: "window_move", bindingId, operation: { type: "new" } });
+		const reservation = (await client.read()) as { bindingId: string; activeSessionId: string };
+		expect(reservation).toMatchObject({ id: "move", type: "terminal_reserved" });
+		const pending = await targetOpen.promise;
+		const current = reservation.bindingId;
+		expect(current).not.toBe(bindingId);
+		await vi.advanceTimersByTimeAsync(10_000);
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["eA=="] });
+		const shown = { type: "terminal_question", bindingId: current, shown: true, sequence: 1 };
+		target.emit("message", shown);
+		expect(await client.read()).toEqual(shown);
+		client.sendFrame({ type: "terminal_question_seen", bindingId: current, sequence: 1 });
+		client.send("barrier", { type: "list" });
+		expect(await client.read()).toMatchObject({ id: "barrier", success: false });
+		await vi.advanceTimersByTimeAsync(65_000);
+		expect(target.connected).toBe(true);
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["DQ=="] });
+		expect(await client.read()).toEqual({ type: "terminal_output", bindingId: current, bytes: "DQ==" });
+		target.emit("message", { ...shown, shown: false, sequence: 2 });
+		expect(await client.read()).toMatchObject({ type: "terminal_question", shown: false });
+		pending.child.emit("message", {
+			id: pending.id,
+			success: true,
+			data: {
+				opened: true,
+				endpoint: { activeSessionId: pending.activeSessionId, sessionId: pending.activeSessionId },
+			},
+		});
+		expect(await client.read()).toMatchObject({
+			id: "move",
+			success: true,
+			data: { bindingId: current, activeSessionId: pending.activeSessionId },
+		});
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
+		client.sendFrame({ type: "terminal_input", bindingId: current, bytes: ["eQ=="] });
+		expect(await client.read()).toEqual({ type: "terminal_output", bindingId: current, bytes: "eQ==" });
+		expect(admitted).toEqual(["DQ==", "eQ=="]);
+	} finally {
+		client.close();
+		vi.useRealTimers();
+	}
+});
+
+it("refuses picker rename if the selected alias changes under the lease", async () => {
+	const worker = sessionChild();
+	await start(() => worker);
+	const source = await openTranscript(transcript("picker-source"));
+	const before = transcript("picker-before");
+	const after = transcript("picker-after");
+	const contents = [readFileSync(before, "utf8"), readFileSync(after, "utf8")];
+	const alias = join(dir, "picker-alias.jsonl");
+	symlinkSync(before, alias);
+	const client = await wire(socketPath());
+	const acquire = acquireSessionLease;
+	const changed = vi.spyOn(leases, "acquireSessionLease").mockImplementation((path) => {
+		const held = acquire(path);
+		if (path === before) {
+			rmSync(alias);
+			symlinkSync(after, alias);
+		}
+		return held;
+	});
+	try {
+		client.send(
+			"attach",
+			{ type: "attach", activeSessionId: source.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		const { bindingId } = (await client.read()) as { bindingId: string };
+		expect(await client.read()).toMatchObject({ id: "attach", success: true, data: { bindingId } });
+		expect(
+			await moveFrom(worker, bindingId, "picker", { type: "rename_file", path: alias, name: "refuse me" }),
+		).toMatchObject({
+			success: false,
+			error: "Session file changed before the picker write",
+		});
+		expect(realpathSync(alias)).toBe(after);
+		expect([readFileSync(before, "utf8"), readFileSync(after, "utf8")]).toEqual(contents);
+	} finally {
+		changed.mockRestore();
+		client.close();
+	}
+});
+
+it.each(["commit", "refuse", "close"] as const)(
+	"parks accepted source input in order before a move can %s",
+	async (outcome) => {
+		let draft = "";
+		const targetDrafts: string[] = [];
+		const sourceBinder = Promise.withResolvers<void>();
+		const targetAttaching = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<() => void>();
+		let restoring = false;
+		const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "park_terminal") {
+				child.emit("message", { id, success: true, data: { text: draft, images: [] } });
+				return true;
+			}
+			if (command.type === "attach_terminal" && restoring) sourceBinder.resolve();
+			return false;
+		});
+		const send = sourceWorker.send.bind(sourceWorker);
+		const sourceIpc: unknown[] = [];
+		const original = sourceWorker.send;
+		sourceWorker.send = (frame, ...args) => {
+			sourceIpc.push(frame);
+			if (
+				!frame ||
+				typeof frame !== "object" ||
+				!("type" in frame) ||
+				frame.type !== "terminal_input" ||
+				!("bytes" in frame)
+			)
+				return Reflect.apply(send, undefined, [frame, ...args]);
+			const bytes = frame.bytes as string[];
+			const text = bytes.map((value) => Buffer.from(value, "base64").toString()).join("");
+			const flushed = args.at(-1);
+			if (typeof flushed !== "function") throw new Error("Missing terminal IPC send callback");
+			if (text === "first")
+				held.resolve(() => {
+					draft += text;
+					flushed(null);
+				});
+			else {
+				draft += text;
+				queueMicrotask(() => flushed(null));
+			}
+			return true;
+		};
+		const targetWorker = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "attach_terminal") {
+				targetAttaching.resolve();
+				if (outcome === "refuse") {
+					child.emit("message", failure(id, new Error("target refused")));
+					return true;
+				}
+			}
+			if (command.type === "prepare_terminal_move") targetDrafts.push(command.text);
+			return false;
+		});
+		const workers = [sourceWorker, targetWorker];
+		await start(() => workers.shift()!);
+		const source = await openTranscript(transcript("ordered-source"));
+		const target = await openTranscript(transcript("ordered-target"));
+		const client = await wire(socketPath());
+		let flush: (() => void) | undefined;
+		try {
+			const bindingId = await bind(client, source, "ordered-source");
+			const key = (text: string) =>
+				client.sendFrame({
+					type: "terminal_input",
+					bindingId,
+					bytes: [Buffer.from(text).toString("base64")],
+				});
+			key("first");
+			flush = await held.promise;
+			key(" second");
+			key(" third");
+			// A command reply on the same socket proves that both frames reached the supervisor.
+			client.send("accepted", { type: "list" });
+			expect(await client.read()).toMatchObject({ id: "accepted", success: false });
+			restoring = true;
+			const result = moveFrom(sourceWorker, bindingId, "move", { type: "switch", targetId: target.activeSessionId });
+			expect(await client.read()).toMatchObject({ type: "terminal_reserved", id: "move" });
+			await targetAttaching.promise;
+			// An independent reply also lets the target's failure reach the supervisor before we unblock input.
+			await request({ type: "list" });
+			// The source keys are still in flight; neither park nor a rollback attach can pass them.
+			expect
+				.soft(sourceIpc.filter((frame) => (frame as WorkerRequest).command?.type === "park_terminal"))
+				.toEqual([]);
+			expect
+				.soft(sourceIpc.filter((frame) => (frame as WorkerRequest).command?.type === "attach_terminal"))
+				.toHaveLength(1);
+			if (outcome === "close") {
+				await client.end();
+				expect(await result).toMatchObject({ success: false, code: "command_not_dispatched" });
+				return;
+			}
+			flush();
+			flush = undefined;
+			expect(await result).toMatchObject({ success: outcome === "commit" });
+			if (outcome === "commit") expect(targetDrafts).toEqual(["first second third"]);
+			else {
+				await sourceBinder.promise;
+				expect(targetDrafts).toEqual([]);
+				expect(draft).toBe("first second third");
+				key(" usable");
+				client.send("usable", { type: "list" });
+				for (;;) if (((await client.read()) as { id?: string }).id === "usable") break;
+				expect(draft).toBe("first second third usable");
+			}
+		} finally {
+			flush?.();
+			client.close();
+			sourceWorker.send = original;
+		}
+	},
+);
+
+it("closes only the window when a refused move cannot finish parking the source", async () => {
+	const parked = Promise.withResolvers<() => void>();
+	const targetRefused = Promise.withResolvers<void>();
+	const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "park_terminal") return false;
+		parked.resolve(() => child.emit("message", { id, success: true, data: { text: "", images: [] } }));
+		return true;
+	});
+	const targetWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal") return false;
+		child.emit("message", failure(id, new Error("target refused")));
+		targetRefused.resolve();
+		return true;
+	});
+	const workers = [sourceWorker, targetWorker];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("stalled-park"));
+	const target = await openTranscript(transcript("refused-move"));
+	const client = await wire(socketPath());
+	const writes = vi.spyOn(Socket.prototype, "end");
+	let late: (() => void) | undefined;
+	try {
+		const bindingId = await bind(client, source, "stalled-park");
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		const result = moveFrom(sourceWorker, bindingId, "stalled", { type: "switch", targetId: target.activeSessionId });
+		const reserved = (await client.read()) as { bindingId: string };
+		expect(reserved).toMatchObject({ type: "terminal_reserved" });
+		late = await parked.promise;
+		await targetRefused.promise;
+		await vi.advanceTimersByTimeAsync(60_000);
+		const close = writes.mock.calls.find(
+			([line]) => typeof line === "string" && line.includes('"type":"terminal_closed"'),
+		);
+		expect(close?.[0]).toContain("The session still runs.");
+		const closed = await client.read();
+		expect(closed).toMatchObject({ type: "terminal_closed", bindingId: reserved.bindingId });
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(await result).toMatchObject({ success: false });
+		late();
+		late = undefined;
+		const reopened = await wire(socketPath());
+		try {
+			await bind(reopened, source, "stalled-park");
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [{ state: "running" }, { state: "running" }],
+			});
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		late?.();
+		writes.mockRestore();
+		vi.useRealTimers();
+		client.close();
+	}
+});
+
+it.each(["park times out", "target open fails"] as const)(
+	"keeps a reopened target independent of source parking when %s",
+	async (outcome) => {
+		const parked = Promise.withResolvers<() => void>();
+		const opened = Promise.withResolvers<void>();
+		const source = relayChild(undefined, (child, { id, command }) => {
+			if (command.type !== "park_terminal") return false;
+			const reply = () => child.emit("message", { id, success: true, data: { text: "", images: [] } });
+			if (outcome === "target open fails") reply();
+			parked.resolve(reply);
+			return true;
+		});
+		const stopped = relayChild();
+		let recoveredWork: string | undefined;
+		const reopened = relayChild(undefined, (child, { id, command }) => {
+			if (command.type === "open") {
+				expect(command.mode).toBe("reopen");
+				opened.resolve();
+				if (outcome === "target open fails") {
+					child.emit("message", failure(id, new Error("target open failed")));
+					return true;
+				}
+				recoveredWork = "recovered work";
+			}
+			if (command.type === "wait_for_idle") {
+				child.emit("message", { id, success: true, data: { text: recoveredWork } });
+				return true;
+			}
+			return false;
+		});
+		const workers = [source, stopped, reopened];
+		await start(() => workers.shift()!);
+		const from = await openTranscript(transcript("park-source"));
+		const to = await openTranscript(transcript("park-target"));
+		stopped.disconnect();
+		const window = await wire(socketPath());
+		try {
+			const bindingId = await bind(window, from, "park-source");
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			const result = moveFrom(source, bindingId, "park-switch", { type: "switch", targetId: to.activeSessionId });
+			const reservation = (await window.read()) as { bindingId: string };
+			expect(reservation).toMatchObject({ type: "terminal_reserved", id: "park-switch" });
+			const latePark = await parked.promise;
+			await opened.promise;
+			if (outcome === "park times out") {
+				await vi.advanceTimersByTimeAsync(60_000);
+				expect(await window.read()).toMatchObject({
+					type: "terminal_closed",
+					bindingId: reservation.bindingId,
+					reason: expect.stringContaining("The session still runs."),
+				});
+				await expect(window.read()).rejects.toThrow("Socket closed before reply");
+				expect(await result).toMatchObject({ success: false });
+				latePark();
+				expect(reopened.connected).toBe(true);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ state: "running" }, { state: "running" }],
+				});
+				expect(await request({ type: "wait_for_idle", activeSessionId: to.activeSessionId })).toEqual({
+					text: "recovered work",
+				});
+			} else {
+				expect(await window.read()).toMatchObject({
+					id: "park-switch",
+					success: false,
+					error: "target open failed",
+				});
+				expect(await result).toMatchObject({ success: false });
+				expect(reopened.connected).toBe(false);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ state: "running" }, { state: "stopped" }],
+				});
+			}
+		} finally {
+			vi.useRealTimers();
+			window.close();
+		}
+	},
+);
+
+it("bounds the close reason when a refused move cannot restore the source", async () => {
+	const restoreError = `restore source: ${"x".repeat(TERMINAL_CLOSE_REASON_CHARS)}`;
+	let restoring = false;
+	const sourceWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal" || !restoring) return false;
+		child.emit("message", failure(id, new Error(restoreError)));
+		return true;
+	});
+	const targetWorker = relayChild(undefined, (child, { id, command }) => {
+		if (command.type !== "attach_terminal") return false;
+		child.emit("message", failure(id, new Error("target refused")));
+		return true;
+	});
+	const workers = [sourceWorker, targetWorker];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("restore-source"));
+	const target = await openTranscript(transcript("refuse-target"));
+	const client = await wire(socketPath());
+	try {
+		const bindingId = await bind(client, source, "restore-source");
+		restoring = true;
+		const result = moveFrom(sourceWorker, bindingId, "move", { type: "switch", targetId: target.activeSessionId });
+		expect(await client.read()).toMatchObject({ type: "terminal_reserved", id: "move" });
+		expect(await client.read()).toMatchObject({ id: "move", success: false, error: "target refused" });
+		const closed = (await client.read()) as { reason: string };
+		expect(closed).toMatchObject({
+			type: "terminal_closed",
+			bindingId,
+			reason: expect.stringContaining("restore source:"),
+		});
+		expect(closed.reason).toHaveLength(TERMINAL_CLOSE_REASON_CHARS);
+		expect(await result).toMatchObject({ success: false });
+	} finally {
+		client.close();
+	}
+});
+
+it("keeps geometry and capabilities current through a refused move", async () => {
+	const veto = Promise.withResolvers<() => void>();
+	const geometry: object[] = [];
+	const initialProfile = Promise.withResolvers<void>();
+	const movedProfile = Promise.withResolvers<void>();
+	const workers = [
+		relayChild(
+			undefined,
+			(child, { id, command }) => {
+				if (command.type !== "before_switch") return false;
+				veto.resolve(() => child.emit("message", failure(id, new Error("move vetoed"))));
+				return true;
+			},
+			(frame) => {
+				geometry.push(frame);
+				if (
+					typeof frame === "object" &&
+					frame !== null &&
+					"type" in frame &&
+					frame.type === "terminal_capabilities"
+				) {
+					if ("columns" in frame && frame.columns === 120) initialProfile.resolve();
+					else movedProfile.resolve();
+				}
+			},
+		),
+		relayChild(),
+	];
+	const [initiatingWorker, otherWorker] = workers as [ChildProcess, ChildProcess];
+	await start(() => workers.shift()!);
+	const source = await openTranscript(transcript("stay"));
+	const target = await openTranscript(transcript("refused"));
+	const client = await wire(socketPath());
+	let refuse: (() => void) | undefined;
+	try {
+		const bindingId = await bind(client, source, "stay");
+		await initialProfile.promise;
+		geometry.length = 0;
+		expect(await moveFrom(otherWorker, bindingId, "foreign", { type: "new" })).toMatchObject({
+			id: "foreign",
+			success: false,
+			code: "command_not_dispatched",
+		});
+		const pending = moveFrom(initiatingWorker, bindingId, "move", {
+			type: "switch",
+			targetId: target.activeSessionId,
+		});
+		refuse = await veto.promise;
+		const resize = { type: "terminal_resize", bindingId, columns: 100, rows: 50 };
+		const profile = {
+			...resize,
+			type: "terminal_capabilities",
+			kittyProtocolActive: true,
+			trueColor: true,
+			hyperlinks: false,
+			images: null,
+		};
+		client.sendFrame(resize);
+		client.sendFrame(profile);
+		await movedProfile.promise;
+		expect(geometry).toEqual([resize, profile]);
+		refuse();
+		refuse = undefined;
+		expect(await pending).toMatchObject({ id: "move", success: false, error: "move vetoed" });
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
+		expect(await client.read()).toEqual({ type: "terminal_output", bindingId, bytes: "eA==" });
+	} finally {
+		refuse?.();
+		client.close();
+	}
+});
+
+it.each(["malformed bytes", "missing frame kind", "too many events"] as const)(
+	"detaches a window sending %s without forwarding input",
+	async (fault) => {
+		const admitted: string[] = [];
+		const worker = relayChild(({ bytes }) => admitted.push(bytes));
+		await start(() => worker);
+		const root = await openTranscript(transcript("fence"));
+		const first = await wire(socketPath());
+		await bind(first, root, "fence");
+		await first.end();
+		const client = await wire(socketPath());
+		try {
+			const bindingId = await bind(client, root, "fence");
+			client.sendFrame({
+				...(fault === "missing frame kind" ? {} : { type: "terminal_input" }),
+				bindingId,
+				bytes:
+					fault === "too many events"
+						? Array<string>(4_097).fill("eA==")
+						: [fault === "malformed bytes" ? "!bad" : "eA=="],
+			});
+			await expect(client.read()).rejects.toThrow("Socket closed before reply");
+			expect(admitted).toEqual([]);
+			expect(await request({ type: "list" })).toMatchObject({
+				sessions: [{ activeSessionId: root.activeSessionId, state: "running" }],
+			});
+		} finally {
+			client.close();
+		}
+	},
+);
+
+it("checks the next terminal output against the socket backlog before enqueueing it", async () => {
+	const worker = relayChild();
+	await start(() => worker);
+	const root = await openTranscript(transcript("pressure"));
+	const client = await wire(socketPath());
+	const writes = vi.spyOn(Socket.prototype, "write");
+	let endpoint: Socket | undefined;
+	try {
+		const bindingId = await bind(client, root, "pressure");
+		const snapshotWrite = writes.mock.calls.findIndex(
+			([line]) => typeof line === "string" && line.includes(bindingId),
+		);
+		const context = writes.mock.contexts[snapshotWrite];
+		if (!(context instanceof Socket)) throw new Error("Missing output socket");
+		endpoint = context;
+		// The ordinary frame fits the overall cap, but not the cap with room for a close reason.
+		Object.defineProperty(endpoint, "writableLength", {
+			get: () => TERMINAL_BACKLOG_BYTES - 1024,
+			configurable: true,
+		});
+		worker.emit("message", { type: "terminal_output", bindingId, bytes: "eA==" });
+		expect(await client.read()).toEqual({ type: "terminal_closed", bindingId, reason: TERMINAL_OUTPUT_LIMIT_NOTICE });
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(
+			writes.mock.calls.some(([line]) => typeof line === "string" && line.includes('"type":"terminal_output"')),
+		).toBe(false);
+		expect(await request({ type: "list" })).toMatchObject({
+			sessions: [{ activeSessionId: root.activeSessionId, state: "running" }],
+		});
+	} finally {
+		if (endpoint) Reflect.deleteProperty(endpoint, "writableLength");
+		writes.mockRestore();
+		client.close();
+	}
+});
+
+it("flushes a queued window close reason even when a late terminal key arrives", async () => {
+	const admitted: string[] = [];
+	const worker = relayChild(({ bytes }) => admitted.push(bytes));
+	await start(() => worker);
+	const root = await openTranscript(transcript("close-reason"));
+	const client = await wire(socketPath());
+	const unbound = await wire(socketPath());
+	const writes = vi.spyOn(Socket.prototype, "write");
+	try {
+		client.send(
+			"window",
+			{ type: "attach", activeSessionId: root.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		const reserved = (await client.read()) as { bindingId: string };
+		const { bindingId } = reserved;
+		expect(reserved).toMatchObject({ type: "terminal_reserved", id: "window" });
+		expect(await client.read()).toMatchObject({ id: "window", success: true, data: { bindingId } });
+		const index = writes.mock.calls.findIndex(([line]) => typeof line === "string" && line.includes(bindingId));
+		const endpoint = writes.mock.contexts[index];
+		if (!(endpoint instanceof Socket)) throw new Error("Missing supervisor window socket");
+		const key = { type: "terminal_input", bindingId, bytes: ["eA=="] };
+		unbound.sendFrame(key);
+		await expect(unbound.read()).rejects.toThrow("Socket closed before reply");
+
+		client.pause();
+		const fragment = { type: "terminal_output", bindingId, bytes: Buffer.alloc(16 * 1024, 120).toString("base64") };
+		for (let i = 0; i < 128; i++) worker.emit("message", fragment);
+		expect(endpoint.writableLength).toBeGreaterThan(0);
+		const closed = { type: "terminal_closed", bindingId, reason: "Window closed with pending output" };
+		worker.emit("message", closed);
+		expect(endpoint.writableEnded).toBe(true);
+		expect(endpoint.writableLength).toBeGreaterThan(0);
+		const late = once(endpoint, "data");
+		client.sendFrame(key);
+		await late;
+		// Let the async line reader handle the received key while the client still is not reading.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		client.resume();
+		for (let i = 0; i < 128; i++) expect(await client.read()).toEqual(fragment);
+		expect(await client.read()).toEqual(closed);
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(admitted).toEqual([]);
+	} finally {
+		writes.mockRestore();
+		unbound.close();
+		client.close();
+	}
+});
+
+function workerRelayFixture() {
+	let terminal: WorkerTerminalRelay | undefined;
+	const channel = Object.assign(new EventEmitter(), {
+		connected: true,
+		send: vi.fn((_frame: unknown, flushed: (error?: Error | null) => void) => {
+			queueMicrotask(flushed);
+			return true;
+		}),
+	});
+	const work = serveWorkerIpc(
+		channel,
+		async () => {},
+		async () => {},
+		undefined,
+		(active) => {
+			terminal = active;
+		},
+	);
+	return {
+		channel,
+		get terminal() {
+			if (!terminal) throw new Error("Worker IPC did not expose an ordered terminal relay");
+			return terminal;
+		},
+		async close() {
+			channel.connected = false;
+			channel.emit("disconnect");
+			await work;
+		},
+	};
+}
+
+it("refreshes the worker terminal on a new binding and drops old worker input", async () => {
+	const fixture = workerRelayFixture();
+	try {
+		const { channel, terminal } = fixture;
+		const data: string[] = [];
+		const sizes: [number, number, boolean, boolean][] = [];
+		terminal.start(
+			(text) => data.push(text),
+			() => sizes.push([terminal.columns, terminal.rows, getCapabilities().trueColor, terminal.kittyProtocolActive]),
+		);
+		terminal.claim("first");
+		const profile = {
+			type: "terminal_capabilities",
+			bindingId: "first",
+			columns: 88,
+			rows: 24,
+			trueColor: false,
+			kittyProtocolActive: false,
+			hyperlinks: true,
+			images: null,
+		};
+		channel.emit("message", profile);
+		terminal.retire("first");
+		terminal.claim("second");
+		channel.emit("message", { ...profile, columns: 99 });
+		channel.emit("message", {
+			...profile,
+			bindingId: "second",
+			columns: 113,
+			rows: 33,
+			trueColor: true,
+			kittyProtocolActive: true,
+		});
+		channel.emit("message", { type: "terminal_input", bindingId: "first", bytes: ["eA=="] });
+		channel.emit("message", { type: "terminal_input", bindingId: "second", bytes: ["eQ=="] });
+		expect(sizes).toEqual([
+			[88, 24, false, false],
+			[113, 33, true, true],
+		]);
+		expect(data).toEqual(["y"]);
+	} finally {
+		await fixture.close();
+	}
+});
+
+it("keeps a full multi-image-sized repaint ordered through a worker process and socket", async () => {
+	const script = join(dir, "terminal-worker.mjs");
+	const module = new URL("../../dist/daemon/worker.js", import.meta.url).href;
+	writeFileSync(
+		script,
+		`
+import { serveWorkerIpc } from ${JSON.stringify(module)};
+let terminal, activeSessionId;
+await serveWorkerIpc(process, async command => {
+	if (command.type === "open") {
+		activeSessionId = command.descriptor.activeSessionId;
+		return { opened: true, endpoint: { activeSessionId, sessionId: "repaint" } };
+	}
+	if (command.type === "attach_terminal") {
+		if (!terminal) throw new Error("Compiled worker did not bind terminal IPC");
+		terminal.claim(command.bindingId, true, false);
+		await terminal.waitForProfile();
+	}
+	if (command.type === "activate_terminal") terminal.activate(command.bindingId);
+	if (command.type === "detach") terminal.retire(command.bindingId);
+}, async () => {}, undefined, relay => {
+	terminal = relay;
+	terminal.start(() => {
+		terminal.write("x".repeat(16 * 1024 - 1) + "💡");
+		const image = "\x1b_G" + "A".repeat(4_500_000) + "\x1b\\\\";
+		for (let i = 0; i < 8; i++) terminal.write(image);
+		terminal.write("💡 Frame complete");
+	}, () => {});
+});
+`,
+	);
+	let worker: ChildProcess | undefined;
+	await start(() => {
+		worker = fork(script, [], { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] });
+		return worker;
+	});
+	const root = await openTranscript(transcript("repaint"));
+	if (!worker) throw new Error("Missing terminal worker");
+	const first = await wire(socketPath());
+	try {
+		await whileWorkersLive(bind(first, root, "repaint"), "first attachment", worker);
+		await first.end();
+	} finally {
+		first.close();
+	}
+	const client = await wire(socketPath());
+	try {
+		const bindingId = await whileWorkersLive(bind(client, root, "repaint"), "reattachment", worker);
+		const outputFrame = Type.Object({
+			type: Type.Literal("terminal_output"),
+			bindingId: Type.Literal(bindingId),
+			bytes: Type.String(),
+		});
+		const digest = createHash("sha256");
+		const expected = createHash("sha256");
+		const image = `\x1b_G${"A".repeat(4_500_000)}\x1b\\`;
+		const suffix = "💡 Frame complete";
+		const split = `${"x".repeat(16 * 1024 - 1)}💡`;
+		expected.update(split);
+		for (let i = 0; i < 8; i++) expected.update(image);
+		expected.update(suffix);
+		const expectedBytes = Buffer.byteLength(split) + Buffer.byteLength(image) * 8 + Buffer.byteLength(suffix);
+		let rawBytes = 0;
+		let wireBytes = 0;
+		let maxFrame = 0;
+		client.sendFrame({ type: "terminal_input", bindingId, bytes: ["eA=="] });
+		await whileWorkersLive(
+			(async () => {
+				while (rawBytes < expectedBytes) {
+					const frame = await client.read();
+					if (!Check(outputFrame, frame)) throw new Error("Expected a terminal output frame");
+					const bytes = Buffer.from(frame.bytes, "base64");
+					digest.update(bytes);
+					maxFrame = Math.max(maxFrame, bytes.byteLength);
+					rawBytes += bytes.byteLength;
+					wireBytes += Buffer.byteLength(JSON.stringify(frame)) + 1;
+				}
+			})(),
+			"full repaint",
+			worker,
+		);
+		expect(digest.digest("hex")).toBe(expected.digest("hex"));
+		expect(rawBytes).toBe(expectedBytes);
+		expect(maxFrame).toBe(16 * 1024);
+		expect(wireBytes).toBeLessThan(64 * 1024 * 1024);
+		console.info(
+			`Terminal repaint fixture: ${rawBytes} decoded, ${wireBytes} encoded bytes per hop, ${maxFrame} max decoded frame`,
+		);
+	} finally {
+		client.close();
+	}
+});
+
+it("bounds worker terminal IPC while keeping the command path live", async () => {
+	const fixture = workerRelayFixture();
+	let flushTerminal: (() => void) | undefined;
+	try {
+		const { channel, terminal } = fixture;
+		const closed = Promise.withResolvers<void>();
+		const command = Promise.withResolvers<void>();
+		channel.send.mockImplementation((frame, flushed) => {
+			if (typeof frame !== "object" || frame === null) throw new Error("Expected an IPC envelope");
+			if ("type" in frame && frame.type === "terminal_output") {
+				if (flushTerminal) throw new Error("Terminal IPC burst passed the blocked send");
+				flushTerminal = flushed;
+				return false;
+			}
+			if ("type" in frame && frame.type === "terminal_closed") closed.resolve();
+			if ("id" in frame && frame.id === "still-responsive") command.resolve();
+			queueMicrotask(flushed);
+			return true;
+		});
+		terminal.claim("first");
+		const fragment = "x".repeat(16 * 1024);
+		// 3,200 full fragments exceed 64 MiB only after base64 + IPC envelope accounting.
+		for (let i = 0; i < 3200; i++) terminal.write(fragment);
+		await closed.promise;
+		channel.emit("message", { id: "still-responsive", command: { type: "wait_for_idle" } });
+		await command.promise;
+		expect(channel.send.mock.calls.map(([frame]) => frame)).toEqual([
+			expect.objectContaining({ type: "terminal_output", bindingId: "first" }),
+			{
+				type: "terminal_closed",
+				bindingId: "first",
+				reason:
+					"Window closed: terminal output exceeded 64 MiB. The session still runs. For large transcripts, use fullscreen mode.",
+			},
+			expect.objectContaining({ id: "still-responsive", success: true }),
+		]);
+	} finally {
+		flushTerminal?.();
+		await fixture.close();
+	}
+});
+
 async function openTranscript(sessionPath: string) {
 	return (await request({ type: "create", cwd: dir, sessionPath })) as Descriptor;
 }
 
 async function bind(client: Awaited<ReturnType<typeof wire>>, root: Descriptor, sessionId: string) {
-	client.send(
-		"attach",
-		{ type: "attach", activeSessionId: root.activeSessionId },
-		["attach"],
-		workerLocationFrame(resolveLocations()),
-	);
-	const frame = await client.read();
-	expect(frame).toMatchObject({
-		id: "attach",
-		success: true,
-		data: { activeSessionId: root.activeSessionId, sessionId },
-	});
-	return (frame as { data: { bindingId: string } }).data.bindingId;
+	return (await attachWireWindow(client, root.activeSessionId, workerLocationFrame(resolveLocations()), sessionId))
+		.bindingId;
 }
 
 it.each(
@@ -465,7 +1515,7 @@ it.each(
 		(["import", "create"] as const).map((command) => ({ spelling, command })),
 	),
 )("refuses $command for a stopped transcript via $spelling path", async ({ spelling, command }) => {
-	const launch = vi.fn(() => snapshotChild());
+	const launch = vi.fn(() => sessionChild());
 	await start(launch);
 	const source = await openTranscript(transcript("source"));
 	const owned = await openTranscript(transcript("owned"));
@@ -487,24 +1537,12 @@ it.each(
 	const sourceCalls = vi.spyOn(launch.mock.results[0].value, "send");
 	try {
 		const bindingId = await bind(client, source, "source");
-		const locations = workerLocationFrame(resolveLocations());
-		const importPath = () =>
-			client.send(
-				"import",
-				{
-					type: "move",
-					activeSessionId: source.activeSessionId,
-					bindingId,
-					operation: { type: "import", path },
-				},
-				["attach"],
-				locations,
-			);
+		const worker = launch.mock.results[0].value;
+		const importPath = () => moveFrom(worker, bindingId, "import", { type: "import", path });
 		const code = "session_already_active";
 		const message = expect.stringContaining(owned.activeSessionId);
 		if (command === "import") {
-			importPath();
-			expect(await client.read()).toMatchObject({ id: "import", success: false, code, error: message });
+			expect(await importPath()).toMatchObject({ id: "import", success: false, code, error: message });
 			expect(sourceCalls.mock.calls.map(([frame]) => frame)).not.toContainEqual(
 				expect.objectContaining({ command: expect.objectContaining({ type: "before_switch" }) }),
 			);
@@ -513,16 +1551,10 @@ it.each(
 		}
 		expect(launch).toHaveBeenCalledTimes(2);
 		expect(await request({ type: "list" })).toEqual(before);
-		client.send(
-			"prompt",
-			{ type: "prompt", activeSessionId: source.activeSessionId, bindingId, message: "still bound" },
-			undefined,
-			locations,
-		);
-		expect(await client.read()).toMatchObject({ id: "prompt", success: true });
 		await request({ type: "kill", activeSessionId: owned.activeSessionId });
-		importPath();
-		expect(await client.read()).toMatchObject({ id: "import", success: true, data: { sessionId: "owned" } });
+		const result = importPath();
+		await finishWireMove(client, "import", "owned");
+		expect(await result).toMatchObject({ id: "import", success: true });
 	} finally {
 		sourceCalls.mockRestore();
 		client.close();
@@ -532,7 +1564,7 @@ it.each(
 it.each(["import", "create"] as const)(
 	"allows %s despite an unrelated hosted transcript's cyclic path",
 	async (command) => {
-		const launch = vi.fn(() => snapshotChild());
+		const launch = vi.fn(() => sessionChild());
 		await start(launch);
 		const source = await openTranscript(transcript("source"));
 		const damaged = await openTranscript(transcript("damaged"));
@@ -551,32 +1583,17 @@ it.each(["import", "create"] as const)(
 			const client = await wire(socketPath());
 			try {
 				const bindingId = await bind(client, source, "source");
-				const locations = workerLocationFrame(resolveLocations());
-				const importFrom = (path: string) => {
-					client.send(
-						"import",
-						{
-							type: "move",
-							activeSessionId: source.activeSessionId,
-							bindingId,
-							operation: { type: "import", path },
-						},
-						["attach"],
-						locations,
-					);
-					return client.read();
-				};
+				const importFrom = (path: string) =>
+					moveFrom(launch.mock.results[0].value, bindingId, "import", { type: "import", path });
 				expect(await importFrom(damaged.sessionPath)).toMatchObject({
 					id: "import",
 					success: false,
 					error: expect.stringContaining("ELOOP"),
 				});
 				expect(await importFrom(alias)).toMatchObject({ id: "import", success: false, code, error: message });
-				expect(await importFrom(target)).toMatchObject({
-					id: "import",
-					success: true,
-					data: { sessionId: "target" },
-				});
+				const accepted = importFrom(target);
+				await finishWireMove(client, "import", "target");
+				expect(await accepted).toMatchObject({ id: "import", success: true });
 			} finally {
 				client.close();
 			}
@@ -585,14 +1602,14 @@ it.each(["import", "create"] as const)(
 	},
 );
 
-it("preserves independent custody when the window disconnects before the provisional snapshot", async () => {
-	const snapshot = Promise.withResolvers<() => void>();
-	const sourceWorker = snapshotChild();
+it("preserves independent custody when the window disconnects before the provisional target is ready", async () => {
+	const targetReadiness = Promise.withResolvers<() => void>();
+	const sourceWorker = sessionChild();
 	let held = false;
-	const targetWorker = snapshotChild((child, { id, command }) => {
-		if (command.type !== "attach_snapshot" || held) return;
+	const targetWorker = sessionChild((child, { id, command }) => {
+		if (command.type !== "attach_terminal" || held) return;
 		held = true;
-		snapshot.resolve(() => child.emit("message", { id, success: true, data: {} }));
+		targetReadiness.resolve(() => child.emit("message", { id, success: true }));
 		return true;
 	});
 	const launch = vi.fn().mockReturnValueOnce(sourceWorker).mockReturnValueOnce(targetWorker);
@@ -603,43 +1620,38 @@ it("preserves independent custody when the window disconnects before the provisi
 	let finish: (() => void) | undefined;
 	try {
 		const bindingId = await bind(client, source, "source");
-		client.send(
-			"move",
-			{
-				type: "move",
-				activeSessionId: source.activeSessionId,
-				bindingId,
-				operation: { type: "switch", targetId: target.activeSessionId },
-			},
-			["attach"],
-			workerLocationFrame(resolveLocations()),
-		);
+		const settled = moveFrom(sourceWorker, bindingId, "move", { type: "switch", targetId: target.activeSessionId });
+		expect(await client.read()).toMatchObject({
+			type: "terminal_reserved",
+			id: "move",
+			activeSessionId: target.activeSessionId,
+		});
+		const early = settled.then((result) => {
+			throw new Error(`Move settled before target readiness: ${JSON.stringify(result)}`);
+		});
 		finish = await whileWorkersLive(
-			Promise.race([
-				snapshot.promise,
-				client.read().then((frame) => {
-					throw new Error(`Move replied before provisional snapshot: ${JSON.stringify(frame)}`);
-				}),
-			]),
-			"Provisional snapshot",
+			Promise.race([targetReadiness.promise, early]),
+			"Provisional target",
 			sourceWorker,
 			targetWorker,
 		);
 		await client.end();
-		// Keep the snapshot held: neither new bind can rely on the move's finally block.
-		const targetClient = await wire(socketPath());
-		try {
-			await bind(targetClient, target, "target");
-			const sourceClient = await wire(socketPath());
+		// Neither new claim can rely on the old move's finally block.
+		for (const [root, name] of [
+			[target, "target"],
+			[source, "source"],
+		] as const) {
+			const fresh = await wire(socketPath());
 			try {
-				await bind(sourceClient, source, "source");
+				await bind(fresh, root, name);
 			} finally {
-				sourceClient.close();
+				await fresh.end();
 			}
-		} finally {
-			targetClient.close();
 		}
 		expect(launch).toHaveBeenCalledTimes(2);
+		finish();
+		finish = undefined;
+		expect(await settled).toMatchObject({ id: "move", success: false });
 	} finally {
 		client.close();
 		finish?.();
@@ -687,7 +1699,7 @@ it("lists a root's child beside the canonical transcript, including through a sy
 				{ sessionId, sessionPath: childPath, parentSessionPath: path, name: "child" },
 			],
 		});
-		await expect(request({ type: "attach", activeSessionId: "child" })).rejects.toMatchObject({
+		await expect(request({ type: "attach", activeSessionId: "child", window: true })).rejects.toMatchObject({
 			code: "command_not_dispatched",
 			message: expect.stringContaining("No session matches"),
 		});
@@ -1388,6 +2400,45 @@ it.each([true, false])("settles an injected steer after an uncommitted run (inte
 		code: "input_not_delivered",
 	});
 });
+it("restores the exact queue on a failed editor handoff and never takes notes", async () => {
+	const controller = new DaemonInput();
+	controller.bind({
+		busy: () => true,
+		transcript: () => [],
+		append: () => {},
+		inject: async () => {},
+		run: async () => false,
+	});
+	controller.suspend("user-stop");
+	const first = controller.admit({ type: "user", behavior: "followUp", text: "first" });
+	const broker = controller.admitCotal({ customType: "fixture", content: "broker note", display: true }, "followUp");
+	const local = controller.admit({
+		type: "custom",
+		behavior: "nextTurn",
+		message: { customType: "fixture", content: "local note", display: true },
+	});
+	const last = controller.admit({ type: "user", behavior: "steer", text: "last" });
+	const original = controller.windowInput();
+	const cannotRestore = new Error("editor refused draft");
+	expect(() =>
+		controller.restoreWindowInput((inputs) => {
+			expect(inputs.map(({ text }) => text)).toEqual(["first", "last"]);
+			expect(controller.windowInput()).toMatchObject({ paused: true, count: 2, user: [] });
+			throw cannotRestore;
+		}),
+	).toThrow(cannotRestore);
+	expect(controller.windowInput()).toEqual(original);
+	expect(
+		controller.restoreWindowInput((inputs) => expect(inputs.map(({ text }) => text)).toEqual(["first", "last"])),
+	).toBe(2);
+	await expect(first.completed).resolves.toBeUndefined();
+	await expect(last.completed).resolves.toBeUndefined();
+	expect(controller.windowInput()).toMatchObject({ paused: true, count: 2, user: [], canRestore: false });
+	controller.suspend("dispose");
+	await expect(broker).rejects.toThrow("Session disposed");
+	await expect(local.completed).rejects.toThrow("Session disposed");
+});
+
 it("rejects admission invalidated during prompt preparation", async () => {
 	const controller = new DaemonInput();
 	const preparing = Promise.withResolvers<void>(),

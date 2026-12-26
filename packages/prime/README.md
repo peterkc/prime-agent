@@ -37,11 +37,23 @@ A daemon worker holds the writer lease for its transcript. After a supervisor cr
 
 ### Attach a terminal window
 
-Run `pi-agent daemon attach ID_OR_NAME` from an interactive terminal. The window sends prompts to the existing worker rather than opening a second writer. Use Escape to stop the current run. Use `/quit` to close only the window. Ctrl+D also closes it when the editor is empty. The daemon keeps the session.
+Run `pi-agent daemon attach ID_OR_NAME` from an interactive terminal. The worker runs the full Pi interface and keeps the session's only transcript writer. The window relays keys and draws the worker's output. Use Escape to stop the current run and hold pending input. Use `/quit` or Ctrl+D with an empty editor to close only the window. The worker keeps running, and an ordinary open dialog, draft and pending input remain available on reattach. If the worker restarts, reopen the window; it does not resend input.
 
-The window uses the default theme and shows a notice if the selected theme is available only through the `themes` setting or a package.
+Hosted workers skip automatic release and package update checks and the startup model catalog refresh to avoid background network requests; `/model` still refreshes when network access is enabled.
 
-The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` create another hosted session and move the window. `/name` renames the current one.
+In a hosted window, pasting a clipboard image inserts its temporary path and attaches the image when you send the draft with that path still in it. Plain Pi inserts the path only.
+
+Terminal output can queue up to 64 MiB of encoded data at each relay hop. The socket leaves room to explain why it closed. A repaint that exceeds the limit closes the window, not the session. For a large transcript, set `"tuiMode": "fullscreen"` in the session's settings before starting its worker. Fullscreen sends only the visible portion of the transcript, rather than replaying the whole regular-mode scrollback.
+
+The worker uses the session's loaded settings and themes, including themes loaded through the `themes` setting. A missing theme shows a warning and falls back to the system theme. Reattaching does not reload settings. `/reload` picks up an edited theme setting only if no theme was chosen in that session or set at launch with `--use-theme`. Reattaching during an active turn does not restore the progress indicator until the next turn or compaction starts; detaching during a turn can leave it on.
+
+The window supports `/new`, `/resume ID_OR_NAME`, `/fork [ENTRY [before|at]]`, `/import PATH`, and `/name NAME`. Use `/resume` to switch to another session of the same daemon. `/new`, `/fork` and `/import` move the window to another hosted session; `/import` opens the original file in place. `/name` renames the current session.
+
+Once a move starts handing over to the target, the window discards ordinary keys until its terminal is ready. A displayed startup question still accepts answers. Ctrl+C closes only the window while an attachment is opening and until its terminal is ready, even when a startup question is shown or a move was refused. Keys already accepted by the source stay in order before it hands off its draft. A full source input queue can prevent pending keys from being applied. The window does not resend input after a disconnect or park timeout.
+
+The target must accept the draft before the window moves. If the move fails, the source keeps its draft and any waiting dialog, and the target keeps its own draft. If a new target opened, it may remain hosted. If the source worker takes too long to hand off its draft, the window closes and the session keeps running. A target worker crash after the move can lose the moved draft. If either draft changed during the move, a copy can remain in the source after success or in the target after failure. In a failed move, the target copy can contain an image path without its image.
+
+The session picker can rename a transcript through its owner or under a transcript lease. It refuses to delete any transcript on the daemon roster, even if its worker is stopped. Use `pi-agent daemon delete` for an eligible hosted root. For an unhosted transcript, the picker uses Pi's ordinary delete action after taking the lease.
 
 ### Stop or delete a session
 

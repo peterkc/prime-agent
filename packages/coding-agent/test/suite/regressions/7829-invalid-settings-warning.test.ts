@@ -31,6 +31,8 @@ describe("issue #7829 invalid settings warning", () => {
 				outputPad: 1,
 				ui: { requestRender: vi.fn() },
 				version: "test",
+				showStartupWarnings: (InteractiveMode.prototype as unknown as { showStartupWarnings(): void })
+					.showStartupWarnings,
 				showWarning: (InteractiveMode.prototype as unknown as { showWarning(message: string): void }).showWarning,
 				showRuntimeDiagnostics: (
 					InteractiveMode.prototype as unknown as {

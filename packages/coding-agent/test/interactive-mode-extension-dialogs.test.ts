@@ -1,9 +1,10 @@
 import { type Component, Container, Text } from "@earendil-works/pi-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 type DialogContext = {
+	readonly options: InteractiveModeOptions;
 	extensionDialogs: Component[];
 	editorContainer: Container;
 	editor: Component & { getText(): string; setText(text: string): void };
@@ -40,6 +41,8 @@ type DialogMethods = {
 		factory: ((tui: unknown, theme: unknown, keybindings: unknown) => Component) | undefined,
 	): void;
 	resetExtensionUI(): void;
+	prepareHostedWindowMove(text: string): void;
+	cancelPreparedHostedMove(): void;
 };
 
 function createContext(): DialogContext & DialogMethods {
@@ -52,6 +55,7 @@ function createContext(): DialogContext & DialogMethods {
 		},
 	});
 	const context: DialogContext = {
+		options: {},
 		extensionDialogs: [],
 		editorContainer: new Container(),
 		editor,
@@ -160,6 +164,57 @@ describe("InteractiveMode extension dialogs", () => {
 		context.focused?.handleInput?.("\r");
 		await expect(second).resolves.toBe(true);
 		expect(context.focused).toBe(context.editor);
+	});
+
+	it.each(["plain", "hosted"] as const)("restores the inline custom dialog composer in %s mode", async (mode) => {
+		const context = createContext();
+		if (mode === "hosted")
+			Object.assign(context, {
+				options: {
+					hosted: {
+						signal: new AbortController().signal,
+						runDialogSignal: () => new AbortController().signal,
+						moveDialogSignal: () => undefined,
+					},
+				},
+			});
+		context.editor.setText("original draft");
+		const opened = Promise.withResolvers<(value: boolean) => void>();
+		const result = context.showExtensionCustom<boolean>((_tui, _theme, _keys, done) => {
+			opened.resolve(done);
+			return new Text("custom dialog");
+		});
+		const done = await opened.promise;
+		expect(visible(context)).toContain("custom dialog");
+		context.editor.setText("original draft\nincoming draft");
+		done(true);
+		await expect(result).resolves.toBe(true);
+		expect(context.editor.getText()).toBe(mode === "plain" ? "original draft" : "original draft\nincoming draft");
+	});
+
+	it("does not remove an identical existing tail when the editor refuses the append", () => {
+		const context = createContext();
+		context.editor.setText("target\nmoved");
+		const setter = vi.spyOn(context.editor, "setText").mockImplementation(() => {
+			throw new Error("target refused");
+		});
+		expect(() => context.prepareHostedWindowMove("moved")).toThrow("target refused");
+		context.cancelPreparedHostedMove();
+		expect(setter).toHaveBeenCalledExactlyOnceWith("target\nmoved\nmoved");
+		expect(context.editor.getText()).toBe("target\nmoved");
+	});
+
+	it.each([false, true])("compares the normalized transfer before rollback (concurrent prepend: %s)", (prepend) => {
+		const context = createContext();
+		const write = context.editor.setText;
+		context.editor.setText = (text) => write(text.replaceAll("\t", "    ").replaceAll("\r\n", "\n"));
+		Object.assign(context, { hostedClipboardPaths: new Map() });
+		context.editor.setText("target");
+		context.prepareHostedWindowMove("one\ttwo\r\nthree");
+		expect(context.editor.getText()).toBe("target\none    two\nthree");
+		if (prepend) context.editor.setText(`refused\n${context.editor.getText()}`);
+		context.cancelPreparedHostedMove();
+		expect(context.editor.getText()).toBe(prepend ? "refused\ntarget\none    two\nthree" : "target");
 	});
 
 	// Regression for #9909: a second inline custom component replaced the first one and the first promise never settled.

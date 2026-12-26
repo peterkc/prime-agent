@@ -653,12 +653,31 @@ it("appends without joining a complete entry that lost its final newline", () =>
 function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 	const root: Descriptor = { activeSessionId: "worker-test", cwd: dir, sessionPath };
 	const replies: Reply[] = [];
+	let paint = "";
 	const channel = Object.assign(new EventEmitter(), {
 		connected: true,
 		send(reply: WorkerOutbound, flushed: () => void) {
 			if (reply.type === "session_name_at_open") {
 				channel.emit("message", { type: "family_result", reply: { id: reply.id, success: true } });
-			} else if (reply.type !== "attach_event") {
+			} else if (reply.type === "terminal_output") {
+				paint += Buffer.from(reply.bytes, "base64").toString("utf8");
+				channel.emit("paint");
+			} else if (reply.type === "terminal_paint_end") {
+				queueMicrotask(() =>
+					channel.emit("message", {
+						type: "terminal_paint_flushed",
+						bindingId: reply.bindingId,
+						sequence: reply.sequence,
+					}),
+				);
+			} else if (
+				reply.type !== "terminal_mode" &&
+				reply.type !== "terminal_question" &&
+				reply.type !== "terminal_action" &&
+				reply.type !== "terminal_settings" &&
+				reply.type !== "terminal_status" &&
+				reply.type !== "terminal_closed"
+			) {
 				if (reply.type === undefined) replies.push(reply);
 				channel.emit(reply.id, reply);
 			}
@@ -695,9 +714,32 @@ function workerFixture(sessionPath = join(dir, "session.jsonl")) {
 		disconnect,
 		open: (mode: OpenMode) =>
 			send({ type: "open", descriptor: root, locations: resolveLocations(), sessionSetting: null, mode }),
-		attach: (bindingId: string) => send({ type: "attach_snapshot", bindingId }),
-		prompt: (message: string, bindingId?: string) =>
-			send({ type: "prompt", activeSessionId: root.activeSessionId, message, bindingId }),
+		attach: async (bindingId: string) => {
+			const ready = send({ type: "attach_terminal", bindingId });
+			channel.emit("message", {
+				type: "terminal_capabilities",
+				bindingId,
+				columns: 120,
+				rows: 24,
+				kittyProtocolActive: false,
+				trueColor: false,
+				hyperlinks: false,
+				images: null,
+			});
+			expect(await ready).toMatchObject({ success: true });
+			expect(await send({ type: "activate_terminal", bindingId })).toMatchObject({ success: true });
+		},
+		type: (bindingId: string, text: string) =>
+			channel.emit("message", {
+				type: "terminal_input",
+				bindingId,
+				bytes: [Buffer.from(text).toString("base64"), "DQ=="],
+			}),
+		async rendered(text: string) {
+			while (!paint.includes(text)) await once(channel, "paint", { signal: disconnectSignal.signal });
+			return paint;
+		},
+		prompt: (message: string) => send({ type: "prompt", activeSessionId: root.activeSessionId, message }),
 		wait: () => send({ type: "wait_for_idle" }),
 		abort: () => send({ type: "abort" }),
 		close: async () => {
@@ -1359,10 +1401,12 @@ it("keeps attached input interactive through hold and resume without repeating i
 	await worker.prompt("hold");
 	await model.held;
 	const bindingId = "window";
-	expect(await worker.attach(bindingId)).toMatchObject({ success: true });
-	expect(await worker.prompt("saved", bindingId)).toMatchObject({ success: true, data: { disposition: "queued" } });
+	await worker.attach(bindingId);
+	worker.type(bindingId, "saved");
+	await worker.rendered("saved");
 	expect(await worker.abort()).toMatchObject({ success: true });
-	expect(await worker.prompt("resume", bindingId)).toMatchObject({ success: true });
+	worker.type(bindingId, "resume");
+	await worker.rendered("answer: resume");
 	await worker.wait();
 	expect(readFileSync(inputs, "utf8")).toBe("hold:rpc\nsaved:interactive\nresume:interactive\n");
 	expect(model.requests).toEqual(["hold", "saved", "resume"]);
@@ -1376,7 +1420,7 @@ it.each([
 	const model = await localModel();
 	const worker = workerFixture();
 	const session = await openWorkerSession(worker);
-	if (bindingId) expect(await worker.attach(bindingId)).toMatchObject({ success: true });
+	if (bindingId) await worker.attach(bindingId);
 	const settling = Promise.withResolvers<void>();
 	const finish = Promise.withResolvers<void>();
 	const emit = session.extensionRunner.emit.bind(session.extensionRunner);
@@ -1387,22 +1431,30 @@ it.each([
 		}
 		return emit(event);
 	});
-	let reply: Promise<Reply | undefined>;
+	let reply: Promise<Reply | undefined> | undefined;
 	try {
-		await worker.prompt("first", bindingId);
+		if (bindingId) worker.type(bindingId, "first");
+		else await worker.prompt("first");
 		await settling.promise;
-		reply = worker.prompt("late", bindingId).catch(() => undefined);
+		if (bindingId) worker.type(bindingId, "late");
+		else reply = worker.prompt("late").catch(() => undefined);
 		expect(await worker.abort()).toMatchObject({ success: true });
 	} finally {
 		finish.resolve();
 		await worker.wait();
 	}
 	expect(JSON.parse(readFileSync(heldPath(worker.root), "utf8"))).toEqual({ paused: true });
+	if (bindingId) {
+		const paint = await worker.rendered("Input interrupted before delivery");
+		expect(paint.match(/Input interrupted before delivery/g)).toHaveLength(1);
+	}
 	// Disconnect releases a pending IPC request if the worker never answered it.
 	expect(await worker.close()).toMatchObject({ success: true });
-	const refused = await reply;
-	expect(refused).toMatchObject({ success: false, error: "Input interrupted before delivery" });
-	expect(worker.replies.filter(({ id }) => id === refused?.id)).toEqual([refused]);
+	if (!bindingId) {
+		const refused = await reply;
+		expect(refused).toMatchObject({ success: false, error: "Input interrupted before delivery" });
+		expect(worker.replies.filter(({ id }) => id === refused?.id)).toEqual([refused]);
+	}
 	expect(model.requests).toEqual(["first"]);
 	expect(users(worker.root)).toEqual(["first"]);
 });

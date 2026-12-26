@@ -19,6 +19,7 @@ import { serializeSessionBranch } from "../../core/session-export.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import type { ExternalEditorResult } from "./external-editor.ts";
 import { createShareTrailingEntries } from "./session-share.ts";
 import { theme } from "./theme/theme.ts";
 
@@ -28,6 +29,7 @@ interface BugReportContext {
 	editorContainer: Container;
 	editor: EditorComponent;
 	keybindings: KeybindingsManager;
+	externalEditor?: (content: string) => Promise<ExternalEditorResult | undefined>;
 	showStatus: (message: string) => void;
 	showError: (message: string) => void;
 }
@@ -246,7 +248,7 @@ function input(
 			(value) => finish(value),
 			() => finish(null),
 			{ description },
-			context.session.settingsManager.getExternalEditorCommand(),
+			context.externalEditor ?? context.session.settingsManager.getExternalEditorCommand(),
 		);
 		showOverlay(context, component);
 	});

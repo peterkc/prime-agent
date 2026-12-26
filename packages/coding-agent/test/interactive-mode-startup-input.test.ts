@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { InteractiveMode, type InteractiveModeOptions } from "../src/modes/interactive/interactive-mode.ts";
 
 type SubmitContext = {
+	readonly options: InteractiveModeOptions;
 	defaultEditor: { onSubmit?: (text: string) => void };
 	editor: {
 		addToHistory?: (text: string) => void;
@@ -38,6 +39,7 @@ const interactiveModePrototype = InteractiveMode.prototype as unknown as Interac
 
 function createSubmitContext(): SubmitContext {
 	return {
+		options: {},
 		defaultEditor: {},
 		editor: {
 			addToHistory: vi.fn(),
@@ -76,6 +78,43 @@ describe("InteractiveMode startup input", () => {
 		expect(context.pendingUserInputs).toEqual(["early prompt"]);
 		expect(context.flushPendingBashComponents).toHaveBeenCalledTimes(1);
 		expect(context.editor.addToHistory).toHaveBeenCalledWith("early prompt");
+	});
+
+	it.each([
+		["/export", "handleExportCommand"],
+		["/share", "handleShareCommand"],
+		["/copy", "handleCopyCommand"],
+	] as const)("does not clear the moved hosted draft when %s finishes", async (command, handler) => {
+		const pending = Promise.withResolvers<void>();
+		let draft = command as string;
+		const context = {
+			...createSubmitContext(),
+			options: { hosted: {} } as InteractiveModeOptions,
+			editor: {
+				setText: vi.fn((text: string) => {
+					draft = text;
+				}),
+			},
+			[handler]: () => pending.promise,
+			showError: vi.fn(),
+		};
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		const submit = context.defaultEditor.onSubmit!(command);
+		expect.soft(draft).toBe("");
+		draft = "draft accepted from another window";
+		pending.resolve();
+		await submit;
+		expect(draft).toBe("draft accepted from another window");
+		expect(context.editor.setText).toHaveBeenCalledExactlyOnceWith("");
+
+		const failure = Promise.withResolvers<void>();
+		Object.assign(context, { [handler]: () => failure.promise });
+		const failed = context.defaultEditor.onSubmit!(command);
+		draft = "draft accepted before failure";
+		failure.reject(new Error("command failed"));
+		await failed;
+		expect(draft).toBe("draft accepted before failure");
+		expect(context.showError).toHaveBeenCalledExactlyOnceWith("command failed");
 	});
 
 	it("returns queued startup input before installing a new input callback", async () => {

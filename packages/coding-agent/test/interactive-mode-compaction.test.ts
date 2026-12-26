@@ -1,10 +1,33 @@
-import type { Usage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, type Usage } from "@earendil-works/pi-ai";
 import { Container } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
+
+test("plain Pi ignores assistant updates and ends that never started a row", async () => {
+	const updateContent = vi.fn();
+	const fakeThis = {
+		options: {},
+		isInitialized: true,
+		footer: { invalidate: vi.fn() },
+		programStatus: { handleEvent: vi.fn() },
+		ui: { requestRender: vi.fn() },
+		pendingTools: new Map(),
+		ensureStreamingComponent: () => ({ updateContent }),
+		maybeShowThinkingDropNotice: vi.fn(),
+		maybeShowCacheMissNotice: vi.fn(),
+	};
+	const message = fauxAssistantMessage("Orphaned assistant message");
+	const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
+		this: typeof fakeThis,
+		event: { type: "message_update" | "message_end"; message: typeof message },
+	) => Promise<void>;
+	await handleEvent.call(fakeThis, { type: "message_update", message });
+	await handleEvent.call(fakeThis, { type: "message_end", message });
+	expect(updateContent).not.toHaveBeenCalled();
+});
 
 describe("InteractiveMode compaction events", () => {
 	test("uses the compaction cost notice setting for compaction and branch summary costs", () => {
@@ -241,6 +264,7 @@ describe("InteractiveMode compaction events", () => {
 	test("routes interactive response aborts through AgentSession", () => {
 		const abort = vi.fn(async () => {});
 		const ui = {
+			options: {},
 			clearAllQueues: () => ({ steering: [], followUp: [] }),
 			updatePendingMessagesDisplay: vi.fn(),
 			session: { abort },

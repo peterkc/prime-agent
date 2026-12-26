@@ -1,21 +1,25 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
-import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { UserMessage } from "@earendil-works/pi-ai";
 import {
-	type AgentSession,
 	AgentSessionRuntime,
 	buildSessionContext,
+	builtInExtensions,
 	type CreateAgentSessionOptions,
+	collectSettingsDiagnostics,
 	createAgentSession,
 	createAgentSessionServices,
+	deleteSessionFile,
+	type HostedWindowOperation,
 	hasTrustRequiringProjectResources,
+	InteractiveMode,
 	ModelRuntime,
 	ProjectTrustStore,
 	type ResolvedLocations,
 	resolveCliModel,
 	resolveProjectTrusted,
-	type SessionEntry,
 	SessionManager,
 	SettingsManager,
 	withResolvedLocations,
@@ -24,10 +28,9 @@ import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
 import { assertMeshNameAvailable, listMeshPeers, readSessionHeader, withMeshName } from "./cotal-names.ts";
-import { workerDialogs } from "./dialogs.ts";
 import { SessionHeartbeats } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
-import { acquireSessionLease, waitForSessionLease } from "./lease.ts";
+import { acquireSessionLease, assertSessionFile, type SessionFileIdentity, waitForSessionLease } from "./lease.ts";
 import {
 	type AgentMessageReceipt,
 	type AgentMessageSchedulingOptions,
@@ -41,11 +44,6 @@ import {
 	type PeerRoot,
 } from "./messages.ts";
 import {
-	type AttachEventFrame,
-	type AttachedAssistant,
-	type AttachedMessage,
-	type AttachmentSnapshot,
-	appendAssistantDelta,
 	DaemonError,
 	type Descriptor,
 	type FamilyRequest,
@@ -60,6 +58,7 @@ import {
 } from "./protocol.ts";
 import { RlmHost, sessionDepth } from "./rlm-host.ts";
 import { DaemonStorage } from "./storage.ts";
+import { WorkerTerminalRelay } from "./terminal-relay.ts";
 
 export async function loadWorkerResources(
 	cwd: string,
@@ -76,6 +75,7 @@ export async function loadWorkerResources(
 		settingsManager,
 		resourceLoaderOptions: {
 			extensionFactories: [
+				...builtInExtensions,
 				(pi) =>
 					ipython(pi, hostHandlers, onSnapshotError ? { onShutdownSnapshotError: onSnapshotError } : undefined),
 			],
@@ -124,16 +124,38 @@ export async function serveWorkerIpc(
 	handle: (command: WorkerCommand) => Promise<unknown>,
 	dispose: () => Promise<void>,
 	onFamilyResult?: (reply: Reply) => void,
+	bindTerminal?: (terminal: WorkerTerminalRelay) => void,
 ) {
 	let closing: Promise<void> | undefined;
 	const close = () => {
 		closing ??= dispose();
 		return closing;
 	};
-	const writes = new Set<Promise<void>>();
+	const writes = new Set<Promise<boolean>>();
+	async function write(reply: WorkerOutbound): Promise<boolean> {
+		if (!channel.connected || !channel.send) return false;
+		const flushed = Promise.withResolvers<boolean>();
+		writes.add(flushed.promise);
+		try {
+			channel.send(reply, (error) => flushed.resolve(!error));
+			return await flushed.promise;
+		} finally {
+			writes.delete(flushed.promise);
+		}
+	}
+	const terminal =
+		bindTerminal &&
+		new WorkerTerminalRelay(async (frame) => {
+			if (!(await write(frame))) throw new Error("Terminal IPC write failed");
+		});
+	if (terminal) bindTerminal?.(terminal);
 	channel.on("message", async (incoming) => {
 		if (incoming.type === "family_result") {
 			onFamilyResult?.(incoming.reply);
+			return;
+		}
+		if (incoming.type !== undefined) {
+			if (!closing) terminal?.receive(incoming);
 			return;
 		}
 		const { id, command } = incoming;
@@ -149,17 +171,10 @@ export async function serveWorkerIpc(
 		} catch (error) {
 			reply = failure(id, error);
 		}
-		if (!channel.connected || !channel.send) return;
-		const flushed = Promise.withResolvers<void>();
-		writes.add(flushed.promise);
-		try {
-			channel.send(reply, () => flushed.resolve());
-			await flushed.promise;
-		} finally {
-			writes.delete(flushed.promise);
-		}
+		await write(reply);
 	});
 	await new Promise<void>((resolve) => channel.once("disconnect", resolve));
+	terminal?.retire();
 	await close();
 	await Promise.all(writes);
 }
@@ -185,6 +200,7 @@ interface HostedSessionOptions {
 	readonly fork?: ForkProjection;
 
 	readonly recovering?: true;
+	readonly window?: { terminal: WorkerTerminalRelay; startupSignal: AbortSignal };
 	readonly modelRuntime: ModelRuntime;
 	readonly agentDir: string;
 	readonly selection?: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel">;
@@ -194,9 +210,10 @@ interface HostedSessionOptions {
 	readonly peers?: FamilyPeers;
 	readonly mesh?: WorkerMesh;
 	readonly inputController?: DaemonInput;
-	readonly observeSession?: (session: AgentSession) => () => void;
 	readonly syncRootName?: (name: string | undefined) => Promise<unknown>;
 	readonly reportName?: (endpoint: AgentSessionMessageEndpoint) => Promise<unknown>;
+	readonly moveWindow?: (bindingId: string, operation: HostedWindowOperation) => Promise<unknown>;
+	readonly moveDialogSignal?: () => AbortSignal | undefined;
 	readonly scheduleChildReopen?: (open: () => Promise<void>) => Promise<void>;
 }
 
@@ -220,7 +237,6 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		peers,
 		mesh,
 		inputController = new DaemonInput(),
-		observeSession,
 		syncRootName,
 		reportName,
 		scheduleChildReopen = sequentialChildReopen(),
@@ -260,12 +276,14 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			: undefined,
 	);
 	let runtime: AgentSessionRuntime | undefined;
+	let presentation: InteractiveMode | undefined;
+	const presentationLifetime = new AbortController();
+	let runDialogs = new AbortController();
 	let host: RlmHost | undefined;
 	let heartbeats: SessionHeartbeats | undefined;
 	let opened = false;
 	let meshSessionId: string | undefined;
 	let snapshotError: string | undefined;
-	let stopObserving: (() => void) | undefined;
 	const onSnapshotError = (message: string) => {
 		snapshotError = message;
 	};
@@ -285,7 +303,6 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	}
 	async function dispose(reason: "restart" | "delete") {
 		inputController.suspend(reason === "delete" ? "dispose" : "restart");
-		stopObserving?.();
 		const errors: string[] = [];
 		async function step(label: string, run: () => void | Promise<void>) {
 			try {
@@ -298,6 +315,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		}
 		if (meshSessionId) await step("Close mesh endpoint", async () => mesh?.close(meshSessionId!));
 		await step("Stop heartbeats", async () => heartbeats?.stop());
+		presentationLifetime.abort();
+		if (presentation) await step("Close presentation", () => presentation?.stop());
 		const active = runtime?.session;
 		if (active && runtime) {
 			const owner = runtime;
@@ -390,9 +409,14 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		});
 		const lastModelChange = () => sessionManager.getBranch().findLast((entry) => entry.type === "model_change")?.id;
 		const startupModelChange = modelFallbackMessage && lastModelChange();
-		const hostedRuntime = new AgentSessionRuntime(session, services, async () => {
-			throw new Error("Hosted session replacement is not supported");
-		});
+		const hostedRuntime = new AgentSessionRuntime(
+			session,
+			services,
+			async () => {
+				throw new Error("Hosted session replacement is not supported");
+			},
+			[...services.diagnostics, ...collectSettingsDiagnostics(services.settingsManager)],
+		);
 		runtime = hostedRuntime;
 		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
 			session.setSessionName(descriptor.name);
@@ -496,7 +520,6 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				...localChildren.sort(byName),
 			];
 		}
-		stopObserving = observeSession?.(session);
 		let nameReport: Promise<unknown> | undefined;
 		if (reportName)
 			session.subscribe((event) => {
@@ -506,7 +529,15 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					console.error(`Could not report session rename: ${String(error)}`),
 				);
 			});
-		async function rename(name: string) {
+		async function rename(name: string, file?: SessionFileIdentity) {
+			if (file) {
+				assertSessionFile(lease, file);
+				if (
+					file.sessionId !== session.sessionId ||
+					readSessionHeader(lease.sessionPath).sessionId !== file.sessionId
+				)
+					throw new DaemonError("location_mismatch", "Session header changed before rename");
+			}
 			nameReport = undefined;
 			const write: { publicationError?: string } = {};
 			renameWrite = write;
@@ -563,7 +594,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			};
 		};
 		inputController.loadPause(lease);
-		await session.bindExtensions({
+		const headlessBindings: Parameters<typeof session.bindExtensions>[0] = {
 			mode: "rpc",
 			commandContextActions: {
 				newSession: (options) => hostedRuntime.newSession(options),
@@ -577,7 +608,107 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			onError: (err) => {
 				console.error(`Extension error (${err.extensionPath}): ${err.error}`);
 			},
-		});
+		};
+		let initializingPresentation: Promise<void> | undefined;
+		async function showWindow(
+			terminal: WorkerTerminalRelay,
+			{ startupSignal, promptedBeforeAttach }: { startupSignal?: AbortSignal; promptedBeforeAttach?: boolean } = {},
+		): Promise<boolean> {
+			if (!(await terminal.waitForProfile()) || !terminal.hasProfile) return false;
+			terminal.setCapabilityOverrides(session.settingsManager.getTerminalCapabilityOverrides());
+			if (presentation) {
+				await initializingPresentation;
+				return true;
+			}
+			const view = new InteractiveMode(hostedRuntime, {
+				terminal,
+				modelFallbackMessage:
+					!promptedBeforeAttach && modelFallbackMessage && startupModelChange === lastModelChange()
+						? modelFallbackMessage
+						: undefined,
+				startupDiagnostics: hostedRuntime.takeUnreportedDiagnostics(),
+				hosted: {
+					startExtensions: startupSignal !== undefined,
+					startupSignal,
+					signal: presentationLifetime.signal,
+					startupQuestion: (shown) => terminal.showStartupQuestion(shown),
+					finishStartup: () => terminal.finishStartup(),
+					windowSignal: () => terminal.bindingSignal,
+					moveDialogSignal: () => options.moveDialogSignal?.(),
+					runDialogSignal: () => runDialogs.signal,
+					operate: (operation) => {
+						const binding = terminal.liveBinding;
+						if (!binding || !options.moveWindow)
+							throw new DaemonError("command_not_dispatched", "Window is no longer attached");
+						return options.moveWindow(binding.id, operation);
+					},
+					detach: () => terminal.end(),
+					stop: stopWindowRun,
+					terminalSettings: (overrides) => terminal.setCapabilityOverrides(overrides),
+					queuedInput: () => inputController.windowInput(),
+					restoreQueuedInput: (restore) => inputController.restoreWindowInput(restore),
+					foreground: async (action, park, resume) => {
+						const result = await terminal.runForeground(action, park, resume);
+						if (result.kind === "edited")
+							return { status: "complete", content: Buffer.from(result.bytes, "base64").toString("utf8") };
+						if (result.kind === "cancelled" && result.message)
+							return { status: "failed", message: result.message };
+						return undefined;
+					},
+				},
+			});
+			presentation = view;
+			const inSession = AsyncLocalStorage.snapshot();
+			terminal.onOpeningKey = (data) => inSession(() => view.handleHostedStartupInput(data));
+			terminal.onActivate = () => inSession(() => view.setHostedWindowAttached(true));
+			terminal.onCapabilitiesChanged = () => inSession(() => view.handleHostedCapabilitiesChange());
+			terminal.onDetach = () =>
+				inSession(() => {
+					view.cancelPreparedHostedMove();
+					view.setHostedWindowAttached(false);
+				});
+			try {
+				initializingPresentation = view.init();
+				await initializingPresentation;
+				return true;
+			} catch (error) {
+				presentation = undefined;
+				terminal.onOpeningKey = undefined;
+				terminal.onActivate = undefined;
+				terminal.onCapabilitiesChanged = undefined;
+				terminal.onDetach = undefined;
+				try {
+					view.stop();
+				} catch (cleanupError) {
+					console.error("Could not stop the failed window presentation:", cleanupError);
+				}
+				// Restore host bindings without emitting a second session_start.
+				if (!startupSignal) {
+					session.updateExtensionBindings({
+						...headlessBindings,
+						uiContext: null,
+						abortHandler: () => {
+							void session.abort();
+						},
+						shutdownHandler: () => {},
+					});
+				}
+				throw error;
+			} finally {
+				initializingPresentation = undefined;
+			}
+		}
+		async function stopWindowRun() {
+			const stopping = session.abort({ reason: "user-stop" });
+			try {
+				inputController.savePause(true);
+			} finally {
+				await stopping;
+			}
+		}
+		const { window } = options;
+		if (!window || !(await showWindow(window.terminal, { startupSignal: window.startupSignal })))
+			await session.bindExtensions(headlessBindings);
 		if (mesh) {
 			meshSessionId = session.sessionId;
 			await mesh.register(
@@ -599,12 +730,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			current,
 			familyHandlers,
 			rename,
-			heartbeats: scheduled,
-			get modelFallbackMessage() {
-				return restoreEmptySession && modelFallbackMessage && startupModelChange === lastModelChange()
-					? modelFallbackMessage
-					: undefined;
+			showWindow,
+			get presentation() {
+				return presentation;
 			},
+			stopWindowRun,
+			stopDialogsUntilIdle() {
+				if (runDialogs.signal.aborted) return;
+				runDialogs.abort();
+				void session.waitForIdle().then(() => {
+					runDialogs = new AbortController();
+				});
+			},
+			heartbeats: scheduled,
 		};
 	} catch (error) {
 		meshReady.reject(error);
@@ -636,135 +774,7 @@ function displayText(content: UserMessage["content"] | null): string {
 		: (content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
-function displayAssistant(message: AssistantMessage): AttachedAssistant {
-	const { api, provider, model, usage, timestamp, stopReason, errorMessage } = message;
-	const normalizedUsage = {
-		input: usage?.input ?? 0,
-		output: usage?.output ?? 0,
-		cacheRead: usage?.cacheRead ?? 0,
-		cacheWrite: usage?.cacheWrite ?? 0,
-		totalTokens: usage?.totalTokens ?? 0,
-		cost: {
-			input: usage?.cost?.input ?? 0,
-			output: usage?.cost?.output ?? 0,
-			cacheRead: usage?.cost?.cacheRead ?? 0,
-			cacheWrite: usage?.cost?.cacheWrite ?? 0,
-			total: usage?.cost?.total ?? 0,
-		},
-	};
-	const content: AttachedAssistant["content"] = [];
-	for (const [index, block] of (message.content ?? []).entries()) {
-		if (block.type === "text") content.push({ index, type: "text", text: block.text });
-		else if (block.type === "thinking") content.push({ index, type: "thinking", thinking: block.thinking });
-	}
-	return {
-		role: "assistant",
-		api,
-		provider,
-		model,
-		usage: normalizedUsage,
-		timestamp,
-		stopReason,
-		errorMessage,
-		content,
-	};
-}
-
-function displayMessage(message: AgentSession["messages"][number]): AttachedMessage | undefined {
-	if (message.role === "assistant") return displayAssistant(message);
-	if (message.role === "user") return { role: "user", text: displayText(message.content) };
-	if (message.role === "custom" && message.display) return { role: "notice", text: displayText(message.content) };
-	if (message.role === "toolResult") {
-		// The questionnaire can end the turn on Defer, so its result is the only saved-progress notice.
-		const text = message.toolName === "questionnaire" ? displayText(message.content) : "";
-		return { role: "notice", text: text || `Tool: ${message.toolName}${message.isError ? " (error)" : ""}` };
-	}
-}
-
-function displayEntry(entry: SessionEntry): AttachedMessage | undefined {
-	if (entry.type === "message") return displayMessage(entry.message);
-	if (entry.type === "custom_message" && entry.display) return { role: "notice", text: displayText(entry.content) };
-	if (entry.type === "compaction" || entry.type === "branch_summary") return { role: "notice", text: entry.summary };
-}
-
 export async function serveWorker(channel: WorkerChannel) {
-	let bindingId: string | undefined;
-	let partial: AttachedAssistant | undefined;
-	let runActive = false;
-	let shownCompaction: string | undefined;
-	let promptedFromWindow = false;
-	function publish(event: AttachEventFrame["event"]) {
-		if (bindingId !== undefined && channel.connected) {
-			channel.send?.({ type: "attach_event", bindingId, event }, (error) => {
-				if (error && channel.connected) console.error(`Could not publish attached session event: ${error.message}`);
-			});
-		}
-	}
-	let stopNotices = 0;
-	function publishRunStopped() {
-		stopNotices++;
-		publish({ type: "message", message: { role: "notice", text: "Run stopped." } });
-	}
-	const dialogs = workerDialogs(publish);
-	function publishEntry(entry: SessionEntry) {
-		if (entry.type === "compaction") {
-			if (shownCompaction === entry.id) return;
-			shownCompaction = entry.id;
-		}
-		const message = displayEntry(entry);
-		if (message) publish({ type: "message", message });
-	}
-	function observeSession(session: AgentSession) {
-		return session.subscribe((event) => {
-			if (
-				event.type === "agent_start" ||
-				event.type === "agent_settled" ||
-				event.type === "compaction_start" ||
-				event.type === "compaction_end"
-			) {
-				const active = !session.isIdle;
-				if (runActive !== active) {
-					runActive = active;
-					// The window does not read this, but clients can observe run transitions.
-					publish({ type: "run_state", active });
-				}
-				if (event.type === "agent_settled" && event.aborted) publishRunStopped();
-				if (event.type === "compaction_end" && bindingId !== undefined) {
-					if (event.result) {
-						const entry = session.sessionManager.getBranch().findLast((entry) => entry.type === "compaction");
-						if (entry) publishEntry(entry);
-					} else {
-						const text = event.aborted ? "Compaction stopped." : event.errorMessage;
-						if (text) publish({ type: "message", message: { role: "notice", text } });
-					}
-				}
-			} else if (event.type === "entry_appended" && event.entry.type !== "message") {
-				// Boundary drafts emit entry_appended; ordinary custom messages emit message_end instead.
-				publishEntry(event.entry);
-			} else if (event.type === "message_start" && event.message.role === "assistant") {
-				// The provider can mutate the shared partial before message_start reaches subscribers.
-				partial = displayAssistant({ ...event.message, content: [] });
-				publish({ type: "assistant_start", message: partial });
-			} else if (event.type === "message_update" && partial) {
-				const update = event.assistantMessageEvent;
-				if (update.type === "text_delta" || update.type === "thinking_delta") {
-					const delta = {
-						type: "assistant_delta" as const,
-						index: update.contentIndex,
-						blockType: update.type === "text_delta" ? ("text" as const) : ("thinking" as const),
-						delta: update.delta,
-					};
-					appendAssistantDelta(partial, delta);
-					publish(delta);
-				}
-			} else if (event.type === "message_end") {
-				if (event.message.role === "assistant") partial = undefined;
-				const message = displayMessage(event.message);
-				if (message) publish({ type: "message", message });
-			} else if (event.type === "session_info_changed") publish({ type: "name", name: event.name });
-		});
-	}
-
 	const pending = new Map<string, ReturnType<typeof Promise.withResolvers<unknown>>>();
 	async function requestFamily(command: OutboundFamilyRequest): Promise<unknown> {
 		if (!channel.connected || !channel.send)
@@ -814,10 +824,17 @@ export async function serveWorker(channel: WorkerChannel) {
 	};
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
-	const inputController = new DaemonInput(() => {
-		if (hosted) dialogs.stopUntilIdle(hosted.session);
-	});
+	let promptedBeforeAttach = false;
+	const inputController = new DaemonInput(() => hosted?.stopDialogsUntilIdle());
 	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
+	let terminal: WorkerTerminalRelay | undefined;
+	const moveDialog = new AsyncLocalStorage<AbortSignal>();
+	async function withMoveDialog<T>(signal: AbortSignal | undefined, emit: () => Promise<T>): Promise<T> {
+		const result = await (signal ? moveDialog.run(signal, emit) : emit());
+		if (signal?.aborted)
+			throw new DaemonError("session_change_cancelled", "Window disconnected during the session change");
+		return result;
+	}
 	function withWorkerLocations(handle: (command: WorkerCommand, selected: ResolvedLocations) => Promise<unknown>) {
 		return (command: WorkerCommand) => {
 			if (command.type === "open") launch = command;
@@ -844,6 +861,10 @@ export async function serveWorker(channel: WorkerChannel) {
 				return { persisted: true };
 			}
 			if (command.type === "open") {
+				const window =
+					terminal && command.windowBinding
+						? { terminal, startupSignal: terminal.claim(command.windowBinding, true) }
+						: undefined;
 				opening = ModelRuntime.create({
 					authPath: selected.files.auth.path,
 					modelsPath: selected.files.models.path,
@@ -856,11 +877,13 @@ export async function serveWorker(channel: WorkerChannel) {
 						modelRuntime,
 						agentDir: selected.agent.path,
 						inputController,
-						observeSession,
 						peers,
+						window,
 						mode: command.mode,
 						syncRootName: (name) => requestFamily({ type: "session_name_at_open", name }),
 						reportName: (endpoint) => requestFamily({ type: "session_renamed", endpoint }),
+						moveWindow: (bindingId, operation) => requestFamily({ type: "window_move", bindingId, operation }),
+						moveDialogSignal: () => moveDialog.getStore(),
 						mesh: command.mesh && { ...mesh, root: command.mesh.root },
 					}),
 				);
@@ -871,59 +894,56 @@ export async function serveWorker(channel: WorkerChannel) {
 					opening = undefined;
 				}
 			}
+			if (command.type === "detach") {
+				terminal?.retire(command.bindingId);
+				return;
+			}
 			if (!hosted) throw new DaemonError("command_not_dispatched", "Session is not available");
 			const { session } = hosted;
+			const live = terminal?.liveBinding;
 			if (
-				(command.type === "before_switch" || command.type === "project_fork" || command.type === "rename") &&
-				command.bindingId !== bindingId
+				(command.type === "before_switch" ||
+					command.type === "project_fork" ||
+					(command.type === "rename" && command.bindingId !== undefined)) &&
+				command.bindingId !== live?.id
 			)
 				throw new DaemonError("command_not_dispatched", "Window is no longer attached");
 			switch (command.type) {
-				case "attach_snapshot": {
-					const history: AttachedMessage[] = [];
-					shownCompaction = undefined;
-					for (const [index, entry] of session.sessionManager.buildContextEntries().entries()) {
-						if (entry.type === "compaction") {
-							if (index > 0) continue; // The retained range can include a superseded checkpoint.
-							// The entry can be in history before session_compact finishes and compaction_end arrives.
-							shownCompaction = entry.id;
-						}
-						const message = displayEntry(entry);
-						if (message) history.push(message);
-					}
-					const fallback = !promptedFromWindow && hosted.modelFallbackMessage;
-					if (fallback) history.push({ role: "notice", text: fallback });
-					bindingId = command.bindingId;
-					dialogs.attach(session.extensionRunner);
-					runActive = !session.isIdle;
-					return {
-						bindingId,
-						activeSessionId: hosted.current().endpoint.activeSessionId,
-						sessionId: session.sessionId,
-						name: session.sessionName,
-						history,
-						runActive,
-						dialogs: dialogs.pending(),
-						partial: partial && { ...partial, content: partial.content.map((block) => ({ ...block })) },
-					} satisfies AttachmentSnapshot;
-				}
-				case "detach":
-					if (bindingId === command.bindingId) {
-						bindingId = undefined;
-						dialogs.detach();
-					}
-					return;
-				case "extension_ui_response":
-					if (bindingId !== command.bindingId || command.activeSessionId !== launch?.descriptor.activeSessionId)
+				case "attach_terminal": {
+					if (!terminal) throw new DaemonError("command_not_dispatched", "Worker terminal is unavailable");
+					terminal.claim(command.bindingId, true, false);
+					if (!(await hosted.showWindow(terminal, { promptedBeforeAttach })))
 						throw new DaemonError("command_not_dispatched", "Window is no longer attached");
-					dialogs.respond(command.response);
-					return { answered: true };
-				case "before_switch": {
-					const result = await session.extensionRunner.emit({
-						type: "session_before_switch",
-						reason: command.reason,
-						targetSessionFile: command.path,
+					return;
+				}
+				case "park_terminal": {
+					if (live?.id !== command.bindingId || !hosted.presentation || !terminal)
+						throw new DaemonError("command_not_dispatched", "Window is no longer attached");
+					const draft = hosted.presentation.parkHostedWindowDraft();
+					terminal.retire(command.bindingId);
+					return draft;
+				}
+				case "prepare_terminal_move": {
+					const view = hosted.presentation;
+					if (!view || !terminal?.isOpening(command.bindingId))
+						throw new DaemonError("command_not_dispatched", "Window is not reserved for the move");
+					view.prepareHostedWindowMove(command.text);
+					return;
+				}
+				case "activate_terminal":
+					terminal?.activate(command.bindingId, () => {
+						if (command.move)
+							hosted?.presentation?.commitHostedWindowMove(command.move.images, command.move.notice);
 					});
+					return;
+				case "before_switch": {
+					const result = await withMoveDialog(live?.signal, () =>
+						session.extensionRunner.emit({
+							type: "session_before_switch",
+							reason: command.reason,
+							targetSessionFile: command.path,
+						}),
+					);
 					if (result?.cancel)
 						throw new DaemonError("session_change_cancelled", "An extension cancelled the session change");
 					return;
@@ -937,11 +957,13 @@ export async function serveWorker(channel: WorkerChannel) {
 						(command.position === "before" && (entry.type !== "message" || entry.message.role !== "user"))
 					)
 						throw new DaemonError("invalid_session_entry", "Invalid entry ID for forking");
-					const result = await session.extensionRunner.emit({
-						type: "session_before_fork",
-						entryId: entry.id,
-						position: command.position,
-					});
+					const result = await withMoveDialog(live?.signal, () =>
+						session.extensionRunner.emit({
+							type: "session_before_fork",
+							entryId: entry.id,
+							position: command.position,
+						}),
+					);
 					if (result?.cancel) throw new DaemonError("session_change_cancelled", "An extension cancelled the fork");
 					const parentSession = session.sessionFile;
 					const header = manager.getHeader();
@@ -967,16 +989,28 @@ export async function serveWorker(channel: WorkerChannel) {
 					} satisfies ForkProjection;
 				}
 				case "rename":
-					return hosted.rename(command.name);
+					return hosted.rename(command.name, command.file);
+				case "delete_picker_file": {
+					if (live?.id !== command.bindingId)
+						throw new DaemonError("command_not_dispatched", "Window is no longer attached");
+					const file = command.file;
+					const writer = acquireSessionLease(file.path);
+					try {
+						assertSessionFile(writer, file);
+						readSessionHeader(file.path, file.sessionId);
+						return deleteSessionFile(file.path);
+					} finally {
+						writer.release();
+					}
+				}
 				case "prompt": {
-					const bound = command.bindingId !== undefined && command.bindingId === bindingId;
 					return new Promise((resolve, reject) => {
 						void session
 							.prompt(command.message, {
-								source: bound ? "interactive" : "rpc",
+								source: "rpc",
 								streamingBehavior: "followUp",
 								preflightResult: (disposition) => {
-									if (bound) promptedFromWindow = true;
+									promptedBeforeAttach = true;
 									resolve({ disposition });
 								},
 							})
@@ -985,37 +1019,21 @@ export async function serveWorker(channel: WorkerChannel) {
 				}
 				case "family_deliver":
 					return deliverAgentMessage(hosted, hosted.current().endpoint, command.delivery);
-				case "abort": {
-					if (command.bindingId !== undefined) {
-						if (command.bindingId !== bindingId)
-							throw new DaemonError("command_not_dispatched", "Window is no longer attached");
-						if (!inputController.busy) return { aborted: false };
-					}
-					const priorNotices = stopNotices;
-					const notify = command.bindingId !== undefined && !session.isCompacting;
+				case "abort":
 					// Abort invalidates the input synchronously before preparation can start a run.
-					const stopping = session.abort({ reason: "user-stop" });
-					try {
-						inputController.savePause(true);
-					} finally {
-						await stopping;
-					}
-					if (notify && bindingId === command.bindingId && stopNotices === priorNotices) publishRunStopped();
+					await hosted.stopWindowRun();
 					return { aborted: true };
-				}
 				case "wait_for_idle":
 					await inputController.waitForIdle();
 					return { text: session.getLastAssistantText() };
 			}
 		}),
 		async () => {
-			bindingId = undefined;
-			dialogs.detach();
-			dialogs.cancel();
 			for (const waiter of pending.values())
 				waiter.reject(new DaemonError("command_result_uncertain", "Supervisor closed during family request"));
 			// Refuse recovery before waiting for a disconnected open to release its lease.
 			inputController.suspend("restart");
+			terminal?.retire();
 			await opening?.catch(() => {});
 			if (launch)
 				await withResolvedLocations(launch.locations, () => hosted?.close("restart"), launch.sessionSetting);
@@ -1024,6 +1042,9 @@ export async function serveWorker(channel: WorkerChannel) {
 			const waiter = pending.get(reply.id);
 			if (reply.success) waiter?.resolve(reply.data);
 			else waiter?.reject(new DaemonError(reply.code, reply.error));
+		},
+		(relay) => {
+			terminal = relay;
 		},
 	);
 }

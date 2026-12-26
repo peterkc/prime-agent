@@ -179,6 +179,7 @@ describe("InteractiveMode pending user bash output", () => {
 		const pendingMessagesContainer = new Container();
 		for (const component of pendingBashComponents) pendingMessagesContainer.addChild(component);
 		const fakeThis: any = {
+			options: {},
 			isInitialized: true,
 			toolOutputExpanded: false,
 			loadedResourcesContainer: new Container(),
@@ -343,12 +344,15 @@ describe("InteractiveMode.showExtensionCustom", () => {
 
 	// Inline custom components go through the extension dialog stack.
 	const extensionDialogState = () => ({
+		options: {},
 		extensionDialogs: [],
 		extensionOverlays: new Map(),
 		programStatus: { setBlocked: vi.fn() },
 		pushExtensionDialog: (InteractiveMode as any).prototype.pushExtensionDialog,
 		removeExtensionDialog: (InteractiveMode as any).prototype.removeExtensionDialog,
 		showTopExtensionDialog: (InteractiveMode as any).prototype.showTopExtensionDialog,
+		hostedDialogSignal: (InteractiveMode as any).prototype.hostedDialogSignal,
+		setStartupQuestion: (InteractiveMode as any).prototype.setStartupQuestion,
 	});
 
 	test("overlay custom UI reclaims input after non-overlay custom UI closes", async () => {

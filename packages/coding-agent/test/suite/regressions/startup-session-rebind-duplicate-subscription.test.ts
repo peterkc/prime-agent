@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 
 type RebindContext = {
+	options: { hosted?: never };
 	session: object;
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
@@ -39,6 +40,7 @@ describe("overlapping startup and replacement session rebinds", () => {
 		let bindCount = 0;
 
 		const context: RebindContext = {
+			options: {},
 			session: startupSession,
 			applyRuntimeSettings: () => {},
 			programStatus: { reset: () => {} },

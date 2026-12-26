@@ -277,6 +277,9 @@ async function fixture(mode: "worker" | "standalone", cleanups: (() => void | Pr
 	writeFileSync(
 		join(extensionsDir, "registered-mcp.js"),
 		`export default function (pi) {
+	// These tests count Python host requests. A user command replaces Pi's native MCP
+	// extension so its independent session-start discovery does not touch this fixture server.
+	pi.registerCommand("mcp", { handler: async () => {} });
 	pi.registerMcpServer("ext-http", {
 		url: ${JSON.stringify(`${stub.origin}/ext-http`)},
 		headers: {
