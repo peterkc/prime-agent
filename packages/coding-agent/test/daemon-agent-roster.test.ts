@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -8,10 +9,15 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureInteractiveDaemonRunning } from "../src/cli/daemon-launch.js";
+import { ENV_AGENT_DIR, VERSION } from "../src/config.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { deleteSessionFile } from "../src/core/session-file-actions.js";
@@ -30,11 +36,15 @@ import {
 	workerRosterEntryFromSummary,
 } from "../src/modes/daemon/agent-roster.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
-import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
+import type { DaemonCommand } from "../src/modes/daemon/daemon-protocol.js";
+import { type SessionSummary, summaryForActiveSession } from "../src/modes/daemon/daemon-session-list.js";
+import { normalizeSocketPath } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import type { DaemonWorkerRosterOutbound } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import * as childProcessModule from "../src/utils/child-process.js";
+import { createHarness } from "./suite/harness.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 type RosterDelta = Extract<DaemonWorkerRosterOutbound, { type: "roster_delta" }>;
 
@@ -780,6 +790,156 @@ function rosterDelta(entries: WorkerRosterEntry[], removedAgentIds?: string[], s
 }
 
 describe("supervisor roster ledger", () => {
+	it.each([
+		{ persistSession: true, publishBusy: false },
+		{ persistSession: false, publishBusy: false },
+		{ persistSession: false, publishBusy: true },
+	])(
+		"peterkc/prime-agent#476: refuses a stale launcher during a held one-shot prompt (%j)",
+		async ({ persistSession, publishBusy }) => {
+			const harness = await createHarness({ persistSession });
+			const { session, tempDir } = harness;
+			const agentDir = join(tempDir, "agent");
+			const socketPath = normalizeSocketPath(join(tempDir, "d.sock"));
+			mkdirSync(agentDir);
+			vi.stubEnv("HOME", tempDir);
+			vi.stubEnv(ENV_AGENT_DIR, agentDir);
+			vi.stubEnv("PRIME_AGENT_INTERNAL_DAEMON_SUPERVISOR_REGISTRY_DIR", join(tempDir, "owners"));
+			vi.useFakeTimers({ toFake: ["Date", "setImmediate", "setTimeout", "clearTimeout"] });
+			const spawn = vi.spyOn(childProcessModule, "spawnHidden").mockImplementation(() => {
+				throw new Error("A replacement would have been spawned");
+			});
+			const providerReached = createDeferred();
+			const releaseProvider = createDeferred();
+			harness.setResponses([
+				async () => {
+					providerReached.resolve();
+					await releaseProvider.promise;
+					return fauxAssistantMessage("Finished.");
+				},
+			]);
+			const owned = makeWorker("owned");
+			owned.descriptor.ownerClientId = "owner";
+			owned.descriptor.rootSessionId = session.sessionId;
+			owned.descriptor.sessionFile = session.sessionFile;
+			const supervisor = makeSupervisor([owned], {
+				protocolClientIds: new WeakMap(),
+				catalogOpeningWorkers: new Map(),
+				scanPassiveScheduledJobs: async () => [],
+			}) as SupervisorFixture & { sampleRestartReadiness(horizonMinutes: number): Promise<unknown> };
+			const { daemon, sentDeltas } = makeWorkerReporter();
+			const state = makeState({ activeSessionId: owned.descriptor.rootActiveSessionId });
+			Object.assign(state.runtime, { session });
+			daemon.sessions.set(state.activeSessionId, state);
+			daemon.scheduleRosterFlush();
+			vi.advanceTimersByTime(0);
+			supervisor.consumeWorkerRosterDelta(owned, Buffer.from(JSON.stringify(sentDeltas[0])));
+			const unsubscribe = session.subscribe((event) => {
+				daemon.observeRosterEvent(state, { type: "session_event", event });
+			});
+			const unsubscribeCheckpoint = session.subscribeSessionInputCheckpoint(() => daemon.scheduleRosterFlush(state));
+			let observedCount: number | undefined;
+			let readinessRequested = false;
+			let shutdownRequested = false;
+			const sockets = new Set<Socket>();
+			const server = createServer((socket) => {
+				sockets.add(socket);
+				socket.once("close", () => sockets.delete(socket));
+				const send = (value: unknown) => socket.write(`${JSON.stringify(value)}\n`);
+				send({
+					type: "daemon_hello",
+					socketPath,
+					protocol: { name: "prime-agent.daemon", version: 7 },
+					appVersion: VERSION,
+					schemaId: "protocol-7-schema-49-partial-heartbeats",
+					schemaRevision: 49,
+					clientId: "replacing-client",
+					serverCapabilities: ["client_owned_sessions", "restart_readiness"],
+				});
+				const input = createInterface({ input: socket });
+				input.on("line", async (line) => {
+					const wire = JSON.parse(line) as DaemonCommand | { type: "command"; id: string; command: DaemonCommand };
+					const command = wire.type === "command" ? { ...wire.command, id: wire.id } : wire;
+					if (command.type === "list") {
+						const response = await supervisor.handleList({}, command);
+						observedCount = response.data?.busyClientOwnedSessionCount;
+						send(response);
+					} else if (command.type === "restart_readiness") {
+						readinessRequested = true;
+						const data = await supervisor.sampleRestartReadiness(command.horizonMinutes);
+						send({ type: "response", id: command.id, command: command.type, success: true, data });
+					} else if (command.type === "shutdown") {
+						shutdownRequested = true;
+						session.dispose();
+						send({ type: "response", id: command.id, command: command.type, success: true });
+						server.close();
+						socket.end();
+					} else {
+						send({
+							type: "response",
+							id: command.id,
+							command: command.type,
+							success: false,
+							error: "Unexpected command",
+						});
+					}
+				});
+			});
+			let prompt: Promise<unknown> | undefined;
+			try {
+				server.listen(socketPath);
+				await once(server, "listening");
+				prompt = session.promptAndWait("Hold this response.").catch((error: unknown) => error);
+				await Promise.race([
+					once(AbortSignal.timeout(5000), "abort").then(() => {
+						throw new Error("Faux provider never started");
+					}),
+					prompt.then(() => {
+						throw new Error("Prompt finished before the provider gate");
+					}),
+					providerReached.promise,
+				]);
+				expect(summaryForActiveSession(state)).toMatchObject({ isStreaming: true, isSessionActive: true });
+				expect(supervisor.workerRosterEntries(owned)).toHaveLength(1);
+				if (publishBusy) {
+					vi.advanceTimersByTime(250);
+					supervisor.consumeWorkerRosterDelta(owned, Buffer.from(JSON.stringify(sentDeltas[1])));
+				}
+				expect(await supervisor.sampleRestartReadiness(0)).toMatchObject({
+					unknown: ["client-owned sessions not inspected"],
+				});
+				const result = await Promise.race([
+					ensureInteractiveDaemonRunning(socketPath).catch((error: unknown) => error),
+					once(AbortSignal.timeout(5000), "abort").then(() => {
+						throw new Error("Stale launcher did not finish");
+					}),
+				]);
+				releaseProvider.resolve();
+				const promptResult = await prompt;
+				const evidence = `list busy count: ${observedCount}; startup: ${result}; one-shot: ${promptResult}`;
+				expect(observedCount, evidence).toBe(publishBusy ? 1 : 0);
+				expect(readinessRequested, evidence).toBe(!publishBusy);
+				expect(shutdownRequested, evidence).toBe(false);
+				expect(result, evidence).toMatchObject({ name: "StaleDaemonError" });
+				expect(promptResult, evidence).toBeUndefined();
+			} finally {
+				releaseProvider.resolve();
+				unsubscribe();
+				unsubscribeCheckpoint();
+				for (const socket of sockets) socket.destroy();
+				if (server.listening) {
+					server.close();
+					await once(server, "close");
+				}
+				vi.useRealTimers();
+				spawn.mockRestore();
+				await prompt;
+				await session.disposeAsync({ kernelSnapshot: false });
+				harness.cleanup();
+			}
+		},
+	);
+
 	it("broadcasts a roster row only when its published content changes", () => {
 		const write = vi.fn();
 		const client = { rosterSubscribed: true };

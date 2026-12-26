@@ -41,6 +41,17 @@ export interface DaemonSessionLossCopy {
 	nonTtyHint: string;
 }
 
+function countBusySessions(probe: RunningDaemonProbe & { reachable: true }): number | undefined {
+	return probe.activeSessions === undefined
+		? undefined
+		: probe.activeSessions.filter(isSessionBusy).length + (probe.busyClientOwnedSessionCount ?? 0);
+}
+
+/** True when stopping the probed daemon needs the user's consent. */
+export function mayLoseSessionWork(probe: RunningDaemonProbe): boolean {
+	return probe.reachable && countBusySessions(probe) !== 0;
+}
+
 /**
  * Returns true when it is safe to proceed with stopping the daemon: it is not
  * reachable, `force` is set, no sessions are busy, or the user confirmed at a
@@ -56,18 +67,12 @@ export async function confirmDaemonSessionLoss(
 	if (!probe.reachable || force) {
 		return true;
 	}
-	let detail: string;
-	if (probe.activeSessions === undefined) {
-		// Reachable but couldn't list sessions: assume work may be lost.
-		detail = copy.unlistableDetail;
-	} else {
-		const busySessionCount =
-			probe.activeSessions.filter(isSessionBusy).length + (probe.busyClientOwnedSessionCount ?? 0);
-		if (busySessionCount === 0) {
-			return true;
-		}
-		detail = copy.busyDetail(busySessionCount);
+	const busySessionCount = countBusySessions(probe);
+	if (busySessionCount === 0) {
+		return true;
 	}
+	// Reachable but couldn't list sessions: assume work may be lost.
+	const detail = busySessionCount === undefined ? copy.unlistableDetail : copy.busyDetail(busySessionCount);
 	if (!process.stdin.isTTY) {
 		console.error(chalk.red(`${detail} ${copy.nonTtyHint}`));
 		return false;

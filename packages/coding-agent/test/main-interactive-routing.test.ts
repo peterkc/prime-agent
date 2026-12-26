@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { type Api, fauxAssistantMessage, type Model, registerFauxProvider, setLogSink } from "@earendil-works/pi-ai";
 import { describe, expect, test, vi } from "vitest";
 import * as daemonLaunch from "../src/cli/daemon-launch.js";
+import * as daemonStopConfirm from "../src/cli/daemon-stop-confirm.js";
 import { mergeAgentSessionRuntimeConfig } from "../src/core/agent-session-config.js";
 import { type AgentSessionRuntime, createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { hasResolvedModel } from "../src/core/auth-guidance.js";
@@ -180,6 +181,59 @@ describe.skipIf(process.platform === "win32")("#175 daemon socket resolution dur
 		}
 	});
 });
+
+test.each([
+	["finds unlisted work", { reachable: true }, false, 1, "may have active sessions"],
+	["finds unlisted work and the user agrees", { reachable: true }, true, 2, "incompatible"],
+	["cannot connect", { reachable: false }, false, 2, "incompatible"],
+	["finds the daemon idle", { reachable: true, activeSessions: [] }, false, 2, "incompatible"],
+] as const)(
+	"peterkc/prime-agent#476: startup stops a stale daemon itself only with consent: its second check %s",
+	async (_name, probe, agrees, launches, message) => {
+		const directory = mkdtempSync(join(tmpdir(), "pa476-main-"));
+		const cwd = process.cwd();
+		const isTTY = process.stdin.isTTY;
+		const socket = join(directory, "d.sock");
+		try {
+			vi.stubEnv("PI_OFFLINE", "1");
+			vi.stubEnv("PI_SKIP_VERSION_CHECK", "1");
+			process.chdir(directory);
+			process.stdin.isTTY = false;
+			const ensure = vi
+				.spyOn(daemonLaunch, "ensureInteractiveDaemonRunning")
+				.mockRejectedValue(new daemonLaunch.StaleDaemonError(socket));
+			// The plain list shows no work. Only the extra check can find it.
+			vi.spyOn(daemonLaunch, "probeRunningDaemonSessions").mockImplementation(async (_socket, options) =>
+				options?.checkUnlistedWork
+					? (probe as daemonLaunch.RunningDaemonProbe)
+					: { reachable: true, activeSessions: [] },
+			);
+			if (agrees) vi.spyOn(daemonStopConfirm, "confirmDaemonSessionLoss").mockResolvedValue(true);
+			const shutdown = vi.spyOn(daemonLaunch, "shutdownDaemonAndWait").mockResolvedValue(true);
+			const report = vi.spyOn(console, "error").mockImplementation(() => {});
+			vi.spyOn(process, "exit").mockImplementation((code) => {
+				throw new Error(`exit ${code}`);
+			});
+
+			await expect(main(["--no-session", "--mode", "rpc", "--daemon-socket", socket])).rejects.toThrow("exit 1");
+			expect(shutdown).toHaveBeenCalledTimes(agrees ? 1 : 0);
+			expect(ensure).toHaveBeenCalledTimes(launches);
+			const output = report.mock.calls.flat().join("\n");
+			expect(output).toContain(message);
+			expect(output).toContain(`shutdown --socket ${socket}\n`);
+			expect(output).toContain("does not ask first and interrupts any active work");
+		} finally {
+			stopThemeWatcher();
+			restoreStdout();
+			setLogSink(undefined);
+			vi.restoreAllMocks();
+			vi.unstubAllEnvs();
+			process.stdin.isTTY = isTTY;
+			process.chdir(cwd);
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
 
 describe("daemon-backed interactive session manager routing", () => {
 	test.each([

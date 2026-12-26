@@ -33,11 +33,14 @@ interface FakeDaemonOptions {
 	busyClientOwnedSessionCount?: number;
 	/** When true, the `list` command responds with a failure. */
 	failList?: boolean;
+	/** Data returned for a `restart_readiness` command. Null makes the command fail. */
+	readiness?: Record<string, unknown> | null;
 	/** When false, the server ignores `shutdown` and stays up. */
 	respondToShutdown?: boolean;
 	protocolVersion?: number;
 	appVersion?: string;
 	schemaId?: string;
+	schemaRevision?: number;
 	firstSchemaId?: string;
 	serverCapabilities?: string[];
 	shouldSendHello?: (connectionIndex: number) => boolean;
@@ -72,6 +75,7 @@ async function startFakeDaemon(options: FakeDaemonOptions = {}): Promise<FakeDae
 					currentConnectionIndex === 0 && options.firstSchemaId
 						? options.firstSchemaId
 						: (options.schemaId ?? DAEMON_SCHEMA_ID),
+				...(options.schemaRevision === undefined ? {} : { schemaRevision: options.schemaRevision }),
 				clientId: "fake-client",
 				serverCapabilities: options.serverCapabilities ?? [],
 			});
@@ -108,6 +112,15 @@ async function startFakeDaemon(options: FakeDaemonOptions = {}): Promise<FakeDae
 										busyClientOwnedSessionCount: options.busyClientOwnedSessionCount ?? 0,
 									},
 								}),
+					});
+				} else if (command.type === "restart_readiness") {
+					send(socket, {
+						type: "response",
+						command: command.type,
+						id: wire.id,
+						...(options.readiness
+							? { success: true, data: options.readiness }
+							: { success: false, error: "failed" }),
 					});
 				} else if (command.type === "shutdown") {
 					if (options.respondToShutdown === false) {
@@ -534,6 +547,68 @@ describe("ensureInteractiveDaemonRunning", () => {
 		await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow("stale");
 		expect(commands).toContain("list");
 		expect(commands).not.toContain("shutdown");
+	});
+
+	const row = { sessionId: "s", busyReasons: [], waitingOnUser: [], children: [], dueJobs: [] };
+	const report = (sessions: unknown[], unknown: string[] = []) => ({
+		sampledAt: "2026-12-26T00:00:00.000Z",
+		horizonMinutes: 0,
+		sessions,
+		unknown,
+	});
+	const readinessDaemon = (readiness: Record<string, unknown> | null, onCommand: (type: string) => void) =>
+		startFakeDaemon({
+			appVersion: VERSION,
+			schemaId: "stale-schema",
+			schemaRevision: 49,
+			serverCapabilities: ["client_owned_sessions", "restart_readiness"],
+			sessions: [{ id: "s", activeSessionId: "s" }],
+			readiness,
+			onCommand: (command) => onCommand(command.type),
+		});
+
+	it.each([
+		["a client-owned session", report([row], ["client-owned sessions not inspected"])],
+		["a busy session", report([{ ...row, busyReasons: ["streaming"] }])],
+		["a session waiting on the user", report([{ ...row, waitingOnUser: ["select"] }])],
+		["a queued child", report([{ ...row, children: [{ id: "c", status: "queued" }] }])],
+		["a session that did not answer", report([{ ...row, unknown: "worker unavailable" }])],
+		["an invalid report", { sessions: [] }],
+		["a failed check", null],
+	])("peterkc/prime-agent#476: keeps a stale daemon that lists idle but reports %s", async (_name, readiness) => {
+		const commands: string[] = [];
+		const daemon = await readinessDaemon(readiness, (type) => commands.push(type));
+		cleanups.push(daemon.close);
+
+		await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow("incompatible");
+		// Startup asks again before it offers to stop the daemon.
+		expect(await probeRunningDaemonSessions(daemon.socketPath, { checkUnlistedWork: true })).toEqual({
+			reachable: true,
+		});
+		expect(commands).toEqual(["list", "restart_readiness", "list", "restart_readiness"]);
+	});
+
+	it("peterkc/prime-agent#476: replaces a stale daemon with only idle sessions, finished children and due jobs", async () => {
+		const commands: string[] = [];
+		const idle = {
+			...row,
+			children: [{ id: "c", status: "done" }],
+			dueJobs: [{ id: "j", kind: "cron", nextRunAt: "2026-12-26T00:00:00.000Z" }],
+		};
+		const daemon = await readinessDaemon(report([idle]), (type) => commands.push(type));
+		cleanups.push(daemon.close);
+		expect(await probeRunningDaemonSessions(daemon.socketPath, { checkUnlistedWork: true })).toMatchObject({
+			activeSessions: [{ activeSessionId: "s" }],
+		});
+		const spawn = vi.spyOn(childProcess, "spawnHidden").mockImplementation(() => {
+			throw new Error("captured replacement");
+		});
+		try {
+			await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow("captured replacement");
+			expect(commands).toContain("shutdown");
+		} finally {
+			spawn.mockRestore();
+		}
 	});
 
 	it("does not treat a live daemon as absent when cold startup delays the first connection", async () => {
