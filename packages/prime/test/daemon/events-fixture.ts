@@ -2,9 +2,11 @@
 // sees and holds. The server is the test's own answers, a small built-in service watcher, or a given
 // server entry run against stub `launchctl` and `ps` commands.
 
+import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { basename, dirname, join } from "node:path";
+import { whileWorkersLive } from "./wire.ts";
 
 export const SERVICE = "service";
 export const WATCH_TOOL = "watch_mcp_event";
@@ -82,7 +84,9 @@ if (value === undefined) process.exit(1);
 process.stdout.write(value + "\\n");
 `;
 
-function queue<T>() {
+type Guard = <T>(pending: Promise<T>, label: string) => Promise<T>;
+
+function queue<T>(guard: Guard, label: string) {
 	const items: T[] = [];
 	const waiting: ((item: T) => void)[] = [];
 	return {
@@ -94,7 +98,9 @@ function queue<T>() {
 		},
 		next(): Promise<T> {
 			const item = items.shift();
-			return item === undefined ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve(item);
+			return item === undefined
+				? guard(new Promise<T>((resolve) => waiting.push(resolve)), label)
+				: Promise.resolve(item);
 		},
 	};
 }
@@ -143,12 +149,22 @@ export function eventsRig(options: {
 	/** Register the server from an extension, whose `/fixture-replace-server` registers it anew. */
 	registered?: true;
 }) {
-	const requests = queue<ModelRequest>();
-	const polls = queue<PollRequest>();
+	let workers: ReadonlyMap<number, ChildProcess> = new Map();
+	/** A wait that fails when a worker it depends on is gone; rows run without a time limit. */
+	const guard: Guard = async (pending, label) => {
+		const live = [...workers.values()].filter((worker) => worker.exitCode === null && worker.signalCode === null);
+		if (workers.size > 0 && live.length === 0) throw new Error(`${label}: no worker is running`);
+		return whileWorkersLive(pending, label, ...live);
+	};
+	const requests = queue<ModelRequest>(guard, "model request");
+	const polls = queue<PollRequest>(guard, "events/poll request");
 	/** Process IDs of the servers a client has asked to discover. */
-	const discoveries = queue<number>();
+	const discoveries = queue<number>(guard, "server/discover");
 	/** Server replies that carry occurrences. */
-	const reported = queue<true>();
+	const reported = queue<true>(guard, "occurrence reply");
+	const reloaded = queue<true>(guard, "reloaded session");
+	/** `agent_settled` handlers that wait to be released. */
+	const settled = queue<() => void>(guard, "held agent_settled handler");
 	const wire: Wire[] = [];
 	let statePath = "";
 	let state = {
@@ -240,7 +256,14 @@ export function eventsRig(options: {
 		polls,
 		discoveries,
 		reported,
+		settled,
+		reloaded,
 		wire,
+		watchWorkers(current: ReadonlyMap<number, ChildProcess>) {
+			workers = current;
+		},
+		/** `fileHolds` that also fails when the workers are gone. */
+		fileHolds: (path: string, matches: (text: string) => boolean) => fileHolds(path, matches, guard),
 		/** Write the server, its stubs and `mcp.json` into the test's private folders. */
 		install(dir: string, agent: string, origin: string) {
 			statePath = join(dir, "events-state.json");
@@ -277,10 +300,24 @@ export function eventsRig(options: {
 				);
 			} else writeFileSync(join(agent, "mcp.json"), JSON.stringify({ mcpServers: { [SERVICE]: config } }));
 			writeFileSync(
+				join(agent, "extensions", "events-settled.js"),
+				`export default function (pi) {
+	let armed = false;
+	pi.registerCommand("fixture-hold-settled", { handler: async () => { armed = true; } });
+	pi.on("agent_settled", async () => {
+		if (!armed) return;
+		armed = false;
+		await fetch(${JSON.stringify(`${origin}/mcp-settled`)}, { method: "POST", body: "{}" });
+	});
+}`,
+			);
+			writeFileSync(
 				join(agent, "extensions", "events-reload.js"),
 				`export default function (pi) {
-	pi.on("session_start", (event, ctx) => {
-		if (event.reason === "reload") ctx.ui.setWidget("events-reload", ["Events reload initialized"]);
+	pi.on("session_start", async (event, ctx) => {
+		if (event.reason !== "reload") return;
+		ctx.ui.setWidget("events-reload", ["Events reload initialized"]);
+		await fetch(${JSON.stringify(`${origin}/mcp-reloaded`)}, { method: "POST", body: "{}" });
 	});
 }`,
 			);
@@ -296,7 +333,11 @@ export function eventsRig(options: {
 			}
 		},
 		serve(url: string, payload: unknown, response: ServerResponse) {
-			if (url === "/mcp-wire") serveWire(payload as Wire, response);
+			if (url === "/mcp-reloaded") {
+				reloaded.push(true);
+				response.end();
+			} else if (url === "/mcp-settled") settled.push(() => response.end());
+			else if (url === "/mcp-wire") serveWire(payload as Wire, response);
 			else model(payload as Parameters<typeof model>[0], response);
 		},
 		/** Answer every later model request with text, or hold them again. */
@@ -319,7 +360,7 @@ export function eventsRig(options: {
 }
 
 /** Resolves once the file at `path` holds what `matches` looks for, woken by its folder's changes. */
-export async function fileHolds(path: string, matches: (text: string) => boolean): Promise<void> {
+async function fileHolds(path: string, matches: (text: string) => boolean, guard: Guard): Promise<void> {
 	const found = Promise.withResolvers<void>();
 	const check = () => {
 		if (existsSync(path) && matches(readFileSync(path, "utf8"))) found.resolve();
@@ -329,7 +370,7 @@ export async function fileHolds(path: string, matches: (text: string) => boolean
 	});
 	try {
 		check();
-		await found.promise;
+		await guard(found.promise, `text in ${basename(path)}`);
 	} finally {
 		watcher.close();
 	}

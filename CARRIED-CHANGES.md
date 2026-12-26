@@ -1298,6 +1298,7 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/extensions/mcp/index.ts`
   - `packages/coding-agent/src/extensions/mcp/runtime.ts`
   - `packages/coding-agent/test/mcp-extension.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
   - `packages/prime/test/daemon/attach.test.ts`
   - `packages/prime/test/daemon/events-fixture.ts`
 - **Reason:** The native MCP client can watch stdio servers that support the poll

@@ -322,6 +322,63 @@ describe("AgentSession MCP integration", () => {
 		expect(registered).not.toContain("mcp__docs__fail");
 	});
 
+	it("reaches the event watch tool from codemode without declaring it to the model", async () => {
+		const harness = await createHarness({
+			initialActiveToolNames: [],
+			extensionFactories: [
+				createCodemodeExtension(),
+				createMcpExtension({
+					// A stdio server on the stateless revision, the only kind that can serve events.
+					loadConfig: () => ({
+						servers: [{ name: "docs", config: { command: "unused" }, source: "test" }],
+						errors: [],
+					}),
+					createTransport: () => {
+						const pair = createInMemoryTransportPair();
+						pair.server.onMessage((message) => {
+							if (!("id" in message) || !("method" in message)) return;
+							const occurrence = { eventId: "1", name: "changed", timestamp: "2026-12-26T00:00:00Z", data: 7 };
+							const result = {
+								"server/discover": {
+									supportedVersions: ["2026-07-28"],
+									capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
+								},
+								"events/list": { events: [{ name: "changed", delivery: ["poll"] }] },
+								"events/poll": { events: [occurrence], cursor: "c", truncated: false, hasMore: false },
+							}[message.method];
+							void pair.server.send(
+								result === undefined
+									? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }
+									: { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...result } },
+							);
+						});
+						void pair.server.start();
+						return pair.client;
+					},
+				}),
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({ uiContext: createTestUiContext() });
+		// The status of `/mcp` waits for the startup connections.
+		await harness.session.prompt("/mcp");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("codemode", {
+						code: `text(await tools.watch_mcp_event({ action: "start", server: "docs", event: "changed", arguments: {} }));`,
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("watch");
+
+		expect(getMessageText(toolResult(harness, "codemode"))).toContain('"data":7');
+		expect(harness.session.getActiveToolNames()).toEqual(["codemode"]);
+	});
+
 	it("exposes codemode-only MCP tools through codemode and hides them from the model", async () => {
 		const { harness, calls } = await setup("codemode");
 		const searchName = createMcpToolName("docs", "search");

@@ -46,7 +46,7 @@ import {
 } from "../../src/daemon/protocol.ts";
 import * as storage from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { eventsRig, fileHolds, type PollRequest, SERVICE, WATCH_TOOL } from "./events-fixture.ts";
+import { eventsRig, type PollRequest, SERVICE, WATCH_TOOL } from "./events-fixture.ts";
 import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
 import { attachWireWindow, nextWireWindow, whileWorkersLive, wire, wirePaint, wireType } from "./wire.ts";
 
@@ -6561,6 +6561,7 @@ async function eventsSession(
 	options: { finishCompaction?: true } = {},
 ) {
 	const f = await fixture(ctx, { events: rig, ...options });
+	rig.watchWorkers(f.workers);
 	const { activeSessionId } = f;
 	const prompt = (message: string) => f.send({ type: "prompt", activeSessionId, message });
 	/** A turn in which the model calls the tool once; `poll` handles the request that `start` makes. */
@@ -6704,7 +6705,7 @@ it("MCP Events compatible: saves a report as a context note under a compaction h
 		state.labels["com.example.a"] = "not running";
 	});
 	poll.forward();
-	await fileHolds(s.root.sessionPath, (text) => text.includes("MCP event watch report"));
+	await rig.fileHolds(s.root.sessionPath, (text) => text.includes("MCP event watch report"));
 	await s.wait();
 	expect(rig.requests.items).toEqual([]);
 });
@@ -6787,8 +6788,50 @@ it("MCP Events compatible: ends watches on reload, restart and close, and delive
 	}
 	await s.start(label("a"));
 	const last = await rig.polls.next();
+	const live = [...s.workers.values()].filter((worker) => worker.exitCode === null && worker.signalCode === null);
+	const exited = Promise.all(live.map((worker) => once(worker, "exit")));
 	await s.send({ type: "kill", activeSessionId });
+	await exited;
+	rig.change((state) => {
+		state.labels["com.example.a"] = "not running";
+	});
 	last.forward();
+	// The worker that held the watch is gone, so nothing can publish any more.
+	expect(s.delivered("MCP event watch")).toBe(reports);
+	expect(rig.requests.items).toEqual([]);
+});
+
+it("MCP Events compatible: delivers a report handed over while agent_settled runs, once, after a reload", async (ctx) => {
+	const rig = eventsRig({ server: eventsEntry });
+	const s = await eventsSession(ctx, rig);
+	await s.start(label("a"));
+	const first = await rig.polls.next();
+	await s.start(label("b"));
+	const second = await rig.polls.next();
+	await s.prompt("/fixture-hold-settled");
+	await s.wait();
+	await s.prompt("finish a turn");
+	(await rig.requests.next()).say();
+	const release = await rig.settled.next();
+	rig.change((state) => {
+		state.labels["com.example.a"] = "not running";
+	});
+	first.forward();
+	await rig.reported.next();
+	// The second watch's next poll follows its own reply, which follows the change: Pi has the report.
+	second.forward();
+	await rig.polls.next();
+	expect(rig.requests.items).toEqual([]);
+	const window = terminal(s, s.path);
+	await window.rendered(completeWindowRepaint);
+	window.send("/reload\r");
+	await rig.reloaded.next();
+	release();
+	const report = await rig.requests.next();
+	expect(report.text).toContain("com.example.a");
+	report.say();
+	await s.wait();
+	expect(s.delivered("MCP event watch report")).toBe(1);
 });
 
 it("MCP Events compatible: starts a second watch within a turn while the first report waits", async (ctx) => {
