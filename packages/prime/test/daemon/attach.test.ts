@@ -2232,6 +2232,7 @@ it("runs native model, effort, Bash, settings, login and export actions in the h
 	window.send("\x1b[27u/login\r");
 	await window.rendered(/Select authentication method:|answer-\/login/, loggingIn);
 	expect(window.output().slice(loggingIn)).toContain("Select authentication method:");
+	expect(JSON.parse(readFileSync(settings, "utf8")).compaction.enabled, window.output()).toBe(true);
 	const exported = join(f.dir, "disposable-export.jsonl");
 	const exporting = window.output().length;
 	window.send(`\x1b[27u/export ${exported}\r`);
