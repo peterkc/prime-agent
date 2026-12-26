@@ -673,7 +673,7 @@ pi.on("session_shutdown", async (event, ctx) => {
 
 Fired after user submits prompt, before agent loop. Can inject a message and/or modify the system prompt.
 
-An agent message or an extension's `triggerTurn` message that arrives while the session is idle usually skips this event and reuses the last modified system prompt. It fires the event when there is none to reuse: after the session opens, extensions reload or the active tools change.
+An agent message or an extension's `triggerTurn` message that arrives while the session is idle usually skips this event and reuses the last modified system prompt. It fires the event when there is none to reuse: after the session opens, extensions reload or add resources, or the active tools change. After a model switch, such a message uses the base system prompt without extension changes until a turn fires the event again.
 
 ```typescript
 pi.on("before_agent_start", async (event, ctx) => {

@@ -290,6 +290,40 @@ describe("AgentSession prompt characterization", () => {
 		},
 	);
 
+	it("prepares the extension prompt again when resource discovery ends after a startup turn (peterkc/prime-agent#561)", async () => {
+		const startupRequest = createDeferred<void>();
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("before_agent_start", (event) => ({ systemPrompt: `${event.systemPrompt}\nExtension rule` }));
+					pi.on("session_start", () => {
+						pi.sendMessage({ customType: "test", content: "startup", display: true }, { triggerTurn: true });
+					});
+					pi.on("resources_discover", async () => {
+						await startupRequest.promise;
+						return { skillPaths: ["/extension-skills"] };
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		const requestHasRule: boolean[] = [];
+		harness.setResponses(
+			Array.from({ length: 2 }, () => (context: Context) => {
+				requestHasRule.push(context.systemPrompt?.endsWith("\nExtension rule") ?? false);
+				startupRequest.resolve();
+				return fauxAssistantMessage("done");
+			}),
+		);
+
+		await harness.session.bindExtensions({});
+		await harness.session.waitForIdle();
+		await harness.session.acceptAgentMessagePrompt("first after discovery");
+		await harness.session.waitForIdle();
+
+		expect(requestHasRule).toEqual([true, true]);
+	});
+
 	it.each(["agent message", "extension message"])(
 		"prepares the extension prompt once for an idle %s after the tools change (peterkc/prime-agent#561)",
 		async (kind) => {
