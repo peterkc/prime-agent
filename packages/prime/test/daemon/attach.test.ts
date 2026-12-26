@@ -3010,6 +3010,45 @@ it.for([
 	},
 	{ scenario: "move with question: ordinary Enter", move: true, question: true, key: "\r", interrupts: false },
 	{
+		scenario: "move with question: Down press and release",
+		move: true,
+		question: true,
+		key: "\x1b[1;1:1B\x1b[1;1:3B\r",
+		interrupts: false,
+		answer: "Second",
+	},
+	{
+		scenario: "move with question: Ctrl+C release",
+		move: true,
+		question: true,
+		key: "\x1b[99;5:3u\r",
+		interrupts: false,
+	},
+	{
+		scenario: "move with question: Escape release",
+		move: true,
+		question: true,
+		key: "\x1b[27;1:3u\r",
+		interrupts: false,
+	},
+	{
+		scenario: "move with question: Down press and repeat",
+		move: true,
+		question: true,
+		key: "\x1b[1;1:1B\x1b[1;1:2B\r",
+		interrupts: false,
+		answer: "Third",
+	},
+	{
+		scenario: "move with question: custom release opt-in",
+		move: true,
+		question: true,
+		key: "\x1b[99;5:3u\r",
+		interrupts: false,
+		answer: "Release delivered",
+		custom: true,
+	},
+	{
 		scenario: "move without question: paste",
 		move: true,
 		question: false,
@@ -3025,7 +3064,7 @@ it.for([
 	},
 ] as const)(
 	"handles keys while an opening worker has terminal mode: $scenario",
-	async ({ move, question, key, interrupts }, ctx) => {
+	async ({ move, question, key, interrupts, ...expectedAnswer }, ctx) => {
 		const f = await fixture(ctx, { holdSwitch: true });
 		const target = (await f.send({ type: "create", cwd: f.dir, message: "opening target history" })) as Descriptor & {
 			workerPid: number;
@@ -3036,13 +3075,25 @@ it.for([
 		oldWorker.kill("SIGKILL");
 		await oldExit;
 		const answerFile = join(f.dir, "opening-answer");
+		const ask =
+			"custom" in expectedAnswer
+				? `await ctx.ui.custom((_tui, _theme, _keys, done) => ({
+				wantsKeyRelease: true,
+				render: () => ["Opening custom question"],
+				invalidate() {},
+				handleInput(key) {
+					if (key === ${JSON.stringify("\x1b[99;5:3u")}) done("Release delivered");
+					else if (key === "\\r") done("Press delivered");
+				},
+			}))`
+				: `await ctx.ui.select("Opening question", ["Continue", "Second", "Third"])`;
 		writeFileSync(
 			join(f.dir, "agent", "extensions", "hold-opening.js"),
 			`
 		import { writeFileSync } from "node:fs";
 		export default pi => pi.on("session_start", async (_event, ctx) => {
 			if (ctx.hasUI) {
-				${question ? `const answer = await ctx.ui.select("Opening question", ["Continue"]); writeFileSync(${JSON.stringify(answerFile)}, String(answer));` : `await fetch(${JSON.stringify(f.compactionReportBarrier)});`}
+				${question ? `const answer = ${ask}; writeFileSync(${JSON.stringify(answerFile)}, String(answer));` : `await fetch(${JSON.stringify(f.compactionReportBarrier)});`}
 			}
 		});
 	`,
@@ -3065,7 +3116,8 @@ it.for([
 				const frame = JSON.parse(line);
 				daemon.write(`${line}\n`);
 				if (frame.type === "terminal_question_seen") seen.resolve();
-				if (frame.type === "terminal_input" && frame.bytes.includes(Buffer.from(key).toString("base64")))
+				const witness = key.endsWith("\r") ? "\r" : key;
+				if (frame.type === "terminal_input" && frame.bytes.includes(Buffer.from(witness).toString("base64")))
 					forwarded.resolve();
 			});
 			frames.on("close", () => daemon.end());
@@ -3114,7 +3166,10 @@ it.for([
 			);
 			f.releaseCompactionReport.resolve();
 			await ui.rendered("Session changed.", offset);
-			if (question) expect(readFileSync(answerFile, "utf8")).toBe("Continue");
+			if (question)
+				expect(readFileSync(answerFile, "utf8")).toBe(
+					"answer" in expectedAnswer ? expectedAnswer.answer : "Continue",
+				);
 			ui.send("\x15after opening\r");
 			await ui.rendered("answer-after opening", offset);
 			await f.send({ type: "wait_for_idle", activeSessionId: target.activeSessionId });

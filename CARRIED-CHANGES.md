@@ -1051,7 +1051,8 @@ still needed, including wiring covered by another entry.
   inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
   The coding-agent entry point exposes the terminal interface, `matchesKey`, `isKeyRelease`, and the
   existing settings diagnostic collector to Prime. While a reservation is pending, the foreground
-  window handles Ctrl+C itself even if its native terminal reader has started.
+  window handles Ctrl+C itself even if its native terminal reader has started. Startup questions
+  ignore key releases unless the focused component opts in, as in the normal interface.
   `packages/tui/src/{terminal,tui}.ts` lets an injected terminal defer drawing until its previous paint
   drains and end only the window on a presentation error. `ProcessTerminal.stop()` can leave raw
   input with the foreground discarding reader during a move. `packages/coding-agent/src/core/settings-manager.ts`

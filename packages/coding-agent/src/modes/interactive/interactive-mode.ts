@@ -39,6 +39,7 @@ import {
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
+	isKeyRelease,
 	Markdown,
 	matchesKey,
 	Spacer,
@@ -2532,6 +2533,7 @@ export class InteractiveMode {
 	handleHostedStartupInput(data: string): void {
 		const question = this.startupQuestion;
 		if (!question || question !== this.renderer.getFocusedComponent()) return;
+		if (isKeyRelease(data) && !question.wantsKeyRelease) return;
 		question.handleInput?.(data);
 		this.ui.requestRender();
 	}
