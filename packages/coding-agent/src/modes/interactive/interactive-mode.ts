@@ -57,6 +57,8 @@ import {
 } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { spawn } from "child_process";
+import { readFileArguments } from "../../cli/file-processor.ts";
+import { buildInitialMessage, type LaunchInput } from "../../cli/initial-message.ts";
 import {
 	APP_NAME,
 	APP_TITLE,
@@ -4044,6 +4046,53 @@ export class InteractiveMode {
 		// The submitted paths now belong to this attempt; removed paths are no longer draft attachments.
 		this.hostedClipboardPaths.clear();
 		return clipboard;
+	}
+
+	/** Send CLI input through the same admission as Enter, after the window commits. */
+	async submitHostedLaunchInput({ files, messages }: LaunchInput): Promise<void> {
+		const session = this.session;
+		const sessionId = session.sessionId;
+		const stopEpoch = session.userStopEpoch;
+		const window = this.options.hosted?.windowSignal();
+		let index = 0;
+		try {
+			const { text, images } = await readFileArguments(files, { autoResizeImages: false });
+			const parsed = { messages: [...messages] };
+			const { initialMessage, initialImages } = buildInitialMessage({ parsed, fileText: text, fileImages: images });
+			for (const prompt of [initialMessage ?? "", ...parsed.messages]) {
+				if (index !== 0 || prompt) {
+					if (this.hostedMoving || window?.aborted || this.session !== session || session.sessionId !== sessionId)
+						throw new Error("Session changed or window closed before launch input was sent");
+					if (session.userStopEpoch !== stopEpoch) throw new Error("Input interrupted before delivery");
+					const preflight = Promise.withResolvers<void>();
+					let admitted = false;
+					void session
+						.prompt(prompt, {
+							source: "interactive",
+							streamingBehavior: index === 0 ? "steer" : "followUp",
+							images: index === 0 ? initialImages : undefined,
+							preflightResult: () => {
+								admitted = true;
+								preflight.resolve();
+								this.updatePendingMessagesDisplay();
+								this.ui.requestRender();
+							},
+						})
+						.catch((error: unknown) => {
+							if (admitted) this.showError(error instanceof Error ? error.message : String(error));
+							else preflight.reject(error);
+						});
+					await preflight.promise;
+				}
+				index++;
+			}
+		} catch (error) {
+			const text = messages.slice(index).join("\n");
+			const draft = this.hostedComposerText();
+			if (text) this.editor.setText(draft ? `${text}\n${draft}` : text);
+			const unsentFiles = index === 0 && files.length ? `\nFiles not sent: ${files.join(", ")}` : "";
+			this.showError(`${error instanceof Error ? error.message : String(error)}${unsentFiles}`);
+		}
 	}
 
 	private async submitHostedPrompt(text: string, mode: "steer" | "followUp"): Promise<void> {

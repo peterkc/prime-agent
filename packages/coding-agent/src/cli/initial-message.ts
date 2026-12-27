@@ -1,8 +1,13 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { Args } from "./args.ts";
 
+export interface LaunchInput {
+	readonly files: readonly string[];
+	readonly messages: readonly string[];
+}
+
 export interface InitialMessageInput {
-	parsed: Args;
+	parsed: Pick<Args, "messages">;
 	fileText?: string;
 	fileImages?: ImageContent[];
 	stdinContent?: string;
@@ -15,7 +20,7 @@ export interface InitialMessageResult {
 
 /**
  * Combine stdin content, @file text, and the first CLI message into a single
- * initial prompt for non-interactive mode.
+ * initial prompt.
  */
 export function buildInitialMessage({
 	parsed,

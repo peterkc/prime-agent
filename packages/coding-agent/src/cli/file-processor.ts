@@ -21,22 +21,39 @@ export interface ProcessFileOptions {
 	autoResizeImages?: boolean;
 }
 
-/** Process @file arguments into text content and image attachments */
-export async function processFileArguments(fileArgs: string[], options?: ProcessFileOptions): Promise<ProcessedFiles> {
+class FileArgumentError extends Error {}
+
+/** Resolve and read CLI files, keeping native diagnostics and exits. */
+export async function processFileArguments(
+	fileArgs: readonly string[],
+	options?: ProcessFileOptions,
+	cwd = process.cwd(),
+): Promise<ProcessedFiles & { files: string[] }> {
+	const files = fileArgs.map((fileArg) => resolve(resolveReadPath(fileArg, cwd)));
+	try {
+		return { ...(await readFileArguments(files, options)), files };
+	} catch (error) {
+		if (!(error instanceof FileArgumentError)) throw error;
+		console.error(chalk.red(`Error: ${error.message}`));
+		process.exit(1);
+	}
+}
+
+/** Read the resolved paths as given; do not resolve them in the session's project. */
+export async function readFileArguments(
+	files: readonly string[],
+	options?: ProcessFileOptions,
+): Promise<ProcessedFiles> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	let text = "";
 	const images: ImageContent[] = [];
 
-	for (const fileArg of fileArgs) {
-		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
-		const absolutePath = resolve(resolveReadPath(fileArg, process.cwd()));
-
+	for (const absolutePath of files) {
 		// Check if file exists
 		try {
 			await access(absolutePath);
 		} catch {
-			console.error(chalk.red(`Error: File not found: ${absolutePath}`));
-			process.exit(1);
+			throw new FileArgumentError(`File not found: ${absolutePath}`);
 		}
 
 		// Check if file is empty
@@ -78,8 +95,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 				text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
-				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));
-				process.exit(1);
+				throw new FileArgumentError(`Could not read file ${absolutePath}: ${message}`);
 			}
 		}
 	}

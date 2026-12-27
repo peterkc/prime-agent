@@ -2090,6 +2090,11 @@ export class AgentSession {
 		return this.sessionManager.getSessionId();
 	}
 
+	/** Lets a hosted prompt sequence detect a user stop between individual admissions. */
+	get userStopEpoch(): number {
+		return this._userStopEpoch;
+	}
+
 	/** Current session display name, if set */
 	get sessionName(): string | undefined {
 		return this.sessionManager.getSessionName();

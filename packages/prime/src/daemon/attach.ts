@@ -427,7 +427,7 @@ export async function waitForLaunchDaemon(path: string, budget = OPEN_MS) {
 }
 
 export async function launchWindow(launch: NativeLaunch, start: () => Promise<unknown>): Promise<void> {
-	const { locations, cwd, target, args, programResumeToken, onOpened } = launch;
+	const { locations, cwd, target, args, input, programResumeToken, onOpened } = launch;
 	const path = locations.daemonSocket.path;
 	if (!(await launchHello(path, AbortSignal.timeout(OPEN_MS)))) {
 		try {
@@ -460,6 +460,7 @@ export async function launchWindow(launch: NativeLaunch, start: () => Promise<un
 		provider: args.provider,
 		model: args.model,
 		thinking: args.thinking,
+		input: input && { files: [...input.files], messages: [...input.messages] },
 		trust: await launch.resolveTrust(resident),
 	};
 	await attachSelectedWindow(command, locations, programResumeToken, onOpened);
@@ -552,9 +553,17 @@ async function attachSelectedWindow(
 					command.type === "launch" ? launchRequires : ["attach", "matching_locations", "terminal_relay"];
 				checkWindowHello(line, requires);
 				greeted = true;
-				socket.write(
-					`${JSON.stringify({ type: "command", id, protocol, command, requires, locations: workerLocationFrame(selected) })}\n`,
-				);
+				const frame = JSON.stringify({
+					type: "command",
+					id,
+					protocol,
+					command,
+					requires,
+					locations: workerLocationFrame(selected),
+				});
+				if (command.type === "launch" && Buffer.byteLength(frame) > TERMINAL_LINE_BYTES)
+					throw new DaemonError("terminal_frame_too_large", "Launch command exceeds the window wire limit");
+				socket.write(`${frame}\n`);
 				continue;
 			}
 			const frame: unknown = JSON.parse(line);

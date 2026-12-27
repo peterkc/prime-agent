@@ -33,7 +33,7 @@ import { runAuthLogout } from "./cli/auth-logout.ts";
 import { createProcessLoginTerminal } from "./cli/auth-terminal.ts";
 import { resolveCredentialForPrint } from "./cli/credential-print.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
-import { buildInitialMessage } from "./cli/initial-message.ts";
+import { buildInitialMessage, type LaunchInput } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
@@ -697,6 +697,7 @@ export interface MainOptions {
 	interactiveLaunch?: {
 		readonly open?: (launch: {
 			readonly args: Args;
+			readonly input?: LaunchInput;
 			readonly cwd: string;
 			readonly locations: ResolvedLocations;
 			readonly target: HostedLaunchTarget;
@@ -1016,8 +1017,8 @@ async function runMain(
 	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	let selectedPlain: StartupSessionSelection | undefined;
 	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
-	// Temporary plain routing: (c) handles initial input and (e) handles a missing saved cwd.
-	else if (launch?.open && parsed.unknownFlags.size === 0 && !parsed.messages.length && !parsed.fileArgs.length) {
+	// A missing saved cwd stays plain until (e) handles its recovery.
+	else if (launch?.open && parsed.unknownFlags.size === 0) {
 		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager);
 		let selected: ReturnType<typeof resolveHostedLaunchTarget>;
 		try {
@@ -1031,9 +1032,13 @@ async function runMain(
 			if (collision) throw new Error(collision);
 			const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
 			let remember = reuseStartupTrust ? startupTrustUpdates : undefined;
+			const files = parsed.fileArgs.length
+				? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
+				: [];
 			// A hosted refusal is terminal: never run the native transcript path after attempting it.
 			return await launch.open({
 				args: parsed,
+				input: files.length || parsed.messages.length ? { files, messages: parsed.messages } : undefined,
 				locations,
 				programResumeToken,
 				...selected,

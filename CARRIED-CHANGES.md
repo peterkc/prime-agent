@@ -1319,14 +1319,20 @@ still needed, including wiring covered by another entry.
 
 - **Files:**
   - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/cli/file-processor.ts`
+  - `packages/coding-agent/src/cli/initial-message.ts`
+  - `packages/coding-agent/src/core/agent-session.ts`
   - `packages/coding-agent/src/core/session-manager.ts`
   - `packages/coding-agent/src/index.ts`
   - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
 - **Reason:** The Prime entry can use Pi’s parsed interactive launch, selected
   session, project trust and trusted session location before Pi opens a
   transcript. Selecting writes nothing. Pi identifies plain-only
   options without exposing their values, and still owns the plain dispatch,
-  extension flags and diagnostics.
+  extension flags and diagnostics. The hosted window reuses the native file
+  reader, prompt composition and admission after commit. A user stop ends the
+  launch sequence; the existing input controller still owns admitted prompts.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when Pi exposes the same pre-transcript launch
-  decision with native mode, option, and trusted session-location handling.
+  decision and post-commit input handling.

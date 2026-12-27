@@ -567,6 +567,7 @@ export async function supervise(
 		attachment: Attachment,
 		id?: string,
 		move?: { images: HostedWindowDraft["images"]; notice: string },
+		input?: LaunchCommand["input"],
 	) {
 		assertAttachment(attachment);
 		if (attachment.source) {
@@ -574,16 +575,16 @@ export async function supervise(
 			releaseAttachment(attachment.source);
 			attachment.source = undefined;
 		}
-		// This activation is ordered ahead of input sent after the public acknowledgment.
+		attachment.committed = true;
+		// Activation (including any launch input) is ordered ahead of input from the acknowledged window.
 		void attachment.worker
-			.send({ type: "activate_terminal", bindingId: attachment.id, ...(move && { move }) })
+			.send({ type: "activate_terminal", bindingId: attachment.id, ...(move && { move }), ...(input && { input }) })
 			.catch(() => {
 				if (attachment.root.attachment === attachment)
 					disconnectAttachment(attachment.root, attachment.worker, {
 						reason: "Worker could not activate the terminal.",
 					});
 			});
-		attachment.committed = true;
 		if (id)
 			writeTerminal(attachment, {
 				id,
@@ -1044,7 +1045,10 @@ export async function supervise(
 		assertSocketOpen(socket);
 		if (attachments.has(socket))
 			throw new DaemonError("session_already_active", "An answering window is already attached");
-		const { cwd, target } = command;
+		const { input, ...options } = command;
+		const { cwd, target } = options;
+		if (input?.files.some((path) => !isAbsolute(path)))
+			throw new DaemonError("invalid_command", "Launch input file paths must be absolute");
 		if (canonicalSessionPath(cwd) !== cwd || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
 			throw new DaemonError("location_mismatch", "Launch project must be an existing canonical directory");
 		const name = normalizeStoredSessionName(command.name);
@@ -1093,7 +1097,7 @@ export async function supervise(
 		const window: WindowRequest = { socket, id };
 		try {
 			if (root?.opening && target.type !== "open" && !existingId) await root.opening;
-			let launch: WorkerLaunch = command;
+			let launch: WorkerLaunch = options;
 			if (path && (existingId !== undefined || root)) {
 				const header = statSync(path).isFile() && readNativeSessionHeader(path, Number.POSITIVE_INFINITY);
 				const expected = existingId ?? target.sessionId;
@@ -1104,7 +1108,7 @@ export async function supervise(
 					(root && canonicalSessionPath(root.descriptor.cwd) !== cwd)
 				)
 					throw new DaemonError("location_mismatch", "Session identity or project changed before opening");
-				launch = { ...command, target: { type: "open", path, sessionId: header.id } };
+				launch = { ...options, target: { type: "open", path, sessionId: header.id } };
 			}
 			let warning: string | undefined;
 			let ignoredTrust = false;
@@ -1136,7 +1140,7 @@ export async function supervise(
 			}
 			const binding = window.reservation;
 			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
-			commitNativeWindow(binding, id);
+			commitNativeWindow(binding, id, undefined, input);
 			const meshFailure =
 				transport.kind === "refused"
 					? transport.reason

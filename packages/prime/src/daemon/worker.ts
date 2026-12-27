@@ -1078,6 +1078,8 @@ export async function serveWorker(channel: WorkerChannel) {
 						if (command.move)
 							hosted?.presentation?.commitHostedWindowMove(command.move.images, command.move.notice);
 					});
+					if (command.input && terminal?.liveBinding?.id === command.bindingId)
+						await hosted.presentation?.submitHostedLaunchInput(command.input);
 					return;
 				case "before_switch": {
 					const result = await withMoveDialog(live?.signal, () =>
