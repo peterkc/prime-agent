@@ -3,7 +3,7 @@
     "invariant.aborted_stop_rollback": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-monitor.test.ts": {
-          "content_hash": "7ab9f2cca6423733b478022a36fa145d8dd4f3b1dfaeef3254bb0f456815376f"
+          "content_hash": "817636a3f94068b709b337912c4ca204d72c08cc80b3bd5385e9d1d0b41f8f09"
         }
       }
     },
@@ -26,7 +26,7 @@
     "invariant.signal_handoff_command_archive": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
-          "content_hash": "d2dd3c91f5b82b543f1ac7e8a9fb715710e3a6a1032a793cbc75306993dba400"
+          "content_hash": "3cc03202f2b8c425cab283d4d83b5e75618408960e9a8bd224b7067dbf6ba7dd"
         }
       }
     },
@@ -36,7 +36,7 @@
           "content_hash": "2e7020355f7dad726bf29bde9389a8f6081f7e4136d4525cd6517ca160b9c0b9"
         },
         "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
-          "content_hash": "d2dd3c91f5b82b543f1ac7e8a9fb715710e3a6a1032a793cbc75306993dba400"
+          "content_hash": "3cc03202f2b8c425cab283d4d83b5e75618408960e9a8bd224b7067dbf6ba7dd"
         }
       },
       "verifier_symbols": {
