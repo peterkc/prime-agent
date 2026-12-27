@@ -763,6 +763,13 @@ export class AgentCronJobStore {
 		return dispatches;
 	}
 
+	/** Jobs whose run was claimed and has no saved result yet. A claim advances the due time, so they no longer look due. */
+	listClaimed(): AgentCronJob[] {
+		return this.readStates().flatMap(({ jobs, dispatches }) =>
+			jobs.filter((job) => dispatches.some((dispatch) => dispatch.jobId === job.id)),
+		);
+	}
+
 	getClaimedJob(id: string): AgentCronJob | undefined {
 		for (const state of this.readStates()) {
 			if (!state.dispatches.some((dispatch) => dispatch.jobId === id)) {

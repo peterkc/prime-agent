@@ -27,6 +27,8 @@ interface PassiveScheduledJobRow {
 interface SupervisorHarness {
 	workers: Map<string, unknown>;
 	stopWorker(worker: unknown, archive: boolean): Promise<void>;
+	createOrReuseWorker(clientId: string, command: DaemonCommand): Promise<unknown>;
+	launchWorker(command: DaemonCommand): Promise<unknown>;
 	updateRestartPhase?: string;
 	clients: Set<{ socket: { destroyed: boolean; write: ReturnType<typeof vi.fn> }; tracksHeartbeats?: boolean }>;
 	openingWorkers: Map<string, Promise<unknown>>;
@@ -1176,6 +1178,30 @@ describe("pi-hpdal supervisor restart readiness", () => {
 		]);
 		expect(supervisor.openingWorkers.size).toBe(0);
 	});
+
+	it.each(["client-owned", "public"] as const)(
+		"#684 reports a %s session launch as unknown until its worker is registered",
+		async (kind) => {
+			const supervisor = createSupervisorHarness();
+			const launched = createDeferred<object>();
+			const launch = vi.spyOn(supervisor, "launchWorker").mockReturnValue(launched.promise);
+			const opening = supervisor.createOrReuseWorker("private-client", {
+				type: "create",
+				id: "private-request",
+				...(kind === "client-owned" ? { lifecycle: "client_owned" } : {}),
+			});
+			expect(launch).toHaveBeenCalledOnce();
+			const during = await report(supervisor);
+			launched.resolve({});
+			await opening;
+			expect(during).toMatchObject({
+				success: true,
+				data: { sessions: [], unknown: ["session launch in progress"] },
+			});
+			expect(JSON.stringify(during)).not.toContain("private-");
+			expect(await report(supervisor)).toMatchObject({ success: true, data: { sessions: [], unknown: [] } });
+		},
+	);
 
 	it("pi-hpdal reports near and overdue durable jobs with actual due times, never far or paused jobs", async () => {
 		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));

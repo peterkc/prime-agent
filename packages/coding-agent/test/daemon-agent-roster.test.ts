@@ -824,7 +824,7 @@ describe("supervisor roster ledger", () => {
 			owned.descriptor.sessionFile = session.sessionFile;
 			const supervisor = makeSupervisor([owned], {
 				protocolClientIds: new WeakMap(),
-				catalogOpeningWorkers: new Map(),
+				openingWorkers: new Map(),
 				scanPassiveScheduledJobs: async () => [],
 			}) as SupervisorFixture & { sampleRestartReadiness(horizonMinutes: number): Promise<unknown> };
 			const { daemon, sentDeltas } = makeWorkerReporter();

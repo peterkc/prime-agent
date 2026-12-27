@@ -1,0 +1,1 @@
+- Fixed `prime-agent restart --check` and the check before a restart reporting no work while a one-shot session is still starting or a scheduled job has just started ([#684](https://github.com/peterkc/prime-agent/issues/684)).
