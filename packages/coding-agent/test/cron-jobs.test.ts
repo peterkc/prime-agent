@@ -1774,7 +1774,7 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 			};
 			return { folder, heartbeat, remove: () => rmSync(folder, { recursive: true, force: true }) };
 		};
-		return { store, deleted: session("deleted"), kept: session("kept") };
+		return { store, session, deleted: session("deleted"), kept: session("kept") };
 	}
 
 	/** Deletes the folder during its next save, after the read under the lock. */
@@ -1784,6 +1784,15 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 			if (path.startsWith(folder)) remove();
 			write(path, ...rest);
 		});
+	}
+
+	const realMkdir = lockFs.mkdir;
+
+	/** Runs `action` after the next lock request has started, before the lock is taken. */
+	function onNextLock(action: () => Promise<void>) {
+		vi.spyOn(lockFs, "mkdir").mockImplementationOnce(((path: string, callback: (error: Error | null) => void) => {
+			void action().then(() => realMkdir(path, callback), callback);
+		}) as typeof lockFs.mkdir);
 	}
 
 	it("creates a folder only for the first job, not when no job changes", async () => {
@@ -1853,6 +1862,180 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 			store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId }),
 		).rejects.toThrow(error);
 		expect(store.list()).toMatchObject([{ id: job.id, sessionId: "deleted" }]);
+	});
+
+	it.each([
+		["result", "stays"],
+		["result", "is deleted"],
+		["recovery", "stays"],
+		["recovery", "is deleted"],
+	])("saves the %s of a run whose job moves before the lock and whose old session %s (#706)", async (kind, end) => {
+		const { store, deleted: source, kept: target } = fixture();
+		const job = await store.createHeartbeat(source.heartbeat);
+		const [dispatch] = await store.claimDue(new Date(start.getTime() + 300_000));
+		const onChange = vi.fn();
+		store.onHeartbeatChange(onChange);
+		onNextLock(async () => {
+			await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+			if (end === "is deleted") source.remove();
+		});
+		if (kind === "result") {
+			expect(await store.recordDispatchResult(dispatch.id, { outcome: "ran" })).toMatchObject({ runCount: 1 });
+		} else {
+			expect(await store.recoverInterruptedDispatchesById([dispatch.id])).toMatchObject([{ id: job.id }]);
+		}
+		// Only the move changes the heartbeat list.
+		expect(onChange).toHaveBeenCalledOnce();
+		expect(store.getClaimedJob(job.id)).toBeUndefined();
+		expect(store.list()).toMatchObject([{ id: job.id, sessionId: "kept", status: "active" }]);
+		expect(await store.claimDue(new Date(start.getTime() + 86_400_000))).toHaveLength(1);
+	});
+
+	it("recovers every interrupted run when one job of a shared file moves before the lock (#706)", async () => {
+		const { store, deleted: source, kept: target } = fixture();
+		await store.createHeartbeat(source.heartbeat);
+		await store.createHeartbeat({ ...source.heartbeat, activeSessionId: "other" });
+		const claims = await store.claimDue(new Date(start.getTime() + 300_000));
+		onNextLock(async () => {
+			await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+		});
+		expect(await store.recoverInterruptedDispatches()).toHaveLength(2);
+		expect(claims.map(({ job }) => store.getClaimedJob(job.id))).toEqual([undefined, undefined]);
+	});
+
+	it("leaves a new run alone when recovery looks again for a moved one (#706)", async () => {
+		const { store, deleted: source, kept: target } = fixture();
+		const old = await store.createHeartbeat(source.heartbeat);
+		const due = new Date(start.getTime() + 300_000);
+		await store.claimDue(due);
+		let live = "";
+		onNextLock(async () => {
+			await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+			live = (await store.createHeartbeat({ ...target.heartbeat, activeSessionId: "live" })).id;
+			await store.claimDue(due);
+		});
+		await store.recoverInterruptedDispatches();
+		expect(store.getClaimedJob(old.id)).toBeUndefined();
+		expect(store.getClaimedJob(live)).toMatchObject({ id: live });
+	});
+
+	it.each([
+		["had no folder", "again"],
+		["was not registered", "later"],
+	])("reports a second move to a session that %s, and saves the result on retry (#706)", async (state, id) => {
+		const { store, session, deleted: source, kept: target } = fixture();
+		const last = state === "had no folder" ? session(id) : undefined;
+		const job = await store.createHeartbeat(source.heartbeat);
+		const [dispatch] = await store.claimDue(new Date(start.getTime() + 300_000));
+		const moveTo = ({ heartbeat }: { heartbeat: typeof source.heartbeat }) =>
+			store.rebindSessionJobs({ ...heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+		onNextLock(async () => {
+			await moveTo(target);
+			const secondMove = () =>
+				onNextLock(async () => {
+					await moveTo(last ?? session(id));
+				});
+			// The second pass locks in name order: "again" fails without a folder, then "deleted" is next.
+			if (last) onNextLock(async () => secondMove());
+			else secondMove();
+		});
+		await expect(store.recordDispatchResult(dispatch.id, { outcome: "ran" })).rejects.toThrow("changed concurrently");
+		expect(await store.recordDispatchResult(dispatch.id, { outcome: "ran" })).toMatchObject({
+			id: job.id,
+			sessionId: id,
+		});
+		expect(store.getClaimedJob(job.id)).toBeUndefined();
+	});
+
+	it("locks no other session for the result of a job cancelled during its run (#706)", async () => {
+		const { store, deleted: other, kept } = fixture();
+		await store.createHeartbeat(other.heartbeat);
+		const job = await store.createHeartbeat({ ...kept.heartbeat, now: new Date(start.getTime() - 60_000) });
+		const [dispatch] = await store.claimDue(new Date(start.getTime() + 240_000));
+		await store.cancel(job.id);
+		const mkdir = vi.spyOn(lockFs, "mkdir");
+		await store.recordDispatchResult(dispatch.id, { outcome: "ran" });
+		expect(mkdir.mock.calls.map(([path]) => String(path).startsWith(kept.folder))).toEqual([true]);
+		expect(store.list().find(({ id }) => id === job.id)).toMatchObject({ status: "cancelled", runCount: 0 });
+	});
+
+	it("recovers a moved run although the same pass recovers one that the scan missed (#706)", async () => {
+		const { store, deleted: source, kept: target } = fixture();
+		const moved = await store.createHeartbeat(source.heartbeat);
+		const due = new Date(start.getTime() + 300_000);
+		await store.claimDue(due);
+		let missed = "";
+		onNextLock(async () => {
+			await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+			// Claimed after the scan, in the file that the first pass is about to lock.
+			missed = (await store.createHeartbeat({ ...source.heartbeat, activeSessionId: "missed" })).id;
+			await store.claimDue(due);
+		});
+		await store.recoverInterruptedDispatches();
+		expect([moved.id, missed].map((id) => store.getClaimedJob(id))).toEqual([undefined, undefined]);
+	});
+
+	it("saves a run result although its job tries to move before every lock (#706)", async () => {
+		const { store, deleted: source, kept: target } = fixture();
+		const job = await store.createHeartbeat(source.heartbeat);
+		const [dispatch] = await store.claimDue(new Date(start.getTime() + 300_000));
+		const mkdir = lockFs.mkdir;
+		let locks = 0;
+		let moving = false;
+		vi.spyOn(lockFs, "mkdir").mockImplementation(((path: string, callback: (error: Error | null) => void) => {
+			if (moving) return mkdir(path, callback);
+			if (++locks > 10) return callback(Object.assign(new Error("no end"), { code: "EIO" }));
+			moving = true;
+			// Move away from the file that is about to be locked. A lock that is already held refuses the move.
+			const to = path.startsWith(source.folder) ? target : source;
+			const move = store.rebindSessionJobs({ ...to.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+			void move
+				.catch(() => undefined)
+				.then(() => {
+					moving = false;
+					mkdir(path, callback);
+				});
+		}) as typeof lockFs.mkdir);
+		expect(await store.recordDispatchResult(dispatch.id, { outcome: "ran" })).toMatchObject({
+			id: job.id,
+			runCount: 1,
+		});
+		expect(store.getClaimedJob(job.id)).toBeUndefined();
+	});
+
+	it("recovers a run that the first scan missed during a move between processes (#706)", async () => {
+		const { store, kept } = fixture();
+		const job = await store.createHeartbeat(kept.heartbeat);
+		await store.claimDue(new Date(start.getTime() + 300_000));
+		// Another process moved the run from a file not yet read to one already read.
+		vi.spyOn(store as unknown as { readStates(): unknown[] }, "readStates").mockReturnValueOnce([]);
+		expect(await store.recoverInterruptedDispatches()).toMatchObject([{ id: job.id }]);
+		expect(store.getClaimedJob(job.id)).toBeUndefined();
+	});
+
+	it("saves no run result when its dispatch ends before the lock (#706)", async () => {
+		const { store, kept } = fixture();
+		await store.createHeartbeat(kept.heartbeat);
+		const [dispatch] = await store.claimDue(new Date(start.getTime() + 300_000));
+		onNextLock(async () => {
+			await store.recoverInterruptedDispatchesById([dispatch.id]);
+		});
+		expect(await store.recordDispatchResult(dispatch.id, { outcome: "ran" })).toBeUndefined();
+		expect(store.list()).toMatchObject([{ runCount: 0 }]);
+	});
+
+	it.each(["session folders", "one file"])("reports a failed save with %s", async (mode) => {
+		const { store: sessions, kept } = fixture();
+		const folder = join(makeTempDir(tempDirs), "jobs");
+		const store = mode === "one file" ? new AgentCronJobStore(join(folder, "jobs.json")) : sessions;
+		await store.createHeartbeat(kept.heartbeat);
+		const missing = Object.assign(new Error("missing"), { code: "ENOENT" });
+		vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementationOnce(() => {
+			// In a session store, a missing folder means a deleted session; here only the single-file store loses it.
+			if (mode === "one file") rmSync(folder, { recursive: true });
+			throw missing;
+		});
+		await expect(store.claimDue(new Date(start.getTime() + 300_000))).rejects.toBe(missing);
 	});
 
 	it("reports a lock that another process removed, and keeps the job", async () => {

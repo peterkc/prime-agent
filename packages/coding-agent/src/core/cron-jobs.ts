@@ -773,30 +773,48 @@ export class AgentCronJobStore {
 		dispatchId: string,
 		result: { now?: Date; outcome: AgentCronJobRunResult; error?: unknown },
 	): Promise<AgentCronJob | undefined> {
-		const { results } = await this.mutateStates((state) => ({
-			dispatches: [] as AgentCronDispatch[],
-			results: recordDispatchResultInState(state, dispatchId, result),
-		}));
+		const results = await this.mutateDispatches([dispatchId], (state) =>
+			recordDispatchResultInState(state, dispatchId, result),
+		);
 		return results[0];
 	}
 
 	async recoverInterruptedDispatches(now = new Date()): Promise<AgentCronJob[]> {
-		const { results } = await this.mutateStates((state) => {
-			const recovered: AgentCronJob[] = [];
-			recoverInterruptedInState(state, now, recovered);
-			return { dispatches: [] as AgentCronDispatch[], results: recovered };
-		});
-		return results;
+		const dispatchIds = this.readStates().flatMap((state) => state.dispatches.map((dispatch) => dispatch.id));
+		// The IDs above are read without locks and can miss a moving dispatch, so the first pass takes every dispatch.
+		return this.mutateDispatches(dispatchIds, recoverDispatches(now, new Set(dispatchIds)), recoverDispatches(now));
 	}
 
 	async recoverInterruptedDispatchesById(dispatchIds: readonly string[], now = new Date()): Promise<AgentCronJob[]> {
-		const interruptedDispatchIds = new Set(dispatchIds);
-		const { results } = await this.mutateStates((state) => {
-			const recovered: AgentCronJob[] = [];
-			recoverInterruptedInState(state, now, recovered, interruptedDispatchIds);
-			return { dispatches: [] as AgentCronDispatch[], results: recovered };
-		});
-		return results;
+		return this.mutateDispatches(dispatchIds, recoverDispatches(now, new Set(dispatchIds)));
+	}
+
+	/**
+	 * Ends the given dispatches. One can move to another file while the first pass waits for its locks.
+	 * If any is missing, a second pass locks every file, so that none can move.
+	 */
+	private async mutateDispatches(
+		dispatchIds: readonly string[],
+		mutator: (state: CronJobsState) => AgentCronJob[],
+		firstMutator = mutator,
+	): Promise<AgentCronJob[]> {
+		const pass = async (mutate: typeof mutator, lockAll: boolean) => {
+			const { results } = await this.mutateStates((state) => {
+				const before = state.dispatches;
+				const jobs = mutate(state);
+				return {
+					dispatches: [],
+					results: [{ jobs, ended: before.filter((entry) => !state.dispatches.includes(entry)) }],
+				};
+			}, lockAll);
+			return {
+				jobs: results.flatMap(({ jobs }) => jobs),
+				endedIds: new Set(results.flatMap(({ ended }) => ended.map(({ id }) => id))),
+			};
+		};
+		const { jobs, endedIds } = await pass(firstMutator, false);
+		if (dispatchIds.every((id) => endedIds.has(id))) return jobs;
+		return [...jobs, ...(await pass(mutator, true)).jobs];
 	}
 
 	getDueJob(id: string, now = new Date()): AgentCronJob | undefined {
@@ -891,11 +909,12 @@ export class AgentCronJobStore {
 	 */
 	private async mutateStates<T>(
 		mutator: (state: CronJobsState) => CronJobsStateMutation<T>,
+		lockAll = false,
 	): Promise<CronJobsStateMutation<T>> {
 		const paths = this.sessionArtifactMode ? [...this.sessionArtifactFiles.values()] : [this.requireFilePath()];
 		const previousHeartbeats = heartbeatCatalogSignature(this.readJobs());
 		const changedPaths: string[] = [];
-		for (const path of paths) {
+		for (const path of lockAll ? [] : paths) {
 			const probe = roundTripJobsState(this.readState(path));
 			const before = JSON.stringify(probe);
 			mutator(probe);
@@ -909,6 +928,11 @@ export class AgentCronJobStore {
 		let changed = false;
 		const outcome = await withCronJobsStateLocks(pathsToLock, (locked) => {
 			const mutation: CronJobsStateMutation<T> = { dispatches: [], results: [] };
+			// A job can have moved to a session that had no folder, or was not registered, when the locks were taken.
+			const unlocked = [...this.sessionArtifactFiles.values()].find(
+				(path) => lockAll && !locked.has(path) && existsSync(dirname(path)),
+			);
+			if (unlocked !== undefined) throw new Error(`Cron jobs state changed concurrently: ${unlocked}`);
 			for (const path of locked) {
 				// Mutators work on a private clone, so a mid-edit throw or a cached read
 				// never leaks into the published snapshot; the frozen view stays intact.
@@ -1895,6 +1919,14 @@ function claimDueInState(state: CronJobsState, dueAt: Date, claimedAt: Date): Ag
 		return advanced;
 	});
 	return dispatches;
+}
+
+function recoverDispatches(now: Date, dispatchIds?: ReadonlySet<string>): (state: CronJobsState) => AgentCronJob[] {
+	return (state) => {
+		const recovered: AgentCronJob[] = [];
+		recoverInterruptedInState(state, now, recovered, dispatchIds);
+		return recovered;
+	};
 }
 
 function recoverInterruptedInState(
