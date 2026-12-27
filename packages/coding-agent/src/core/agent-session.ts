@@ -1940,6 +1940,8 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
+	/** The epoch of the latest autonomous hold, so an outdated gate decision cannot drop a newer one. */
+	private _autonomousHoldEpoch = 0;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3367,7 +3369,7 @@ export class AgentSession {
 			return true;
 		}
 		this._autonomousContinuationAwaitsRlmWork = true;
-		this._continuationHoldEpoch++;
+		this._autonomousHoldEpoch = ++this._continuationHoldEpoch;
 		this._armAutonomousSubagentKeepAlive();
 		return true;
 	}
@@ -3407,8 +3409,11 @@ export class AgentSession {
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		if (this._autonomousContinuationResumeTask) return;
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
+		const hold = this._autonomousHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
+			// The work of a newer hold can settle while this attempt is still deciding.
+			if (this._autonomousHoldEpoch !== hold) this._maybeResumeAutonomousContinuationAfterRlmWork();
 		});
 	}
 
@@ -3425,11 +3430,12 @@ export class AgentSession {
 			arrivalEpoch: this._sessionInputArrivalEpoch,
 			noticeAdmissions: this._rlmTerminalNoticeAdmissionCount,
 		};
+		const hold = this._autonomousHoldEpoch;
+		const dropHold = () => {
+			if (this._autonomousHoldEpoch === hold) this._clearAutonomousContinuationAwait();
+		};
 		try {
-			// agent_end clears the live field, so fall back to the transcript;
-			// either way the session's last assistant turn decides the gate run.
-			const lastAssistantMessage =
-				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+			const lastAssistantMessage = this._lastAssistantTurn();
 			if (!lastAssistantMessage) {
 				if (autonomousLimitReason(this._autonomousState)) {
 					// The run is over; no continuation is owed anymore.
@@ -3448,7 +3454,7 @@ export class AgentSession {
 				signal: this.agent.signal,
 			});
 			if (!decision.shouldContinue) {
-				this._clearAutonomousContinuationAwait();
+				dropHold();
 				return;
 			}
 			// Re-validate after the gate await: an abort, mode-off, a goal takeover,
@@ -3467,7 +3473,7 @@ export class AgentSession {
 				this._sessionInputAbortEpoch !== beforeGates.abortEpoch ||
 				userDrivenAdmissions
 			) {
-				this._clearAutonomousContinuationAwait();
+				dropHold();
 				return;
 			}
 			addAutonomousContinuation(this._autonomousState);
@@ -5218,6 +5224,19 @@ export class AgentSession {
 		this._retryPromise = new Promise((resolve) => {
 			this._retryResolve = resolve;
 		});
+	}
+
+	/**
+	 * The session's last assistant turn. agent_end clears the live field, so fall back to the saved history:
+	 * overflow recovery and retries remove a failed turn from the model transcript, but not from the history.
+	 */
+	private _lastAssistantTurn(): AssistantMessage | undefined {
+		return (
+			this._lastAssistantMessage ??
+			this._findLastAssistantInMessages(
+				this.sessionManager.getBranch().flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
+			)
+		);
 	}
 
 	private _findLastAssistantInMessages(messages: AgentMessage[]): AssistantMessage | undefined {
@@ -14651,7 +14670,7 @@ export class AgentSession {
 	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
 	private _owesAutonomousContinuation(): boolean {
 		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
-		const last = this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+		const last = this._lastAssistantTurn();
 		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
 	}
 

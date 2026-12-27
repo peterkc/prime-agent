@@ -1,0 +1,1 @@
+- Fixed a held autonomous turn starting after context-overflow recovery had failed or been cancelled ([#703](https://github.com/peterkc/prime-agent/issues/703)), and getting lost when an outdated quality-gate decision arrived after a newer turn had been held ([#698](https://github.com/peterkc/prime-agent/issues/698)).
