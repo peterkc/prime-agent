@@ -1806,6 +1806,7 @@ describe("AgentCronJobStore mutation locks", () => {
 	const tempDirs: string[] = [];
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
 		}
