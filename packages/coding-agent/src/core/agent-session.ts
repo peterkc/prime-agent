@@ -3348,10 +3348,12 @@ export class AgentSession {
 		if (!this._autonomousState.enabled) {
 			return false;
 		}
+		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			// Keep an earlier hold: its keep-alive still watches the running subagents.
+			return false;
+		}
 		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
 		if (
-			message.stopReason === "error" ||
-			message.stopReason === "aborted" ||
 			autonomousLimitReason(this._autonomousState) ||
 			(!this._hasUnsettledRlmQuiescenceWork() && !this._hasLiveBackgroundBashHandles())
 		) {
@@ -5469,10 +5471,6 @@ export class AgentSession {
 
 			const compaction = await this._checkCompaction(msg);
 			this._compactionStopNoticeShown = false;
-			// A run that ends with a failed turn skips the continuation hook. Nothing is owed after it.
-			if (compaction !== "retry" && (msg.stopReason === "error" || msg.stopReason === "aborted")) {
-				this._clearAutonomousContinuationAwait();
-			}
 			const recoveringFirstRun = compaction === "retry" && this._rlmSpawnRun?.status === "running";
 			// A scheduled continuation can be stopped before it produces an assistant message.
 			if (recoveringFirstRun) this._recordRlmTurnError(undefined);
@@ -14650,6 +14648,13 @@ export class AgentSession {
 		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
 	}
 
+	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
+	private _owesAutonomousContinuation(): boolean {
+		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
+		const last = this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
+	}
+
 	/** True when a wait must resume nothing in this session or below it. */
 	private _refusesHeldContinuations(): boolean {
 		return this._sessionInputPumpSuspended || this._disposing || this._disposed;
@@ -14659,8 +14664,7 @@ export class AgentSession {
 	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
 		return (
 			observedHolds !== null &&
-			(this._owesGoalContinuation() ||
-				(this._autonomousContinuationAwaitsRlmWork && !this._goalOwnsContinuationWakeup())) &&
+			(this._owesGoalContinuation() || this._owesAutonomousContinuation()) &&
 			!this._refusesHeldContinuations() &&
 			observedHolds.get(this) !== this._continuationHoldEpoch
 		);

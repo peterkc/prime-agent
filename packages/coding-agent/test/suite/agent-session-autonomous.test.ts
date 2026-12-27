@@ -17,7 +17,14 @@ import {
 import { BASH_ACTIVITY_DISPLAY_MIME, ReplKernelManager } from "../../src/core/kernel/index.js";
 import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
-import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
+import {
+	createHarness,
+	getAssistantTexts,
+	getMessageText,
+	getUserTexts,
+	type Harness,
+	type HarnessOptions,
+} from "./harness.js";
 import { createDeferred } from "./scheduling.js";
 
 const CONTINUATION = `[autonomous-continuation]\n\n${DEFAULT_AUTONOMOUS_CONTINUATION_PROMPT}`;
@@ -764,6 +771,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	async function createGatedChildParent(options: {
 		keepAliveMs?: number;
 		maxContinuations?: number;
+		settings?: HarnessOptions["settings"];
 	}): Promise<Harness> {
 		childGate = createGate();
 		const child = await createHarness({});
@@ -777,6 +785,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		const parent = await createHarness({
 			rlmDepth: 0,
 			rlmMaxDepth: 1,
+			settings: options.settings,
 			autonomous: {
 				enabled: true,
 				maxContinuations: options.maxContinuations ?? 1,
@@ -1129,6 +1138,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		"peterkc/prime-agent#473 does not wait for paused input when a held run %s",
 		async (ending) => {
 			const parent = await createHarness({
+				settings: { retry: { enabled: false } },
 				autonomous: {
 					enabled: true,
 					maxTurns: ending === "reached its limit" ? 2 : 5,
@@ -1384,6 +1394,34 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		const userTexts = getUserTexts(parent);
 		expect(userTexts[1]).toContain("[autonomous-continuation: subagent-keep-alive]");
 		expect(parent.session.getAutonomousStatus()).toMatchObject({ continuationsUsed: 1 });
+		expect(parent.session.hasRunningRlmChildren()).toBe(true);
+	});
+
+	it("peterkc/prime-agent#473 keeps the keep-alive of a held run after a failed turn", async () => {
+		const parent = await createGatedChildParent({
+			keepAliveMs: 600_000,
+			maxContinuations: 1,
+			settings: { retry: { enabled: false } },
+		});
+		const woken = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("delegated to the child; waiting"),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+			() => {
+				woken.resolve();
+				return fauxAssistantMessage("checked on the still-running child");
+			},
+		]);
+		await parent.session.runRlmChild("child task", { name: "worker" });
+		await parent.session.prompt("kick off");
+		await parent.session.prompt("fails");
+		expect(getUserTexts(parent)).toEqual(["kick off", "fails"]);
+
+		// A new window is armed only while the hold is still there.
+		await parent.session.prompt("/autonomous on --subagent-keep-alive-ms 25");
+		await woken.promise;
+		await parent.session.waitForIdle();
+		expect(getUserTexts(parent)[2]).toContain("[autonomous-continuation: subagent-keep-alive]");
 		expect(parent.session.hasRunningRlmChildren()).toBe(true);
 	});
 });
