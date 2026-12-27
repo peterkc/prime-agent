@@ -857,14 +857,17 @@ it("#717 a restart request that follows a shutdown request starts no replacement
 		// The shutdown needs this guard to record its time.
 		const releaseGuard = await lockfile.lock(registry, { realpath: false, lockfilePath: join(registry, ".guard") });
 		const client = new DaemonClient(f.socket);
+		let shutdown: Promise<unknown> | undefined;
 		try {
 			await client.connect();
 			await client.waitForHello();
-			await client.request({ type: "shutdown" });
+			// Both are open at once: a shutdown that waits for the guard before it starts lets the restart win.
+			shutdown = client.request({ type: "shutdown" }).catch(() => undefined);
 			await client.request({ type: "restart" }).catch(() => undefined);
 		} finally {
-			client.close();
 			await releaseGuard();
+			await shutdown;
+			client.close();
 		}
 		await f.internals.shutdownPromise;
 		expect(existsSync(f.socket)).toBe(false);
