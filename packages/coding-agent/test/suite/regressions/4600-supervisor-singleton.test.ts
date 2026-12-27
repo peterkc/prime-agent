@@ -571,8 +571,14 @@ describe("ENG-4600 daemon supervisor ownership", () => {
 		stale.child.kill("SIGKILL");
 		await waitForExit(stale);
 
-		const contenders = Array.from({ length: 16 }, () => spawnFixture("supervisor", paths));
-		await Promise.all(contenders.map((contender) => waitForType(contender, "booted", 60_000)));
+		// Boot in pairs: 16 starts at once take every CPU from the test files that run beside it (peterkc/prime-agent#704).
+		// The contenders race only after "go".
+		const contenders: FixtureHandle[] = [];
+		while (contenders.length < 16) {
+			const pair = [spawnFixture("supervisor", paths), spawnFixture("supervisor", paths)];
+			await Promise.all(pair.map((contender) => waitForType(contender, "booted", 60_000)));
+			contenders.push(...pair);
+		}
 		for (const contender of contenders) {
 			send(contender, "go");
 		}
