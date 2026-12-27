@@ -216,9 +216,12 @@ async def host_request(data: dict[str, Any], *, on_sent: Callable[[], None] | No
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
     try:
-        _send({"event": "host_request", "id": rid, "cell_id": _current_cell.get(), "data": data})
-        if on_sent is not None:
-            on_sent()
+        try:
+            _send({"event": "host_request", "id": rid, "cell_id": _current_cell.get(), "data": data})
+        finally:
+            # A deferred interrupt can raise after the frame is on the wire.
+            if on_sent is not None:
+                on_sent()
         return await future
     finally:
         _pending_host.pop(rid, None)

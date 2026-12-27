@@ -346,8 +346,8 @@ async function bashFixture({ onTestFinished }: TestContext) {
 		});
 		return request;
 	}
-	function shellNotices() {
-		return session.messages.filter(
+	function shellNotices(current = session) {
+		return current.messages.filter(
 			(message) => message.role === "custom" && message.customType === "async_bash_completion",
 		);
 	}
@@ -394,6 +394,27 @@ it("#254: one unread Bash exit wakes one idle hosted turn", async (ctx) => {
 	expect(faux.state.callCount - before).toBe(3);
 });
 
+it("#254: a cell cannot disable Bash notices by clearing the startup flag", async (ctx) => {
+	const { faux, session, inputController, startHandle, shellNotices, when } = await bashFixture(ctx);
+	faux.setResponses([
+		pythonCell('import os\nassert os.environ.pop("PI_AGENT_KERNEL_BASH_COMPLETION") == "1"'),
+		fauxAssistantMessage("Cleared the environment flag"),
+	]);
+	await session.prompt("Clear the environment flag.");
+	expect(session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({ isError: false });
+	const command = await startHandle();
+	const before = faux.state.callCount;
+	faux.setResponses([fauxAssistantMessage("Saw completion")]);
+	(await command.client).end("x");
+	await when((frame) => {
+		const activity = isRecord(frame.data) ? frame.data[BASH_ACTIVITY_DISPLAY_MIME] : undefined;
+		return isRecord(activity) && activity.active === false;
+	});
+	await inputController.waitForIdle();
+	expect(shellNotices()).toEqual([expect.objectContaining({ details: expect.objectContaining({ exitCode: 0 }) })]);
+	expect(faux.state.callCount - before).toBe(1);
+});
+
 it("#254: two unread Bash handles finishing together each deliver their own notice", async (ctx) => {
 	const { faux, inputController, gate, startHandle, completion, shellNotices } = await bashFixture(ctx);
 	const other = await gate();
@@ -435,7 +456,16 @@ def read_in_thread():
     finally:
         read_completed.set()`;
 
-it.for(["acknowledged", "reply held", "thread read inside send"] as const)(
+const interruptAfterCompletionWrite = `from rlm import repl
+send_frame = repl._send
+def interrupt_after_completion_write(frame):
+    send_frame(frame)
+    if frame.get('event') == 'host_request' and frame.get('data', {}).get('type') == 'bash.completed':
+        repl._send = send_frame
+        raise KeyboardInterrupt
+repl._send = interrupt_after_completion_write`;
+
+it.for(["acknowledged", "reply held", "thread read inside send", "interrupted after write"] as const)(
 	"#254: a hosted cell withdraws the completion before done (%s)",
 	async (mode, ctx) => {
 		const {
@@ -453,7 +483,12 @@ it.for(["acknowledged", "reply held", "thread read inside send"] as const)(
 			allowReply,
 		} = await bashFixture(ctx);
 		const thread = mode === "thread read inside send";
-		const command = await startHandle(thread ? readBetweenWriteAndArm : "");
+		const setup = thread
+			? readBetweenWriteAndArm
+			: mode === "interrupted after write"
+				? interruptAfterCompletionWrite
+				: "";
+		const command = await startHandle(setup);
 		if (mode !== "acknowledged") deferReply();
 		const reader = await gate();
 		const before = faux.state.callCount;
@@ -509,6 +544,8 @@ it("#254: oldest exact Bash notice is withdrawn and the others steer the active 
 	const before = faux.state.callCount;
 	const code = `from rlm import repl
 reader, writer = await asyncio.open_connection('127.0.0.1', ${reader.port})
+reply = await repl.host_request({'type': 'bash.completed', 'pid': h.pid + 1, 'command': h.command, 'exitCode': 5})
+assert reply['status'] == 'ok', reply
 await reader.read(1)
 writer.close()
 for command, exit_code in [(h.command + ' other', 7), (h.command, 9)]:
@@ -521,6 +558,10 @@ h.output().strip()`;
 	});
 	faux.setResponses([
 		pythonCell(code),
+		(context) => {
+			expect(contentText(context.messages.at(-1)!.content)).toMatch(/^\[bash-done pid:\d+ exit:5\]/);
+			return fauxAssistantMessage("Saw the same command with a different PID");
+		},
 		(context) => {
 			expect(contentText(context.messages.at(-1)!.content)).toMatch(/^\[bash-done pid:\d+ exit:7\]/);
 			return fauxAssistantMessage("Saw the same PID with a different command");
@@ -539,17 +580,19 @@ h.output().strip()`;
 				throw new Error("Reader cell ended before its gate");
 			}),
 		]);
+		await completion(5);
 		(await command.client).end("x");
 		await completion();
 		active.end("x");
 		await prompt;
 		await inputController.waitForIdle();
 		expect(shellNotices()).toEqual([
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 5 }) }),
 			expect.objectContaining({ details: expect.objectContaining({ exitCode: 7 }) }),
 			expect.objectContaining({ details: expect.objectContaining({ exitCode: 9 }) }),
 		]);
 		expect(session.getLastAssistantText()).toBe("Saw the newer exact match");
-		expect(faux.state.callCount - before).toBe(3);
+		expect(faux.state.callCount - before).toBe(4);
 		expect(runs).toBe(1);
 	} finally {
 		unsubscribe();
@@ -600,7 +643,7 @@ it.for(["resume", "restart"] as const)("#254: paused Bash notices stay memory-on
 	await current.inputController.waitForIdle();
 	expect(current.inputController.windowInput()).toMatchObject({ paused: false, count: 0 });
 	expect(faux.state.callCount - before).toBe(mode === "restart" ? 1 : 2);
-	expect(shellNotices()).toHaveLength(mode === "restart" ? 0 : 1);
+	expect(shellNotices(current.session)).toHaveLength(mode === "restart" ? 0 : 1);
 	expect(current.session.getLastAssistantText()).toBe(mode === "restart" ? "Resumed on user input" : "Then Bash");
 });
 
@@ -763,6 +806,48 @@ it.for([
 		}
 	},
 );
+
+it("#254: a saved Bash notice is not replayed after stop and resume", async (ctx) => {
+	const { faux, session, inputController, stopWindowRun, startHandle, completion } = await bashFixture(ctx);
+	const command = await startHandle();
+	const responding = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	faux.setResponses([
+		async () => {
+			responding.resolve();
+			await release.promise;
+			return fauxAssistantMessage("Stopped notice turn");
+		},
+	]);
+	const savedNotices = () =>
+		SessionManager.open(session.sessionFile!)
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === "async_bash_completion");
+	try {
+		(await command.client).end("x");
+		await completion();
+		await Promise.race([
+			responding.promise,
+			inputController.waitForIdle().then(() => {
+				throw new Error("Notice turn settled before the model responded");
+			}),
+		]);
+		expect(savedNotices()).toHaveLength(1);
+		const stopping = stopWindowRun();
+		release.resolve();
+		await stopping;
+		await inputController.waitForIdle();
+
+		faux.setResponses([fauxAssistantMessage("Resumed on user input"), fauxAssistantMessage("Repeated notice")]);
+		await session.prompt("Resume with my own input.");
+		await inputController.waitForIdle();
+		expect(savedNotices()).toHaveLength(1);
+		expect(session.getLastAssistantText()).toBe("Resumed on user input");
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
+});
 
 const wait = (activeSessionId: string) => request({ type: "wait_for_idle", activeSessionId });
 
