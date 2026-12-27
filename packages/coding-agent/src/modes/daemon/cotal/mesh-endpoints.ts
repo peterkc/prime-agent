@@ -169,6 +169,7 @@ export class MeshEndpoints {
 	private readonly invalidDirectoryEntries = new Set<string>();
 	private readonly sessions = new Map<string, SessionEndpoint>();
 	private readonly enrolling = new Map<string, Promise<void>>();
+	private readonly retirements = new Set<Promise<void>>();
 	private enrollmentQueue = Promise.resolve();
 	private readonly pending = new Map<string, PendingPersistence>();
 	private readonly moving = new Set<string>();
@@ -769,8 +770,14 @@ export class MeshEndpoints {
 		return record;
 	}
 
-	/** The server half of unenrolling: close the endpoint and remove the inbox. */
-	async retireRemoved(record: EnrollmentRecord, sessionFile: string): Promise<void> {
+	/** The server half of unenrolling: close the endpoint and remove the inbox. stop() waits for it. */
+	retireRemoved(record: EnrollmentRecord, sessionFile: string): Promise<void> {
+		const retirement = this.retireRemovedOnce(record, sessionFile).finally(() => this.retirements.delete(retirement));
+		this.retirements.add(retirement);
+		return retirement;
+	}
+
+	private async retireRemovedOnce(record: EnrollmentRecord, sessionFile: string): Promise<void> {
 		const { sessionId } = record;
 		const replacement = this.replacements.get(sessionId);
 		if (replacement) {
@@ -1509,6 +1516,7 @@ export class MeshEndpoints {
 					...handoffs,
 					this.reconciling,
 					...this.enrolling.values(),
+					...this.retirements,
 					...[...this.replacementBegins.values()].map((beginning) => beginning.ready),
 				]),
 				new Promise<void>((resolve) => {

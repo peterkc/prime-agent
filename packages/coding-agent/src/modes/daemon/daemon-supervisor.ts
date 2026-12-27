@@ -826,7 +826,7 @@ function stopSignalExitCode(signal: StopSignal): number {
 
 interface MeshDeletion {
 	root: { id: string; path: string };
-	/** Keeps children whose transcript was already missing, or whose enrollment could not be read. */
+	/** Keeps children whose transcript was missing or behind a link, or whose enrollment was unreadable. */
 	children?: { directory: string; keep: ReadonlySet<string> };
 }
 
@@ -6032,7 +6032,11 @@ export class DaemonSupervisor {
 			if (!lstatSync(artifacts, { throwIfNoEntry: false })?.isDirectory()) return deletion;
 			const directory = canonicalSessionPath(artifacts);
 			const { sessions, unreadable } = this.mesh.enrolledBelow(directory);
-			const missing = sessions.filter((child) => !existsSync(child.path)).map(({ id }) => id);
+			// Enrollments store canonical paths. A path that now leads through a link was replaced after
+			// enrolling, and the delete removes only the link.
+			const missing = sessions
+				.filter(({ path }) => !existsSync(path) || canonicalSessionPath(path) !== path)
+				.map(({ id }) => id);
 			deletion.children = { directory, keep: new Set([...missing, ...unreadable]) };
 		} catch (error) {
 			this.log(`Mesh sessions deleted with ${sessionPath}: not listed: ${redactMeshError(error)}`);

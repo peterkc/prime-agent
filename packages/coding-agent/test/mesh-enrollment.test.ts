@@ -865,6 +865,54 @@ describe("mesh enrollment", () => {
 		}
 	});
 
+	it.each(["folder", "transcript"])(
+		"peterkc/prime-agent#560 keeps a child whose %s was replaced by a link after it was enrolled",
+		async (kind) => {
+			const f = await deletionFixture();
+			const from = kind === "folder" ? dirname(f.child.path) : f.child.path;
+			const to = join(f.root, "relocated");
+			renameSync(from, to);
+			symlinkSync(to, from);
+			expect(readEnrollment(f.meshRoot, f.child.id).sessionFile).toBe(f.child.path);
+			try {
+				await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+				expect(existsSync(f.child.path)).toBe(false);
+				expect(existsSync(to)).toBe(true);
+				expect([f.sessionId, f.child.id].map(f.enrolled)).toEqual([false, true]);
+			} finally {
+				await f.supervisor.cleanupSupervisorResources();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#560 stop waits for a child's server cleanup that is still running", async () => {
+		const f = await deletionFixture();
+		const target = readEnrollment(f.meshRoot, f.child.id).identity.id;
+		const started = createDeferred<void>();
+		const hang = createDeferred<core.DeprovisionResourceAccounting>();
+		const order: string[] = [];
+		vi.spyOn(core, "deprovisionAgent").mockImplementation(async ({ targetId }) => {
+			if (targetId !== target) return {} as core.DeprovisionResourceAccounting;
+			started.resolve();
+			const result = await hang.promise;
+			order.push("cleaned up");
+			return result;
+		});
+		try {
+			await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath: f.sessionFile });
+			await started.promise;
+			const stopped = f.mesh.stop().then(() => order.push("stopped"));
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(order).toEqual([]);
+			hang.resolve({} as core.DeprovisionResourceAccounting);
+			await stopped;
+			expect(order).toEqual(["cleaned up", "stopped"]);
+		} finally {
+			hang.resolve({} as core.DeprovisionResourceAccounting);
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
 	it("AC-34 removes only exact tombstoned paths in one shared reconciliation", async () => {
 		const { root, meshRoot, sessionId, sessionFile, mesh } = await fixture();
 		await mesh.enroll(sessionId, sessionFile);
