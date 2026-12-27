@@ -198,8 +198,9 @@ import {
 } from "./daemon-socket.js";
 import {
 	acquireDaemonSupervisorOwnership,
-	DaemonShutdownAdmissionError,
+	assertDaemonStartAllowed,
 	isDaemonShutdownAdmissionActive,
+	recordDaemonShutdown,
 	waitForDaemonStartupFence,
 } from "./daemon-supervisor-ownership.js";
 import {
@@ -444,6 +445,8 @@ interface DaemonSupervisorOptions {
 	/** Internal source-test seam for credential-expiry checks; production defaults to one hour. */
 	meshCredentialLifetimeSeconds?: number;
 	exitWhenIdle?: boolean;
+	/** When this process started, in epoch milliseconds. Tests with several daemons in one process set it. */
+	startedAt?: number;
 }
 
 interface PersistedSupervisorConfig {
@@ -892,6 +895,7 @@ export class DaemonSupervisor {
 	private agentMessageCanWait = true;
 	private readonly agentMessageTransport: "native" | "cotal";
 	private readonly meshCredentialLifetimeSeconds?: number;
+	private readonly startedAt: number;
 	private mesh?: MeshEndpoints;
 	private readonly activeSessionMoves = new Set<string>();
 	private rosterStore?: AgentRoster;
@@ -958,6 +962,7 @@ export class DaemonSupervisor {
 		this.agentMessageTransport = this.settingsManager.getAgentMessageTransport();
 		this.agentMessageCanWait = this.settingsManager.getAgentMessageCanWait();
 		this.meshCredentialLifetimeSeconds = options.meshCredentialLifetimeSeconds;
+		this.startedAt = options.startedAt ?? performance.timeOrigin;
 		if (options.exitWhenIdle) {
 			const override = Number(process.env[DAEMON_IDLE_EXIT_MS_ENV]);
 			this.idleExitMs =
@@ -984,6 +989,7 @@ export class DaemonSupervisor {
 				agentDir,
 				generation: this.generation,
 				appVersion: VERSION,
+				startedAt: this.startedAt,
 			});
 			this.assertSocketLeaseHeld();
 			await prepareDaemonSocketPath(this.socketPath, this.socketLease);
@@ -1015,7 +1021,7 @@ export class DaemonSupervisor {
 			this.assertSupervisorServing();
 			restrictDaemonSocketPath(this.socketPath);
 			// A shutdown that began while the environment loaded may have looked for daemons before this one listened.
-			if (await isDaemonShutdownAdmissionActive(this.socketPath)) throw new DaemonShutdownAdmissionError();
+			await assertDaemonStartAllowed(this.socketPath, this.startedAt);
 			this.assertSupervisorServing();
 			const ownedSessionFiles = new Set(
 				[...this.workers.values()]
@@ -3148,6 +3154,12 @@ export class DaemonSupervisor {
 				// attached windows need the "update" reason to recover instead of dying.
 				// Capture the reason now: a later phase change must not rewrite it.
 				const closingReason: DaemonClosingReason = this.updateRestartPhase === "prepared" ? "update" : "shutdown";
+				if (closingReason === "shutdown") {
+					// A replacement may already be waiting for this socket's lock. It must not take over.
+					await recordDaemonShutdown(this.socketPath).catch((error) =>
+						this.reportCleanupFailure("daemon shutdown record", error),
+					);
+				}
 				setImmediate(
 					() => void this.shutdown(0, { kind: "archive", force: command.force === true, reason: closingReason }),
 				);

@@ -621,10 +621,12 @@ export async function runShutdownAll(json: boolean, force: boolean): Promise<voi
 			break;
 	}
 	const admission = await acquireDaemonShutdownAdmission();
+	let shutdownEnded = false;
 	try {
 		await runShutdownAllConverging(json, force, () => admission.assertOrRenew());
+		shutdownEnded = true;
 	} finally {
-		await admission.release();
+		await admission.release({ shutdownEnded });
 	}
 }
 
@@ -683,7 +685,7 @@ export async function runShutdownSocket(target: string, json: boolean): Promise<
 		reason = error instanceof Error ? error.message : String(error);
 	} finally {
 		try {
-			await admission?.release();
+			await admission?.release({ shutdownEnded: reason === undefined });
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
 			reason = `${reason ?? "daemon stopped"}; could not release shutdown admission: ${detail}`;

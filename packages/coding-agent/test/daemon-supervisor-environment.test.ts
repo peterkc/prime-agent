@@ -99,6 +99,7 @@ interface Fixture {
 		cleanupSupervisorResources(): Promise<void>;
 		shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true } | { kind: "archive" }): Promise<never>;
 		shutdownPromise?: Promise<never>;
+		startedAt: number;
 		loadWorkerDescriptors(): void;
 		adoptOrRecoverWorker(worker: object): Promise<void>;
 		workers: Map<
@@ -772,6 +773,72 @@ it.each([
 			expect(existsSync(f.socket)).toBe(starts);
 		} finally {
 			await admission?.release();
+		}
+	}),
+);
+
+it.each([
+	["all daemons", "before", false],
+	["this daemon", "before", false],
+	["another daemon", "before", true],
+	["this daemon", "after", true],
+] as const)(
+	"#717 a shutdown of %s that ended before the listener opens (process started %s it, serves: %j)",
+	(target, started, serves) =>
+		fixture(async (f) => {
+			const socket = { "all daemons": undefined, "this daemon": f.socket, "another daemon": `${f.socket}-other` }[
+				target
+			];
+			const listen = f.internals.listen.bind(f.internals);
+			vi.spyOn(f.internals, "listen").mockImplementation(async () => {
+				await (await acquireDaemonShutdownAdmission(socket)).release({ shutdownEnded: true });
+				if (started === "after") f.internals.startedAt = Date.now();
+				await listen();
+			});
+			const failure = await f.start().then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+			expect(failure).toBe(serves ? undefined : "The daemon was shut down while it was starting");
+			expect(existsSync(f.socket)).toBe(serves);
+		}),
+);
+
+it.each([
+	["the shutdown command", false],
+	["the restart command", true],
+	["an idle exit", true],
+] as const)("#717 a daemon that waits for the socket lock during %s (serves: %j)", (how, serves) =>
+	fixture(async (f) => {
+		await f.start();
+		vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		f.spawn.mockReturnValue({ unref() {} } as ReturnType<typeof childProcesses.spawnHidden>);
+		const waiting = new DaemonSupervisor(f.socket, {
+			defaultSessionConfig: { cwd: f.root, agentDir: f.root, sessionDir: process.env.PRIME_AGENT_SESSION_DIR },
+			descriptorDir: join(f.root, "workers"),
+		});
+		const internals = waiting as unknown as Fixture["internals"];
+		internals.ready.catch(() => undefined);
+		const outcome = waiting.start().then(
+			() => undefined,
+			(error: Error) => error.message,
+		);
+		try {
+			if (how === "an idle exit") void f.internals.shutdown(0, { kind: "archive" });
+			else {
+				const client = new DaemonClient(f.socket);
+				try {
+					await client.connect();
+					await client.waitForHello();
+					await client.request({ type: how === "the shutdown command" ? "shutdown" : "restart" });
+				} finally {
+					client.close();
+				}
+			}
+			expect(await outcome).toBe(serves ? undefined : "The daemon was shut down while it was starting");
+			expect(existsSync(f.socket)).toBe(serves);
+		} finally {
+			await internals.cleanupSupervisorResources();
 		}
 	}),
 );
