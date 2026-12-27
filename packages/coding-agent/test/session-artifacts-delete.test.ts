@@ -1,8 +1,22 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import type * as FsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import { deleteSessionArtifacts, deleteSessionFile } from "../src/core/session-file-actions.js";
+
+const hooks = vi.hoisted(() => ({ beforeRemove: undefined as undefined | (() => Promise<void>) }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof FsPromises>();
+	return {
+		...actual,
+		rm: async (...args: Parameters<typeof actual.rm>) => {
+			await hooks.beforeRemove?.();
+			return actual.rm(...args);
+		},
+	};
+});
 
 let root = "";
 
@@ -12,6 +26,7 @@ describe("deleteSessionFile removes the session artifact directory", () => {
 	});
 
 	afterEach(() => {
+		hooks.beforeRemove = undefined;
 		if (root) rmSync(root, { recursive: true, force: true });
 		root = "";
 	});
@@ -82,5 +97,26 @@ describe("deleteSessionFile removes the session artifact directory", () => {
 
 		const result = await deleteSessionFile(sessionPath);
 		expect(result.ok).toBe(true);
+	});
+
+	it.each([
+		["short", "session-533"],
+		["long", "s".repeat(240)],
+	])("peterkc/prime-agent#533: no scheduled-jobs lock enters a removed folder with a %s name", async (_length, id) => {
+		const sessionPath = join(root, "sessions", `${id}.jsonl`);
+		const artifactDir = join(root, "session-artifacts", id);
+		for (const dir of [join(root, "sessions"), artifactDir]) mkdirSync(dir, { recursive: true });
+		writeFileSync(sessionPath, "{}\n");
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(id, artifactDir);
+		let present: boolean | undefined;
+		hooks.beforeRemove = async () => {
+			await store.clearHeartbeat("unknown");
+			present = existsSync(artifactDir);
+		};
+
+		expect(await deleteSessionFile(sessionPath)).toMatchObject({ ok: true });
+		expect(present).toBe(false);
+		expect(readdirSync(join(root, "session-artifacts"))).toEqual([]);
 	});
 });

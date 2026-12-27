@@ -130,7 +130,8 @@ export async function deleteSessionArtifacts(sessionPath: string): Promise<void>
 	if (!basename(sessionPath).replace(/\.jsonl$/, "")) return;
 	const artifacts = getSessionArtifactPathForFile(sessionPath);
 	// Move the folder away first: a scheduled-jobs lock taken in it during a recursive remove makes the remove fail.
-	const removed = `${artifacts}.deleted-${randomUUID()}`;
+	// The new name is short, because a longer one than the folder's own can exceed the file system's limit.
+	const removed = join(dirname(artifacts), `.deleted-${randomUUID()}`);
 	try {
 		await rename(artifacts, removed);
 	} catch (error) {

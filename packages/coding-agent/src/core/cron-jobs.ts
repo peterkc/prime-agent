@@ -962,24 +962,23 @@ export class AgentCronJobStore {
 				probe.changedSessionIds.length > 0 ? probe.changedSessionIds : [...this.sessionArtifactFiles.keys()];
 			const pathsToLock = lockedSessionIds.map((sessionId) => this.sessionArtifactFiles.get(sessionId)!);
 			// Only a first job may create the folder. A session that had jobs can be deleted by now.
-			const firstJobSessions = new Set(
-				probe.changedSessionIds.filter((sessionId) => {
-					const { jobs, dispatches } = before.get(sessionId)!;
-					return jobs.length + dispatches.length === 0;
-				}),
-			);
-			for (const sessionId of firstJobSessions) createJobsFolder(this.sessionArtifactFiles.get(sessionId)!);
+			for (const sessionId of probe.changedSessionIds) {
+				const { jobs, dispatches } = before.get(sessionId)!;
+				if (jobs.length + dispatches.length === 0) createJobsFolder(this.sessionArtifactFiles.get(sessionId)!);
+			}
 			result = await withCronJobsStateLocks(pathsToLock, (locked) => {
-				const { mutation, next, changedSessionIds } = apply(readAll());
+				const current = readAll();
+				const { mutation, next, changedSessionIds } = apply(current);
 				for (const sessionId of changedSessionIds) {
 					// A concurrent writer must not make an unlocked path changeable: fail closed.
 					const path = this.sessionArtifactFiles.get(sessionId)!;
 					if (!locked.has(path)) {
 						throw new Error(`Cron jobs state changed concurrently for session ${sessionId}`);
 					}
-					const written = this.writeState(path, next.get(sessionId)!);
-					if (!written && firstJobSessions.has(sessionId)) {
-						throw new Error(`Cannot schedule a job for deleted session ${sessionId}`);
+					if (this.writeState(path, next.get(sessionId)!)) continue;
+					const knownIds = new Set(current.get(sessionId)!.jobs.map((job) => job.id));
+					if (next.get(sessionId)!.jobs.some((job) => !knownIds.has(job.id))) {
+						throw new Error(`Cannot save a new job for session ${sessionId}: its folder was deleted`);
 					}
 				}
 				return mutation.result;
@@ -1654,7 +1653,7 @@ function isDueJob(job: AgentCronJob, now: Date): boolean {
 const CRON_JOBS_LOCK_ATTEMPTS = 100;
 const CRON_JOBS_LOCK_RETRY_MS = 10;
 
-/** Returns undefined when the folder of the jobs file does not exist, such as after a session delete. */
+/** Returns undefined when the folder of the jobs file is gone, such as after a session delete. */
 async function acquireCronJobsLock(path: string): Promise<(() => Promise<void>) | undefined> {
 	for (let attempt = 0; attempt < CRON_JOBS_LOCK_ATTEMPTS; attempt++) {
 		let lockCompromised = false;
@@ -1676,7 +1675,8 @@ async function acquireCronJobsLock(path: string): Promise<(() => Promise<void>) 
 			if (lockCompromised) {
 				throw new Error(`Cron jobs lock compromised: ${path}`);
 			}
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			// ENOENT can also mean that another process removed the lock itself; that is an error.
+			if ((error as NodeJS.ErrnoException).code === "ENOENT" && !existsSync(dirname(path))) return undefined;
 			if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || attempt === CRON_JOBS_LOCK_ATTEMPTS - 1) {
 				throw error;
 			}
