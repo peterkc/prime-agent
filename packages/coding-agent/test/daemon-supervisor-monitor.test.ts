@@ -308,6 +308,11 @@ function createExistingLaunchWorker(root: string, descriptorDir: string) {
 	};
 }
 
+/** The state a shutdown reads to stop session moves; no move is running. */
+function createSessionMoveState() {
+	return { sessionMoves: Promise.resolve(), sessionMoveStop: new AbortController() };
+}
+
 function createSupervisorSnapshotState() {
 	return {
 		clients: new Set<object>(),
@@ -406,6 +411,7 @@ async function createLeaseLossShutdownHarness() {
 	const catalogStop = vi.fn(async () => {});
 	const lease = new DaemonSocketPathLease(socketPath, async () => {});
 	const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+		...createSessionMoveState(),
 		startupComplete: true,
 		descriptorDir,
 		supervisorConfigPath,
@@ -1575,6 +1581,7 @@ describe("daemon worker supervisor monitoring", () => {
 				[existing.descriptor.workerId, existing],
 			]);
 			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSessionMoveState(),
 				...createSupervisorSnapshotState(),
 				defaultSessionConfig: { cwd: root, agentDir: root },
 				socketPath,
@@ -2040,6 +2047,7 @@ describe("daemon worker supervisor monitoring", () => {
 			): Promise<never>;
 		};
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSessionMoveState(),
 			shuttingDown: false,
 			workers: new Map(),
 			clients: new Set(),
@@ -2099,6 +2107,7 @@ describe("daemon worker supervisor monitoring", () => {
 		const catalogStop = vi.fn(async () => undefined);
 		const log = vi.fn();
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSessionMoveState(),
 			shuttingDown: false,
 			workers,
 			clients: new Set(),
@@ -2165,6 +2174,7 @@ describe("daemon worker supervisor monitoring", () => {
 				else alive = false;
 			});
 			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSessionMoveState(),
 				shuttingDown: false,
 				workers,
 				clients: new Set(),

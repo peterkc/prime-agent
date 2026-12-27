@@ -4636,12 +4636,17 @@ describe("mesh supervisor compatibility", () => {
 		};
 		const events: string[] = [];
 		let finish: () => void = () => undefined;
+		let started: () => void = () => undefined;
+		const meshStarted = new Promise<void>((resolve) => {
+			started = resolve;
+		});
 		mkdirSync(internals.descriptorDir, { recursive: true });
 		internals.mesh = {
 			stop: async () => {
 				events.push("mesh-start");
 				await new Promise<void>((resolve) => {
 					finish = resolve;
+					started();
 				});
 				events.push("mesh-finished");
 				if (mode !== "shutdown") throw new Error("mesh stop failed");
@@ -4680,6 +4685,8 @@ describe("mesh supervisor compatibility", () => {
 				: internals.shutdown(0, { kind: "archive", reason: "shutdown" });
 		try {
 			expect(internals.shuttingDown).toBe(true);
+			// The stop of the session moves comes first, so the mesh stop starts a moment later.
+			await meshStarted;
 			expect(events).toEqual(["mesh-start"]);
 			finish();
 			if (mode === "cleanup") {
