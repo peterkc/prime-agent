@@ -513,6 +513,38 @@ it.each([false, true])("reports no background services in plain shutdown (json=%
 	}),
 );
 
+it("#717 a finished shutdown of all daemons refuses a daemon that started earlier", () =>
+	withPrivateSocketDir(async (_dir, root) => {
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		const daemon = (startedAt: number) =>
+			acquireDaemonSupervisorOwnership({
+				socketPath: join(root, "late.sock"),
+				descriptorDir: join(root, "workers"),
+				agentDir: root,
+				generation: "late",
+				appVersion: VERSION,
+				startedAt,
+			});
+		const before = Date.now() - 1;
+
+		await runShutdownAll(true, false);
+
+		await expect(daemon(before)).rejects.toThrow("The daemon was shut down while it was starting");
+		await (await daemon(Date.now())).release();
+	}));
+
+it("#717 a shutdown of all daemons that throws records no shutdown", () =>
+	withPrivateSocketDir(async (_dir, root) => {
+		vi.spyOn(console, "log").mockImplementation(() => {
+			throw new Error("output closed");
+		});
+
+		await expect(runShutdownAll(true, false)).rejects.toThrow("output closed");
+
+		expect(existsSync(join(root, "owners", "shutdown-admission.json"))).toBe(false);
+		expect(existsSync(join(root, "owners", "last-shutdowns.json"))).toBe(false);
+	}));
+
 // test-policy: allow conditional-or-disabled-test -- This case injects a failure during the Unix listener scan.
 it.skipIf(process.platform === "win32")("prints full-shutdown JSON before a failure releasing the admission", () =>
 	withPrivateSocketDir(async (_dir, root) => {

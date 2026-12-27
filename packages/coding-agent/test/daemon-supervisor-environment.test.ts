@@ -102,6 +102,7 @@ interface Fixture {
 		shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true } | { kind: "archive" }): Promise<never>;
 		shutdownPromise?: Promise<never>;
 		startedAt: number;
+		updateRestartPhase?: "prepared";
 		loadWorkerDescriptors(): void;
 		adoptOrRecoverWorker(worker: object): Promise<void>;
 		workers: Map<
@@ -808,6 +809,7 @@ it.each([
 
 it.each([
 	["the shutdown command", false],
+	["the shutdown command of a prepared update", true],
 	["the restart command", true],
 	["an idle exit", true],
 ] as const)("#717 a daemon that waits for the socket lock during %s (serves: %j)", (how, serves) =>
@@ -836,12 +838,15 @@ it.each([
 				try {
 					await client.connect();
 					await client.waitForHello();
-					await client.request({ type: how === "the shutdown command" ? "shutdown" : "restart" });
+					if (how === "the shutdown command of a prepared update") f.internals.updateRestartPhase = "prepared";
+					await client.request({ type: how === "the restart command" ? "restart" : "shutdown" });
 				} finally {
 					client.close();
 				}
 			}
 			expect(await outcome).toBe(serves ? undefined : "The daemon was shut down while it was starting");
+			// It stops before it touches the socket path.
+			expect(internals.preparedSocket).toBe(serves);
 			expect(existsSync(f.socket)).toBe(serves);
 		} finally {
 			await internals.cleanupSupervisorResources();
