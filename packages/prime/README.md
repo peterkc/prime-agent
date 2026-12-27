@@ -105,7 +105,7 @@ For stdio, use absolute paths for `command` and `cwd` if they depend on the sess
 
 ### MCP event watches
 
-The agent can watch an MCP server for changes with the `watch_mcp_event` tool. The tool appears only while a connected server supports it: a stdio server that speaks MCP protocol 2026-07-28 or later and offers [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) with poll delivery.
+The agent can watch an MCP server for changes with the `watch_mcp_event` tool. The tool appears only while a connected server supports it: a stdio server that speaks MCP protocol 2026-07-28 and offers [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) with poll delivery.
 
 `discover` lists a server's event types, `start` watches one, `list` shows the open watches, and `stop` ends one. A watch reports once, then ends. To keep watching, the agent must start it again. A change that is already there at the first poll is the result of `start`. A later one arrives as a message, and in an idle session it can start a turn.
 
