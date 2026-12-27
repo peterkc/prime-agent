@@ -1359,13 +1359,18 @@ function verifyMovedChildren(journal: SessionMoveJournal): void {
 	}
 }
 
-/** Preserve only intentional relocation stubs in the original artifact tree. */
-async function removeOriginalMoveArtifacts(journal: SessionMoveJournal): Promise<void> {
+/**
+ * Preserve only intentional relocation stubs in the original artifact tree. `originals` are the verified hashes:
+ * with stubs to keep, a file that changed since then, or is not listed, was never copied and stays.
+ */
+async function removeOriginalMoveArtifacts(
+	journal: SessionMoveJournal,
+	originals: ReadonlyMap<string, string>,
+): Promise<void> {
 	if (!journal.children?.some((child) => child.previousPaths)) {
 		rmSync(journal.sourceArtifacts, { recursive: true });
 		return;
 	}
-	const originals = await artifactFiles(journal.sourceArtifacts);
 	publishChildMoveRedirects(journal);
 	for (const [file, hash] of originals) {
 		if (file.endsWith(".relocated")) continue;
@@ -1421,10 +1426,12 @@ export async function deleteSessionMoveOriginal(
 			if (!removed.ok) reason = removed.error;
 			else method = removed.method;
 		}
-		if (!reason && (await artifactDigest(journal.sourceArtifacts)) !== journal.artifactSha256) {
-			reason = "Source artifacts changed during original-file removal; artifacts kept";
+		if (!reason) {
+			const originals = present(journal.sourceArtifacts) ? await artifactFiles(journal.sourceArtifacts) : undefined;
+			if ((originals && artifactFilesDigest(originals)) !== journal.artifactSha256)
+				reason = "Source artifacts changed during original-file removal; artifacts kept";
+			else if (originals) await removeOriginalMoveArtifacts(journal, originals);
 		}
-		if (!reason && present(journal.sourceArtifacts)) await removeOriginalMoveArtifacts(journal);
 		if (!reason && journal.archiveMove) {
 			verifyMoveArchives(journal, false);
 			if (journal.archiveMove.sourceIdentity !== undefined) rmSync(journal.archiveMove.source, { recursive: true });

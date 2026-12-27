@@ -1477,6 +1477,32 @@ describe("moving retained child history", () => {
 		expect(external.getEntry("old")).toEqual(f.old);
 		expect((await recover(f)).status).toBe("absent");
 	});
+	it("#550 keeps an original folder that changes after the last check before its removal", async () => {
+		const f = await historyFixture();
+		const late = join(f.paths.sourceArtifacts, "late");
+		writeFileSync(late, "old");
+		const write = f.callbacks.writeMeshRecords;
+		const open = fsPromises.open;
+		let reads = 0;
+		f.callbacks.writeMeshRecords = async (journal, writes) => {
+			await write(journal, writes);
+			// The first two reads verify the folder; the third is the check of this file right before its removal.
+			reads = 0;
+			vi.spyOn(fsPromises, "open").mockImplementation(async (path, ...rest) => {
+				if (path === late && ++reads === 3) writeFileSync(late, "new");
+				return open(path, ...rest);
+			});
+			syncBuiltinESMExports();
+		};
+		const result = await move(f);
+		expect(result.status).toBe("moved");
+		expect(result.backups[0]).toEqual({
+			path: f.paths.sourceArtifacts,
+			reason: expect.stringContaining(`Original artifact changed: ${late}`),
+		});
+		expect(readFileSync(late, "utf8")).toBe("new");
+		expect(readFileSync(f.target(late), "utf8")).toBe("old");
+	});
 	it("fork move F4 maps aliased operational references, including missing targets, but not external ones", async () => {
 		const f = await historyFixture();
 		const alias = join(home, "alias");

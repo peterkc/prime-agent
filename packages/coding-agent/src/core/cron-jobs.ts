@@ -672,8 +672,10 @@ export class AgentCronJobStore {
 		return updated;
 	}
 
-	async cancel(id: string, now = new Date()): Promise<AgentCronJob | undefined> {
+	/** `assertAllowed` runs again with the state locked; when it throws, nothing is changed. */
+	async cancel(id: string, now = new Date(), assertAllowed?: () => void): Promise<AgentCronJob | undefined> {
 		const cancelled = await this.writeJobs((jobs) => {
+			assertAllowed?.();
 			let cancelled: AgentCronJob | undefined;
 			const next = jobs.map((job) => {
 				if (job.id !== id || job.status === "cancelled") {

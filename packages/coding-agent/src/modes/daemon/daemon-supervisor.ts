@@ -897,7 +897,7 @@ export class DaemonSupervisor {
 	private readonly startedAt = performance.timeOrigin;
 	private mesh?: MeshEndpoints;
 	private readonly activeSessionMoves = new Set<string>();
-	/** Settles when every requested move has ended; moves run one at a time. */
+	/** Settles when startup recovery and every requested move have ended; they run one at a time. */
 	private sessionMoves: Promise<unknown> = Promise.resolve();
 	private sessionMoveCount = 0;
 	private readonly sessionMoveStop = new AbortController();
@@ -1056,7 +1056,10 @@ export class DaemonSupervisor {
 						this.handoffMeshMessage(record, message, count, bind, isOpen, attemptToken, canWait),
 				});
 			}
-			const recoveredMoves = await this.recoverSessionMoves();
+			// A stop during startup waits for this too.
+			const recovery = this.recoverSessionMoves();
+			this.sessionMoves = recovery.catch(() => undefined);
+			const recoveredMoves = await recovery;
 			this.assertSupervisorServing();
 			const movedSources = new Set(
 				recoveredMoves
@@ -3397,7 +3400,12 @@ export class DaemonSupervisor {
 						passive.info.id,
 						getSessionArtifactPathForFile(resolve(passive.info.path), passive.info.id),
 					);
-					const job = await store.cancel(command.jobId);
+					const root = canonicalSessionPath(passive.rootSessionFile);
+					const job = await store.cancel(command.jobId, new Date(), () => {
+						// A move deletes the original jobs file, so a late change to it would be lost.
+						if (this.activeSessionMoves.has(root))
+							throw new Error("The session of this job is being moved; try again when the move ends");
+					});
 					if (job) {
 						this.onPassiveScheduledJobMutated(job);
 						return success(command.id, "cron_cancel", { job });
@@ -3853,8 +3861,12 @@ export class DaemonSupervisor {
 
 	/** Rolls back an unpublished move and lets a published one finish, so that no move outlives this daemon's claims. */
 	private async stopSessionMoves(): Promise<void> {
-		this.sessionMoveStop.abort(new Error("The daemon is stopping; run the move again"));
+		this.abortSessionMoves();
 		await this.sessionMoves;
+	}
+
+	private abortSessionMoves(): void {
+		this.sessionMoveStop.abort(new Error("The daemon is stopping; run the move again"));
 	}
 
 	/** Never rejects: a failure is its response. */
@@ -9462,6 +9474,8 @@ export class DaemonSupervisor {
 	private async finishShutdown(fate: WorkerFate): Promise<void> {
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
+		// Stopping the workers can take a while; no waiting move may start meanwhile.
+		this.abortSessionMoves();
 		// A pending stop can join eviction; don't wait for eviction before publishing SIGTERM.
 		if (this.stopSignal === "SIGTERM") await this.commitWorkerFate();
 		await this.runCleanupStep("session moves", () => this.stopSessionMoves());

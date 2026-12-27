@@ -71,7 +71,7 @@ Run the move against the daemon whose session folder holds the transcript, usual
 
 Both same-filesystem and cross-filesystem moves copy, fsync and verify before publishing the parent target. The originals are removed only after publication and mesh updates. Segmented children leave small `.relocated` stubs at their old paths so external forks can still find inherited evidence. These stubs are intentional, not incomplete copies.
 
-The daemon keeps serving other sessions during a move. It runs one move at a time; a further move waits. Stopping the daemon rolls back a move that is not published yet, so run it again. A move that is already published finishes first. While a move runs, `prime-agent restart` is refused and idle sessions are not closed.
+The daemon keeps serving other sessions during a move. It runs one move at a time; a further move waits. Stopping the daemon rolls back a move that is not published yet, so run it again. A move that is already published finishes first. While a move runs, `prime-agent restart` is refused, a scheduled job of the moving session cannot be cancelled, and idle workers are not stopped. Idle subagent sessions inside a running worker can still be closed.
 
 After an interruption, the source daemon uses its move journal. If the parent transcript has not been published and a child transcript is open at the destination, recovery skips the move. Close the writer before trying again.
 

@@ -6,6 +6,7 @@ import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as core from "@cotal-ai/core";
+import * as lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { repositorySocketPath } from "../src/cli/repository-daemon.js";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -34,6 +35,7 @@ import * as atomic from "../src/utils/atomic-file.js";
 
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
 vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsp>()) }));
+vi.mock("proper-lockfile", async (original) => ({ ...(await original<typeof lockfile>()) }));
 vi.mock("../src/utils/atomic-file.js", async (original) => ({ ...(await original<typeof atomic>()) }));
 vi.mock("@cotal-ai/core", async (original) => ({
 	...(await original<typeof core>()),
@@ -64,6 +66,10 @@ interface Harness {
 	cleanupSupervisorResources(): Promise<void>;
 	finishShutdown(fate: { kind: "archive" }): Promise<void>;
 	withEvictionFence(message: string, action: () => Promise<void>): Promise<void>;
+	stopSessionMoves(): Promise<void>;
+	commitWorkerFate(): Promise<void>;
+	sessionMoves: Promise<unknown>;
+	stopSignal?: string;
 }
 const roots: string[] = [];
 const supervisors: DaemonSupervisor[] = [];
@@ -520,6 +526,96 @@ describe("supervisor session move", () => {
 			freeLeases(f.paths);
 		},
 	);
+
+	it("#550 a SIGTERM stops the move before it waits for the workers", async () => {
+		const f = await fixture();
+		const supervisor = harness(f.supervisor!);
+		const copy = holdCopy();
+		const move = dispatch(f).catch(() => undefined);
+		await copy.started;
+		supervisor.stopSignal = "SIGTERM";
+		const published: boolean[] = [];
+		vi.spyOn(supervisor, "commitWorkerFate").mockImplementationOnce(async () => {
+			copy.release();
+			await supervisor.sessionMoves;
+			published.push(fs.existsSync(f.paths.targetFile));
+		});
+		await supervisor.finishShutdown({ kind: "archive" });
+		await move;
+		expect(published).toEqual([false]);
+		expect(fs.readFileSync(join(f.paths.sourceArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+	});
+
+	it("#550 a stop during startup waits for move recovery", async () => {
+		const f = await fixture(false);
+		const supervisor = new DaemonSupervisor(f.socket, {
+			defaultSessionConfig: { agentDir: f.root, cwd: f.root, sessionDir: f.sourceDir },
+			descriptorDir: join(f.root, "workers-startup"),
+		});
+		supervisors.push(supervisor);
+		const started = deferred();
+		const held = deferred();
+		const order: string[] = [];
+		vi.spyOn(harness(supervisor), "recoverSessionMoves").mockImplementationOnce(async () => {
+			started.resolve();
+			await held.promise;
+			order.push("recovered");
+			return [];
+		});
+		const startup = supervisor.start();
+		await started.promise;
+		const stopped = harness(supervisor)
+			.stopSessionMoves()
+			.then(() => order.push("stopped"));
+		// A full turn of the event loop: a stop that does not wait has ended by then.
+		await new Promise((resolve) => setImmediate(resolve));
+		held.resolve();
+		await Promise.all([startup, stopped]);
+		expect(order).toEqual(["recovered", "stopped"]);
+	});
+
+	it("#550 a job cancel that gets its lock during a move is refused and changes nothing", async () => {
+		const f = await fixture(false);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(f.id, f.paths.sourceArtifacts);
+		const job = await store.create({
+			sessionId: f.id,
+			activeSessionId: f.id,
+			sessionFile: f.paths.sourceFile,
+			cwd: f.root,
+			prompt: "done",
+			source: "heartbeat",
+			scheduleText: "in 1 day",
+		});
+		const file = join(f.paths.sourceArtifacts, "scheduled-jobs.json");
+		fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"active"', '"completed"'));
+		const before = fs.readFileSync(file, "utf8");
+		await start(f.root, f.sourceDir, f.socket);
+		// A listing with inactive jobs lets the cancel find a finished one.
+		await dispatch(f, { type: "cron_list", includeInactive: true });
+		const copy = holdCopy();
+		const waiting = deferred();
+		const lock = lockfile.lock;
+		vi.spyOn(lockfile, "lock").mockImplementation(async (...args) => {
+			if (args[0] !== file) return lock(...args);
+			waiting.resolve();
+			await copy.started;
+			return lock(...args);
+		});
+		const cancelling = dispatch(f, { type: "cron_cancel", jobId: job.id });
+		await waiting.promise;
+		const move = dispatch(f);
+		const cancelled = await cancelling;
+		const during = fs.readFileSync(file, "utf8");
+		copy.release();
+		expect(await move).toMatchObject({ success: true, data: { moved: true, original: { deleted: true } } });
+		expect(cancelled).toMatchObject({
+			success: false,
+			error: "The session of this job is being moved; try again when the move ends",
+		});
+		expect(before).toContain('"completed"');
+		expect(during).toBe(before);
+	});
 
 	it("#550 a second move waits for the first, so two sessions cannot take one name in the target", async () => {
 		const f = await fixture();
