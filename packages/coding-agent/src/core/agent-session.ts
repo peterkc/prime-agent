@@ -1939,6 +1939,7 @@ export class AgentSession {
 	// In-flight gate evaluation for an owed continuation; holds the promise so
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
+	private _autonomousContinuationResumeEpoch = 0;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3403,6 +3404,7 @@ export class AgentSession {
 		// (post-abort); the pause release and resumeQueuedWork retry.
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		if (this._autonomousContinuationResumeTask) return;
+		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
 		});
@@ -14638,11 +14640,17 @@ export class AgentSession {
 		return [...sessions];
 	}
 
+	/** True while a wait may resume the held goal. The flag can stay set after the goal reached its limit. */
+	private _owesGoalContinuation(): boolean {
+		// Goal turns of subagents are not counted (peterkc/prime-agent#696), so a wait must not start them.
+		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
+	}
+
 	/** True while a continuation is held that the wait with these observations has not tried to resume. */
 	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
 		return (
 			observedHolds !== null &&
-			(this._goalContinuationAwaitsRlmWork || this._autonomousContinuationAwaitsRlmWork) &&
+			(this._owesGoalContinuation() || this._autonomousContinuationAwaitsRlmWork) &&
 			!this._disposed &&
 			!this._disposing &&
 			!this._sessionInputPumpSuspended &&
@@ -14661,7 +14669,10 @@ export class AgentSession {
 				child.isSessionActive ||
 				(includeChildGates && child._autonomousContinuationResumeTask !== undefined) ||
 				child._owesContinuation(observedHolds) ||
-				child._hasUnsettledRlmQuiescenceWork(includeChildGates, observedHolds),
+				child._hasUnsettledRlmQuiescenceWork(
+					includeChildGates,
+					child._sessionInputPumpSuspended ? null : observedHolds,
+				),
 		);
 	}
 
@@ -14685,7 +14696,7 @@ export class AgentSession {
 		oneShot?: RlmQuiescenceOneShotOptions,
 		// Shared with the waits of nested children: don't retry a failed decision for the same
 		// hold, but a resumed turn can create a new hold. A stopped session (null) resumes nothing.
-		observedHolds: Map<AgentSession, number> | null = this._sessionInputPumpSuspended ? null : new Map(),
+		sharedHolds: Map<AgentSession, number> | null = new Map(),
 	): Promise<void> {
 		const cancellation = new AbortController();
 		const cancelFromParent = () => cancellation.abort();
@@ -14717,10 +14728,13 @@ export class AgentSession {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}
+				// Read on each pass: a stop can arrive during the wait.
+				const observedHolds = this._sessionInputPumpSuspended ? null : sharedHolds;
 				const resume = this._autonomousContinuationResumeTask;
 				if (resume) {
 					// A gate can still admit another turn. The task clears itself before settling.
-					observedHolds?.set(this, this._continuationHoldEpoch);
+					// Mark the hold it started with: a refusal may already have made a new one.
+					observedHolds?.set(this, this._autonomousContinuationResumeEpoch);
 					await wait(resume.catch(() => undefined));
 					continue;
 				}
@@ -14743,7 +14757,7 @@ export class AgentSession {
 						continue;
 					}
 					observedHolds?.set(this, this._continuationHoldEpoch);
-					this._maybeResumeGoalContinuationAfterRlmWork();
+					if (this._owesGoalContinuation()) this._maybeResumeGoalContinuationAfterRlmWork();
 					this._maybeResumeAutonomousContinuationAfterRlmWork();
 					continue;
 				}

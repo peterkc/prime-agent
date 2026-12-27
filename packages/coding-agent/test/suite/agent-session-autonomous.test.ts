@@ -1115,6 +1115,16 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		},
 	);
 
+	it("peterkc/prime-agent#473 does not resume a hold below a stopped session in the middle", async () => {
+		const { parent: middle, child } = await nestedHoldFixture();
+		const root = await createHarness();
+		harnesses.push(root);
+		root.session.registerRlmChildSession("middle", middle.session);
+		middle.session.requestAbort({ userStop: true });
+		await waitForHeadlessCompletion(root.session, { waitForRlmQuiescence: true, oneShot: {} });
+		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+	});
+
 	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
 		const { parent, child } = await nestedHoldFixture();
 		const pause = child.session.acquireSessionInputPause();
@@ -1161,6 +1171,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			]);
 			let releasePause: (() => void) | undefined;
 			let completion: Promise<string[]> | undefined;
+			const waits: Promise<void>[] = [];
 			try {
 				await childTurn.started;
 				await parent.session.promptAndWait("Check progress.");
@@ -1174,9 +1185,18 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				]);
 				expect(first).toBe("gate decided");
 				releasePause = parent.session.acquireSessionInputPause().release;
-				returnDecision.resolve();
-				if (release === "after") await setImmediate();
-				else {
+				if (release === "after") {
+					// Start a wait at every step, so one arrives between the refusal and the end of the attempt.
+					let returned = 0;
+					for (let step = 0; step < 100; step++) {
+						if (step === 50) returnDecision.resolve();
+						waits.push(parent.session.waitForRlmQuiescence().then(() => void returned++));
+						await Promise.resolve();
+					}
+					await setImmediate();
+					expect(returned).toBe(0);
+				} else {
+					returnDecision.resolve();
 					// Release right after the refusal, while the attempt is still registered.
 					await returnDecision.promise;
 					await vi.mocked(gate).mock.results[0]!.value;
@@ -1189,6 +1209,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				releasePause?.();
 				await childTurn.finish();
 				await completion;
+				await Promise.all(waits);
 				await parent.session.waitForRlmQuiescence();
 				gate.mockRestore();
 			}
@@ -1226,8 +1247,19 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await leafTurn.started;
 			await child.session.promptAndWait("Check progress.");
 			expect(gate).not.toHaveBeenCalled();
-			await leafTurn.finish();
-			child.session.resumeQueuedWork();
+			const pause = child.session.acquireSessionInputPause();
+			try {
+				// Collect waits for the leaf, but not for paused input. Its deadline is longer than the test's.
+				const whilePaused = parent.session.collectRlmChildren([childId], 60_000);
+				await setImmediate();
+				await leafTurn.finish();
+				expect(await whilePaused).toMatchObject({
+					results: [{ status: "done", settled: true, answer_preview: "Waiting for the leaf." }],
+				});
+				expect(gate).not.toHaveBeenCalled();
+			} finally {
+				pause.release();
+			}
 			await deciding.promise;
 
 			const collected = parent.session.collectRlmChildren([childId], 3000);
