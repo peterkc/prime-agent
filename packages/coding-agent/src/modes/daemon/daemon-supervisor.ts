@@ -445,8 +445,6 @@ interface DaemonSupervisorOptions {
 	/** Internal source-test seam for credential-expiry checks; production defaults to one hour. */
 	meshCredentialLifetimeSeconds?: number;
 	exitWhenIdle?: boolean;
-	/** When this process started, in epoch milliseconds. Tests with several daemons in one process set it. */
-	startedAt?: number;
 }
 
 interface PersistedSupervisorConfig {
@@ -895,7 +893,8 @@ export class DaemonSupervisor {
 	private agentMessageCanWait = true;
 	private readonly agentMessageTransport: "native" | "cotal";
 	private readonly meshCredentialLifetimeSeconds?: number;
-	private readonly startedAt: number;
+	/** When this process started, in epoch milliseconds. */
+	private readonly startedAt = performance.timeOrigin;
 	private mesh?: MeshEndpoints;
 	private readonly activeSessionMoves = new Set<string>();
 	private rosterStore?: AgentRoster;
@@ -962,7 +961,6 @@ export class DaemonSupervisor {
 		this.agentMessageTransport = this.settingsManager.getAgentMessageTransport();
 		this.agentMessageCanWait = this.settingsManager.getAgentMessageCanWait();
 		this.meshCredentialLifetimeSeconds = options.meshCredentialLifetimeSeconds;
-		this.startedAt = options.startedAt ?? performance.timeOrigin;
 		if (options.exitWhenIdle) {
 			const override = Number(process.env[DAEMON_IDLE_EXIT_MS_ENV]);
 			this.idleExitMs =
