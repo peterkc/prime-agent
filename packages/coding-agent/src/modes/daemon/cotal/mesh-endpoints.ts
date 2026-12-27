@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, openSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { CotalEndpoint, type CotalMessage, credsClaims, type Delivery, type MessageMeta } from "@cotal-ai/core";
 import {
 	AGENT_MESSAGE_CAN_WAIT_HEADER,
@@ -169,6 +169,7 @@ export class MeshEndpoints {
 	private readonly invalidDirectoryEntries = new Set<string>();
 	private readonly sessions = new Map<string, SessionEndpoint>();
 	private readonly enrolling = new Map<string, Promise<void>>();
+	private readonly retirements = new Set<Promise<void>>();
 	private enrollmentQueue = Promise.resolve();
 	private readonly pending = new Map<string, PendingPersistence>();
 	private readonly moving = new Set<string>();
@@ -681,6 +682,26 @@ export class MeshEndpoints {
 		return session.close;
 	}
 
+	/** Sessions enrolled with a transcript path below this canonical directory, which may be gone. */
+	enrolledBelow(directory: string): { sessions: Array<{ id: string; path: string }>; unreadable: string[] } {
+		const sessions: Array<{ id: string; path: string }> = [];
+		const unreadable: string[] = [];
+		const enrollments = join(this.options.meshRoot, "enrollments");
+		if (!existsSync(enrollments)) return { sessions, unreadable };
+		for (const file of readdirSync(enrollments)) {
+			if (!file.endsWith(".json")) continue;
+			const id = file.slice(0, -5);
+			try {
+				const path = readEnrollment(this.options.meshRoot, id).sessionFile;
+				if (path.startsWith(`${directory}${sep}`)) sessions.push({ id, path });
+			} catch (error) {
+				unreadable.push(id);
+				this.options.log(`Mesh session ${id}: enrollment not read: ${redactMeshError(error)}`);
+			}
+		}
+		return { sessions, unreadable };
+	}
+
 	reconcileDeletedChildren(): Promise<void> {
 		if (this.closing || this.refusal) return Promise.resolve();
 		if (this.reconciling) {
@@ -724,6 +745,16 @@ export class MeshEndpoints {
 	}
 
 	async unenroll(sessionId: string, sessionFile: string, ledgerProof?: boolean): Promise<void> {
+		const record = await this.removeRecord(sessionId, sessionFile, ledgerProof);
+		if (record) await this.retireRemoved(record, sessionFile);
+	}
+
+	/** The local half of unenrolling. Pass the returned record to retireRemoved. */
+	async removeRecord(
+		sessionId: string,
+		sessionFile: string,
+		ledgerProof?: boolean,
+	): Promise<EnrollmentRecord | undefined> {
 		const record = await removeEnrollment(
 			this.options.meshRoot,
 			sessionId,
@@ -731,11 +762,23 @@ export class MeshEndpoints {
 			ledgerProof,
 			(record) => this.dropHeldForDeletion(record, ledgerProof ? "deleted child" : "deleted session"),
 		);
-		if (record === "absent") return;
+		if (record === "absent") return undefined;
 		if (record === "mismatch") {
 			this.options.log(`Mesh session ${sessionId}: deleted file is not the enrolled file; inbox unchanged`);
-			return;
+			return undefined;
 		}
+		return record;
+	}
+
+	/** The server half of unenrolling: close the endpoint and remove the inbox. stop() waits for it. */
+	retireRemoved(record: EnrollmentRecord, sessionFile: string): Promise<void> {
+		const retirement = this.retireRemovedOnce(record, sessionFile).finally(() => this.retirements.delete(retirement));
+		this.retirements.add(retirement);
+		return retirement;
+	}
+
+	private async retireRemovedOnce(record: EnrollmentRecord, sessionFile: string): Promise<void> {
+		const { sessionId } = record;
 		const replacement = this.replacements.get(sessionId);
 		if (replacement) {
 			await this.closeSession(sessionId);
@@ -1473,6 +1516,7 @@ export class MeshEndpoints {
 					...handoffs,
 					this.reconciling,
 					...this.enrolling.values(),
+					...this.retirements,
 					...[...this.replacementBegins.values()].map((beginning) => beginning.ready),
 				]),
 				new Promise<void>((resolve) => {

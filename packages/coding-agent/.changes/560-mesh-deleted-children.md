@@ -1,0 +1,1 @@
+- Fixed deleting a saved session leaving its child sessions enrolled in agent messaging ([#560](https://github.com/peterkc/prime-agent/issues/560)).
