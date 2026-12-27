@@ -1,7 +1,8 @@
 import { fork, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { type EventEmitter, once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -16,7 +17,7 @@ import {
 import { createServer } from "node:http";
 import { type AddressInfo, createConnection, createServer as createSocketServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
@@ -96,7 +97,8 @@ async function fixture(
 	const path = join(dir, "daemon", "test.sock");
 	const trace = join(dir, "extension.log");
 	const clipboardImage = options.clipboardImage ? testPng(1, 1) : undefined;
-	const clipboardAddon = join(dir, "clipboard-addon.cjs");
+	const reportWrite = options.stopDialog ? "renameSync" : clipboardImage ? "writeFileSync" : undefined;
+	const workerAddon = join(dir, "worker-addon.cjs");
 
 	const env = {
 		HOME: dir,
@@ -117,6 +119,22 @@ async function fixture(
 	const compactionCommitted = Promise.withResolvers<void>();
 	const switchEntered = Promise.withResolvers<void>();
 	const clipboardEntered = Promise.withResolvers<void>();
+	// Keep the completion even if the worker reports before the test waits.
+	const writtenFiles = new Set<string>();
+	const fileWrites = new EventEmitter();
+	async function waitForFileWrite(matches: (path: string) => boolean, closing?: () => Promise<never>) {
+		for (const path of writtenFiles) if (matches(path)) return path;
+		const written = Promise.withResolvers<string>();
+		function onWrite(path: string) {
+			if (matches(path)) written.resolve(path);
+		}
+		fileWrites.on("written", onWrite);
+		try {
+			return closing ? await Promise.race([written.promise, closing()]) : await written.promise;
+		} finally {
+			fileWrites.off("written", onWrite);
+		}
+	}
 	const calls: string[] = [];
 	const toolLists = new Map<string, string[]>();
 	const promptImages = new Map<string, string[]>();
@@ -178,6 +196,12 @@ async function fixture(
 		}
 		let body = "";
 		for await (const chunk of incoming) body += chunk;
+		if (incoming.url === "/file-written") {
+			writtenFiles.add(body);
+			fileWrites.emit("written", body);
+			response.end();
+			return;
+		}
 		const payload = JSON.parse(body);
 		if (incoming.url?.startsWith("/meridian/")) {
 			routed.push({
@@ -332,7 +356,7 @@ async function fixture(
 	const origin = `http://127.0.0.1:${(provider.address() as AddressInfo).port}`;
 	if (clipboardImage)
 		writeFileSync(
-			clipboardAddon,
+			workerAddon,
 			`
 		const extensions = require("node:module")._extensions;
 		const load = extensions[".node"];
@@ -347,6 +371,27 @@ async function fixture(
 				},
 			};
 		};
+	`,
+		);
+	// A clipboard write lands directly; the held-inputs file lands when writeAtomic renames it.
+	if (reportWrite)
+		appendFileSync(
+			workerAddon,
+			`
+		const fs = require("node:fs");
+		const { basename } = require("node:path");
+		const method = ${JSON.stringify(reportWrite)};
+		const write = fs[method];
+		fs[method] = (...args) => {
+			const result = write(...args);
+			const file = args[${reportWrite === "renameSync" ? 1 : 0}];
+			if (typeof file === "string" && ${reportWrite === "renameSync" ? "/\\.held-inputs\\.json$/" : "/^pi-clipboard-/"}.test(basename(file))) {
+				void fetch(${JSON.stringify(`${origin}/file-written`)}, { method: "POST", body: file })
+					.catch((error) => console.error("Could not report fixture file write:", error));
+			}
+			return result;
+		};
+		require("node:module").syncBuiltinESMExports();
 	`,
 		);
 	writeLocalModel(agent, `${origin}/v1`, [{ id: "echo" }], {
@@ -585,7 +630,7 @@ export default (pi) => {
 						...(clipboardImage && process.platform === "linux" ? { DISPLAY: ":synthetic-clipboard" } : {}),
 					},
 					stdio: ["ignore", "ignore", options.hostedModels ? "pipe" : "inherit", "ipc"],
-					execArgv: clipboardImage ? ["--require", clipboardAddon] : [],
+					execArgv: reportWrite ? ["--require", workerAddon] : [],
 				});
 				const pid = child.pid;
 				if (pid !== undefined) {
@@ -672,6 +717,7 @@ export default (pi) => {
 		releaseCompactionReport,
 		switchEntered: switchEntered.promise,
 		clipboardEntered: clipboardEntered.promise,
+		waitForFileWrite,
 		releaseSwitch,
 		workers,
 	};
@@ -3904,28 +3950,24 @@ it.for(["open queue", "paused queue with held note"] as const)(
 	},
 );
 
-async function pasteFixtureImage(
+function pasteFixtureImage(f: Awaited<ReturnType<typeof fixture>>, window: ReturnType<typeof terminal>, label: string) {
+	return waitForNewClipboardFile(f, window, () => window.send(`${label} \x16`));
+}
+
+function waitForNewClipboardFile(
 	f: Awaited<ReturnType<typeof fixture>>,
 	window: ReturnType<typeof terminal>,
-	label: string,
+	startPaste: () => void,
 ) {
 	const existing = new Set(readdirSync(f.dir));
-	const created = Promise.withResolvers<string>();
-	const watcher = watch(f.dir, () => {
-		const added = readdirSync(f.dir).find((name) => name.startsWith("pi-clipboard-") && !existing.has(name));
-		if (added) created.resolve(join(f.dir, added));
-	});
-	try {
-		window.send(`${label} \x16`);
-		return await Promise.race([
-			created.promise,
+	startPaste();
+	return f.waitForFileWrite(
+		(file) => dirname(file) === f.dir && basename(file).startsWith("pi-clipboard-") && !existing.has(basename(file)),
+		() =>
 			window.exit.then(() => {
 				throw new Error(`Window closed without a new clipboard file: ${window.output()}`);
 			}),
-		]);
-	} finally {
-		watcher.close();
-	}
+	);
 }
 
 it("attaches only images pasted into hosted drafts, including the held queue after reattach", async (ctx) => {
@@ -4601,18 +4643,9 @@ it.for(["target refusal", "source refusal", "target clipboard", "source clipboar
 			]);
 			expect(acceptance).toMatchObject({ success: true });
 			if (refused) await f.send({ type: "abort", activeSessionId: inspectRoot });
-			if (clipboard) {
-				const written = Promise.withResolvers<void>();
-				const watcher = watch(f.dir, () => {
-					if (readdirSync(f.dir).some((name) => name.startsWith("pi-clipboard-"))) written.resolve();
-				});
-				try {
-					f.releaseBeforeStart.resolve();
-					await written.promise;
-				} finally {
-					watcher.close();
-				}
-			}
+			const clipboardPath = clipboard
+				? await waitForNewClipboardFile(f, window, () => f.releaseBeforeStart.resolve())
+				: undefined;
 			if (targetSide) await window.disconnect();
 			hold.mockRestore();
 			emit("message", acceptance);
@@ -4637,11 +4670,10 @@ it.for(["target refusal", "source refusal", "target clipboard", "source clipboar
 				if (targetSide) expect(screen).toContain(own);
 				if (refused) expect(screen).toContain("hold input hook");
 				expect(screen).toContain("pi-clipboard-");
-				const path = readdirSync(f.dir).find((name) => name.startsWith("pi-clipboard-"))!;
 				const kept = [
 					refusedText,
 					targetSide ? own : undefined,
-					clipboard ? `${draft} ${join(f.dir, path)}` : draft,
+					clipboardPath ? `${draft} ${clipboardPath}` : draft,
 				]
 					.filter(Boolean)
 					.join("\n");
@@ -6308,17 +6340,9 @@ it.for(
 	await ui.rendered(question);
 	if (state === "detached") await ui.disconnect();
 	const pause = `${f.root.sessionPath}.held-inputs.json`;
-	const saved = Promise.withResolvers<void>();
-	const written = watch(dirname(pause), () => {
-		if (existsSync(pause)) saved.resolve();
-	});
 	const stopping = f.send({ type: "abort", activeSessionId: f.activeSessionId });
 	void stopping.catch(() => {});
-	try {
-		await saved.promise;
-	} finally {
-		written.close();
-	}
+	await f.waitForFileWrite((file) => file === pause);
 	if (state === "attached") await ui.disconnect();
 	const reopened = terminal(f, f.path);
 	await reopened.rendered(completeWindowRepaint);
