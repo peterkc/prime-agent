@@ -1010,6 +1010,16 @@ still needed, including wiring covered by another entry.
   same fork checks on PRs and landed `next`. Retire each pin or hydrator only
   when that check path gets the same reproducible input without it.
 
+## Review labels on PRs into `next`
+
+- **Files:** `.github/workflows/review-labels.yml`
+- **Reason:** Set `needs-axr`, `needs-agy` and `ready-to-merge` on PRs into
+  `next`, as on fork `main`. The file is an unchanged copy of fork `main`'s.
+  Its `review-gate` job runs only for PRs into `main`.
+- **Kind:** intentional difference.
+- **Removal condition:** Remove when the fork stops using review labels, or when
+  `next` replaces `main` and another workflow sets them.
+
 ## Fork test policy and seeded PR checks
 
 - **Files:** `scripts/check-test-policy.mjs`, `scripts/check-test-policy.test.mjs`,
