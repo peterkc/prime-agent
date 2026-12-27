@@ -198,8 +198,9 @@ import {
 } from "./daemon-socket.js";
 import {
 	acquireDaemonSupervisorOwnership,
-	DaemonShutdownAdmissionError,
+	assertDaemonStartAllowed,
 	isDaemonShutdownAdmissionActive,
+	recordDaemonShutdown,
 	waitForDaemonStartupFence,
 } from "./daemon-supervisor-ownership.js";
 import {
@@ -892,6 +893,8 @@ export class DaemonSupervisor {
 	private agentMessageCanWait = true;
 	private readonly agentMessageTransport: "native" | "cotal";
 	private readonly meshCredentialLifetimeSeconds?: number;
+	/** When this process started, in epoch milliseconds. */
+	private readonly startedAt = performance.timeOrigin;
 	private mesh?: MeshEndpoints;
 	private readonly activeSessionMoves = new Set<string>();
 	private rosterStore?: AgentRoster;
@@ -984,6 +987,7 @@ export class DaemonSupervisor {
 				agentDir,
 				generation: this.generation,
 				appVersion: VERSION,
+				startedAt: this.startedAt,
 			});
 			this.assertSocketLeaseHeld();
 			await prepareDaemonSocketPath(this.socketPath, this.socketLease);
@@ -1015,7 +1019,7 @@ export class DaemonSupervisor {
 			this.assertSupervisorServing();
 			restrictDaemonSocketPath(this.socketPath);
 			// A shutdown that began while the environment loaded may have looked for daemons before this one listened.
-			if (await isDaemonShutdownAdmissionActive(this.socketPath)) throw new DaemonShutdownAdmissionError();
+			await assertDaemonStartAllowed(this.socketPath, this.startedAt);
 			this.assertSupervisorServing();
 			const ownedSessionFiles = new Set(
 				[...this.workers.values()]
@@ -9396,6 +9400,11 @@ export class DaemonSupervisor {
 		await this.idleEvictionSweep?.catch(() => undefined);
 		await this.commitWorkerFate();
 		await this.catalog.stop();
+		if (fate.kind === "archive" && fate.reason === "shutdown") {
+			// Refuses a replacement that already waits for the socket lock. A client can start the next daemon
+			// as soon as this one stops listening, so record the time before that.
+			await this.runCleanupStep("daemon shutdown record", () => recordDaemonShutdown(this.socketPath));
+		}
 		for (const client of this.clients) {
 			client.detachInput();
 			client.socket.end();

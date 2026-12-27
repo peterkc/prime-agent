@@ -1,0 +1,1 @@
+- Fixed a background service that was still starting when a shutdown ended from serving afterwards ([#717](https://github.com/peterkc/prime-agent/issues/717)).

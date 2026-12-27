@@ -74,7 +74,10 @@ function createPaths(): {
 	};
 }
 
-async function acquire(paths: ReturnType<typeof createPaths>, generation = "registry-owner"): Promise<Ownership> {
+async function acquire(
+	paths: ReturnType<typeof createPaths> & { startedAt?: number },
+	generation = "registry-owner",
+): Promise<Ownership> {
 	return acquireDaemonSupervisorOwnership({
 		agentDir: paths.agentDir,
 		appVersion: "test",
@@ -82,6 +85,7 @@ async function acquire(paths: ReturnType<typeof createPaths>, generation = "regi
 		generation,
 		registryDir: paths.registryDir,
 		socketPath: paths.socketPath,
+		startedAt: paths.startedAt,
 	});
 }
 
@@ -405,6 +409,47 @@ describe("daemon supervisor ownership registry", () => {
 			const claim = acquire({ ...paths, socketPath }).then((owner) => owner.release());
 			await expect(claim).rejects.toMatchObject({ code: "daemon_shutdown_in_progress" });
 		}
+	});
+
+	it.each([
+		["an earlier shutdown", (now: number) => JSON.stringify({ all: now - 10, sockets: {} }), true],
+		["a later shutdown", (now: number) => JSON.stringify({ all: now, sockets: {} }), false],
+		["a time in the future", (now: number) => JSON.stringify({ all: now + 60_000, sockets: {} }), true],
+		["an unreadable file", () => "{", true],
+	] as const)("#717 a daemon start after %s in the shutdown record", async (_name, content, allowed) => {
+		const paths = createPaths();
+		mkdirSync(paths.registryDir, { recursive: true, mode: 0o700 });
+		const now = Date.now();
+		writeFileSync(join(paths.registryDir, "last-shutdowns.json"), content(now));
+		const claim = acquire({ ...paths, startedAt: now - 5 }).then((owner) => owner.release());
+		if (allowed) await expect(claim).resolves.toBeUndefined();
+		else await expect(claim).rejects.toMatchObject({ code: "daemon_shutdown_in_progress" });
+	});
+
+	it("#717 a shutdown that cannot save its time still ends, and one that lost its admission saves none", async () => {
+		const paths = createPaths();
+		process.env[registryDirEnv] = paths.registryDir;
+		const admissionPath = join(paths.registryDir, "shutdown-admission.json");
+		const record = join(paths.registryDir, "last-shutdowns.json");
+		const failing = await acquireDaemonShutdownAdmission();
+		mkdirSync(record);
+		await expect(failing.release({ shutdownEnded: true })).rejects.toThrow();
+		expect(existsSync(admissionPath)).toBe(false);
+		rmSync(record, { recursive: true });
+
+		const lost = await acquireDaemonShutdownAdmission();
+		rmSync(admissionPath);
+		await lost.release({ shutdownEnded: true });
+		expect(existsSync(record)).toBe(false);
+	});
+
+	it("#717 an update restart leaves no shutdown record", async () => {
+		const paths = createPaths();
+		process.env[registryDirEnv] = paths.registryDir;
+		const startedAt = Date.now() - 5;
+		await (await acquireDaemonShutdownAdmission()).release();
+		const owner = await acquire({ ...paths, startedAt });
+		await owner.release();
 	});
 
 	it("does not resurrect the shutdown admission when release overtakes an in-flight renew", async () => {

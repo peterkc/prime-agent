@@ -18,6 +18,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, sep } from "node:path";
 import { PassThrough } from "node:stream";
+import lockfile from "proper-lockfile";
 import { expect, it, type MockInstance, vi } from "vitest";
 import { repositorySocketPath } from "../src/cli/repository-daemon.js";
 import { getDaemonLogPath } from "../src/config.js";
@@ -26,6 +27,7 @@ import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/da
 import { direnvLookup } from "../src/modes/daemon/daemon-environment.js";
 import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
+import * as supervisorOwnership from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import {
 	acquireDaemonShutdownAdmission,
 	acquireDaemonSupervisorOwnership,
@@ -99,6 +101,8 @@ interface Fixture {
 		cleanupSupervisorResources(): Promise<void>;
 		shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true } | { kind: "archive" }): Promise<never>;
 		shutdownPromise?: Promise<never>;
+		startedAt: number;
+		updateRestartPhase?: "prepared";
 		loadWorkerDescriptors(): void;
 		adoptOrRecoverWorker(worker: object): Promise<void>;
 		workers: Map<
@@ -775,6 +779,105 @@ it.each([
 		}
 	}),
 );
+
+it.each([
+	["all daemons", "before", false],
+	["this daemon", "before", false],
+	["another daemon", "before", true],
+	["this daemon", "after", true],
+] as const)(
+	"#717 a shutdown of %s that ended before the listener opens (process started %s it, serves: %j)",
+	(target, started, serves) =>
+		fixture(async (f) => {
+			const socket = { "all daemons": undefined, "this daemon": f.socket, "another daemon": `${f.socket}-other` }[
+				target
+			];
+			const listen = f.internals.listen.bind(f.internals);
+			vi.spyOn(f.internals, "listen").mockImplementation(async () => {
+				await (await acquireDaemonShutdownAdmission(socket)).release({ shutdownEnded: true });
+				if (started === "after") f.internals.startedAt = Date.now();
+				await listen();
+			});
+			const failure = await f.start().then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+			expect(failure).toBe(serves ? undefined : "The daemon was shut down while it was starting");
+			expect(existsSync(f.socket)).toBe(serves);
+		}),
+);
+
+it.each([
+	["the shutdown command", false],
+	["the shutdown command of a prepared update", true],
+	["the restart command", true],
+	["an idle exit", true],
+] as const)("#717 a daemon that waits for the socket lock during %s (serves: %j)", (how, serves) =>
+	fixture(async (f) => {
+		await f.start();
+		vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		f.spawn.mockReturnValue({ unref() {} } as ReturnType<typeof childProcesses.spawnHidden>);
+		const waiting = new DaemonSupervisor(f.socket, {
+			defaultSessionConfig: { cwd: f.root, agentDir: f.root, sessionDir: process.env.PRIME_AGENT_SESSION_DIR },
+			descriptorDir: join(f.root, "workers"),
+		});
+		const internals = waiting as unknown as Fixture["internals"];
+		internals.ready.catch(() => undefined);
+		// The old daemon releases its owner record after the socket lock.
+		vi.spyOn(supervisorOwnership, "waitForDaemonStartupFence").mockImplementation(async () => {
+			await f.internals.shutdownPromise;
+		});
+		const outcome = waiting.start().then(
+			() => undefined,
+			(error: Error) => error.message,
+		);
+		try {
+			if (how === "an idle exit") void f.internals.shutdown(0, { kind: "archive" });
+			else {
+				const client = new DaemonClient(f.socket);
+				try {
+					await client.connect();
+					await client.waitForHello();
+					if (how === "the shutdown command of a prepared update") f.internals.updateRestartPhase = "prepared";
+					await client.request({ type: how === "the restart command" ? "restart" : "shutdown" });
+				} finally {
+					client.close();
+				}
+			}
+			expect(await outcome).toBe(serves ? undefined : "The daemon was shut down while it was starting");
+			// It stops before it touches the socket path.
+			expect(internals.preparedSocket).toBe(serves);
+			expect(existsSync(f.socket)).toBe(serves);
+		} finally {
+			await internals.cleanupSupervisorResources();
+		}
+	}),
+);
+
+it("#717 a restart request that follows a shutdown request starts no replacement", () =>
+	fixture(async (f) => {
+		await f.start();
+		vi.spyOn(process, "exit").mockReturnValue(undefined as never);
+		const registry = join(f.root, "owners");
+		// The shutdown needs this guard to record its time.
+		const releaseGuard = await lockfile.lock(registry, { realpath: false, lockfilePath: join(registry, ".guard") });
+		const client = new DaemonClient(f.socket);
+		let shutdown: Promise<unknown> | undefined;
+		try {
+			await client.connect();
+			await client.waitForHello();
+			// Both are open at once: a shutdown that waits for the guard before it starts lets the restart win.
+			shutdown = client.request({ type: "shutdown" }).catch(() => undefined);
+			await client.request({ type: "restart" }).catch(() => undefined);
+		} finally {
+			await releaseGuard();
+			await shutdown;
+			client.close();
+		}
+		await f.internals.shutdownPromise;
+		expect(existsSync(f.socket)).toBe(false);
+		expect(f.spawn.mock.calls.filter(([, args]) => args.includes("--daemon-socket"))).toEqual([]);
+	}));
 
 it("stops the previous generation on SIGTERM after socket preparation but before descriptor load", () =>
 	fixture(async (f) => {

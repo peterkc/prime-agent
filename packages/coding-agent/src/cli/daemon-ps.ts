@@ -621,10 +621,12 @@ export async function runShutdownAll(json: boolean, force: boolean): Promise<voi
 			break;
 	}
 	const admission = await acquireDaemonShutdownAdmission();
+	let shutdownEnded = false;
 	try {
 		await runShutdownAllConverging(json, force, () => admission.assertOrRenew());
+		shutdownEnded = true;
 	} finally {
-		await admission.release();
+		await admission.release({ shutdownEnded });
 	}
 }
 

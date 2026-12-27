@@ -22,6 +22,7 @@ const REGISTRY_LOCK_RETRIES = 500;
 const REGISTRY_LOCK_RETRY_MS = 10;
 const STARTUP_FENCE_POLL_MS = 250;
 const SHUTDOWN_ADMISSION_FILE_NAME = "shutdown-admission.json";
+const LAST_SHUTDOWNS_FILE_NAME = "last-shutdowns.json";
 const SHUTDOWN_ADMISSION_LEASE_MS = 5000;
 const SHUTDOWN_ADMISSION_REFRESH_MS = 1000;
 const SHUTDOWN_ADMISSION_WAIT_MS = 50;
@@ -89,6 +90,14 @@ interface AcquireDaemonSupervisorOwnershipOptions {
 	generation: string;
 	appVersion: string;
 	registryDir?: string;
+	/** Refuses ownership if a shutdown of this socket was recorded after this time (epoch milliseconds). */
+	startedAt?: number;
+}
+
+/** When each socket, or every daemon, was last shut down on request, in epoch milliseconds. */
+interface LastShutdowns {
+	readonly all?: number;
+	readonly sockets: Readonly<Record<string, number>>;
 }
 
 class DaemonSupervisorAlreadyRunningError extends Error {
@@ -297,7 +306,8 @@ class DaemonShutdownAdmission {
 		return true;
 	}
 
-	async release(): Promise<void> {
+	/** `shutdownEnded` also stops daemons that are still starting. An update restart must not set it. */
+	async release(options: { shutdownEnded?: boolean } = {}): Promise<void> {
 		if (this.released) {
 			return;
 		}
@@ -305,8 +315,11 @@ class DaemonShutdownAdmission {
 		await this.renewal.stop();
 		await withDaemonSupervisorRegistryGuard(this.registryDir, () => {
 			const path = shutdownAdmissionPath(this.registryDir);
-			const current = readShutdownAdmission(path);
-			if (current?.token === this.record.token) {
+			if (readShutdownAdmission(path)?.token !== this.record.token) return;
+			try {
+				// Under the same guard as the removal, so a starting daemon sees the admission or this record.
+				if (options.shutdownEnded) recordShutdown(this.registryDir, this.record.socketPath);
+			} finally {
 				rmSync(path, { force: true });
 			}
 		});
@@ -486,6 +499,7 @@ export async function acquireDaemonSupervisorOwnership(
 			if (admission && shutdownAdmissionCovers(admission, record.socketPath)) {
 				throw new DaemonShutdownAdmissionError();
 			}
+			if (options.startedAt !== undefined) assertNotShutDownSince(registryDir, record.socketPath, options.startedAt);
 			for (const directory of listOwnerDirectories(registryDir)) {
 				const owner = readOwnerRecordForScope(directory, (scope) => ownerConflicts(scope, record));
 				if (!owner) {
@@ -679,6 +693,20 @@ export async function isDaemonShutdownAdmissionActive(socketPath?: string): Prom
 			shutdownAdmissionIsActive(admission)
 		);
 	});
+}
+
+/** Refuses a daemon that is starting during a shutdown of its socket, or that started before one ended. */
+export async function assertDaemonStartAllowed(socketPath: string, startedAt: number): Promise<void> {
+	if (await isDaemonShutdownAdmissionActive(socketPath)) throw new DaemonShutdownAdmissionError();
+	const registryDir = defaultDaemonSupervisorRegistryDir();
+	await withDaemonSupervisorRegistryGuard(registryDir, () =>
+		assertNotShutDownSince(registryDir, socketPath, startedAt),
+	);
+}
+
+export async function recordDaemonShutdown(socketPath: string): Promise<void> {
+	const registryDir = defaultDaemonSupervisorRegistryDir();
+	await withDaemonSupervisorRegistryGuard(registryDir, () => recordShutdown(registryDir, socketPath));
 }
 
 export async function persistDaemonStartupFenceFromOwner(
@@ -1048,6 +1076,46 @@ function readShutdownAdmission(path: string): DaemonShutdownAdmissionRecord | un
 			return undefined;
 		}
 		throw error;
+	}
+}
+
+function recordShutdown(registryDir: string, socketPath: string | undefined): void {
+	const last = readLastShutdowns(registryDir);
+	const now = Date.now();
+	writeJsonAtomically(
+		resolve(registryDir, LAST_SHUTDOWNS_FILE_NAME),
+		socketPath === undefined
+			? { ...last, all: now }
+			: { ...last, sockets: { ...last.sockets, [canonicalDaemonSocketPath(socketPath)]: now } },
+	);
+}
+
+function assertNotShutDownSince(registryDir: string, socketPath: string, startedAt: number): void {
+	const last = readLastShutdowns(registryDir);
+	const now = Date.now();
+	// A time in the future means the clock was set back. It must not refuse every start until then.
+	const stopped = [last.all, last.sockets[canonicalDaemonSocketPath(socketPath)]].some(
+		(time) => time !== undefined && time > startedAt && time <= now,
+	);
+	if (stopped) throw new DaemonShutdownAdmissionError("The daemon was shut down while it was starting");
+}
+
+/** An unreadable file counts as no record: it must not keep every daemon from starting. */
+function readLastShutdowns(registryDir: string): LastShutdowns {
+	try {
+		const value = JSON.parse(readFileSync(resolve(registryDir, LAST_SHUTDOWNS_FILE_NAME), "utf8")) as {
+			all?: unknown;
+			sockets?: unknown;
+		} | null;
+		const sockets = value?.sockets && typeof value.sockets === "object" ? Object.entries(value.sockets) : [];
+		return {
+			...(typeof value?.all === "number" ? { all: value.all } : {}),
+			sockets: Object.fromEntries(
+				sockets.filter((entry): entry is [string, number] => typeof entry[1] === "number"),
+			),
+		};
+	} catch {
+		return { sockets: {} };
 	}
 }
 
