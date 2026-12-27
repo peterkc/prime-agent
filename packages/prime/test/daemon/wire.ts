@@ -6,6 +6,7 @@ import { Check } from "typebox/value";
 import {
 	protocol,
 	reply,
+	type TerminalProfile,
 	terminalAttachment,
 	terminalReservation,
 	terminalWindowOutput,
@@ -65,6 +66,7 @@ export async function attachWireWindow(
 export async function nextWireWindow(
 	client: Awaited<ReturnType<typeof wire>>,
 	expected?: { id: string; activeSessionId: string; sessionId: string },
+	profile?: Pick<TerminalProfile, "columns" | "rows" | "kittyProtocolActive" | "trueColor">,
 ) {
 	let reservation: { id: string; bindingId: string; activeSessionId: string } | undefined;
 	for (;;) {
@@ -85,6 +87,7 @@ export async function nextWireWindow(
 				trueColor: true,
 				hyperlinks: false,
 				images: null,
+				...profile,
 			});
 		} else if (Check(reply, frame)) {
 			if (
