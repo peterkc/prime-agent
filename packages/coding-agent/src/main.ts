@@ -437,6 +437,7 @@ async function selectStartupSession(
 	cwd: string,
 	sessionDir: string | undefined,
 	settingsManager: SettingsManager,
+	hosted = false,
 ): Promise<StartupSessionSelection> {
 	if (parsed.fork) {
 		if (parsed.sessionId) {
@@ -470,6 +471,7 @@ async function selectStartupSession(
 				return { type: "session", path: resolved.path };
 
 			case "global": {
+				if (hosted && resolved.cwd && !existsSync(resolved.cwd)) return { type: "session", path: resolved.path };
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 				const shouldFork = await promptConfirm("Fork this session into current directory?");
 				if (!shouldFork) {
@@ -1015,11 +1017,9 @@ async function runMain(
 		parsed.plainOnlyOption ?? (sessionLocation.source === "project settings" ? "project sessionDir" : undefined);
 	const sessionDir = sessionLocation.layout === "flat" ? sessionLocation.path : undefined;
 	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
-	let selectedPlain: StartupSessionSelection | undefined;
 	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
-	// A missing saved cwd stays plain until (e) handles its recovery.
 	else if (launch?.open && parsed.unknownFlags.size === 0) {
-		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager);
+		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager, true);
 		let selected: ReturnType<typeof resolveHostedLaunchTarget>;
 		try {
 			selected = resolveHostedLaunchTarget(selection, cwd, sessionLocation);
@@ -1027,62 +1027,67 @@ async function runMain(
 			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 			process.exit(1);
 		}
-		if (existsSync(selected.cwd)) {
-			const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
-			if (collision) throw new Error(collision);
-			const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
-			let remember = reuseStartupTrust ? startupTrustUpdates : undefined;
-			const files = parsed.fileArgs.length
-				? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
-				: [];
-			// A hosted refusal is terminal: never run the native transcript path after attempting it.
-			return await launch.open({
-				args: parsed,
-				input: files.length || parsed.messages.length ? { files, messages: parsed.messages } : undefined,
-				locations,
-				programResumeToken,
-				...selected,
-				async resolveTrust(resident) {
-					if (parsed.projectTrustOverride !== undefined)
-						return { kind: "explicit", trusted: parsed.projectTrustOverride };
-					if (reuseStartupTrust) return { kind: "choice", trusted: reuseStartupTrust.trusted };
-					if (resident) return;
-					const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-					const extensions = hasTrustRequiringProjectResources(selected.cwd)
-						? await loadStartupTrustExtensions(
-								selected.cwd,
-								SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
-								createEventBus(),
-							)
-						: undefined;
-					const trusted = await decideTrust(
-						selected.cwd,
-						extensions,
-						createProjectTrustContext({
-							cwd: selected.cwd,
-							mode: "interactive",
-							settingsManager: startupSettingsManager,
-							hasUI: true,
-						}),
-						diagnostics,
-						(updates) => {
-							remember = updates;
-						},
-					);
-					writeDiagnosticsToStderr(diagnostics);
-					return { kind: "choice", trusted };
-				},
-				onOpened() {
-					if (remember) trustStore.setMany(remember);
-					remember = undefined;
-				},
-			});
+		if (selected.target.type === "open" && !existsSync(selected.cwd)) {
+			const issue = { sessionCwd: selected.cwd, fallbackCwd: cwd };
+			const choice = await showStartupSelector(
+				startupSettingsManager,
+				formatMissingSessionCwdPrompt(issue),
+				getMissingSessionCwdOptions(issue).filter(({ value }) => value !== "continue"),
+			);
+			if (choice !== "fork") process.exit(0);
+			selected = { cwd: canonicalizePath(cwd), target: { type: "fork", sourcePath: selected.target.path } };
 		}
-		selectedPlain = selection;
+		const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
+		if (collision) throw new Error(collision);
+		const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
+		let remember = reuseStartupTrust ? startupTrustUpdates : undefined;
+		const files = parsed.fileArgs.length
+			? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
+			: [];
+		// A hosted refusal is terminal: never run the native transcript path after attempting it.
+		return await launch.open({
+			args: parsed,
+			input: files.length || parsed.messages.length ? { files, messages: parsed.messages } : undefined,
+			locations,
+			programResumeToken,
+			...selected,
+			async resolveTrust(resident) {
+				if (parsed.projectTrustOverride !== undefined)
+					return { kind: "explicit", trusted: parsed.projectTrustOverride };
+				if (reuseStartupTrust) return { kind: "choice", trusted: reuseStartupTrust.trusted };
+				if (resident) return;
+				const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+				const extensions = hasTrustRequiringProjectResources(selected.cwd)
+					? await loadStartupTrustExtensions(
+							selected.cwd,
+							SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
+							createEventBus(),
+						)
+					: undefined;
+				const trusted = await decideTrust(
+					selected.cwd,
+					extensions,
+					createProjectTrustContext({
+						cwd: selected.cwd,
+						mode: "interactive",
+						settingsManager: startupSettingsManager,
+						hasUI: true,
+					}),
+					diagnostics,
+					(updates) => {
+						remember = updates;
+					},
+				);
+				writeDiagnosticsToStderr(diagnostics);
+				return { kind: "choice", trusted };
+			},
+			onOpened() {
+				if (remember) trustStore.setMany(remember);
+				remember = undefined;
+			},
+		});
 	}
-	let sessionManager = selectedPlain
-		? openStartupSession(selectedPlain, cwd, sessionDir)
-		: await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
 	if (selectedFolderMessage) {
 		console.error(chalk.red(`Error: ${selectedFolderMessage}`));

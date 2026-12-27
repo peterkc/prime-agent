@@ -1585,6 +1585,76 @@ it("pauses the move open budget for the shown target question and drops retired 
 	}
 });
 
+it.each(["still missing", "folder returned", "session replaced"])(
+	"AC-64/107: a second move to recover a missing project (%s)",
+	async (scenario) => {
+		const cwd = join(dir, "removed");
+		const path = join(dir, "target.jsonl");
+		const saved = `${JSON.stringify({ type: "session", id: "target", cwd })}\n`;
+		writeFileSync(path, saved);
+		const sourceWorker = relayChild();
+		const opened = vi.fn((child: ChildProcess, { id, command }: WorkerRequest) => {
+			if (command.type !== "open") return false;
+			const { activeSessionId } = command.descriptor;
+			child.emit("message", {
+				id,
+				success: true,
+				data: { opened: true, endpoint: { activeSessionId, sessionId: "fork-id" } },
+			});
+			return true;
+		});
+		const launch = vi.fn(() => relayChild(undefined, opened)).mockReturnValueOnce(sourceWorker);
+		await start(launch);
+		const source = await openTranscript(transcript("source"));
+		const client = await wire(socketPath());
+		try {
+			const bindingId = await bind(client, source, "source");
+			const target = { path, cwd, sessionId: "target" };
+			await expect(moveFrom(sourceWorker, bindingId, "resume", { type: "import", path })).resolves.toMatchObject({
+				id: "resume",
+				success: false,
+				code: "missing_session_cwd",
+				missingProject: target,
+			});
+			expect(launch).toHaveBeenCalledTimes(1);
+			if (scenario === "folder returned") mkdirSync(cwd);
+			if (scenario === "session replaced") writeFileSync(path, saved.replace('"target"', '"replacement"'));
+			const before = readFileSync(path, "utf8");
+			const fork = moveFrom(sourceWorker, bindingId, "fork", {
+				type: "fork_missing",
+				target,
+				cwd: join(dir, "bogus"),
+			});
+			if (scenario === "still missing") {
+				await Promise.all([
+					finishWireMove(client, "fork", "fork-id"),
+					expect(fork).resolves.toMatchObject({ id: "fork", success: true }),
+				]);
+				expect(opened).toHaveBeenCalledWith(
+					expect.anything(),
+					expect.objectContaining({
+						command: expect.objectContaining({
+							mode: "create",
+							descriptor: expect.objectContaining({ cwd: dir }),
+							launch: { cwd: dir, target: { type: "fork", sourcePath: path } },
+						}),
+					}),
+				);
+			} else {
+				await expect(Promise.race([fork, client.read()])).resolves.toMatchObject({
+					id: "fork",
+					success: false,
+					code: "location_mismatch",
+				});
+				expect(launch).toHaveBeenCalledTimes(1);
+			}
+			expect(readFileSync(path, "utf8")).toBe(before);
+		} finally {
+			client.close();
+		}
+	},
+);
+
 it("refuses picker rename if the selected alias changes under the lease", async () => {
 	const worker = sessionChild();
 	await start(() => worker);

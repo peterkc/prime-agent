@@ -127,6 +127,8 @@ import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
+	type HostedMissingProject,
+	MissingHostedProjectError,
 	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
@@ -517,6 +519,7 @@ export type HostedWindowOperation =
 	| { type: "switch"; targetId: string }
 	| { type: "picker" | "import"; path: string }
 	| { type: "fork"; entryId?: string; position: "before" | "at" }
+	| { type: "fork_missing"; target: HostedMissingProject }
 	| { type: "rename"; name: string }
 	| { type: "rename_file"; path: string; name: string }
 	| { type: "delete_file"; path: string };
@@ -2624,7 +2627,27 @@ export class InteractiveMode {
 		}
 		this.hostedMoving = {};
 		try {
-			await this.options.hosted!.operate(operation);
+			const hosted = this.options.hosted!;
+			try {
+				await hosted.operate(operation);
+			} catch (error) {
+				if (!(error instanceof MissingHostedProjectError)) throw error;
+				const signal = hosted.windowSignal();
+				if (!signal || signal.aborted) return;
+				const issue = { sessionCwd: error.target.cwd, fallbackCwd: this.sessionManager.getCwd() };
+				const choices = getMissingSessionCwdOptions(issue).filter(({ value }) => value !== "continue");
+				const label = await this.showExtensionSelector(
+					formatMissingSessionCwdPrompt(issue),
+					choices.map((option) => option.label),
+					{ signal },
+				);
+				if (signal.aborted) return;
+				if (choices.find((choice) => choice.label === label)?.value !== "fork") {
+					this.showStatus("Session change cancelled.");
+					return;
+				}
+				await hosted.operate({ type: "fork_missing", target: error.target });
+			}
 			const { parkedText } = this.hostedMoving;
 			if (parkedText !== undefined) this.replaceUnchangedHostedDraft(parkedText, "");
 		} catch (error) {

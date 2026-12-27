@@ -667,15 +667,6 @@ it("AC-36: native startup hands read-only session selections to the host before 
 		}
 		expect(openPlain).not.toHaveBeenCalled();
 		expect(create).not.toHaveBeenCalled();
-		open.mockClear();
-		const missingFolder = join(cwd, "missing-folder");
-		const unavailable = join(dir, "unavailable.jsonl");
-		put(unavailable, JSON.stringify({ type: "session", version: 3, id: "unavailable", cwd: missingFolder }));
-		const resolveUnavailable = vi.spyOn(SessionManager, "findById").mockImplementationOnce(() => unavailable);
-		await expect(main(["--session-id", "unavailable"], { interactiveLaunch: { open } })).rejects.toBe(writerReached);
-		expect(resolveUnavailable).toHaveBeenCalledExactlyOnceWith(cwd, "unavailable", sessions);
-		expect(openPlain).toHaveBeenCalledExactlyOnceWith(unavailable, sessions);
-		expect(open).not.toHaveBeenCalled();
 	} finally {
 		restoreTty();
 	}
@@ -1774,24 +1765,67 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		);
 	});
 
-	it("AC-44: a missing project still uses the plain recovery route without daemon contact", async () => {
-		const daemon = await watchDaemonContact();
-		const env = { ...writerEnv(join(dir, "sessions")), ...daemon.env };
-		const path = join(dir, "saved.jsonl");
-		put(path, `${JSON.stringify({ type: "session", id: "saved", version: 3, cwd: join(dir, "no-project") })}\n`);
-		const result = launchInteractiveSteps(
-			["--session", path],
-			[
-				["Session cwd does not exist", "\r"],
-				["Press ctrl+o to show full startup help", "/quit\r"],
-			],
-			env,
-		);
-		await daemon.expectUnused();
-		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
-		expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
-		expect(result.stdout).toContain("Session cwd does not exist");
-	});
+	it.each(["fork", "fork by ID", "cancel", "plain"] as const)(
+		"AC-44/107: packaged missing project: %s",
+		async (choice) => {
+			const fixture = launchInputFixture();
+			const forking = choice === "fork" || choice === "fork by ID";
+			const path = join(dir, choice === "fork by ID" ? "sessions" : "", "saved.jsonl");
+			const cwd = join(realpathSync(dir), "project");
+			const savedCwd = join(dir, "no-project");
+			const before = [
+				{ type: "session", id: "saved", version: 3, cwd: savedCwd },
+				{
+					type: "session_info",
+					id: "named",
+					parentId: null,
+					name: "saved name",
+					timestamp: new Date(0).toISOString(),
+				},
+			]
+				.map((row) => `${JSON.stringify(row)}\n`)
+				.join("");
+			put(path, before);
+			const daemon = forking ? undefined : await watchDaemonContact();
+			const env = { ...fixture.env, ...daemon?.env };
+			if (forking) startDaemon(env);
+			const result = launchInteractiveSteps(
+				[
+					...fixture.args,
+					"--session",
+					choice === "fork by ID" ? "saved" : path,
+					...(choice === "plain" ? ["--no-mcp"] : []),
+					...(forking ? ["--thinking", "low", "fork input"] : []),
+				],
+				[
+					["Cancel", forking ? "\r" : "\x1b[B".repeat(choice === "plain" ? 2 : 1) + "\r"],
+					...(forking ? [["launch answer 1", "/quit\r"] as const] : []),
+				],
+				env,
+			);
+			expect(result.stdout).toContain(`Session cwd does not exist: ${savedCwd}`);
+			expect(result.stdout).toContain(`Fork into ${cwd}`);
+			if (choice === "plain") expect(result.stdout).toContain(`Continue in ${cwd}`);
+			else expect(result.stdout).not.toContain(`Continue in ${cwd}`);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			expect(readFileSync(path, "utf8")).toBe(before);
+			if (daemon) {
+				await daemon.expectUnused();
+				expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
+				return;
+			}
+			const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+			expect(sessions).toMatchObject([{ cwd, sessionPath: expect.not.stringMatching(/saved\.jsonl$/) }]);
+			expect(sessions[0].name).toBeUndefined();
+			successful(["daemon", "wait", sessions[0].activeSessionId], env);
+			const fork = SessionManager.open(sessions[0].sessionPath);
+			expect(fork.getHeader()).toMatchObject({ cwd, parentSession: path, rlmDepth: 0 });
+			expect(fork.getSessionId()).not.toBe("saved");
+			expect(fixture.events()).toEqual([
+				{ kind: "request", text: "fork input", images: [], model: "original", reasoning: "low" },
+			]);
+		},
+	);
 
 	it("AC-44: a plain opt-out preserves launch text and image without daemon contact", async () => {
 		const daemon = await watchDaemonContact();

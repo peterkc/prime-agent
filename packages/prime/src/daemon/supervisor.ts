@@ -16,8 +16,10 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	assertValidSessionId,
+	type HostedMissingProject,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	MissingHostedProjectError,
 	readSessionHeader as readNativeSessionHeader,
 	resolveLocations,
 	resolveProjectLocation,
@@ -1058,6 +1060,34 @@ export async function supervise(
 		if (!statSync(path).isFile()) throw new DaemonError("invalid_session", "Target is not a session file");
 		return readSessionHeader(path);
 	}
+	function checkMoveProject(
+		path: string,
+		sessionId: string,
+		cwd?: string,
+		activeSessionId?: string,
+	): asserts cwd is string {
+		const project = cwd ? statSync(cwd, { throwIfNoEntry: false }) : undefined;
+		if (cwd && !project) throw new MissingHostedProjectError({ path, cwd, sessionId, activeSessionId });
+		if (!project?.isDirectory())
+			throw new DaemonError("invalid_session", `Target session project is not available: ${cwd ?? path}`);
+	}
+	function checkMissingProject(target: HostedMissingProject) {
+		const path = canonicalSessionPath(target.path);
+		const owner = transcriptOwner(path);
+		const header = checkedSession(path);
+		const project = owner?.descriptor.cwd ?? header.cwd;
+		if (
+			path !== target.path ||
+			header.sessionId !== target.sessionId ||
+			project !== target.cwd ||
+			owner?.descriptor.activeSessionId !== target.activeSessionId
+		)
+			throw new DaemonError("location_mismatch", "The saved session changed before the fork");
+		if (owner && (owner.attachment || owner.closing || owner.removing || owner.retiring))
+			throw new DaemonError("command_not_dispatched", "Target session is not available");
+		if (statSync(target.cwd, { throwIfNoEntry: false }))
+			throw new DaemonError("location_mismatch", `Target session project is available again: ${target.cwd}`);
+	}
 	async function launchNativeWindow(command: LaunchCommand, socket: Socket, id: string) {
 		assertSocketOpen(socket);
 		if (attachments.has(socket))
@@ -1235,12 +1265,13 @@ export async function supervise(
 					checkedSession(candidate.descriptor.sessionPath).sessionId;
 				assertTargetIdentity(candidate, sessionId, "before");
 				// One-shot create --session may run from a folder other than the transcript's original cwd.
+				checkMoveProject(
+					canonicalSessionPath(candidate.descriptor.sessionPath),
+					sessionId,
+					candidate.descriptor.cwd,
+					candidate.descriptor.activeSessionId,
+				);
 				resolveProjectLocation(locations.project, candidate.descriptor.cwd);
-				if (!statSync(candidate.descriptor.cwd, { throwIfNoEntry: false })?.isDirectory())
-					throw new DaemonError(
-						"invalid_session",
-						`Target session project is not available: ${candidate.descriptor.cwd}`,
-					);
 				await source.worker.send({
 					type: "before_switch",
 					bindingId,
@@ -1264,11 +1295,7 @@ export async function supervise(
 				const path = pickerPath ?? canonicalSessionPath(resolve(cwd, operation.path));
 				assertUnownedSessionPath(path);
 				const header = checkedSession(path);
-				if (!header.cwd || !statSync(header.cwd, { throwIfNoEntry: false })?.isDirectory())
-					throw new DaemonError(
-						"invalid_session",
-						`Target session project is not available: ${header.cwd ?? path}`,
-					);
+				checkMoveProject(path, header.sessionId, header.cwd);
 				const checkedHeader = { sessionId: header.sessionId, cwd: resolve(header.cwd) };
 				resolveProjectLocation(locations.project, checkedHeader.cwd);
 				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
@@ -1280,6 +1307,21 @@ export async function supervise(
 				));
 				target = created;
 				imported = true;
+			} else if (operation.type === "fork_missing") {
+				checkMissingProject(operation.target);
+				const path = operation.target.path;
+				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
+				assertAttachment(source);
+				checkMissingProject(operation.target);
+				const forkCwd = canonicalSessionPath(cwd);
+				({ root: created } = await createRoot(
+					{ type: "create", cwd: forkCwd },
+					{
+						launch: { cwd: forkCwd, target: { type: "fork", sourcePath: path } },
+					},
+					window,
+				));
+				target = created;
 			} else if (operation.type === "fork") {
 				// The fork projection comes from the bound worker, not from the public SDK request.
 				const fork = (await source.worker.send({
@@ -1315,7 +1357,7 @@ export async function supervise(
 			};
 			const notice = imported
 				? "Imported the original session file in place. No copy was made."
-				: operation.type === "fork"
+				: operation.type === "fork" || operation.type === "fork_missing"
 					? "Forked into an unnamed session."
 					: "Session changed.";
 			if (movedDraft.text) {

@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import {
 	getDaemonSocket,
+	type HostedMissingProject,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	MissingHostedProjectError,
 	type ResolvedLocations,
 	readSelectedSettingsSessionDir,
 	resolveLocations,
@@ -129,8 +131,10 @@ export function decodeCommand(frame: unknown): { id: string; command: Command; l
 }
 export type Reply =
 	| { id: string; success: true; data: unknown }
-	| { id: string; success: false; code: string; error: string };
+	| { id: string; success: false; code: string; error: string; missingProject?: HostedMissingProject };
 export function failure(id: string, error: unknown): Extract<Reply, { success: false }> {
+	if (error instanceof MissingHostedProjectError)
+		return { id, success: false, code: "missing_session_cwd", error: error.message, missingProject: error.target };
 	return {
 		id,
 		success: false,

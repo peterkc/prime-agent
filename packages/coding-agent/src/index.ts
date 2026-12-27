@@ -320,6 +320,7 @@ export {
 	createWriteTool,
 	type PromptTemplate,
 } from "./core/sdk.ts";
+export { type HostedMissingProject, MissingHostedProjectError } from "./core/session-cwd.ts";
 export {
 	assertValidSessionId,
 	type BranchSummaryEntry,

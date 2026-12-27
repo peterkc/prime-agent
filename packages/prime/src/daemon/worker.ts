@@ -16,6 +16,7 @@ import {
 	type HostedWindowOperation,
 	hasTrustRequiringProjectResources,
 	InteractiveMode,
+	MissingHostedProjectError,
 	ModelRuntime,
 	ProjectTrustStore,
 	type ResolvedLocations,
@@ -1207,6 +1208,8 @@ export async function serveWorker(channel: WorkerChannel) {
 		(reply) => {
 			const waiter = pending.get(reply.id);
 			if (reply.success) waiter?.resolve(reply.data);
+			else if (reply.code === "missing_session_cwd" && reply.missingProject)
+				waiter?.reject(new MissingHostedProjectError(reply.missingProject));
 			else waiter?.reject(new DaemonError(reply.code, reply.error));
 		},
 		(relay) => {

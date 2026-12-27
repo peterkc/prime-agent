@@ -887,8 +887,9 @@ still needed, including wiring covered by another entry.
   interactive editor and pickers report a refused write instead of exiting or
   showing an unsaved name or label. A replacement refused before teardown keeps
   the current session and draft. A failed replacement after teardown is fatal.
-  This includes choosing to continue or fork when /import or /resume finds a
-  missing folder.
+  In plain Pi, this includes choosing to continue or fork when `/import` or
+  `/resume` finds a missing folder. Hosted launches and window moves offer only
+  Fork and Cancel; an explicit plain route such as `--no-mcp` keeps all three choices.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
   A failure in the session's own agent-event handling, including a throwing
@@ -1317,9 +1318,10 @@ still needed, including wiring covered by another entry.
 - **Removal condition:** Remove when pi's built-in MCP integration watches MCP
   Events on stdio servers and hands each occurrence to the session as input.
 
-## Stage 2e: native interactive launch routing (D5)
+## Stage 2e: native interactive launch routing (D5, D7)
 
 - **Files:**
+  - `packages/coding-agent/src/core/session-cwd.ts`
   - `packages/coding-agent/src/cli/args.ts`
   - `packages/coding-agent/src/cli/file-processor.ts`
   - `packages/coding-agent/src/cli/initial-message.ts`
@@ -1335,6 +1337,9 @@ still needed, including wiring covered by another entry.
   extension flags and diagnostics. The hosted window reuses the native file
   reader, prompt composition and admission after commit. A user stop ends the
   launch sequence; the existing input controller still owns admitted prompts.
+  The hosted missing-folder offer reuses the native selector without Continue.
+  A window sends a separate move only after Fork; the supervisor checks the
+  original folder again, using the launch fork path without writing the source.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when Pi exposes the same pre-transcript launch
-  decision and post-commit input handling.
+  decision, post-commit input handling, and fork-only hosted recovery.

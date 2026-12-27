@@ -5119,32 +5119,95 @@ it("refuses a hosted extension's three replacement APIs before their callbacks",
 	await window.rendered("answer-continues after extension refusal");
 });
 
-it("refuses a picker file whose original folder is missing before opening it", async (ctx) => {
-	const f = await fixture(ctx);
-	const old = importTranscript(f, () => {});
-	const path = join(dirname(f.root.sessionPath), "missing-project.jsonl");
-	const rows = old.bytes.trimEnd().split("\n");
-	rows[0] = JSON.stringify({ ...JSON.parse(rows[0]), cwd: join(f.dir, "removed-project") });
-	writeFileSync(path, `${rows.join("\n")}\n`);
-	SessionManager.open(path).appendSessionInfo("missing project picker target");
-	const before = readFileSync(path, "utf8");
-	const window = terminal(f, f.path);
-	await window.rendered("answer-saved");
-	window.send("/resume\r");
-	await window.rendered("Resume Session");
-	const opened = window.output().length;
-	window.send("\t");
-	// Current can still paint after Tab; only All lists each session's project folder.
-	await window.rendered(/missing project picker target[^\r\n]*removed-project/, opened);
-	await window.rendered("◉ All", opened);
-	window.send("missing project picker target\r");
-	await window.rendered(/Target session project is not available|Imported the original session file/);
-	expect(window.output()).toContain("Target session project is not available");
-	expect(readFileSync(path, "utf8")).toBe(before);
-	expect(f.workers.size).toBe(1);
-	window.send("continues after missing folder\r");
-	await window.rendered("answer-continues after missing folder");
-});
+it.for(["picker", "resume ID", "import", "cancel", "lost", "failed fork"] as const)(
+	"AC-64/107: a saved target whose project folder is missing (%s)",
+	async (scenario, ctx) => {
+		const f = await fixture(ctx);
+		const cwd = join(f.dir, "removed-project");
+		const name = "missing project target";
+		const old = importTranscript(f, (entry) => {
+			if (entry.type === "message" && entry.message.role === "assistant")
+				entry.message.content = [{ type: "text", text: "missing-project history" }];
+		});
+		const path = join(dirname(f.root.sessionPath), "missing-project.jsonl");
+		const rows = old.bytes.trimEnd().split("\n");
+		rows[0] = JSON.stringify({ ...JSON.parse(rows[0]), cwd });
+		writeFileSync(path, `${rows.join("\n")}\n`);
+		SessionManager.open(path).appendSessionInfo(name);
+		let target: Descriptor | undefined;
+		if (scenario === "resume ID") {
+			mkdirSync(cwd);
+			target = (await f.send({ type: "create", cwd, sessionPath: path })) as Descriptor;
+			rmSync(cwd, { recursive: true });
+		}
+		// A readable header offers recovery; the fork's body reader refuses corrupt history.
+		if (scenario === "failed fork") appendFileSync(path, "not-json\n");
+		const before = readFileSync(path, "utf8");
+		const list = () => f.send({ type: "list" }) as Promise<{ sessions: Descriptor[] }>;
+		const roster = (await list()).sessions;
+		let window = terminal(f, f.path);
+		await window.rendered("answer-saved");
+		const asked = window.output().length;
+		if (target) window.send(`/resume ${target.activeSessionId}\r`);
+		else if (scenario === "picker" || scenario === "cancel" || scenario === "lost") {
+			window.send("/resume\r");
+			await window.rendered("Resume Session", asked);
+			const opened = window.output().length;
+			window.send("\t");
+			await window.rendered(/missing project target[^\r\n]*removed-project/, opened);
+			await window.rendered("◉ All", opened);
+			window.send(`${name}\r`);
+		} else {
+			window.send(`/import "${path}"\r`);
+			await window.rendered("Replace current session with", asked);
+			window.send("\r");
+		}
+		await window.rendered(/Fork into |Target session project is not available/, asked);
+		expect(window.output().slice(asked)).toContain(`Session cwd does not exist: ${cwd}`);
+		await window.rendered("Cancel", asked);
+		expect(window.output().slice(asked)).not.toContain("Continue in ");
+		expect((await list()).sessions).toEqual(roster);
+		const chosen = window.output().length;
+		if (scenario === "lost") {
+			const worker = f.workers.values().next().value!;
+			const detached = Promise.withResolvers<void>();
+			const send = worker.send.bind(worker);
+			const observer = vi.spyOn(worker, "send").mockImplementation((message, ...args) => {
+				if ((message as WorkerRequest).command?.type === "detach") detached.resolve();
+				return send(message, ...args);
+			});
+			try {
+				await window.disconnect();
+				await whileWorkersLive(detached.promise, "lost window detached", worker);
+			} finally {
+				observer.mockRestore();
+			}
+			window = terminal(f, f.path);
+			await window.rendered("answer-saved");
+		} else window.send(scenario === "cancel" ? "\x1b[B\r" : "\r");
+		if (scenario === "cancel" || scenario === "lost" || scenario === "failed fork") {
+			if (scenario === "failed fork") await window.rendered("Invalid session JSON", chosen);
+			if (scenario === "cancel") await window.rendered("Session change cancelled.", chosen);
+			window.send("continues after missing folder\r");
+			await window.rendered("answer-continues after missing folder");
+			expect((await list()).sessions).toEqual(roster);
+		} else {
+			await window.rendered("Forked into an unnamed session", chosen);
+			await window.rendered("missing-project history", chosen);
+			const { sessions } = await list();
+			expect(sessions).toHaveLength(roster.length + 1);
+			expect(sessions.slice(0, roster.length)).toEqual(roster);
+			const fork = sessions.at(-1)!;
+			expect(fork).toMatchObject({ cwd: f.root.cwd });
+			expect(fork.name).toBeUndefined();
+			expect(fork.sessionPath).not.toBe(path);
+			const copy = SessionManager.open(fork.sessionPath);
+			expect(copy.getHeader()).toMatchObject({ parentSession: path, rlmDepth: 0 });
+			expect(copy.getSessionId()).not.toBe(old.sessionId);
+		}
+		expect(readFileSync(path, "utf8")).toBe(before);
+	},
+);
 
 it("refuses a conflicting rename and a move to a target with another answering window", async (ctx) => {
 	const f = await fixture(ctx);
