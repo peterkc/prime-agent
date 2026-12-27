@@ -220,7 +220,7 @@ Precedence, lowest first: core defaults, `discover.defaults`, response fields, `
 
 Discovery keeps configured headers, including an explicit `Authorization`. It adds `Authorization: Bearer <key>` only when a key resolves and no Authorization header exists. With no key, it generates none. Keys use the same stored-auth-first resolution as inference, then `apiKey`. Command keys run on refresh, and an unset environment name is used as a literal.
 
-Requests have a five-second limit. A successful list is reused for 300 seconds for the same settings and resolved key. A failure logs one warning with the provider and failure kind, without credentials or response content, and keeps the last successful list for those settings and key. Settings or key changes drop the old list; late replies cannot restore it. Providers without `discover` send no discovery request.
+Providers are asked at the same time, and requests have a five-second limit. A successful list is reused for 300 seconds for the same settings and resolved key. A failure logs one warning with the provider and failure kind, without credentials or response content, and keeps the last successful list for those settings and key. The provider is then skipped for 30 seconds, unless its settings or key change. A key or header that cannot be resolved is tried again on every refresh. Settings or key changes drop the old list; late replies cannot restore it. Providers without `discover` send no discovery request.
 
 ## Model Configuration
 

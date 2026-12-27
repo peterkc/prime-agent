@@ -438,6 +438,96 @@ describe("ModelRegistry", () => {
 				expect(warn.mock.calls).toEqual([["Provider discovery: model discovery failed (HTTP 500)"]]);
 			},
 		);
+		it("starts every provider's discovery without waiting for another one", async () => {
+			const provider = (name: string) => ({
+				baseUrl: `https://${name}.example.com/v1`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			writeRawModelsJson({ slow: provider("slow"), broken: provider("broken"), fast: provider("fast") });
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			let releaseSlow!: (response: Response) => void;
+			let fastRequested!: () => void;
+			const slowResponse = new Promise<Response>((resolve) => {
+				releaseSlow = resolve;
+			});
+			const fastStarted = new Promise<void>((resolve) => {
+				fastRequested = resolve;
+			});
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url === "https://slow.example.com/v1/models") return slowResponse;
+				if (url === "https://broken.example.com/v1/models") throw new Error("unreachable");
+				if (url === "https://fast.example.com/v1/models") {
+					fastRequested();
+					return new Response(JSON.stringify({ data: [{ id: "fast-model" }] }));
+				}
+				return new Response(null, { status: 404 });
+			});
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const refresh = registry.refreshAvailableModels();
+			await fastStarted;
+			releaseSlow(new Response(JSON.stringify({ data: [{ id: "slow-model" }] })));
+			await refresh;
+			expect(registry.find("slow", "slow-model")).toBeDefined();
+			expect(registry.find("fast", "fast-model")).toBeDefined();
+			expect(getModelsForProvider(registry, "broken")).toEqual([]);
+		});
+		it("skips a failed provider for 30 seconds, then asks it again", async () => {
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1000000);
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			configure();
+			respond = (response) => {
+				response.statusCode = 500;
+				response.end();
+			};
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1029999);
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(1);
+			expect(warn).toHaveBeenCalledTimes(1);
+			clock.mockReturnValue(1030000);
+			respond = (response) => response.end(JSON.stringify(catalog));
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
+		it.each(["key", "settings"])("asks a failed provider again at once after a %s change", async (change) => {
+			vi.spyOn(Date, "now").mockReturnValue(1000000);
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			vi.stubEnv("DISCOVERY_TEST_KEY", "key-one");
+			configure({ apiKey: "DISCOVERY_TEST_KEY" });
+			respond = (response) => {
+				response.statusCode = 401;
+				response.end();
+			};
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			respond = (response) => response.end(JSON.stringify(catalog));
+			if (change === "key") vi.stubEnv("DISCOVERY_TEST_KEY", "key-two");
+			else configure({ apiKey: "DISCOVERY_TEST_KEY", discover: { defaults: { maxTokens: 777 } } });
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
+		it("keeps the last discovered models while a failed provider is skipped", async () => {
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1000000);
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			configure();
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1300000);
+			respond = (response) => {
+				response.statusCode = 500;
+				response.end();
+			};
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1300001);
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
 	});
 
 	describe("baseUrl override (no custom models)", () => {
