@@ -236,7 +236,8 @@ export class AgentCronJobStore {
 		if (!path) {
 			return [];
 		}
-		return withCronJobsStateLocks([path], () => {
+		return withCronJobsStateLocks([path], (locked) => {
+			if (!locked.has(path)) return [];
 			const state = roundTripJobsState(this.readState(path));
 			const recovered: AgentCronJob[] = [];
 			if (state.dispatches.length > 0) {
