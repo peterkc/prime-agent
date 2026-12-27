@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import { acquireSessionDeleteLeases, deleteSessionFile } from "../src/core/session-file-actions.js";
 import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
+import { getDeletableSessionArtifactPath, getSessionArtifactPathForFile } from "../src/core/session-manager.js";
 
 const hooks = vi.hoisted(() => ({ beforeRemove: undefined as undefined | (() => Promise<void>) }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -104,6 +105,18 @@ describe("deleteSessionFile removes the session artifact directory", () => {
 			expect(existsSync(other)).toBe(true);
 		},
 	);
+
+	it.each(["other..jsonl", " .jsonl"])("keeps the artifact folder of %j on Windows only (#695)", (name) => {
+		const sessionPath = join(root, "sessions", name);
+		const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+		try {
+			expect(getDeletableSessionArtifactPath(sessionPath)).toBeUndefined();
+			platform.mockReturnValue("linux");
+			expect(getDeletableSessionArtifactPath(sessionPath)).toBe(getSessionArtifactPathForFile(sessionPath));
+		} finally {
+			platform.mockRestore();
+		}
+	});
 
 	it("succeeds when the session has no artifact directory", async () => {
 		const sessionsDir = join(root, "sessions");

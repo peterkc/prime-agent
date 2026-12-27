@@ -420,6 +420,8 @@ export function getSessionArtifactPathForFile(sessionFile: string, sessionId?: s
  */
 export function getDeletableSessionArtifactPath(sessionFile: string): string | undefined {
 	const artifacts = getSessionArtifactPathForFile(sessionFile);
+	// Windows can drop a trailing dot or space, which would lead to another folder.
+	if (process.platform === "win32" && /[. ]$/.test(artifacts)) return undefined;
 	return dirname(artifacts) === getSessionArtifactsRoot(dirname(sessionFile)) ? artifacts : undefined;
 }
 
