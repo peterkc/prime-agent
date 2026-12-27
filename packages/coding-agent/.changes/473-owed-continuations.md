@@ -1,0 +1,1 @@
+- Fixed one-shot runs finishing while a nested subagent or an active goal still had a continuation waiting, or while input was paused, and `rlm.collect` returning an old answer while the subagent's quality gate was running ([#473](https://github.com/peterkc/prime-agent/issues/473)).

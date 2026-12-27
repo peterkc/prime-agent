@@ -39,6 +39,7 @@ import { SessionManager } from "../../src/core/session-manager.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import { createIpythonTool, IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
+import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
 import {
 	createInteractiveModeLocalSessionHost,
@@ -1093,6 +1094,42 @@ describe("AgentSession goals", () => {
 			} finally {
 				h.cleanup();
 			}
+		}
+	});
+
+	it("peterkc/prime-agent#473 resumes a held goal before a one-shot run returns", async () => {
+		const h = await createHarness({ persistSession: true });
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(h, child);
+		expect(h.session.registerRlmChildSession("worker", child.session)).toBe(true);
+		const started = createDeferred();
+		const release = createDeferred();
+		child.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Finished the retained turn without replying.");
+			},
+		]);
+		const childTurn = child.session.promptAndWait("Do a follow-up task.", { source: "extension" });
+		try {
+			await started.promise;
+			await startConfirmedGoal(h, "finish the artifact", 2, [
+				fauxAssistantMessage("Waiting for the child."),
+				fauxAssistantMessage("Continued the goal."),
+			]);
+			await h.session.waitForIdle();
+			expect(getAssistantTexts(h)).toContain("Waiting for the child.");
+			expect(h.session.goalState.status).toBe("active");
+			release.resolve();
+			await childTurn;
+			await child.session.waitForIdle();
+
+			await waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
+			expect(getAssistantTexts(h)).toContain("Continued the goal.");
+		} finally {
+			release.resolve();
+			await childTurn;
 		}
 	});
 
