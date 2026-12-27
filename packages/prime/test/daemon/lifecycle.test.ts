@@ -24,11 +24,13 @@ import {
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
 	ModelRuntime,
+	ProjectTrustStore,
 	resolveLocations,
 	SessionManager,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
+import { CotalMesh } from "../../src/daemon/cotal.ts";
 import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
@@ -42,6 +44,7 @@ type Root = Descriptor & { workerPid: number };
 
 async function localModel(agent: string) {
 	const calls: string[] = [];
+	const requestedModels: string[] = [];
 	let releasePlain!: () => void;
 	const plainCanAnswer = new Promise<void>((resolve) => {
 		releasePlain = resolve;
@@ -53,7 +56,9 @@ async function localModel(agent: string) {
 	const server = createServer(async (req, res) => {
 		let body = "";
 		for await (const piece of req) body += piece;
-		const last = JSON.parse(body).messages.at(-1).content;
+		const payload = JSON.parse(body);
+		const last = payload.messages.at(-1).content;
+		requestedModels.push(payload.model);
 		const text = typeof last === "string" ? last : last[0].text;
 		calls.push(text);
 		if (text === "hold") {
@@ -79,6 +84,7 @@ async function localModel(agent: string) {
 	);
 	return {
 		calls,
+		requestedModels,
 		held,
 		releasePlain,
 		async close() {
@@ -850,6 +856,293 @@ it("#254: a saved Bash notice is not replayed after stop and resume", async (ctx
 });
 
 const wait = (activeSessionId: string) => request({ type: "wait_for_idle", activeSessionId });
+
+describe("native launch worker", () => {
+	async function launchFixture() {
+		const locations = resolveLocations();
+		const modelRuntime = await ModelRuntime.create({
+			authPath: locations.files.auth.path,
+			modelsPath: locations.files.models.path,
+		});
+		const descriptor = { activeSessionId: randomUUID(), cwd: f.dir, sessionPath: join(f.dir, "launch.jsonl") };
+		return {
+			descriptor,
+			open: (
+				options: Pick<Parameters<typeof openHostedSession>[0], "launch" | "mesh"> & {
+					mode: "create" | "import" | "reopen";
+				},
+			) =>
+				withResolvedLocations(locations, () =>
+					openHostedSession({ descriptor, agentDir: f.agent, modelRuntime, ...options }),
+				),
+		};
+	}
+
+	it.each(["long", "blank", "malformed prefix", "damaged body"] as const)(
+		"AC-40: checks a %s launch transcript under its lease",
+		async (kind) => {
+			const { descriptor, open } = await launchFixture();
+			const path = descriptor.sessionPath;
+			const header = JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "selected",
+				cwd: f.dir,
+				timestamp: new Date().toISOString(),
+			});
+			const info = JSON.stringify({
+				type: "session_info",
+				id: "name",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				name: "Kept name",
+			});
+			const named = kind === "long" || kind === "blank";
+			const prefix =
+				kind === "long"
+					? `${header.padEnd(64 * 1024)}\n`
+					: kind === "blank"
+						? `\n${header}\n`
+						: kind === "malformed prefix"
+							? `not JSON\n${header}\n`
+							: `${header}\nbad body\n`;
+			const before = `${prefix}${info}\n`;
+			writeFileSync(path, before);
+			const root = join(f.dir, "mesh");
+			const owner = {};
+			const cotal = named
+				? new CotalMesh(
+						{
+							kind: "cotal",
+							meshRoot: root,
+							config: { space: "fixture", server: "nats://127.0.0.1:1" },
+							followUp: false,
+						},
+						f.path,
+					)
+				: undefined;
+			const mesh = cotal && {
+				root,
+				register: (session: Parameters<CotalMesh["register"]>[0]) => cotal.register(session, owner, async () => {}),
+				close: (id: string) => cotal.remove(id, owner),
+				delete: async () => {},
+				send: async () => {
+					throw new Error("Unexpected message");
+				},
+			};
+			const opened = open({
+				mode: "import",
+				launch: { cwd: f.dir, target: { type: "open", path, sessionId: "selected" } },
+				mesh,
+			});
+			if (!named) {
+				await expect(opened).rejects.toThrow(`at ${path}:${kind === "malformed prefix" ? 1 : 2}`);
+			} else {
+				const hosted = await opened;
+				try {
+					expect(hosted.session.sessionId).toBe("selected");
+					expect(hosted.session.sessionManager.getCwd()).toBe(f.dir);
+					expect(hosted.session.sessionName).toBe("Kept name");
+					expect(cotal?.reason).toMatch(kind === "long" ? /Enrollment transcript identity mismatch/ : /JSON/);
+					expect(existsSync(join(root, "enrollments", "selected.json"))).toBe(false);
+				} finally {
+					await hosted.close("delete");
+				}
+			}
+			expect(readFileSync(path, "utf8")).toBe(before);
+		},
+	);
+
+	it.each(["absent", "empty"] as const)("AC-41: opens an exact ID at an %s explicit path", async (kind) => {
+		const { descriptor, open } = await launchFixture();
+		const path = descriptor.sessionPath;
+		if (kind === "empty") writeFileSync(path, "");
+		const hosted = await open({
+			mode: "create",
+			launch: { cwd: f.dir, target: { type: "create", path, sessionId: "native-id" } },
+		});
+		try {
+			expect(hosted.current().endpoint).toMatchObject({
+				sessionId: "native-id",
+				activeSessionId: descriptor.activeSessionId,
+			});
+			expect(JSON.parse(readFileSync(path, "utf8").split("\n")[0]!)).toMatchObject({
+				id: "native-id",
+				cwd: f.dir,
+				rlmDepth: 0,
+			});
+		} finally {
+			await hosted.close("delete");
+		}
+	});
+
+	it("AC-53: validates a launch before writing an explicit path", async () => {
+		const { descriptor, open } = await launchFixture();
+		const path = descriptor.sessionPath;
+		const target = { type: "create", path } as const;
+		const other = join(f.dir, "other");
+		mkdirSync(other);
+		writeFileSync(path, "");
+		await expect(
+			open({ mode: "create", launch: { cwd: other, target, trust: { kind: "explicit", trusted: true } } }),
+		).rejects.toMatchObject({ code: "location_mismatch" });
+		await expect(
+			open({ mode: "create", launch: { cwd: f.dir, target, provider: "not-a-provider", model: "unknown" } }),
+		).rejects.toThrow("Unknown provider");
+		await expect(
+			open({ mode: "create", launch: { cwd: f.dir, target: { ...target, sessionId: "a/b" } } }),
+		).rejects.toThrow("Session id must");
+		expect(readFileSync(path, "utf8")).toBe("");
+		rmSync(path);
+		await expect(open({ mode: "create", launch: { cwd: f.dir, target, name: " " } })).rejects.toThrow(
+			"--name requires a non-empty value",
+		);
+		expect(existsSync(path)).toBe(false);
+		writeFileSync(path, "populated");
+		await expect(open({ mode: "create", launch: { cwd: f.dir, target } })).rejects.toMatchObject({ code: "EEXIST" });
+		expect(readFileSync(path, "utf8")).toBe("populated");
+	});
+
+	it.each([true, false])("AC-70: request-local trust %s is not inherited by reopen", async (trusted) => {
+		const { open } = await launchFixture();
+		const project = join(f.dir, CONFIG_DIR_NAME);
+		mkdirSync(project, { recursive: true });
+		writeFileSync(join(project, "settings.json"), '{"theme":"dark"}');
+		const store = new ProjectTrustStore(f.agent);
+		writeFileSync(
+			join(f.agent, "settings.json"),
+			JSON.stringify({ defaultProjectTrust: trusted ? "never" : "always" }),
+		);
+		const hosted = await open({
+			mode: "create",
+			launch: { cwd: f.dir, target: { type: "create" }, trust: { kind: "choice", trusted } },
+		});
+		try {
+			expect(hosted.session.settingsManager.isProjectTrusted()).toBe(trusted);
+			expect(store.get(f.dir)).toBeNull();
+		} finally {
+			await hosted.close("restart");
+		}
+		const restored = await open({ mode: "reopen" });
+		try {
+			expect(restored.session.settingsManager.isProjectTrusted()).toBe(!trusted);
+			expect(store.get(f.dir)).toBeNull();
+		} finally {
+			await restored.close("delete");
+		}
+	});
+
+	it.each([false, true])(
+		"AC-42: keeps fork history without the source name (late failure=%s)",
+		async (lateFailure) => {
+			const { descriptor, open } = await launchFixture();
+			const sourcePath = join(f.dir, "source.jsonl");
+			const history = {
+				type: "custom",
+				customType: "fixture",
+				data: 7,
+				id: "entry",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+			};
+			const before = [
+				{ type: "session", id: "source-id", version: 3, rlmDepth: 2, cwd: f.dir, timestamp: history.timestamp },
+				history,
+				{ type: "session_info", name: "source name", id: "name", parentId: "entry", timestamp: history.timestamp },
+			]
+				.map((line) => JSON.stringify(line))
+				.join("\n");
+			writeFileSync(sourcePath, before);
+			const refusal = new Error("fixture refused mesh registration after creating header");
+			const mesh = lateFailure
+				? {
+						register: async () => {
+							throw refusal;
+						},
+						close: async () => {},
+						delete: async () => {},
+						send: async () => {
+							throw new Error("Unexpected message");
+						},
+					}
+				: undefined;
+			const opened = open({ mode: "create", launch: { cwd: f.dir, target: { type: "fork", sourcePath } }, mesh });
+			if (lateFailure) await expect(opened).rejects.toBe(refusal);
+			else {
+				const hosted = await opened;
+				try {
+					expect(hosted.session.sessionName).toBeUndefined();
+				} finally {
+					await hosted.close("delete");
+				}
+			}
+			const entries = readFileSync(descriptor.sessionPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(entries[0]).toMatchObject({ parentSession: sourcePath, rlmDepth: 0 });
+			expect(entries).toContainEqual(history);
+			expect(readFileSync(sourcePath, "utf8")).toBe(before);
+		},
+	);
+
+	it("AC-106: launch model suffix, explicit effort and custom ID reach the first request", async () => {
+		const provider = await f.startModel();
+		const { open } = await launchFixture();
+		const hosted = await open({
+			mode: "create",
+			launch: {
+				cwd: f.dir,
+				target: { type: "create" },
+				provider: "local",
+				model: "fixture-custom:high",
+				thinking: "low",
+			},
+		});
+		try {
+			expect(hosted.session.thinkingLevel).toBe("low");
+			await hosted.session.prompt("launch fixture");
+			expect(provider.requestedModels).toEqual(["fixture-custom:high"]);
+		} finally {
+			await hosted.close("delete");
+		}
+	});
+
+	it("AC-106: validates resident options before changes and clamps its new effort", async () => {
+		const provider = await f.startModel();
+		const { descriptor, open } = await launchFixture();
+		const hosted = await open({ mode: "create" });
+		try {
+			const target = { type: "open", path: descriptor.sessionPath, sessionId: hosted.session.sessionId } as const;
+			const launch = { cwd: f.dir, target, name: "changed" } as const;
+			const before = readFileSync(descriptor.sessionPath, "utf8");
+			await expect(
+				hosted.applyLaunchOptions({ ...launch, trust: { kind: "explicit", trusted: true } }),
+			).rejects.toMatchObject({ code: "trust_mismatch" });
+			await expect(
+				hosted.applyLaunchOptions({ ...launch, provider: "not-a-provider", model: "unknown" }),
+			).rejects.toThrow("Unknown provider");
+			expect(readFileSync(descriptor.sessionPath, "utf8")).toBe(before);
+			expect(
+				await hosted.applyLaunchOptions({
+					...launch,
+					model: "echo:high",
+					thinking: "max",
+					trust: { kind: "choice", trusted: true },
+				}),
+			).toEqual({ trusted: false });
+			expect(hosted.session.sessionName).toBe("changed");
+			expect(hosted.session.model?.id).toBe("echo");
+			expect(hosted.session.thinkingLevel).toBe("off");
+			await hosted.applyLaunchOptions({ ...launch, model: "other:high" });
+			expect(hosted.session.thinkingLevel).toBe("high");
+			await hosted.session.prompt("resident fixture");
+			expect(provider.requestedModels).toEqual(["other"]);
+		} finally {
+			await hosted.close("delete");
+		}
+	});
+});
 
 describe("hosted roots", () => {
 	let model: Awaited<ReturnType<typeof localModel>>;

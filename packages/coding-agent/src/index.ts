@@ -321,6 +321,7 @@ export {
 	type PromptTemplate,
 } from "./core/sdk.ts";
 export {
+	assertValidSessionId,
 	type BranchSummaryEntry,
 	buildContextEntries,
 	buildSessionContext,
@@ -338,6 +339,7 @@ export {
 	type NewSessionOptions,
 	type ProjectedSessionEntry,
 	parseSessionEntries,
+	readSessionHeader,
 	type SessionContext,
 	type SessionEntry,
 	type SessionEntryBase,

@@ -107,6 +107,7 @@ export class DaemonStorage implements SessionStorageBackend {
 		maxDepth?: number,
 		parentSession?: string,
 		entries: readonly SessionEntry[] = [],
+		allowEmpty = false,
 	): void {
 		const header = {
 			type: "session" as const,
@@ -118,7 +119,9 @@ export class DaemonStorage implements SessionStorageBackend {
 			rlmDepth: depth,
 			rlmMaxDepth: maxDepth,
 		};
-		this.rewrite(this.lease.sessionPath, [header, ...entries], "create");
+		const path = this.lease.sessionPath;
+		const existing = allowEmpty ? statSync(this.writablePath(path), { throwIfNoEntry: false }) : undefined;
+		this.rewrite(path, [header, ...entries], existing?.isFile() && existing.size === 0 ? "replace" : "create");
 	}
 
 	read(path: string): FileEntry[] | undefined {

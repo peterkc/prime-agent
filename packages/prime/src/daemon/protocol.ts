@@ -118,6 +118,24 @@ export interface ForkProjection {
 	readonly parentSession: string;
 	readonly draft?: string;
 }
+export interface LaunchOptions {
+	readonly cwd: string;
+	readonly name?: string;
+	readonly provider?: string;
+	readonly model?: string;
+	readonly thinking?: ThinkingLevel;
+	readonly trust?: { readonly kind: "explicit" | "choice"; readonly trusted: boolean };
+}
+export type ExistingLaunch = LaunchOptions & {
+	readonly target: { readonly type: "open"; readonly path: string; readonly sessionId: string };
+};
+export type WorkerLaunch =
+	| ExistingLaunch
+	| (LaunchOptions & {
+			readonly target:
+				| { readonly type: "create"; readonly path?: string; readonly sessionId?: string }
+				| { readonly type: "fork"; readonly sourcePath: string; readonly sessionId?: string };
+	  });
 export type WorkerCommand =
 	| {
 			type: "open";
@@ -128,9 +146,11 @@ export type WorkerCommand =
 			recovering?: true;
 			checkedHeader?: { sessionId: string; cwd?: string };
 			fork?: ForkProjection;
+			launch?: WorkerLaunch;
 			mesh?: { root?: string };
 			windowBinding?: string;
 	  }
+	| { type: "apply_launch_options"; launch: ExistingLaunch }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }
 	| { type: "prepare_terminal_move"; bindingId: string; text: string }
@@ -395,6 +415,7 @@ export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | Te
 export interface WorkerOpened {
 	opened: true;
 	endpoint: AgentSessionMessageEndpoint;
+	trusted?: boolean;
 }
 export const rootCreated = Type.Object({
 	activeSessionId: text,

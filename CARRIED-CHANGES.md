@@ -1318,6 +1318,7 @@ still needed, including wiring covered by another entry.
 - **Files:**
   - `packages/coding-agent/src/cli/args.ts`
   - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/index.ts`
   - `packages/coding-agent/src/main.ts`
 - **Reason:** The Prime entry can use Pi’s parsed interactive launch, selected
   session, project trust and trusted session location before Pi opens a
