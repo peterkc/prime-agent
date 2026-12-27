@@ -26,7 +26,7 @@
     "invariant.signal_handoff_command_archive": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
-          "content_hash": "3cc03202f2b8c425cab283d4d83b5e75618408960e9a8bd224b7067dbf6ba7dd"
+          "content_hash": "0d7dde34c1b4b10c5e5cc85c4ad679fccd4b3b7497902e15098ec98ed7de68d6"
         }
       }
     },
@@ -36,7 +36,7 @@
           "content_hash": "2e7020355f7dad726bf29bde9389a8f6081f7e4136d4525cd6517ca160b9c0b9"
         },
         "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
-          "content_hash": "3cc03202f2b8c425cab283d4d83b5e75618408960e9a8bd224b7067dbf6ba7dd"
+          "content_hash": "0d7dde34c1b4b10c5e5cc85c4ad679fccd4b3b7497902e15098ec98ed7de68d6"
         }
       },
       "verifier_symbols": {
