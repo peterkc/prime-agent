@@ -21,7 +21,7 @@ import {
 } from "./prime-inference-auth.js";
 import { getSessionArtifactsRoot, type SessionHeader, type SessionManager } from "./session-manager.js";
 import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotation-state.js";
-import { isSessionArchivePath } from "./session-storage-paths.js";
+import { DELETED_ARTIFACTS_PREFIX, isSessionArchivePath } from "./session-storage-paths.js";
 import type { SettingsManager } from "./settings-manager.js";
 
 const MAX_TRACE_BYTES = 20 * 1024 * 1024;
@@ -490,6 +490,7 @@ async function findSessionFilesUnder(root: string, files: Set<string>): Promise<
 	for (const entry of entries) {
 		const entryPath = join(root, entry.name);
 		if (entry.isDirectory()) {
+			if (entry.name.startsWith(DELETED_ARTIFACTS_PREFIX)) continue;
 			await findSessionFilesUnder(entryPath, files);
 			continue;
 		}

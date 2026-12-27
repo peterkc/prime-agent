@@ -1,0 +1,1 @@
+- Fixed `/traces upload-all` finding subagent transcripts in a renamed session folder that a stopped delete had left behind ([#709](https://github.com/peterkc/prime-agent/issues/709)).

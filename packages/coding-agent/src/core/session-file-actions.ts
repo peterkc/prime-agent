@@ -16,6 +16,7 @@ import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotati
 import {
 	assertSessionArchiveOwnerAvailable,
 	canonicalStoragePath,
+	DELETED_ARTIFACTS_PREFIX,
 	IPYTHON_OUTPUT_DIRECTORY,
 	isDisposableSessionArchiveFile,
 	isSessionArchivePath,
@@ -131,7 +132,7 @@ export async function deleteSessionArtifacts(sessionPath: string): Promise<void>
 	const artifacts = getSessionArtifactPathForFile(sessionPath);
 	// Move the folder away first: a scheduled-jobs lock taken in it during a recursive remove makes the remove fail.
 	// The new name is short, because a longer one than the folder's own can exceed the file system's limit.
-	const removed = join(dirname(artifacts), `.deleted-${randomUUID()}`);
+	const removed = join(dirname(artifacts), `${DELETED_ARTIFACTS_PREFIX}${randomUUID()}`);
 	try {
 		await rename(artifacts, removed);
 	} catch (error) {
