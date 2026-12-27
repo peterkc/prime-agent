@@ -894,6 +894,89 @@ describe("daemon worker supervisor monitoring", () => {
 		await closed;
 	});
 
+	it("#581 backs off a scheduled wake when the new worker loses its registration while starting", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-lost-launch-test-"));
+		const descriptorDir = join(root, "descriptors");
+		const markerPath = join(root, "startup-marker");
+		const sessionPath = join(root, "due.jsonl");
+		mkdirSync(descriptorDir, { recursive: true });
+		supervisorRegistryDirs.add(root);
+		workerLaunchTestState.capture = true;
+		workerLaunchTestState.forceMissingProcessStartId = true;
+		workerLaunchTestState.fixtureMode = "successful-gate";
+		workerLaunchTestState.gateMarkerPath = markerPath;
+		process.env[supervisorRegistryDirEnv] = join(root, "owners");
+		const socketPath = join(root, "supervisor.sock");
+		const ownership = await acquireDaemonSupervisorOwnership({
+			socketPath,
+			descriptorDir,
+			generation: "wake",
+			appVersion: "test",
+			agentDir: root,
+		});
+		type Worker = { descriptor: { workerId: string; rootActiveSessionId: string }; intentionalStop: boolean };
+		const log = vi.fn();
+		const workers = new Map<string, Worker>();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			defaultSessionConfig: { cwd: root, agentDir: root },
+			descriptorDir,
+			socketPath,
+			ownership,
+			workers,
+			shuttingDown: false,
+			activeSessionMoves: new Set<string>(),
+			scheduledWakeFailures: new Map<string, number>(),
+			scheduledWakeCandidates: async () => [
+				{ rootSessionFile: sessionPath, job: { status: "active", nextRunAt: new Date(0).toISOString() } },
+			],
+			sessionFileCovered: () => false,
+			scheduleScheduledSessionWakeRecompute: () => undefined,
+			createOrReuseWorker: (_clientId: string, command: object) => supervisor.launchWorker(command),
+			connectWorker: async (worker: Worker) => {
+				await waitForStartupMarker(markerPath);
+				const id = worker.descriptor.rootActiveSessionId;
+				return {
+					request: async () => ({
+						success: true,
+						data: { id, activeSessionId: id, sessionId: "due", cwd: root },
+					}),
+				};
+			},
+			subscribeWorker: async () => undefined,
+			// The root session closes before its worker is ready, as in handleWorkerFrame.
+			refreshWorkerSummaries: async (worker: Worker) => {
+				worker.intentionalStop = true;
+				workers.delete(worker.descriptor.workerId);
+				rmSync(join(descriptorDir, `${worker.descriptor.workerId}.json`));
+				const child = workerLaunchTestState.spawned.at(-1)!.child;
+				const closed = once(child, "close");
+				child.kill("SIGKILL");
+				await closed;
+			},
+			log,
+		}) as {
+			launchWorker(command: object): Promise<Worker>;
+			wakeDueScheduledSessions(): Promise<void>;
+			recomputeScheduledSessionWake(): Promise<void>;
+			clearScheduledWakeTimer(): void;
+		};
+		const timers = vi.spyOn(globalThis, "setTimeout");
+		try {
+			await supervisor.wakeDueScheduledSessions();
+			timers.mockClear();
+			await supervisor.recomputeScheduledSessionWake();
+			const delay = timers.mock.calls.at(-1)?.[1];
+			expect.soft(log).toHaveBeenCalledWith(expect.stringContaining("was removed while it was starting"));
+			expect.soft(delay).toBeGreaterThan(50_000);
+		} finally {
+			timers.mockRestore();
+			supervisor.clearScheduledWakeTimer();
+			await ownership.release();
+		}
+		expect.soft(readdirSync(descriptorDir).filter((name) => name.endsWith(".json"))).toEqual([]);
+	});
+
 	it("rolls back a published worker when shutdown admission and rollback persistence fail (pi-cieby)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-cancelled-launch-test-"));
 		const descriptorDir = join(root, "descriptors");

@@ -1,0 +1,1 @@
+- Fixed a scheduled job restarting at once, instead of after a minute, when its session closed while its worker was still starting ([#581](https://github.com/peterkc/prime-agent/issues/581)).

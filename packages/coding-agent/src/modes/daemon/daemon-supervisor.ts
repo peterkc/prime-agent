@@ -4790,6 +4790,10 @@ export class DaemonSupervisor {
 				throw new Error(`Session worker ${workerId} recovery was cancelled`);
 			}
 			await this.assertRecoveryAllowed();
+			// Closing the root session during the awaits above removes the registration.
+			if (this.workers.get(workerId) !== worker) {
+				throw new Error(`Session worker ${workerId} was removed while it was starting`);
+			}
 			worker.descriptor.lifecycle = "ready";
 			worker.descriptor.consecutiveFailures = 0;
 			worker.deferredRecoveryRounds = 0;
