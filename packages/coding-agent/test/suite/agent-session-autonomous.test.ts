@@ -17,7 +17,14 @@ import {
 import { BASH_ACTIVITY_DISPLAY_MIME, ReplKernelManager } from "../../src/core/kernel/index.js";
 import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
-import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.js";
+import {
+	createHarness,
+	getAssistantTexts,
+	getMessageText,
+	getUserTexts,
+	type Harness,
+	type HarnessOptions,
+} from "./harness.js";
 import { createDeferred } from "./scheduling.js";
 
 const CONTINUATION = `[autonomous-continuation]\n\n${DEFAULT_AUTONOMOUS_CONTINUATION_PROMPT}`;
@@ -764,6 +771,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	async function createGatedChildParent(options: {
 		keepAliveMs?: number;
 		maxContinuations?: number;
+		settings?: HarnessOptions["settings"];
 	}): Promise<Harness> {
 		childGate = createGate();
 		const child = await createHarness({});
@@ -777,6 +785,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		const parent = await createHarness({
 			rlmDepth: 0,
 			rlmMaxDepth: 1,
+			settings: options.settings,
 			autonomous: {
 				enabled: true,
 				maxContinuations: options.maxContinuations ?? 1,
@@ -1046,6 +1055,304 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	function startRetainedTurn(child: Harness) {
+		const started = createDeferred();
+		const release = createDeferred();
+		child.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Finished the retained turn without replying.");
+			},
+		]);
+		const turn = child.session.promptAndWait("Do a follow-up task.", { source: "extension" });
+		return {
+			started: started.promise,
+			async finish() {
+				release.resolve();
+				await turn;
+				await child.session.waitForIdle();
+			},
+		};
+	}
+
+	async function nestedHoldFixture(options: { parent?: Harness; leafStaysBusy?: boolean } = {}) {
+		const parent = options.parent ?? (await createHarness());
+		const child = await createHarness({ rlmDepth: 1, autonomous: { enabled: true, maxContinuations: 1 } });
+		const leaf = await createHarness({ rlmDepth: 2 });
+		harnesses.push(parent, child, leaf);
+		parent.session.registerRlmChildSession("worker", child.session);
+		child.session.registerRlmChildSession("leaf", leaf.session);
+		const leafTurn = startRetainedTurn(leaf);
+		child.setResponses([fauxAssistantMessage("Waiting for the leaf."), fauxAssistantMessage("Continued.")]);
+		await leafTurn.started;
+		await child.session.promptAndWait("Check progress.");
+		if (!options.leafStaysBusy) await leafTurn.finish();
+		return { parent, child, leafTurn };
+	}
+
+	it("peterkc/prime-agent#473 drains a retained child's owed continuation after its retained child goes idle", async () => {
+		const { parent, child } = await nestedHoldFixture();
+		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+		await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
+		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf.", "Continued."]);
+	});
+
+	it("peterkc/prime-agent#473 tries a nested hold only once in a wait when its decision fails", async () => {
+		const { parent, child } = await nestedHoldFixture();
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockRejectedValueOnce(new Error("gate failed"));
+		try {
+			await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
+			expect(gate).toHaveBeenCalledOnce();
+			expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+
+			// A later wait may try again.
+			await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
+			expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf.", "Continued."]);
+		} finally {
+			gate.mockRestore();
+		}
+	});
+
+	it.each(["parent", "child"] as const)(
+		"peterkc/prime-agent#473 does not resume a nested hold after the user stopped the %s",
+		async (stopped) => {
+			const fixture = await nestedHoldFixture();
+			fixture[stopped].session.requestAbort({ userStop: true });
+			await waitForHeadlessCompletion(fixture.parent.session, { waitForRlmQuiescence: true, oneShot: {} });
+			expect(getAssistantTexts(fixture.child)).toEqual(["Waiting for the leaf."]);
+		},
+	);
+
+	it("peterkc/prime-agent#473 does not resume a hold below a stopped session in the middle", async () => {
+		const { parent: middle, child } = await nestedHoldFixture();
+		const root = await createHarness();
+		harnesses.push(root);
+		root.session.registerRlmChildSession("middle", middle.session);
+		middle.session.requestAbort({ userStop: true });
+		await waitForHeadlessCompletion(root.session, { waitForRlmQuiescence: true, oneShot: {} });
+		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+	});
+
+	it.each(["reached its limit", "had a failed turn", "finished after its child"] as const)(
+		"peterkc/prime-agent#473 does not wait for paused input when a held run %s",
+		async (ending) => {
+			const parent = await createHarness({
+				settings: { retry: { enabled: false } },
+				autonomous: {
+					enabled: true,
+					maxTurns: ending === "reached its limit" ? 2 : 5,
+					maxContinuations: 3,
+					gates: { commands: [`"${process.execPath}" -e "process.exit(0)"`] },
+				},
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("worker", child.session);
+			const childTurn = startRetainedTurn(child);
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				async () => {
+					if (ending === "had a failed turn") {
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" });
+					}
+					if (ending === "finished after its child") await childTurn.finish();
+					return fauxAssistantMessage("Last turn.");
+				},
+			]);
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			await parent.session.promptAndWait("Check again.").catch(() => undefined);
+			const pause = parent.session.acquireSessionInputPause();
+			try {
+				await childTurn.finish();
+				await parent.session.waitForRlmQuiescence();
+			} finally {
+				pause.release();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#473 collect does not wait for a paused hold below the collected subagent", async () => {
+		const middle = await createHarness({ rlmDepth: 1 });
+		const root = await createHarness({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: middle.session }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		harnesses.push(root, middle);
+		middle.setResponses([fauxAssistantMessage("Middle result.")]);
+		root.setResponses([fauxAssistantMessage("Read the middle result.")]);
+		const { rlm_child_id: middleId } = await root.session.runRlmChild("First task.", { name: "middle" });
+		await root.session.waitForRlmQuiescence();
+		const { child, leafTurn } = await nestedHoldFixture({ parent: middle, leafStaysBusy: true });
+		const pause = child.session.acquireSessionInputPause();
+		try {
+			const collected = root.session.collectRlmChildren([middleId], 60_000);
+			await setImmediate();
+			await leafTurn.finish();
+			expect(await collected).toMatchObject({
+				results: [{ status: "done", settled: true, answer_preview: "Middle result." }],
+			});
+			expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+		} finally {
+			pause.release();
+		}
+	});
+
+	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
+		const { parent, child } = await nestedHoldFixture();
+		const pause = child.session.acquireSessionInputPause();
+		try {
+			const wait = child.session.waitForRlmQuiescence();
+			await setImmediate();
+			child.session.requestAbort({ userStop: true });
+			await expect(wait).rejects.toThrow("RLM quiescence wait cancelled");
+			// A later wait of its parent does not wait for the pause of the stopped session.
+			await parent.session.waitForRlmQuiescence();
+		} finally {
+			pause.release();
+		}
+		await child.session.waitForRlmQuiescence();
+		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+	});
+
+	it.each(["after", "before"])(
+		"peterkc/prime-agent#473 retries a refused gate continuation when input resumes %s the attempt ends",
+		async (release) => {
+			const parent = await createHarness({
+				autonomous: {
+					enabled: true,
+					maxContinuations: 1,
+					gates: { commands: [`"${process.execPath}" -e "process.exit(1)"`] },
+				},
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			expect(parent.session.registerRlmChildSession("worker", child.session)).toBe(true);
+			const childTurn = startRetainedTurn(child);
+			const decided = createDeferred();
+			const returnDecision = createDeferred();
+			const decide = autonomous.shouldAutonomouslyContinue;
+			const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+				const decision = await decide(...args);
+				decided.resolve();
+				await returnDecision.promise;
+				return decision;
+			});
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				fauxAssistantMessage("Revised the work."),
+			]);
+			let releasePause: (() => void) | undefined;
+			let completion: Promise<string[]> | undefined;
+			const waits: Promise<void>[] = [];
+			try {
+				await childTurn.started;
+				await parent.session.promptAndWait("Check progress.");
+				await childTurn.finish();
+				completion = waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} }).then(
+					() => getAssistantTexts(parent),
+				);
+				const first = await Promise.race([
+					decided.promise.then(() => "gate decided"),
+					completion.then(() => "finished"),
+				]);
+				expect(first).toBe("gate decided");
+				releasePause = parent.session.acquireSessionInputPause().release;
+				if (release === "after") {
+					// Start a wait at every step, so one arrives between the refusal and the end of the attempt.
+					let returned = 0;
+					for (let step = 0; step < 100; step++) {
+						if (step === 50) returnDecision.resolve();
+						waits.push(parent.session.waitForRlmQuiescence().then(() => void returned++));
+						await Promise.resolve();
+					}
+					await setImmediate();
+					expect(returned).toBe(0);
+				} else {
+					returnDecision.resolve();
+					// Release right after the refusal, while the attempt is still registered.
+					await returnDecision.promise;
+					await vi.mocked(gate).mock.results[0]!.value;
+				}
+				releasePause();
+
+				expect(await completion).toEqual(["Waiting for the child.", "Revised the work."]);
+			} finally {
+				returnDecision.resolve();
+				releasePause?.();
+				await childTurn.finish();
+				await completion;
+				await Promise.all(waits);
+				await parent.session.waitForRlmQuiescence();
+				gate.mockRestore();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#473 collects the final answer when a retained child's gate is deciding", async () => {
+		const child = await createHarness({ rlmDepth: 1 });
+		const leaf = await createHarness({ rlmDepth: 2 });
+		const parent = await createHarness({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: child.session }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		harnesses.push(parent, child, leaf);
+		expect(child.session.registerRlmChildSession("leaf", leaf.session)).toBe(true);
+		child.setResponses([fauxAssistantMessage("Initial child result.")]);
+		parent.setResponses([fauxAssistantMessage("Read initial child result.")]);
+		const { rlm_child_id: childId } = await parent.session.runRlmChild("First task.", { name: "worker" });
+		await parent.session.waitForRlmQuiescence();
+		await child.session.promptAndWait("/autonomous on --max-continuations 1");
+
+		const leafTurn = startRetainedTurn(leaf);
+		child.setResponses([fauxAssistantMessage("Waiting for the leaf."), fauxAssistantMessage("Final child result.")]);
+		const deciding = createDeferred();
+		const finishGate = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await finishGate.promise;
+			return decide(...args);
+		});
+		try {
+			await leafTurn.started;
+			await child.session.promptAndWait("Check progress.");
+			expect(gate).not.toHaveBeenCalled();
+			const pause = child.session.acquireSessionInputPause();
+			try {
+				// Collect waits for the leaf, but not for paused input. Its deadline is longer than the test's.
+				const whilePaused = parent.session.collectRlmChildren([childId], 60_000);
+				await setImmediate();
+				await leafTurn.finish();
+				expect(await whilePaused).toMatchObject({
+					results: [{ status: "done", settled: true, answer_preview: "Waiting for the leaf." }],
+				});
+				expect(gate).not.toHaveBeenCalled();
+			} finally {
+				pause.release();
+			}
+			await deciding.promise;
+
+			const collected = parent.session.collectRlmChildren([childId], 3000);
+			// Give collect a chance to observe the settled run while the gate is still held.
+			await setImmediate();
+			finishGate.resolve();
+			expect(await collected).toMatchObject({
+				results: [{ status: "done", settled: true, answer_preview: "Final child result." }],
+			});
+		} finally {
+			finishGate.resolve();
+			await leafTurn.finish();
+			await child.session.waitForRlmQuiescence();
+			gate.mockRestore();
+		}
+	});
+
 	it("disarms a pending keep-alive when the valve is disabled mid-hold", async () => {
 		const parent = await createGatedChildParent({ keepAliveMs: 25, maxContinuations: 2 });
 		parent.setResponses([fauxAssistantMessage("delegated to the child; waiting")]);
@@ -1087,6 +1394,34 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		const userTexts = getUserTexts(parent);
 		expect(userTexts[1]).toContain("[autonomous-continuation: subagent-keep-alive]");
 		expect(parent.session.getAutonomousStatus()).toMatchObject({ continuationsUsed: 1 });
+		expect(parent.session.hasRunningRlmChildren()).toBe(true);
+	});
+
+	it("peterkc/prime-agent#473 keeps the keep-alive of a held run after a failed turn", async () => {
+		const parent = await createGatedChildParent({
+			keepAliveMs: 600_000,
+			maxContinuations: 1,
+			settings: { retry: { enabled: false } },
+		});
+		const woken = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("delegated to the child; waiting"),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+			() => {
+				woken.resolve();
+				return fauxAssistantMessage("checked on the still-running child");
+			},
+		]);
+		await parent.session.runRlmChild("child task", { name: "worker" });
+		await parent.session.prompt("kick off");
+		await parent.session.prompt("fails");
+		expect(getUserTexts(parent)).toEqual(["kick off", "fails"]);
+
+		// A new window is armed only while the hold is still there.
+		await parent.session.prompt("/autonomous on --subagent-keep-alive-ms 25");
+		await woken.promise;
+		await parent.session.waitForIdle();
+		expect(getUserTexts(parent)[2]).toContain("[autonomous-continuation: subagent-keep-alive]");
 		expect(parent.session.hasRunningRlmChildren()).toBe(true);
 	});
 });

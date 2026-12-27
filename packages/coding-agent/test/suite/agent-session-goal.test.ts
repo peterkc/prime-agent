@@ -39,6 +39,7 @@ import { SessionManager } from "../../src/core/session-manager.js";
 import { SettingsManager } from "../../src/core/settings-manager.js";
 import { createIpythonTool, IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
+import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
 import {
 	createInteractiveModeLocalSessionHost,
@@ -1093,6 +1094,102 @@ describe("AgentSession goals", () => {
 			} finally {
 				h.cleanup();
 			}
+		}
+	});
+
+	async function heldGoalFixture(rlmDepth = 0, maxTurns = 2) {
+		const h = await createHarness({ persistSession: true, rlmDepth });
+		const child = await createHarness({ rlmDepth: rlmDepth + 1 });
+		harnesses.push(h, child);
+		expect(h.session.registerRlmChildSession("worker", child.session)).toBe(true);
+		const started = createDeferred();
+		const release = createDeferred();
+		child.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Finished the retained turn without replying.");
+			},
+		]);
+		const childTurn = child.session.promptAndWait("Do a follow-up task.", { source: "extension" });
+		const finishChild = async () => {
+			release.resolve();
+			await childTurn;
+			await child.session.waitForIdle();
+		};
+		await started.promise;
+		await startConfirmedGoal(h, "finish the artifact", maxTurns, [
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("Continued the goal."),
+		]);
+		await h.session.waitForIdle();
+		expect(getAssistantTexts(h)).toContain("Waiting for the child.");
+		expect(h.session.goalState.status).toBe("active");
+		return { h, child, finishChild };
+	}
+
+	it("peterkc/prime-agent#473 resumes a held goal before a one-shot run returns", async () => {
+		const { h, finishChild } = await heldGoalFixture();
+		await finishChild();
+		await waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
+		expect(getAssistantTexts(h)).toContain("Continued the goal.");
+	});
+
+	it("peterkc/prime-agent#473 resumes a goal that is held twice during one wait", async () => {
+		const { h, child, finishChild } = await heldGoalFixture(0, 3);
+		await finishChild();
+		const started = createDeferred();
+		const release = createDeferred();
+		let childTurn: Promise<unknown> | undefined;
+		child.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Finished the second task.");
+			},
+		]);
+		h.setResponses([
+			async () => {
+				childTurn = child.session.promptAndWait("Do another task.", { source: "extension" });
+				await started.promise;
+				return fauxAssistantMessage("Waiting again.");
+			},
+			fauxAssistantMessage("Used the last goal turn."),
+		]);
+		const completion = waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
+		try {
+			await started.promise;
+			await h.session.waitForIdle();
+			expect(getAssistantTexts(h).at(-1)).toBe("Waiting again.");
+		} finally {
+			release.resolve();
+			await childTurn;
+			await completion;
+		}
+		expect(getAssistantTexts(h).at(-1)).toBe("Used the last goal turn.");
+	});
+
+	it("peterkc/prime-agent#473 does not resume the held goal of a subagent, whose turns are not counted", async () => {
+		const { h, finishChild } = await heldGoalFixture(1);
+		const root = await createHarness();
+		harnesses.push(root);
+		expect(root.session.registerRlmChildSession("goal-worker", h.session)).toBe(true);
+		await finishChild();
+		await waitForHeadlessCompletion(root.session, { waitForRlmQuiescence: true, oneShot: {} });
+		expect(getAssistantTexts(h)).not.toContain("Continued the goal.");
+		expect(h.session.goalState.status).toBe("active");
+	});
+
+	it("peterkc/prime-agent#473 does not wait for paused input when a held goal reached its limit", async () => {
+		const { h, finishChild } = await heldGoalFixture();
+		await h.session.promptAndWait("Use the last goal turn.");
+		expect(h.session.goalState.status).toBe("limit_reached");
+		const pause = h.session.acquireSessionInputPause();
+		try {
+			await finishChild();
+			await waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
+		} finally {
+			pause.release();
 		}
 	});
 

@@ -1903,6 +1903,7 @@ export class AgentSession {
 				return;
 			this._goalContinuationAwaitsMesh = false;
 			this._goalContinuationAwaitsRlmWork = true;
+			this._continuationHoldEpoch++;
 			this._maybeResumeGoalContinuationAfterRlmWork();
 		})()
 			.catch((error: unknown) => {
@@ -1932,11 +1933,13 @@ export class AgentSession {
 	// wake-up signals, so timer-driven continuations pause instead of
 	// re-prompting a waiting parent (and pause without consuming budget).
 	private _autonomousContinuationAwaitsRlmWork = false;
-	private _autonomousContinuationHoldEpoch = 0;
+	// Counts goal and autonomous holds. A wait tries to resume each hold only once.
+	private _continuationHoldEpoch = 0;
 	private _autonomousSubagentKeepAliveTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 	// In-flight gate evaluation for an owed continuation; holds the promise so
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
+	private _autonomousContinuationResumeEpoch = 0;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3346,13 +3349,15 @@ export class AgentSession {
 			return false;
 		}
 		if (message.stopReason === "error" || message.stopReason === "aborted") {
+			// Keep an earlier hold: its keep-alive still watches the running subagents.
 			return false;
 		}
-		if (autonomousLimitReason(this._autonomousState)) {
-			// The run is over: hold nothing so the hook can apply the limit.
-			return false;
-		}
-		if (!this._hasUnsettledRlmQuiescenceWork() && !this._hasLiveBackgroundBashHandles()) {
+		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
+		if (
+			autonomousLimitReason(this._autonomousState) ||
+			(!this._hasUnsettledRlmQuiescenceWork() && !this._hasLiveBackgroundBashHandles())
+		) {
+			this._clearAutonomousContinuationAwait();
 			return false;
 		}
 		// An active goal's own continuation gate owns the wake-up discipline;
@@ -3362,7 +3367,7 @@ export class AgentSession {
 			return true;
 		}
 		this._autonomousContinuationAwaitsRlmWork = true;
-		this._autonomousContinuationHoldEpoch++;
+		this._continuationHoldEpoch++;
 		this._armAutonomousSubagentKeepAlive();
 		return true;
 	}
@@ -3401,6 +3406,7 @@ export class AgentSession {
 		// (post-abort); the pause release and resumeQueuedWork retry.
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		if (this._autonomousContinuationResumeTask) return;
+		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
 		});
@@ -3470,9 +3476,11 @@ export class AgentSession {
 					? createAutonomousGateFailureContinuationMessage(this._autonomousState)
 					: undefined) ?? createAutonomousContinuationMessage(this._autonomousState);
 			this._admitOwedAutonomousContinuation(message);
-		} catch {
+		} catch (error) {
 			// Admission can race a new pause; roll back so the retry re-counts.
 			this._restoreAutonomousRuntimeSnapshot(snapshot);
+			// The gate decided to continue. A new hold lets a wait try again after the pause.
+			if (error instanceof SessionInputAdmissionPausedError) this._continuationHoldEpoch++;
 		}
 	}
 
@@ -4877,6 +4885,7 @@ export class AgentSession {
 		// handles finish instead of re-prompting a waiting parent.
 		if (this._hasUnsettledRlmQuiescenceWork() || this._hasLiveBackgroundBashHandles()) {
 			this._goalContinuationAwaitsRlmWork = true;
+			this._continuationHoldEpoch++;
 			return [];
 		}
 		this._goalContinuationAwaitsRlmWork = false;
@@ -10543,7 +10552,10 @@ export class AgentSession {
 				this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 				let resumeAgentQueue = false;
 				if (options.source === "extension" && canContinueGoal(this._goalState) && !compactionAbort.signal.aborted) {
-					this._goalContinuationAwaitsRlmWork ||= !this.agent.hasQueuedMessages();
+					if (!this.agent.hasQueuedMessages()) {
+						this._goalContinuationAwaitsRlmWork = true;
+						this._continuationHoldEpoch++;
+					}
 					this.resumeQueuedWork();
 					resumeAgentQueue = this.agent.hasQueuedMessages();
 				}
@@ -13698,7 +13710,13 @@ export class AgentSession {
 	}
 
 	private _hasRlmFollowUpWork(): boolean {
-		return !this._disposing && !this._disposed && (this.isSessionActive || this._hasUnsettledRlmQuiescenceWork());
+		return (
+			!this._disposing &&
+			!this._disposed &&
+			(this.isSessionActive ||
+				this._autonomousContinuationResumeTask !== undefined ||
+				this._hasUnsettledRlmQuiescenceWork())
+		);
 	}
 
 	// The initial result stays on the run; a resident session can have a later result.
@@ -14624,14 +14642,49 @@ export class AgentSession {
 		return [...sessions];
 	}
 
-	private _hasUnsettledRlmQuiescenceWork(includeChildGates = false): boolean {
+	/** True while a wait may resume the held goal. The flag can stay set after the goal reached its limit. */
+	private _owesGoalContinuation(): boolean {
+		// Goal turns of subagents are not counted (peterkc/prime-agent#696), so a wait must not start them.
+		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
+	}
+
+	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
+	private _owesAutonomousContinuation(): boolean {
+		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
+		const last = this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
+	}
+
+	/** True when a wait must resume nothing in this session or below it. */
+	private _refusesHeldContinuations(): boolean {
+		return this._sessionInputPumpSuspended || this._disposing || this._disposed;
+	}
+
+	/** True while a continuation is held that the wait with these observations has not tried to resume. */
+	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
+		return (
+			observedHolds !== null &&
+			(this._owesGoalContinuation() || this._owesAutonomousContinuation()) &&
+			!this._refusesHeldContinuations() &&
+			observedHolds.get(this) !== this._continuationHoldEpoch
+		);
+	}
+
+	private _hasUnsettledRlmQuiescenceWork(
+		includeChildGates = false,
+		observedHolds: ReadonlyMap<AgentSession, number> | null = null,
+	): boolean {
 		if (this._hasDeferredRlmTerminalNotices()) return true;
 		if ([...this._unsettledRlmChildRuns].some((run) => !run.settled)) return true;
 		return this._rlmChildSessionSnapshot().some(
 			(child) =>
 				child.isSessionActive ||
 				(includeChildGates && child._autonomousContinuationResumeTask !== undefined) ||
-				child._hasUnsettledRlmQuiescenceWork(includeChildGates),
+				child._owesContinuation(observedHolds) ||
+				child._hasUnsettledRlmQuiescenceWork(
+					includeChildGates,
+					child._refusesHeldContinuations() ? null : observedHolds,
+				),
 		);
 	}
 
@@ -14640,14 +14693,22 @@ export class AgentSession {
 	 * message and for the resulting parent turns to drain. Re-snapshotting after
 	 * each drain includes descendants spawned while earlier results were consumed.
 	 */
-	waitForRlmQuiescence(externalSignal?: AbortSignal, oneShot?: RlmQuiescenceOneShotOptions): Promise<void> {
-		return this._waitForRlmQuiescence(externalSignal, "execution", oneShot);
+	waitForRlmQuiescence(
+		externalSignal?: AbortSignal,
+		oneShot?: RlmQuiescenceOneShotOptions,
+		/** @internal Set only by the wait of a parent session. */
+		observedHolds?: Map<AgentSession, number> | null,
+	): Promise<void> {
+		return this._waitForRlmQuiescence(externalSignal, "execution", oneShot, observedHolds);
 	}
 
 	private async _waitForRlmQuiescence(
 		externalSignal: AbortSignal | undefined,
 		mode: "execution" | "collect",
 		oneShot?: RlmQuiescenceOneShotOptions,
+		// Shared with the waits of nested children: don't retry a failed decision for the same
+		// hold, but a resumed turn can create a new hold. Null resumes nothing.
+		sharedHolds: Map<AgentSession, number> | null = new Map(),
 	): Promise<void> {
 		const cancellation = new AbortController();
 		const cancelFromParent = () => cancellation.abort();
@@ -14662,8 +14723,6 @@ export class AgentSession {
 		cancellation.signal.addEventListener("abort", onCancelled, { once: true });
 		if (cancellation.signal.aborted) onCancelled();
 		const wait = <T>(operation: Promise<T>): Promise<T> => Promise.race([operation, cancelled]);
-		// Don't retry a failed decision for the same hold, but a resumed turn can create a new hold.
-		let observedHoldEpoch: number | undefined;
 		const childBashWait = oneShot?.onWaitForBash && {
 			skipBackgroundBash: () => false,
 			onWaitForBash: oneShot.onWaitForBash,
@@ -14681,35 +14740,46 @@ export class AgentSession {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}
+				// Read on each pass: a stop can arrive during the wait.
+				const observedHolds = this._refusesHeldContinuations() ? null : sharedHolds;
 				const resume = this._autonomousContinuationResumeTask;
 				if (resume) {
 					// A gate can still admit another turn. The task clears itself before settling.
-					observedHoldEpoch = this._autonomousContinuationHoldEpoch;
+					// Mark the hold it started with: a refusal may already have made a new one.
+					observedHolds?.set(this, this._autonomousContinuationResumeEpoch);
 					await wait(resume.catch(() => undefined));
 					continue;
 				}
 				const unsettledRuns = [...this._unsettledRlmChildRuns].filter((run) => !run.settled);
 				const childSessions = this._rlmChildSessionSnapshot();
-				if (unsettledRuns.length === 0 && !this._hasUnsettledRlmQuiescenceWork(mode === "execution")) {
+				if (
+					unsettledRuns.length === 0 &&
+					!this._hasUnsettledRlmQuiescenceWork(mode === "execution", mode === "execution" ? observedHolds : null)
+				) {
 					const bashPid = this._ipythonKernelProvisioner?.manager?.backgroundBashPid;
 					if (oneShot && bashPid !== undefined && !oneShot.skipBackgroundBash()) {
 						oneShot.onWaitForBash?.(bashPid);
 						await wait(this._waitForSessionActivityChange(cancellation.signal));
 						continue;
 					}
-					if (observedHoldEpoch !== this._autonomousContinuationHoldEpoch) {
-						this._maybeResumeAutonomousContinuationAfterRlmWork();
-						if (this._autonomousContinuationResumeTask) continue;
+					if (!this._owesContinuation(observedHolds)) return;
+					if (this._sessionInputAdmissionPauses.size > 0) {
+						if (mode === "collect") return;
+						await wait(this._waitForSessionActivityChange(cancellation.signal));
+						continue;
 					}
-					return;
+					observedHolds?.set(this, this._continuationHoldEpoch);
+					if (this._owesGoalContinuation()) this._maybeResumeGoalContinuationAfterRlmWork();
+					this._maybeResumeAutonomousContinuationAfterRlmWork();
+					continue;
 				}
 				await wait(
 					Promise.all([
 						...unsettledRuns.map((run) => run.settlement.promise),
 						...childSessions.map((child) =>
 							mode === "collect"
-								? child._waitForRlmQuiescence(cancellation.signal, mode)
-								: child.waitForRlmQuiescence(cancellation.signal, childBashWait),
+								? child._waitForRlmQuiescence(cancellation.signal, mode, undefined, observedHolds)
+								: child.waitForRlmQuiescence(cancellation.signal, childBashWait, observedHolds),
 						),
 					]),
 				);
