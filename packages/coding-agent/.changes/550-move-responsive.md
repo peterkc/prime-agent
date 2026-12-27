@@ -1,0 +1,1 @@
+- Fixed a session move with large artifact folders from blocking every other session of the background service while it copies and checks files ([#550](https://github.com/peterkc/prime-agent/issues/550)).

@@ -897,6 +897,10 @@ export class DaemonSupervisor {
 	private readonly startedAt = performance.timeOrigin;
 	private mesh?: MeshEndpoints;
 	private readonly activeSessionMoves = new Set<string>();
+	/** Settles when startup recovery and every requested move have ended; they run one at a time. */
+	private sessionMoves: Promise<unknown> = Promise.resolve();
+	private sessionMoveCount = 0;
+	private readonly sessionMoveStop = new AbortController();
 	private rosterStore?: AgentRoster;
 	private readonly pendingRosterChanged = new Set<string>();
 	private readonly pendingRosterRemoved = new Set<string>();
@@ -1052,7 +1056,10 @@ export class DaemonSupervisor {
 						this.handoffMeshMessage(record, message, count, bind, isOpen, attemptToken, canWait),
 				});
 			}
-			const recoveredMoves = await this.recoverSessionMoves();
+			// A stop during startup waits for this too.
+			const recovery = this.recoverSessionMoves();
+			this.sessionMoves = recovery.catch(() => undefined);
+			const recoveredMoves = await recovery;
 			this.assertSupervisorServing();
 			const movedSources = new Set(
 				recoveredMoves
@@ -1959,8 +1966,12 @@ export class DaemonSupervisor {
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
 	private async withEvictionFence(drainMessage: string, action: () => Promise<void>): Promise<void> {
+		// A large move takes minutes; a fence held while waiting for it would block every other mutation.
+		while (this.sessionMoveCount > 0) await this.sessionMoves;
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
+			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
+			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
 			await this.mutationDrain.waitForDrain(0, AbortSignal.timeout(IDLE_EVICTION_DRAIN_TIMEOUT_MS), drainMessage);
 			await action();
 		} finally {
@@ -3391,7 +3402,15 @@ export class DaemonSupervisor {
 						passive.info.id,
 						getSessionArtifactPathForFile(resolve(passive.info.path), passive.info.id),
 					);
-					const job = await store.cancel(command.jobId);
+					const root = canonicalSessionPath(passive.rootSessionFile);
+					const job = await store.cancel(command.jobId, new Date(), () => {
+						// A move deletes the original jobs file, so a late change to it would be lost.
+						if (this.activeSessionMoves.has(root))
+							throw new Error("The session of this job is being moved; try again when the move ends");
+						// A published move can leave the original jobs file, which no session uses any more.
+						if (!existsSync(passive.rootSessionFile))
+							throw new Error("The session of this job was moved or deleted; list the jobs again");
+					});
 					if (job) {
 						this.onPassiveScheduledJobMutated(job);
 						return success(command.id, "cron_cancel", { job });
@@ -3835,8 +3854,33 @@ export class DaemonSupervisor {
 	private async moveSavedSession(
 		command: Extract<DaemonCommand, { type: "move_saved_session" }>,
 	): Promise<DaemonResponse> {
+		this.sessionMoveCount++;
+		const move = this.sessionMoves.then(() => this.runSessionMove(command));
+		this.sessionMoves = move;
+		try {
+			return await move;
+		} finally {
+			this.sessionMoveCount--;
+		}
+	}
+
+	/** Rolls back an unpublished move and lets a published one finish, so that no move outlives this daemon's claims. */
+	private async stopSessionMoves(): Promise<void> {
+		this.abortSessionMoves();
+		await this.sessionMoves;
+	}
+
+	private abortSessionMoves(): void {
+		this.sessionMoveStop.abort(new Error("The daemon is stopping; run the move again"));
+	}
+
+	/** Never rejects: a failure is its response. */
+	private async runSessionMove(
+		command: Extract<DaemonCommand, { type: "move_saved_session" }>,
+	): Promise<DaemonResponse> {
 		let recovered: SessionMoveReport[] = [];
 		try {
+			this.sessionMoveStop.signal.throwIfAborted();
 			for (const value of [command.sessionPath, command.targetSessionDir, command.targetCwd, command.targetSocket])
 				if (typeof value !== "string" || !value)
 					throw new Error("Move requires non-empty source, target folders and socket");
@@ -3866,6 +3910,7 @@ export class DaemonSupervisor {
 					paths,
 					targetCwd: command.targetCwd,
 					targetSocket: command.targetSocket,
+					signal: this.sessionMoveStop.signal,
 					callbacks: {
 						suspend: async (endpoint) => {
 							if (endpoint.sessionId !== info.id && !this.mesh)
@@ -4045,6 +4090,7 @@ export class DaemonSupervisor {
 		const workers = [...this.workers.values()];
 		if (workers.some((worker) => !this.isVisibleWorker(worker))) unknown.push("client-owned sessions not inspected");
 		if (this.catalogOpeningWorkers.size > 0) unknown.push("session launch in progress");
+		if (this.sessionMoveCount > 0) unknown.push("session move in progress");
 		const [workerSessions, passive] = await Promise.all([
 			Promise.all(
 				workers
@@ -8349,6 +8395,10 @@ export class DaemonSupervisor {
 
 	private async prepareUpdateRestart(policy?: RestartPolicy): Promise<DaemonUpdateRestartManifest> {
 		if (this.updateRestartPhase !== undefined) throw new Error("Daemon is already preparing an update restart");
+		if (this.sessionMoveCount > 0) {
+			const message = "Cannot prepare update restart while a session move is running; try again when it ends";
+			throw policy ? new DaemonRestartPolicyRefusedError(message) : new Error(message);
+		}
 		this.updateRestartPhase = "draining";
 		try {
 			const deadline = Date.now() + UPDATE_RESTART_PREPARE_DEADLINE_MS;
@@ -9212,6 +9262,7 @@ export class DaemonSupervisor {
 		this.shuttingDown = true;
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
+		await this.runCleanupStep("session moves", () => this.stopSessionMoves());
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
 		this.clearHeartbeatsChangedBroadcast();
@@ -9428,8 +9479,11 @@ export class DaemonSupervisor {
 	private async finishShutdown(fate: WorkerFate): Promise<void> {
 		this.cancelIdleExit();
 		this.stopEnvironmentWatch();
+		// Stopping the workers can take a while; no waiting move may start meanwhile.
+		this.abortSessionMoves();
 		// A pending stop can join eviction; don't wait for eviction before publishing SIGTERM.
 		if (this.stopSignal === "SIGTERM") await this.commitWorkerFate();
+		await this.runCleanupStep("session moves", () => this.stopSessionMoves());
 		await this.runCleanupStep("mesh endpoints", () => this.mesh?.stop());
 		this.clearIdleEvictionTimer();
 		this.clearHeartbeatsChangedBroadcast();

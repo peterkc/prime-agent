@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as core from "@cotal-ai/core";
+import * as lockfile from "proper-lockfile";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { repositorySocketPath } from "../src/cli/repository-daemon.js";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -32,6 +34,8 @@ import { serializeJsonLine } from "../src/modes/rpc/jsonl.js";
 import * as atomic from "../src/utils/atomic-file.js";
 
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
+vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsp>()) }));
+vi.mock("proper-lockfile", async (original) => ({ ...(await original<typeof lockfile>()) }));
 vi.mock("../src/utils/atomic-file.js", async (original) => ({ ...(await original<typeof atomic>()) }));
 vi.mock("@cotal-ai/core", async (original) => ({
 	...(await original<typeof core>()),
@@ -60,6 +64,15 @@ interface Harness {
 	roster(): { write(entry: object): void };
 	recoverSessionMoves(): Promise<SessionMoveReport[]>;
 	cleanupSupervisorResources(): Promise<void>;
+	finishShutdown(fate: { kind: "archive" }): Promise<void>;
+	withEvictionFence(message: string, action: () => Promise<void>): Promise<void>;
+	stopSessionMoves(): Promise<void>;
+	commitWorkerFate(): Promise<void>;
+	sessionMoves: Promise<unknown>;
+	mutationDrain: { waitForDrain(...args: unknown[]): Promise<void> };
+	shuttingDown: boolean;
+	updateRestartPhase?: string;
+	stopSignal?: string;
 }
 const roots: string[] = [];
 const supervisors: DaemonSupervisor[] = [];
@@ -151,6 +164,18 @@ async function fixture(startNow = true, id: string = randomUUID()) {
 	};
 	return { root, paths, meshRoot, id, sourceDir, targetDir, socket, targetSocket, supervisor, command };
 }
+/** Holds the first artifact copy open until `release`, as a large file would. */
+function holdCopy() {
+	const started = deferred();
+	const held = deferred();
+	const copyFile = fsp.copyFile;
+	vi.spyOn(fsp, "copyFile").mockImplementationOnce(async (...args) => {
+		started.resolve();
+		await held.promise;
+		return copyFile(...args);
+	});
+	return { started: started.promise, release: held.resolve };
+}
 async function dispatch(
 	f: Awaited<ReturnType<typeof fixture>>,
 	command: DaemonCommand = f.command,
@@ -160,6 +185,28 @@ async function dispatch(
 	await client.connect();
 	await client.waitForHello();
 	return client.request(command);
+}
+/** A stored session whose jobs file holds one finished job that the daemon has listed. */
+async function finishedJob() {
+	const f = await fixture(false);
+	const store = AgentCronJobStore.forSessionArtifacts();
+	store.registerSessionArtifact(f.id, f.paths.sourceArtifacts);
+	const job = await store.create({
+		sessionId: f.id,
+		activeSessionId: f.id,
+		sessionFile: f.paths.sourceFile,
+		cwd: f.root,
+		prompt: "done",
+		source: "heartbeat",
+		scheduleText: "in 1 day",
+	});
+	const file = join(f.paths.sourceArtifacts, "scheduled-jobs.json");
+	fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('"active"', '"completed"'));
+	const before = fs.readFileSync(file, "utf8");
+	await start(f.root, f.sourceDir, f.socket);
+	// A listing with inactive jobs lets the cancel find a finished one.
+	await dispatch(f, { type: "cron_list", includeInactive: true });
+	return { f, file, before, job };
 }
 function freeLeases(paths: Awaited<ReturnType<typeof fixture>>["paths"]) {
 	const lease = acquireSessionMoveLeases(paths, paths.agentDir);
@@ -312,6 +359,12 @@ describe("supervisor session move", () => {
 			if (handles.get(fd) === fault) throw new Error("fsync refused");
 			return sync(fd);
 		});
+		const openFile = fsp.open;
+		vi.spyOn(fsp, "open").mockImplementation(async (path, flags, mode) => {
+			const file = await openFile(path, flags, mode);
+			if (path === fault) vi.spyOn(file, "sync").mockRejectedValue(new Error("fsync refused"));
+			return file;
+		});
 		const response = await dispatch(f);
 		const supported = platform === "win32" && kind === "directory";
 		if (supported || scope === "mesh")
@@ -452,6 +505,249 @@ describe("supervisor session move", () => {
 			"hi",
 		);
 	});
+
+	it("#550 serves other requests while a move copies artifacts", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const listed = await dispatch(f, { type: "list" });
+		const during = fs.existsSync(f.paths.targetFile);
+		copy.release();
+		expect(listed).toMatchObject({ success: true });
+		expect(during).toBe(false);
+		expect(await move).toMatchObject({ success: true, data: { moved: true } });
+		expect(fs.readFileSync(join(f.paths.targetArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+	});
+
+	it.each(["shutdown", "lease loss"])(
+		"#550 a daemon %s during a copy rolls the move back before it gives up the mesh",
+		async (stop) => {
+			const f = await fixture();
+			const supervisor = harness(f.supervisor!);
+			const copy = holdCopy();
+			const move = dispatch(f).catch(() => undefined);
+			await copy.started;
+			const atMeshStop: object[] = [];
+			const stopMesh = supervisor.mesh.stop.bind(supervisor.mesh);
+			vi.spyOn(supervisor.mesh, "stop").mockImplementation(async () => {
+				atMeshStop.push({
+					source: fs.existsSync(f.paths.sourceFile),
+					copy: fs.existsSync(f.paths.artifactTemporary),
+					journal: fs.existsSync(f.paths.journalPath),
+				});
+				await stopMesh();
+			});
+			const stopped =
+				stop === "shutdown"
+					? supervisor.finishShutdown({ kind: "archive" })
+					: supervisor.cleanupSupervisorResources();
+			copy.release();
+			await stopped;
+			await move;
+			expect(atMeshStop).toEqual([{ source: true, copy: false, journal: false }]);
+			expect(fs.existsSync(f.paths.targetFile)).toBe(false);
+			expect(fs.readFileSync(join(f.paths.sourceArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+			freeLeases(f.paths);
+		},
+	);
+
+	it("#550 a SIGTERM stops the move before it waits for the workers", async () => {
+		const f = await fixture();
+		const supervisor = harness(f.supervisor!);
+		const copy = holdCopy();
+		const move = dispatch(f).catch(() => undefined);
+		await copy.started;
+		supervisor.stopSignal = "SIGTERM";
+		const published: boolean[] = [];
+		vi.spyOn(supervisor, "commitWorkerFate").mockImplementationOnce(async () => {
+			copy.release();
+			await supervisor.sessionMoves;
+			published.push(fs.existsSync(f.paths.targetFile));
+		});
+		await supervisor.finishShutdown({ kind: "archive" });
+		await move;
+		expect(published).toEqual([false]);
+		expect(fs.readFileSync(join(f.paths.sourceArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+	});
+
+	it("#550 a stop during startup waits for move recovery", async () => {
+		const f = await fixture(false);
+		const supervisor = new DaemonSupervisor(f.socket, {
+			defaultSessionConfig: { agentDir: f.root, cwd: f.root, sessionDir: f.sourceDir },
+			descriptorDir: join(f.root, "workers-startup"),
+		});
+		supervisors.push(supervisor);
+		const started = deferred();
+		const held = deferred();
+		const order: string[] = [];
+		vi.spyOn(harness(supervisor), "recoverSessionMoves").mockImplementationOnce(async () => {
+			started.resolve();
+			await held.promise;
+			order.push("recovered");
+			return [];
+		});
+		const startup = supervisor.start();
+		await started.promise;
+		const stopped = harness(supervisor)
+			.stopSessionMoves()
+			.then(() => order.push("stopped"));
+		// A full turn of the event loop: a stop that does not wait has ended by then.
+		await new Promise((resolve) => setImmediate(resolve));
+		held.resolve();
+		await Promise.all([startup, stopped]);
+		expect(order).toEqual(["recovered", "stopped"]);
+	});
+
+	it("#550 a job cancel that gets its lock during a move is refused and changes nothing", async () => {
+		const { f, file, before, job } = await finishedJob();
+		const copy = holdCopy();
+		const waiting = deferred();
+		const lock = lockfile.lock;
+		vi.spyOn(lockfile, "lock").mockImplementation(async (...args) => {
+			if (args[0] !== file) return lock(...args);
+			waiting.resolve();
+			await copy.started;
+			return lock(...args);
+		});
+		const cancelling = dispatch(f, { type: "cron_cancel", jobId: job.id });
+		await waiting.promise;
+		const move = dispatch(f);
+		const cancelled = await cancelling;
+		const during = fs.readFileSync(file, "utf8");
+		copy.release();
+		expect(await move).toMatchObject({ success: true, data: { moved: true, original: { deleted: true } } });
+		expect(cancelled).toMatchObject({
+			success: false,
+			error: "The session of this job is being moved; try again when the move ends",
+		});
+		expect(before).toContain('"completed"');
+		expect(during).toBe(before);
+	});
+
+	it.each(["the original folder is kept", "the mesh records are refused"])(
+		"#550 a job cancel that gets its lock after a move is refused when %s",
+		async (left) => {
+			const { f, file, before, job } = await finishedJob();
+			const remove = fs.rmSync;
+			vi.spyOn(fs, "rmSync").mockImplementation((path, options) => {
+				if (path === f.paths.sourceArtifacts) throw new Error("artifact removal refused");
+				return remove(path, options);
+			});
+			if (left === "the mesh records are refused")
+				vi.spyOn(enrollment, "updateEnrollmentPath").mockRejectedValue(new Error("record refused"));
+			const waiting = deferred();
+			const moved = deferred();
+			const lock = lockfile.lock;
+			vi.spyOn(lockfile, "lock").mockImplementation(async (...args) => {
+				if (args[0] !== file) return lock(...args);
+				waiting.resolve();
+				await moved.promise;
+				return lock(...args);
+			});
+			const cancelling = dispatch(f, { type: "cron_cancel", jobId: job.id });
+			await waiting.promise;
+			const move = await dispatch(f);
+			moved.resolve();
+			expect(await cancelling).toMatchObject({
+				success: false,
+				error: "The session of this job was moved or deleted; list the jobs again",
+			});
+			expect(move).toMatchObject({
+				success: true,
+				data: {
+					moved: true,
+					mesh: { status: left === "the mesh records are refused" ? "failed" : "updated" },
+					original: { deleted: false },
+				},
+			});
+			expect(fs.readFileSync(file, "utf8")).toBe(before);
+		},
+	);
+
+	it("#550 a second move waits for the first, so two sessions cannot take one name in the target", async () => {
+		const f = await fixture();
+		const id = randomUUID();
+		const sessionPath = join(f.sourceDir, `${id}.jsonl`);
+		fs.writeFileSync(sessionPath, fs.readFileSync(f.paths.sourceFile, "utf8").replace(f.id, id));
+		const copy = holdCopy();
+		const first = dispatch(f);
+		await copy.started;
+		const second = dispatch(f, { ...f.command, sessionPath });
+		await dispatch(f, { type: "list" });
+		copy.release();
+		expect(await first).toMatchObject({ success: true });
+		expect(await second).toMatchObject({
+			success: false,
+			error: "Target already has a top-level session named moving",
+		});
+		expect(fs.existsSync(sessionPath)).toBe(true);
+	});
+
+	it("#550 an update restart is refused during a move and prepared after it", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const readiness = { type: "restart_readiness" as const, horizonMinutes: 5 };
+		const checked = await dispatch(f, readiness);
+		const during = await dispatch(f, { type: "prepare_update_restart" });
+		const checkedRestart = await dispatch(f, {
+			type: "prepare_update_restart",
+			restartPolicy: { horizonMinutes: 5, confirmed: [] },
+		});
+		copy.release();
+		expect(await move).toMatchObject({ success: true });
+		expect(during).toMatchObject({
+			success: false,
+			error: "Cannot prepare update restart while a session move is running; try again when it ends",
+		});
+		expect(checkedRestart).toMatchObject({ success: false, errorInfo: { code: "restart_policy_refused" } });
+		expect(checked).toMatchObject({ success: true, data: { unknown: ["session move in progress"] } });
+		expect(await dispatch(f, readiness)).toMatchObject({ success: true, data: { unknown: [] } });
+		expect(await dispatch(f, { type: "prepare_update_restart" })).toMatchObject({ success: true });
+	});
+
+	it("#550 idle eviction waits for a move without blocking other mutations", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const order: string[] = [];
+		const evicted = harness(f.supervisor!).withEvictionFence("drain", async () => {
+			order.push("evicted");
+		});
+		const renamed = await dispatch(f, { type: "rename_saved_session", sessionPath: "/missing.jsonl", name: "x" });
+		order.push("mutation answered");
+		copy.release();
+		await Promise.all([move, evicted]);
+		expect(renamed).toMatchObject({ success: false });
+		expect(order).toEqual(["mutation answered", "evicted"]);
+	});
+
+	it.each([{ shuttingDown: true }, { updateRestartPhase: "draining" }])(
+		"#550 an eviction that waited for a move does nothing once the daemon is stopping (%j)",
+		async (stopping) => {
+			const f = await fixture();
+			const supervisor = harness(f.supervisor!);
+			const copy = holdCopy();
+			const move = dispatch(f);
+			await copy.started;
+			const drain = vi.spyOn(supervisor.mutationDrain, "waitForDrain");
+			const evict = vi.fn(async () => undefined);
+			const evicted = supervisor.withEvictionFence("drain", evict);
+			Object.assign(supervisor, stopping);
+			copy.release();
+			await Promise.all([move, evicted]);
+			const drains = drain.mock.calls.length;
+			Object.assign(supervisor, { shuttingDown: false, updateRestartPhase: undefined });
+			expect(drains).toBe(0);
+			expect(evict).not.toHaveBeenCalled();
+			// The fence is free again.
+			await supervisor.withEvictionFence("drain", evict);
+			expect(evict).toHaveBeenCalledOnce();
+		},
+	);
 
 	it("AC-13/#55 dispatch moves an enrolled ID and releases custody", async () => {
 		const f = await fixture();

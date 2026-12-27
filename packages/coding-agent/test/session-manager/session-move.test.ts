@@ -225,13 +225,14 @@ function journalState(
 function recover(f: Fixture) {
 	return recoverSessionMove({ ...f.paths, callbacks: f.recovery });
 }
-async function move(f: Fixture) {
+async function move(f: Fixture, signal?: AbortSignal) {
 	const leases = acquireSessionMoveLeases(f.paths, f.paths.agentDir);
 	const releaseLeases = f.callbacks.releaseLeases;
 	return relocateSession({
 		paths: f.paths,
 		targetCwd: f.targetCwd,
 		targetSocket: "new.sock",
+		signal,
 		callbacks: {
 			...f.callbacks,
 			releaseLeases: async () => {
@@ -376,13 +377,37 @@ describe("session relocation", () => {
 		}
 		expect(existsSync(f.paths.targetArtifacts)).toBe(false);
 	});
-	it.each(["entry", "artifact"] as const)("AC-2 rejects changed target %s bytes before any commit", (kind) => {
+	it("#550 a stop before the commit rolls back, and one after it lets the move finish", async () => {
+		noTrash();
+		const f = fixture();
+		const stop = new AbortController();
+		const { suspend, writeMeshRecords } = f.callbacks;
+		f.callbacks.suspend = async (endpoint) => {
+			stop.abort(new Error("stopping"));
+			return suspend(endpoint);
+		};
+		const stopped = await move(f, stop.signal);
+		expect(stopped).toMatchObject({ status: "rolled_back" });
+		expect(stopped.messages[0]).toBe("stopping");
+		untouchedSource(f);
+
+		const late = new AbortController();
+		f.callbacks.suspend = suspend;
+		f.callbacks.writeMeshRecords = async (journal, writes) => {
+			late.abort(new Error("stopping"));
+			await writeMeshRecords(journal, writes);
+		};
+		expect(await move(f, late.signal)).toMatchObject({ status: "moved", backups: [] });
+		expect(readEntries(f.paths.targetFile)).toEqual(f.expected);
+		expect(existsSync(f.paths.sourceArtifacts)).toBe(false);
+	});
+	it.each(["entry", "artifact"] as const)("AC-2 rejects changed target %s bytes before any commit", async (kind) => {
 		const f = fixture();
 		const j = journalState(f, "copying", "artifacts");
 		if (kind === "entry")
 			writeFileSync(j.fileTemporary, jsonl([{ ...f.expected[0], cwd: "/wrong" }, ...f.expected.slice(1)]));
 		else writeFileSync(join(j.artifactTemporary, "nested", "file.bin"), Buffer.from([4, 3, 2, 1]));
-		const checked = verifySessionMoveCopy(j, f.entries, undefined);
+		const checked = await verifySessionMoveCopy(j, f.entries, undefined);
 		expect(checked.ok).toBe(false);
 		expect(readEntries(j.sourceFile)).toEqual(f.entries);
 		expect(existsSync(j.targetFile)).toBe(false);
@@ -1452,6 +1477,41 @@ describe("moving retained child history", () => {
 		expect(external.getEntry("old")).toEqual(f.old);
 		expect((await recover(f)).status).toBe("absent");
 	});
+	it.each(["changed", "new"])(
+		"#550 keeps and reports a %s original file after the last check of the folder",
+		async (kind) => {
+			const f = await historyFixture();
+			const late = join(f.paths.sourceArtifacts, "late");
+			const kept = kind === "new" ? join(f.paths.sourceArtifacts, "added", "file") : late;
+			writeFileSync(late, "old");
+			const write = f.callbacks.writeMeshRecords;
+			const open = fsPromises.open;
+			let reads = 0;
+			f.callbacks.writeMeshRecords = async (journal, writes) => {
+				await write(journal, writes);
+				// The first two reads verify the folder; the third is the check of this file right before its removal.
+				reads = 0;
+				vi.spyOn(fsPromises, "open").mockImplementation(async (path, ...rest) => {
+					if (path === late && ++reads === 3) {
+						mkdirSync(dirname(kept), { recursive: true });
+						writeFileSync(kept, "new");
+					}
+					return open(path, ...rest);
+				});
+				syncBuiltinESMExports();
+			};
+			const result = await move(f);
+			expect(result.status).toBe("moved");
+			expect(result.backups[0]).toEqual({
+				path: f.paths.sourceArtifacts,
+				reason: expect.stringContaining(
+					kind === "new" ? `New original artifact was not copied: ${kept}` : `Original artifact changed: ${late}`,
+				),
+			});
+			expect(readFileSync(kept, "utf8")).toBe("new");
+			expect(readFileSync(f.target(late), "utf8")).toBe("old");
+		},
+	);
 	it("fork move F4 maps aliased operational references, including missing targets, but not external ones", async () => {
 		const f = await historyFixture();
 		const alias = join(home, "alias");
