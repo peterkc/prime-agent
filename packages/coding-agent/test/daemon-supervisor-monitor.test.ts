@@ -1114,17 +1114,17 @@ describe("daemon worker supervisor monitoring", () => {
 			workerLaunchTestState.stderrHolderPort = (server.address() as AddressInfo).port;
 			workerLaunchTestState.stderrHolderDetached = detached;
 			// Ends the second process if the rollback fails or waits for it, so that the assertions fail instead of a hang.
-			const deadline = AbortSignal.timeout(2_000);
-			const ended = connection.then((holder) => {
+			const endedByDeadline = connection.then(async (holder) => {
+				const deadline = AbortSignal.timeout(2_000);
 				deadline.addEventListener("abort", () => holder.destroy());
-				return once(holder, "close");
+				await once(holder, "close");
+				return deadline.aborted;
 			});
 			try {
 				await expect(harness.launch()).rejects.toThrow("removed while it was starting");
 				// Nothing else ends this process before the deadline, so it is still connected here.
 				if (detached) (await connection).destroy();
-				await ended;
-				expect.soft(deadline.aborted).toBe(false);
+				expect.soft(await endedByDeadline).toBe(false);
 				expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
 				expect.soft(harness.descriptorFiles()).toEqual([]);
 			} finally {
@@ -1172,7 +1172,10 @@ describe("daemon worker supervisor monitoring", () => {
 				worker.client = {
 					requestWorker: async () => {
 						await releaseStop.promise;
+						// Wait for the real exit, so that a launch that does not wait for this stop ends before it.
+						const closed = waitForCapturedChildClose(harness.child());
 						harness.child().kill("SIGKILL");
+						await closed;
 					},
 					close: () => undefined,
 				};
@@ -1190,13 +1193,14 @@ describe("daemon worker supervisor monitoring", () => {
 			});
 			try {
 				await expect(harness.launch()).rejects.toThrow();
+				// Check before the cleanup below, which would finish a stop that the rollback did not wait for.
+				expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
+				expect.soft(harness.descriptorFiles()).toEqual([]);
+				expect.soft(harness.workers.size).toBe(0);
 			} finally {
 				releaseStop.resolve();
 				await stopping;
 			}
-			expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
-			expect.soft(harness.descriptorFiles()).toEqual([]);
-			expect.soft(harness.workers.size).toBe(0);
 		},
 	);
 
