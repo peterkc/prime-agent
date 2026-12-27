@@ -22,9 +22,11 @@ type FakeSession = {
 	_autonomousContinuationAwaitsRlmWork: boolean;
 	_autonomousSubagentKeepAliveTimer: ReturnType<typeof setTimeout> | undefined;
 	_autonomousContinuationResumeTask: Promise<void> | undefined;
+	_continuationHoldEpoch: number;
+	_autonomousContinuationResumeEpoch: number;
+	_overflowRecovery: "idle";
 	_lastAssistantMessage: { role: "assistant"; stopReason: string } | undefined;
 	agent: { signal: AbortSignal | undefined; state: { messages: unknown[] } };
-	sessionManager: { getBranch: () => unknown[] };
 	_disposed: boolean;
 	_disposing: boolean;
 	_sessionInputAdmissionPauses: Set<symbol>;
@@ -81,9 +83,11 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_autonomousContinuationAwaitsRlmWork: false,
 		_autonomousSubagentKeepAliveTimer: undefined,
 		_autonomousContinuationResumeTask: undefined,
+		_continuationHoldEpoch: 0,
+		_autonomousContinuationResumeEpoch: 0,
+		_overflowRecovery: "idle",
 		_lastAssistantMessage: { role: "assistant", stopReason: "stop" },
 		agent: { signal: undefined, state: { messages: [] } },
-		sessionManager: { getBranch: () => [] },
 		_disposed: false,
 		_disposing: false,
 		_sessionInputAdmissionPauses: new Set(),
@@ -123,7 +127,6 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		"_goalBlocksTools",
 		"_deliverAutonomousSubagentKeepAlive",
 		"_admitOwedAutonomousContinuation",
-		"_lastAssistantTurn",
 		"_findLastAssistantInMessages",
 		"_armAutonomousSubagentKeepAlive",
 		"_disarmAutonomousSubagentKeepAlive",
@@ -556,12 +559,12 @@ describe("autonomous continuation vs active subagents", () => {
 		expect(session._autonomousState.continuationsUsed).toBe(0);
 	});
 
-	it("evaluates gates from the saved history after agent_end clears the live last-assistant field", async () => {
+	it("evaluates gates from the transcript after agent_end clears the live last-assistant field", async () => {
 		const session = fakeSession({
 			_autonomousContinuationAwaitsRlmWork: true,
 			_cwd: "/tmp",
 			_lastAssistantMessage: undefined,
-			sessionManager: { getBranch: () => [{ type: "message", message: stoppedTurn }] },
+			agent: { signal: undefined, state: { messages: [stoppedTurn] } },
 			_autonomousState: createAutonomousRuntimeState({
 				enabled: true,
 				maxContinuations: 5,

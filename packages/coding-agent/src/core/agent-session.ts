@@ -1940,8 +1940,8 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
-	/** The epoch of the latest autonomous hold, so an outdated gate decision cannot drop a newer one. */
-	private _autonomousHoldEpoch = 0;
+	/** Overflow recovery refused a resume; the end of a later turn tries it again. */
+	private _autonomousResumeAwaitsRecovery = false;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3369,7 +3369,7 @@ export class AgentSession {
 			return true;
 		}
 		this._autonomousContinuationAwaitsRlmWork = true;
-		this._autonomousHoldEpoch = ++this._continuationHoldEpoch;
+		this._continuationHoldEpoch++;
 		this._armAutonomousSubagentKeepAlive();
 		return true;
 	}
@@ -3407,13 +3407,18 @@ export class AgentSession {
 		// Keep the deferral while admission is paused or the pump is suspended
 		// (post-abort); the pause release and resumeQueuedWork retry.
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
+		// Recovery removes the failed turn from the transcript, so an earlier success would look like the last turn.
+		if (this._overflowRecovery !== "idle") {
+			this._autonomousResumeAwaitsRecovery = true;
+			return;
+		}
 		if (this._autonomousContinuationResumeTask) return;
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
-		const hold = this._autonomousHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
-			// The work of a newer hold can settle while this attempt is still deciding.
-			if (this._autonomousHoldEpoch !== hold) this._maybeResumeAutonomousContinuationAfterRlmWork();
+			// A newer hold can settle, or a refusing pause can end, while this attempt is still running.
+			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch)
+				this._maybeResumeAutonomousContinuationAfterRlmWork();
 		});
 	}
 
@@ -3430,12 +3435,11 @@ export class AgentSession {
 			arrivalEpoch: this._sessionInputArrivalEpoch,
 			noticeAdmissions: this._rlmTerminalNoticeAdmissionCount,
 		};
-		const hold = this._autonomousHoldEpoch;
-		const dropHold = () => {
-			if (this._autonomousHoldEpoch === hold) this._clearAutonomousContinuationAwait();
-		};
 		try {
-			const lastAssistantMessage = this._lastAssistantTurn();
+			// agent_end clears the live field, so fall back to the transcript;
+			// either way the session's last assistant turn decides the gate run.
+			const lastAssistantMessage =
+				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
 			if (!lastAssistantMessage) {
 				if (autonomousLimitReason(this._autonomousState)) {
 					// The run is over; no continuation is owed anymore.
@@ -3448,15 +3452,20 @@ export class AgentSession {
 			}
 			// Configured quality gates decide whether the run is already done.
 			// The decision runs before any accounting is written so a stale
-			// drop never spends a continuation or clobbers a user reset.
-			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
+			// drop never spends a continuation or clobbers a user reset. The gate
+			// counts its attempt on a copy; everything else is read live.
+			const { gateAttempts, lastGateFailure, lastGateFailureSnapshot } = snapshot;
+			const gateState: AutonomousRuntimeState = Object.assign(Object.create(this._autonomousState), {
+				gateAttempts: { ...gateAttempts },
+				lastGateFailure,
+				lastGateFailureSnapshot,
+			});
+			const decision = await shouldAutonomouslyContinue(gateState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
 			});
-			if (!decision.shouldContinue) {
-				dropHold();
-				return;
-			}
+			// A newer hold makes its own decision.
+			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) return;
 			// Re-validate after the gate await: an abort, mode-off, a goal takeover,
 			// or any user-driven admission (finished or queued) must not be
 			// bypassed by a stale continuation. Sibling terminal notices are
@@ -3473,7 +3482,14 @@ export class AgentSession {
 				this._sessionInputAbortEpoch !== beforeGates.abortEpoch ||
 				userDrivenAdmissions
 			) {
-				dropHold();
+				this._clearAutonomousContinuationAwait();
+				return;
+			}
+			this._autonomousState.gateAttempts = gateState.gateAttempts;
+			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
+			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
+			if (!decision.shouldContinue) {
+				this._clearAutonomousContinuationAwait();
 				return;
 			}
 			addAutonomousContinuation(this._autonomousState);
@@ -5226,19 +5242,6 @@ export class AgentSession {
 		});
 	}
 
-	/**
-	 * The session's last assistant turn. agent_end clears the live field, so fall back to the saved history:
-	 * overflow recovery and retries remove a failed turn from the model transcript, but not from the history.
-	 */
-	private _lastAssistantTurn(): AssistantMessage | undefined {
-		return (
-			this._lastAssistantMessage ??
-			this._findLastAssistantInMessages(
-				this.sessionManager.getBranch().flatMap((entry) => (entry.type === "message" ? [entry.message] : [])),
-			)
-		);
-	}
-
 	private _findLastAssistantInMessages(messages: AgentMessage[]): AssistantMessage | undefined {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
@@ -5517,6 +5520,10 @@ export class AgentSession {
 						this._scheduleAutoRefineAfterAgentEnd();
 					}
 				}
+			}
+			if (this._autonomousResumeAwaitsRecovery) {
+				this._autonomousResumeAwaitsRecovery = false;
+				this._maybeResumeAutonomousContinuationAfterRlmWork();
 			}
 		}
 	}
@@ -14670,7 +14677,8 @@ export class AgentSession {
 	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
 	private _owesAutonomousContinuation(): boolean {
 		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
-		const last = this._lastAssistantTurn();
+		if (this._overflowRecovery !== "idle") return false;
+		const last = this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
 		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
 	}
 
