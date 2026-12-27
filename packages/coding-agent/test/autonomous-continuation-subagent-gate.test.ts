@@ -123,6 +123,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		"_holdAutonomousContinuationForRlmWork",
 		"_maybeResumeAutonomousContinuationAfterRlmWork",
 		"_resumeOwedAutonomousContinuation",
+		"_owesAutonomousContinuation",
 		"_goalOwnsContinuationWakeup",
 		"_goalBlocksTools",
 		"_deliverAutonomousSubagentKeepAlive",

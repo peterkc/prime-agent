@@ -1940,8 +1940,8 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
-	/** Overflow recovery refused a resume; the end of a later turn tries it again. */
-	private _autonomousResumeAwaitsRecovery = false;
+	/** A failed turn or its recovery refused a resume; the end of a turn tries it again. */
+	private _autonomousResumeAtTurnEnd = false;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3354,6 +3354,8 @@ export class AgentSession {
 			// Keep an earlier hold: its keep-alive still watches the running subagents.
 			return false;
 		}
+		// A successful turn ends a recovery. Its publication, which also records this, can come later.
+		this._overflowRecovery = "idle";
 		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
 		if (
 			autonomousLimitReason(this._autonomousState) ||
@@ -3409,7 +3411,7 @@ export class AgentSession {
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		// Recovery removes the failed turn from the transcript, so an earlier success would look like the last turn.
 		if (this._overflowRecovery !== "idle") {
-			this._autonomousResumeAwaitsRecovery = true;
+			this._autonomousResumeAtTurnEnd = true;
 			return;
 		}
 		if (this._autonomousContinuationResumeTask) return;
@@ -3429,7 +3431,7 @@ export class AgentSession {
 	 * back and keeps the deferral for the pause-release retry.
 	 */
 	private async _resumeOwedAutonomousContinuation(): Promise<void> {
-		const snapshot = this._snapshotAutonomousRuntimeState();
+		let beforeCounting: AutonomousRuntimeSnapshot | undefined;
 		const beforeGates = {
 			abortEpoch: this._sessionInputAbortEpoch,
 			arrivalEpoch: this._sessionInputArrivalEpoch,
@@ -3446,6 +3448,7 @@ export class AgentSession {
 					this._clearAutonomousContinuationAwait();
 					return;
 				}
+				beforeCounting = this._snapshotAutonomousRuntimeState();
 				addAutonomousContinuation(this._autonomousState);
 				this._admitOwedAutonomousContinuation(createAutonomousContinuationMessage(this._autonomousState));
 				return;
@@ -3454,7 +3457,7 @@ export class AgentSession {
 			// The decision runs before any accounting is written so a stale
 			// drop never spends a continuation or clobbers a user reset. The gate
 			// counts its attempt on a copy; everything else is read live.
-			const { gateAttempts, lastGateFailure, lastGateFailureSnapshot } = snapshot;
+			const { gateAttempts, lastGateFailure, lastGateFailureSnapshot } = this._autonomousState;
 			const gateState: AutonomousRuntimeState = Object.assign(Object.create(this._autonomousState), {
 				gateAttempts: { ...gateAttempts },
 				lastGateFailure,
@@ -3485,6 +3488,13 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
+			// A turn that was already running can have decided this hold, or failed. The end of a failed turn, which
+			// follows its recovery, tries a hold that is still there again.
+			if (!this._owesAutonomousContinuation()) {
+				this._autonomousResumeAtTurnEnd = true;
+				return;
+			}
+			beforeCounting = this._snapshotAutonomousRuntimeState();
 			this._autonomousState.gateAttempts = gateState.gateAttempts;
 			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
 			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
@@ -3500,7 +3510,7 @@ export class AgentSession {
 			this._admitOwedAutonomousContinuation(message);
 		} catch (error) {
 			// Admission can race a new pause; roll back so the retry re-counts.
-			this._restoreAutonomousRuntimeSnapshot(snapshot);
+			if (beforeCounting) this._restoreAutonomousRuntimeSnapshot(beforeCounting);
 			// The gate decided to continue. A new hold lets a wait try again after the pause.
 			if (error instanceof SessionInputAdmissionPausedError) this._continuationHoldEpoch++;
 		}
@@ -5521,8 +5531,8 @@ export class AgentSession {
 					}
 				}
 			}
-			if (this._autonomousResumeAwaitsRecovery) {
-				this._autonomousResumeAwaitsRecovery = false;
+			if (this._autonomousResumeAtTurnEnd) {
+				this._autonomousResumeAtTurnEnd = false;
 				this._maybeResumeAutonomousContinuationAfterRlmWork();
 			}
 		}
@@ -14678,7 +14688,8 @@ export class AgentSession {
 	private _owesAutonomousContinuation(): boolean {
 		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
 		if (this._overflowRecovery !== "idle") return false;
-		const last = this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+		// The transcript has a finished turn before its publication updates _lastAssistantMessage.
+		const last = this._findLastAssistantInMessages(this.agent.state.messages);
 		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
 	}
 

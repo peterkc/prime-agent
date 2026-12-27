@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as autonomous from "../../src/core/autonomous.js";
 import {
@@ -1533,6 +1533,333 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			returnDecision.resolve();
 			release?.();
 			gate.mockRestore();
+		}
+	});
+
+	/** A held turn whose gate waits, while a turn that was admitted before the gate is still running. */
+	async function runningGateFixture(options: HarnessOptions, answers: Parameters<Harness["setResponses"]>[0]) {
+		const parent = await createHarness(options);
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return decide(...args);
+		});
+		const [first, ...later] = answers;
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			async (...args) => {
+				answering.resolve();
+				await answer.promise;
+				return typeof first === "function" ? first(...args) : first!;
+			},
+			...later,
+		]);
+		const childTurn = startRetainedTurn(child);
+		await childTurn.started;
+		await parent.session.promptAndWait("Check progress.");
+		const turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+		await answering.promise;
+		await childTurn.finish();
+		parent.session.resumeQueuedWork();
+		await deciding.promise;
+		return {
+			parent,
+			turn,
+			answer: answer.resolve,
+			async decide() {
+				returnDecision.resolve();
+				await gate.mock.results[0]!.value.catch(() => undefined);
+				await setImmediate();
+			},
+			cleanup() {
+				answer.resolve();
+				returnDecision.resolve();
+				gate.mockRestore();
+			},
+		};
+	}
+
+	it.each([
+		["overflows and its recovery is cancelled", "prompt is too long"],
+		["fails", "bad request"],
+	])("peterkc/prime-agent#703 drops a decision when a running turn %s", async (_ending, errorMessage) => {
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: { enabled: true, maxContinuations: 3 },
+				extensionFactories: [(pi) => void pi.on("session_before_compact", () => ({ cancel: true }))],
+			},
+			[fauxAssistantMessage("", { stopReason: "error", errorMessage }), fauxAssistantMessage("Continued.")],
+		);
+		try {
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			await f.decide();
+			await f.parent.session.waitForRlmQuiescence();
+			await f.parent.session.waitForIdle();
+			expect(getUserTexts(f.parent)).toEqual(["Check progress.", "Check again."]);
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 drops a decision while the end of an overflowed turn is still handled", async () => {
+		const ending = createDeferred();
+		const finishEnd = createDeferred();
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: { enabled: true, maxContinuations: 3 },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", () => ({ cancel: true }));
+						pi.on("agent_end", async ({ messages }) => {
+							if (!messages.some((message) => message.role === "assistant" && message.stopReason === "error"))
+								return;
+							ending.resolve();
+							await finishEnd.promise;
+						});
+					},
+				],
+			},
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("Continued."),
+			],
+		);
+		try {
+			f.answer();
+			await ending.promise;
+			await f.decide();
+			finishEnd.resolve();
+			await f.turn;
+			await f.parent.session.waitForRlmQuiescence();
+			await f.parent.session.waitForIdle();
+			expect(getUserTexts(f.parent)).toEqual(["Check progress.", "Check again."]);
+		} finally {
+			finishEnd.resolve();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 drops a decision before the failure after a tool call is published", async () => {
+		const publishing = createDeferred();
+		const publish = createDeferred();
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false } },
+				autonomous: { enabled: true, maxContinuations: 3 },
+				extensionFactories: [
+					(pi) => {
+						pi.on("message_end", async ({ message }) => {
+							if (message.role !== "assistant" || message.stopReason !== "error") return;
+							publishing.resolve();
+							await publish.promise;
+						});
+					},
+				],
+			},
+			[
+				fauxAssistantMessage(fauxToolCall("missing_tool", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+				fauxAssistantMessage("Continued."),
+			],
+		);
+		try {
+			f.answer();
+			await publishing.promise;
+			await f.decide();
+			publish.resolve();
+			await f.turn;
+			await f.parent.session.waitForRlmQuiescence();
+			await f.parent.session.waitForIdle();
+			expect(getUserTexts(f.parent)).toEqual(["Check progress.", "Check again."]);
+		} finally {
+			publish.resolve();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 resumes the hold of a dropped decision after the recovery succeeded", async () => {
+		const compacting = createDeferred();
+		const finishCompaction = createDeferred();
+		const continued = createDeferred();
+		let session: Harness["session"] | undefined;
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: { enabled: true, maxContinuations: 1 },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", async ({ preparation }) => {
+							compacting.resolve();
+							await finishCompaction.promise;
+							return {
+								compaction: {
+									summary: "compacted",
+									firstKeptEntryId: preparation.firstKeptEntryId,
+									tokensBefore: preparation.tokensBefore,
+								},
+							};
+						});
+					},
+				],
+			},
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				() => {
+					// A queued command makes the turn skip its own decision about the hold.
+					void session!.prompt("/autonomous status", { streamingBehavior: "followUp" });
+					return fauxAssistantMessage("Recovered.");
+				},
+				() => {
+					continued.resolve();
+					return fauxAssistantMessage("Continued.");
+				},
+			],
+		);
+		session = f.parent.session;
+		try {
+			f.answer();
+			await compacting.promise;
+			await f.decide();
+			finishCompaction.resolve();
+			await continued.promise;
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent).slice(-2)).toEqual(["Recovered.", "Continued."]);
+		} finally {
+			finishCompaction.resolve();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#698 drops a decision when a running turn has decided the hold", async () => {
+		const repairing = createDeferred();
+		const repair = createDeferred();
+		const f = await runningGateFixture(
+			{
+				autonomous: {
+					enabled: true,
+					maxContinuations: 3,
+					gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
+				},
+			},
+			[
+				fauxAssistantMessage("Done."),
+				async () => {
+					repairing.resolve();
+					await repair.promise;
+					return fauxAssistantMessage("Repaired.");
+				},
+				fauxAssistantMessage("Repaired again."),
+			],
+		);
+		try {
+			f.answer();
+			await repairing.promise;
+			await f.decide();
+			repair.resolve();
+			await f.turn;
+			await f.parent.session.waitForRlmQuiescence();
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent)).toEqual(["Waiting for the child.", "Done.", "Repaired."]);
+		} finally {
+			repair.resolve();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#698 an aborted gate does not give back a continuation of a newer turn", async () => {
+		const continuing = createDeferred();
+		const f = await runningGateFixture({ autonomous: { enabled: true, maxContinuations: 3 } }, [
+			fauxAssistantMessage("Done."),
+			async (_context, options) => {
+				continuing.resolve();
+				await new Promise<void>((resolve) => options?.signal?.addEventListener("abort", () => resolve()));
+				return fauxAssistantMessage("", { stopReason: "aborted" });
+			},
+		]);
+		try {
+			f.answer();
+			await continuing.promise;
+			await f.parent.session.abort();
+			await f.decide();
+			await f.turn;
+			const { _autonomousState: state } = f.parent.session as unknown as {
+				_autonomousState: { continuationsUsed: number };
+			};
+			expect(state.continuationsUsed).toBe(1);
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 a parent waits for a child whose recovered reply is not published yet", async () => {
+		const publishing = createDeferred();
+		const publish = createDeferred();
+		const root = await createHarness();
+		const child = await createHarness({
+			rlmDepth: 1,
+			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "compacted",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+					pi.on("message_end", async ({ message }) => {
+						if (message.role !== "assistant" || getMessageText(message) !== "Recovered.") return;
+						publishing.resolve();
+						await publish.promise;
+					});
+				},
+			],
+		});
+		const leaf = await createHarness({ rlmDepth: 2 });
+		harnesses.push(root, child, leaf);
+		root.session.registerRlmChildSession("worker", child.session);
+		child.session.registerRlmChildSession("leaf", leaf.session);
+		const leafTurn = startRetainedTurn(leaf);
+		child.setResponses([
+			fauxAssistantMessage("Waiting for the leaf."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			fauxAssistantMessage("Recovered."),
+			fauxAssistantMessage("Continued."),
+		]);
+		let recovering: Promise<unknown> | undefined;
+		try {
+			await leafTurn.started;
+			await child.session.promptAndWait("Check progress.");
+			recovering = child.session.promptAndWait("Check again.");
+			await publishing.promise;
+			for (let turn = 0; turn < 5; turn++) await setImmediate();
+			await leafTurn.finish();
+			let returned = false;
+			const wait = root.session.waitForRlmQuiescence().then(() => {
+				returned = true;
+			});
+			for (let turn = 0; turn < 5; turn++) await setImmediate();
+			expect(returned).toBe(false);
+			publish.resolve();
+			await recovering;
+			await wait;
+			expect(getAssistantTexts(child).at(-1)).toBe("Continued.");
+		} finally {
+			publish.resolve();
+			await recovering;
 		}
 	});
 
