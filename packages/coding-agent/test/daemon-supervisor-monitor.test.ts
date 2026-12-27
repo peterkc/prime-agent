@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { afterEach, describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
@@ -248,6 +248,21 @@ async function waitForStartupMarker(path: string): Promise<void> {
 	await finished(stderr, { cleanup: true, signal: AbortSignal.timeout(1000) });
 	expect(readFileSync(path, "utf8")).toBe("start\n");
 }
+
+type LostLaunchWorker = {
+	descriptor: { workerId: string; rootActiveSessionId: string };
+	descriptorPath: string;
+	intentionalStop: boolean;
+	client?: object;
+};
+type LostLaunchSupervisor = {
+	launchWorker(command: object, existing?: object): Promise<unknown>;
+	stopWorker(worker: object, removeDescriptor: boolean, force?: boolean, archiveSession?: boolean): Promise<void>;
+	assertRecoveryAllowed: Mock<() => Promise<void>>;
+	deferWorkerRecovery: Mock;
+	finalizeArchivedWorkerStop: Mock;
+	reclaimStoppedWorkerCronLock: Mock;
+};
 
 function createExistingLaunchWorker(root: string, descriptorDir: string) {
 	const workerId = "existing-worker";
@@ -967,7 +982,7 @@ describe("daemon worker supervisor monitoring", () => {
 			timers.mockClear();
 			await supervisor.recomputeScheduledSessionWake();
 			const delay = timers.mock.calls.at(-1)?.[1];
-			expect.soft(log).toHaveBeenCalledWith(expect.stringContaining("was removed while it was starting"));
+			expect.soft(log).toHaveBeenCalledWith(expect.stringContaining("removed while it was starting"));
 			expect.soft(delay).toBeGreaterThan(50_000);
 		} finally {
 			timers.mockRestore();
@@ -976,6 +991,131 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 		expect.soft(readdirSync(descriptorDir).filter((name) => name.endsWith(".json"))).toEqual([]);
 	});
+
+	// Launches a new or existing worker with a real child; onRefresh is what happens during the last awaits.
+	function createLostLaunchHarness(relaunch: boolean, onRefresh: (worker: LostLaunchWorker) => Promise<void>) {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-lost-launch-test-"));
+		const descriptorDir = join(root, "descriptors");
+		const markerPath = join(root, "startup-marker");
+		mkdirSync(descriptorDir, { recursive: true });
+		supervisorRegistryDirs.add(root);
+		workerLaunchTestState.capture = true;
+		workerLaunchTestState.forceMissingProcessStartId = true;
+		workerLaunchTestState.fixtureMode = "successful-gate";
+		workerLaunchTestState.gateMarkerPath = markerPath;
+		const existing = relaunch ? createExistingLaunchWorker(root, descriptorDir) : undefined;
+		const workers = new Map<string, object>();
+		if (existing) workers.set(existing.descriptor.workerId, existing);
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			defaultSessionConfig: { cwd: root, agentDir: root },
+			descriptorDir,
+			socketPath: join(root, "supervisor.sock"),
+			workers,
+			shuttingDown: false,
+			assertRecoveryAllowed: vi.fn(async () => undefined),
+			connectWorker: async (worker: LostLaunchWorker) => {
+				await waitForStartupMarker(markerPath);
+				const id = worker.descriptor.rootActiveSessionId;
+				return {
+					request: async () => ({ success: true, data: { id, activeSessionId: id, sessionId: "s", cwd: root } }),
+				};
+			},
+			subscribeWorker: async () => undefined,
+			refreshWorkerSummaries: onRefresh,
+			deferWorkerRecovery: vi.fn(),
+			finalizeArchivedWorkerStop: vi.fn(async () => undefined),
+			reclaimStoppedWorkerCronLock: vi.fn(),
+			log: vi.fn(),
+		}) as LostLaunchSupervisor;
+		return {
+			supervisor,
+			workers,
+			launch: () => supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing),
+			// As handleWorkerFrame does when the root session closes.
+			closeRootSession: (worker: LostLaunchWorker) => {
+				worker.intentionalStop = true;
+				workers.delete(worker.descriptor.workerId);
+				rmSync(worker.descriptorPath, { force: true });
+			},
+			descriptorFiles: () => readdirSync(descriptorDir).filter((name) => name.endsWith(".json")),
+			child: () => workerLaunchTestState.spawned.at(-1)!.child,
+		};
+	}
+
+	it.each([
+		["a new launch", false, undefined],
+		["a relaunch", true, undefined],
+		["a relaunch that a daemon shutdown cancels", true, "supervisor_recovery_cancelled"],
+	] as const)(
+		"leaves no worker record or process after %s loses its registration",
+		async (_name, relaunch, denied) => {
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				if (!denied) return harness.closeRootSession(worker);
+				// Close the session during the final ownership check, which a daemon shutdown then refuses.
+				harness.supervisor.assertRecoveryAllowed.mockImplementationOnce(async () => {
+					harness.closeRootSession(worker);
+					throw recoveryDeniedError(denied);
+				});
+			});
+			await expect(harness.launch()).rejects.toThrow(denied);
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+			expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+			expect.soft(harness.supervisor.deferWorkerRecovery).not.toHaveBeenCalled();
+			expect.soft(harness.workers.size).toBe(0);
+		},
+	);
+
+	it.each([false, true])(
+		"fails a launch whose worker is being stopped and joins that stop (relaunch: %s)",
+		async (relaunch) => {
+			const releaseStop = createDeferred();
+			let stopping: Promise<void> | undefined;
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				worker.client = {
+					requestWorker: async () => {
+						await releaseStop.promise;
+						harness.child().kill("SIGKILL");
+					},
+					close: () => undefined,
+				};
+				stopping = harness.supervisor.stopWorker(worker, true, false, true);
+				// The rollback joins the active stop; only then may that stop finish.
+				const stopWorker = harness.supervisor.stopWorker;
+				harness.supervisor.stopWorker = function (...args) {
+					const joined = Reflect.apply(stopWorker, this, args);
+					releaseStop.resolve();
+					return joined;
+				};
+			});
+			try {
+				await expect(harness.launch()).rejects.toThrow();
+			} finally {
+				releaseStop.resolve();
+				await stopping;
+			}
+			expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+			expect.soft(harness.workers.size).toBe(0);
+		},
+	);
+
+	it.each([false, true])(
+		"does not repeat an archive stop that finished during the launch (relaunch: %s)",
+		async (relaunch) => {
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				const closed = waitForCapturedChildClose(harness.child());
+				harness.child().kill("SIGKILL");
+				await closed;
+				await harness.supervisor.stopWorker(worker, true, true, true);
+				throw new Error("worker connection closed");
+			});
+			await expect(harness.launch()).rejects.toThrow("worker connection closed");
+			expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
+			expect.soft(harness.supervisor.reclaimStoppedWorkerCronLock).toHaveBeenCalledOnce();
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+		},
+	);
 
 	it("rolls back a published worker when shutdown admission and rollback persistence fail (pi-cieby)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-cancelled-launch-test-"));

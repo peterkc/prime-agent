@@ -4790,9 +4790,9 @@ export class DaemonSupervisor {
 				throw new Error(`Session worker ${workerId} recovery was cancelled`);
 			}
 			await this.assertRecoveryAllowed();
-			// Closing the root session during the awaits above removes the registration.
-			if (this.workers.get(workerId) !== worker) {
-				throw new Error(`Session worker ${workerId} was removed while it was starting`);
+			// During the awaits above, a stop can start, or closing the root session can remove the registration.
+			if (this.workers.get(workerId) !== worker || this.isWorkerStopping(worker)) {
+				throw new Error(`Session worker ${workerId} was stopped or removed while it was starting`);
 			}
 			worker.descriptor.lifecycle = "ready";
 			worker.descriptor.consecutiveFailures = 0;
@@ -4812,13 +4812,28 @@ export class DaemonSupervisor {
 			}
 			const stillRegisteredForRecovery = () =>
 				!this.isWorkerCleanupCancelled(worker) && worker.stopRevision === recoveryStopRevision;
+			const directChild = { child, closed: childClosed };
+			const rollBack = async (registeredChild?: typeof directChild) => {
+				if (this.workers.get(workerId) === worker) {
+					return this.stopWorker(
+						worker,
+						existing === undefined,
+						true,
+						false,
+						existing !== undefined,
+						registeredChild,
+					);
+				}
+				// A finished stop did the whole cleanup. Repeating an archive would cancel jobs twice.
+				const exited = child.exitCode !== null || child.signalCode !== null;
+				if (exited && worker.descriptor.stopRequestedAt !== undefined) return;
+				// Nothing else cleans up an unregistered worker, so remove its descriptor, also after a relaunch.
+				return this.stopWorker(worker, true, true, false, false, directChild);
+			};
 			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				let rolledBack = false;
 				try {
-					await this.stopWorker(worker, existing === undefined, true, false, existing !== undefined, {
-						child,
-						closed: childClosed,
-					});
+					await rollBack(directChild);
 					rolledBack = true;
 				} catch (cleanupError) {
 					this.reportCleanupFailure(`cancelled worker launch ${workerId}`, cleanupError);
@@ -4837,7 +4852,7 @@ export class DaemonSupervisor {
 			}
 			await this.assertRecoveryAllowed();
 			const shouldResumeRecovery = existing !== undefined && stillRegisteredForRecovery();
-			await this.stopWorker(worker, existing === undefined, true, false, existing !== undefined).catch((stopError) =>
+			await rollBack().catch((stopError) =>
 				this.log(`Could not stop failed worker ${workerId}: ${String(stopError)}`),
 			);
 			if (shouldResumeRecovery && stillRegisteredForRecovery()) {
