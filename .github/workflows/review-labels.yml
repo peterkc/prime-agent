@@ -1,8 +1,9 @@
 # Sets the review-queue labels from the PR's live state. orbit-axr is pi-review's
 # review bot; orbit-agy is agy's.
-# needs-axr: open, and orbit-axr has not approved the current head.
-# needs-agy: open, orbit-axr approved the current head, orbit-agy has not.
-# ready-to-merge: open, not draft, both bots' latest decisive reviews approve the current head.
+# A bot approves a head when its latest decisive review is an approval of that head.
+# needs-axr: open, and orbit-axr does not approve the current head.
+# needs-agy: open, orbit-axr approves the current head, orbit-agy does not.
+# ready-to-merge: open, not draft, both bots approve the current head.
 # Labels report state only. They do not block a merge.
 # The review-gate commit status reflects the latest decision for the event head,
 # not the conclusions of separate workflow runs. PRs with the same head commit
@@ -12,7 +13,7 @@ name: review-labels
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, closed, edited]
   pull_request_review:
     types: [submitted, dismissed]
 
@@ -21,10 +22,15 @@ permissions: {}
 
 jobs:
   labels:
+    # An edit counts only if it changed the base branch. The token of a PR from another fork cannot set labels.
+    if: >-
+      (github.event.action != 'edited' || github.event.changes.base) &&
+      github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       pull-requests: write
     concurrency:
-      group: review-labels-${{ github.event.pull_request.number }}
+      # An edit that both jobs skip gets its own group, so that it cannot replace a waiting run.
+      group: review-labels-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && !github.event.changes.base && '-skipped' || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -47,12 +53,11 @@ jobs:
           draft=$(jq -r .isDraft <<<"$pr")
           labels=$(jq -c "[.labels[].name]" <<<"$pr")
 
-          # The latest approve, request-changes or dismissed review by a bot on
-          # the current head decides; comments do not. In latest mode, the
-          # latest decisive review must itself be for the current head.
+          # A bot's latest approve, request-changes or dismissed review decides;
+          # comments do not. It must be an approval of the current head.
           approved() {
-            jq -rs --arg bot "$1" --arg head "$head" --arg scope "${2:-head}" '
-              [.[] | select(.user.login == $bot and ($scope == "latest" or .commit_id == $head)
+            jq -rs --arg bot "$1" --arg head "$head" '
+              [.[] | select(.user.login == $bot
                 and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"
                      or .state == "DISMISSED"))]
               | sort_by(.submitted_at) | last | select(.commit_id == $head) | .state' <<<"$reviews" |
@@ -67,7 +72,7 @@ jobs:
               sort | tail -n 1)
             reviews=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq '.[]' |
               jq -c --arg since "$base_changed" 'select(.submitted_at > $since)')
-            if approved 'orbit-axr[bot]' latest && approved 'orbit-agy[bot]' latest; then
+            if approved 'orbit-axr[bot]' && approved 'orbit-agy[bot]'; then
               both_approved=true
             fi
           fi
@@ -76,7 +81,7 @@ jobs:
           if [ "$state" = OPEN ]; then
             if ! approved 'orbit-axr[bot]'; then want=needs-axr
             elif ! approved 'orbit-agy[bot]'; then want=needs-agy
-            elif [ "$draft" = false ] && [ "$both_approved" = true ]; then want=ready-to-merge
+            elif [ "$draft" = false ]; then want=ready-to-merge
             fi
           fi
 
@@ -115,13 +120,15 @@ jobs:
 
   review-gate:
     name: review-gate-status
-    if: github.event.action != 'closed' && github.event.pull_request.base.ref == 'main'
+    if: >-
+      github.event.action != 'closed' && github.event.pull_request.base.ref == 'main' &&
+      (github.event.action != 'edited' || github.event.changes.base)
     permissions:
       pull-requests: read
       statuses: write
     # Serialize the live read and status write for each head SHA.
     concurrency:
-      group: review-gate-status-${{ github.event.pull_request.head.sha }}
+      group: review-gate-status-${{ github.event.pull_request.head.sha }}${{ github.event.action == 'edited' && !github.event.changes.base && '-skipped' || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
