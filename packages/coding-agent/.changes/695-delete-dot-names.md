@@ -1,0 +1,1 @@
+- Fixed deleting a session file named `..jsonl` or `...jsonl` also removing the data of other sessions ([#695](https://github.com/peterkc/prime-agent/issues/695)).
