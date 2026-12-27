@@ -847,14 +847,21 @@ export class AgentCronJobStore {
 	 * The snapshot is published only when the post-write stat matches the identity
 	 * this write produced; an external replacement landing between write and stat
 	 * invalidates the snapshot instead of pairing its identity with stale state.
+	 * Returns false when the session folder is gone: the session was deleted, and its jobs with it.
 	 */
-	private writeState(path: string, state: CronJobsState): void {
+	private writeState(path: string, state: CronJobsState): boolean {
 		let written: CronJobsFileIdentity | undefined;
 		try {
 			written = writeJobsState(path, state);
 		} catch (error) {
 			// An unpersisted state must not survive in the snapshot.
 			this.stateSnapshots.delete(path);
+			if (
+				this.sessionArtifactMode &&
+				(error as NodeJS.ErrnoException).code === "ENOENT" &&
+				!existsSync(dirname(path))
+			)
+				return false;
 			throw error;
 		}
 		const identity = statJobsFileIdentity(path);
@@ -863,6 +870,7 @@ export class AgentCronJobStore {
 		} else {
 			this.stateSnapshots.delete(path);
 		}
+		return true;
 	}
 
 	private readJobs(): AgentCronJob[] {
@@ -898,20 +906,20 @@ export class AgentCronJobStore {
 		// probe->lock gap is applied under the locks, not missed until restart.
 		const pathsToLock = changedPaths.length > 0 ? changedPaths : paths;
 		let changed = false;
-		const outcome = await withCronJobsStateLocks(pathsToLock, () => {
+		const outcome = await withCronJobsStateLocks(pathsToLock, (locked) => {
 			const mutation: CronJobsStateMutation<T> = { dispatches: [], results: [] };
-			for (const path of pathsToLock) {
+			for (const path of locked) {
 				// Mutators work on a private clone, so a mid-edit throw or a cached read
 				// never leaks into the published snapshot; the frozen view stays intact.
 				const state = roundTripJobsState(this.readState(path));
 				const before = JSON.stringify(state);
 				const mutated = mutator(state);
-				mutation.dispatches.push(...mutated.dispatches);
-				mutation.results.push(...mutated.results);
 				if (JSON.stringify(state) !== before) {
-					this.writeState(path, state);
+					if (!this.writeState(path, state)) continue;
 					changed = true;
 				}
+				mutation.dispatches.push(...mutated.dispatches);
+				mutation.results.push(...mutated.results);
 			}
 			return mutation;
 		});
@@ -947,25 +955,38 @@ export class AgentCronJobStore {
 			};
 			const readAll = () =>
 				new Map([...this.sessionArtifactFiles].map(([sessionId, path]) => [sessionId, this.readState(path)]));
-			const probe = apply(readAll());
+			const before = readAll();
+			const probe = apply(before);
 			// Empty probe: lock every path, as mutateStates does.
 			const lockedSessionIds =
 				probe.changedSessionIds.length > 0 ? probe.changedSessionIds : [...this.sessionArtifactFiles.keys()];
 			const pathsToLock = lockedSessionIds.map((sessionId) => this.sessionArtifactFiles.get(sessionId)!);
-			const lockedSessionIdSet = new Set(lockedSessionIds);
-			result = await withCronJobsStateLocks(pathsToLock, () => {
+			// Only a first job may create the folder. A session that had jobs can be deleted by now.
+			const firstJobSessions = new Set(
+				probe.changedSessionIds.filter((sessionId) => {
+					const { jobs, dispatches } = before.get(sessionId)!;
+					return jobs.length + dispatches.length === 0;
+				}),
+			);
+			for (const sessionId of firstJobSessions) createJobsFolder(this.sessionArtifactFiles.get(sessionId)!);
+			result = await withCronJobsStateLocks(pathsToLock, (locked) => {
 				const { mutation, next, changedSessionIds } = apply(readAll());
 				for (const sessionId of changedSessionIds) {
 					// A concurrent writer must not make an unlocked path changeable: fail closed.
-					if (!lockedSessionIdSet.has(sessionId)) {
+					const path = this.sessionArtifactFiles.get(sessionId)!;
+					if (!locked.has(path)) {
 						throw new Error(`Cron jobs state changed concurrently for session ${sessionId}`);
 					}
-					this.writeState(this.sessionArtifactFiles.get(sessionId)!, next.get(sessionId)!);
+					const written = this.writeState(path, next.get(sessionId)!);
+					if (!written && firstJobSessions.has(sessionId)) {
+						throw new Error(`Cannot schedule a job for deleted session ${sessionId}`);
+					}
 				}
 				return mutation.result;
 			});
 		} else {
 			const path = this.requireFilePath();
+			createJobsFolder(path);
 			result = await withCronJobsStateLocks([path], () => {
 				const current = this.readState(path);
 				const mutation = mutate(current.jobs);
@@ -1633,8 +1654,8 @@ function isDueJob(job: AgentCronJob, now: Date): boolean {
 const CRON_JOBS_LOCK_ATTEMPTS = 100;
 const CRON_JOBS_LOCK_RETRY_MS = 10;
 
-async function acquireCronJobsLock(path: string): Promise<() => Promise<void>> {
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+/** Returns undefined when the folder of the jobs file does not exist, such as after a session delete. */
+async function acquireCronJobsLock(path: string): Promise<(() => Promise<void>) | undefined> {
 	for (let attempt = 0; attempt < CRON_JOBS_LOCK_ATTEMPTS; attempt++) {
 		let lockCompromised = false;
 		try {
@@ -1655,6 +1676,7 @@ async function acquireCronJobsLock(path: string): Promise<() => Promise<void>> {
 			if (lockCompromised) {
 				throw new Error(`Cron jobs lock compromised: ${path}`);
 			}
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			if ((error as NodeJS.ErrnoException).code !== "ELOCKED" || attempt === CRON_JOBS_LOCK_ATTEMPTS - 1) {
 				throw error;
 			}
@@ -1682,9 +1704,14 @@ export async function waitForCronJobsStateLocks(): Promise<void> {
 /**
  * Serialize a read-modify-write against other processes: acquisition retries
  * asynchronously, and the critical section runs synchronously once held.
+ * A path without a folder is not locked. A caller that may write a first job creates the folder before.
  */
-async function withCronJobsStateLocks<T>(paths: readonly string[], action: () => T): Promise<T> {
+async function withCronJobsStateLocks<T>(
+	paths: readonly string[],
+	action: (locked: ReadonlySet<string>) => T,
+): Promise<T> {
 	const releases: Array<() => Promise<void>> = [];
+	const locked = new Set<string>();
 	let endCall = () => {};
 	const call = new Promise<void>((resolveCall) => {
 		endCall = resolveCall;
@@ -1692,9 +1719,12 @@ async function withCronJobsStateLocks<T>(paths: readonly string[], action: () =>
 	stateLockCalls.add(call);
 	try {
 		for (const path of [...new Set(paths)].sort()) {
-			releases.push(await acquireCronJobsLock(path));
+			const release = await acquireCronJobsLock(path);
+			if (!release) continue;
+			releases.push(release);
+			locked.add(path);
 		}
-		return action();
+		return action(locked);
 	} finally {
 		for (const release of releases.reverse()) {
 			await release().catch(() => undefined);
@@ -1757,7 +1787,12 @@ function readJobsState(path: string): CronJobsState {
 	};
 }
 
+function createJobsFolder(path: string): void {
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+}
+
 function writeJobsFile(path: string, jobs: readonly AgentCronJob[], mergeCurrent: boolean): void {
+	createJobsFolder(path);
 	const current = readJobsState(path);
 	writeJobsState(path, {
 		jobs: mergeCurrent ? mergeFreshJobs(current.jobs, jobs) : [...jobs],
@@ -1771,7 +1806,6 @@ function writeJobsFile(path: string, jobs: readonly AgentCronJob[], mergeCurrent
  * so a caller can verify that a later stat still shows this write's file.
  */
 function writeJobsState(path: string, state: CronJobsState): CronJobsFileIdentity | undefined {
-	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	let written: CronJobsFileIdentity | undefined;
 	// One fsync per write: losing the atomic rename after a power failure rolls
 	// back to the previous valid file, which recovery already tolerates.
