@@ -69,7 +69,8 @@ const workerLaunchTestState = vi.hoisted(() => ({
 	forceMissingProcessStartId: false,
 	fixtureMode: "worker" as "worker" | "close-gate" | "rollback-gate" | "successful-gate",
 	gateMarkerPath: "",
-	groupMemberPort: 0,
+	stderrHolderPort: 0,
+	stderrHolderDetached: false,
 	tsxCliPath: "",
 	cliEntrypoint: "",
 	spawnFailureCode: undefined as string | undefined,
@@ -139,17 +140,17 @@ vi.mock("../src/cli/subprocess-launch.js", async (importOriginal) => {
 			}
 			if (workerLaunchTestState.fixtureMode === "successful-gate") {
 				const markerPath = JSON.stringify(workerLaunchTestState.gateMarkerPath);
-				// A second process in the worker's group that holds its stderr. It ends when its connection closes.
-				const port = workerLaunchTestState.groupMemberPort;
-				const member = `require("node:net").connect(${port}, "127.0.0.1").on("close", () => process.exit());`;
-				const startMember = port
-					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(member)}], { stdio: ["ignore", "ignore", 2] });`
+				// A second process that holds the worker's stderr. It ends when its connection closes.
+				const port = workerLaunchTestState.stderrHolderPort;
+				const holder = `require("node:net").connect(${port}, "127.0.0.1").on("close", () => process.exit());`;
+				const startHolder = port
+					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(holder)}], { stdio: ["ignore", "ignore", 2], detached: ${workerLaunchTestState.stderrHolderDetached} });`
 					: "";
 				return {
 					command: process.execPath,
 					args: [
 						"--eval",
-						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); ${startMember} fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
+						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); ${startHolder} fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
 					],
 				};
 			}
@@ -442,7 +443,8 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.forceMissingProcessStartId = false;
 		workerLaunchTestState.fixtureMode = "worker";
 		workerLaunchTestState.gateMarkerPath = "";
-		workerLaunchTestState.groupMemberPort = 0;
+		workerLaunchTestState.stderrHolderPort = 0;
+		workerLaunchTestState.stderrHolderDetached = false;
 		workerLaunchTestState.tsxCliPath = "";
 		workerLaunchTestState.cliEntrypoint = "";
 		workerLaunchTestState.spawnFailureCode = undefined;
@@ -1091,12 +1093,14 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
-	it.each([
-		["known", true],
-		["unknown", false],
+	// test-policy: allow conditional-or-disabled-test -- Windows has no process groups; only the worker is signalled there.
+	it.skipIf(process.platform === "win32").each([
+		["ends a process in the group", "known", true, false],
+		["ends a process in the group", "unknown", false, false],
+		["does not wait for a process outside the group", "unknown", false, true],
 	] as const)(
-		"ends the process group of a lost worker at once when its start ID is %s and its stderr stays open",
-		async (_name, startIdKnown) => {
+		"%s of a lost worker that keeps its stderr open, start ID %s",
+		async (_name, _startId, startIdKnown, detached) => {
 			const server = createServer();
 			const connection = once(server, "connection").then(([socket]) => (socket as Socket).resume());
 			await once(server.listen(0, "127.0.0.1"), "listening");
@@ -1107,21 +1111,24 @@ describe("daemon worker supervisor monitoring", () => {
 				async () => void (await connection),
 			);
 			workerLaunchTestState.forceMissingProcessStartId = !startIdKnown;
-			workerLaunchTestState.groupMemberPort = (server.address() as AddressInfo).port;
-			// Ends the second process if the rollback does not, so that the assertions fail instead of a hang.
+			workerLaunchTestState.stderrHolderPort = (server.address() as AddressInfo).port;
+			workerLaunchTestState.stderrHolderDetached = detached;
+			// Ends the second process if the rollback fails or waits for it, so that the assertions fail instead of a hang.
 			const deadline = AbortSignal.timeout(2_000);
-			const ended = connection.then((member) => {
-				deadline.addEventListener("abort", () => member.destroy());
-				return once(member, "close");
+			const ended = connection.then((holder) => {
+				deadline.addEventListener("abort", () => holder.destroy());
+				return once(holder, "close");
 			});
 			try {
 				await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+				// Nothing else ends this process before the deadline, so it is still connected here.
+				if (detached) (await connection).destroy();
 				await ended;
 				expect.soft(deadline.aborted).toBe(false);
 				expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
 				expect.soft(harness.descriptorFiles()).toEqual([]);
 			} finally {
-				(await connection).destroy();
+				void connection.then((holder) => holder.destroy());
 				server.close();
 			}
 		},
