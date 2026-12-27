@@ -51,6 +51,9 @@ export function assertSessionArchiveOwnerAvailable(destinationPath: string, sess
 	}
 }
 
+/** Session deletion renames the artifact folder to this prefix plus a UUID before it removes the files. */
+export const DELETED_ARTIFACTS_PREFIX = ".deleted-";
+
 export function isSessionArchivePath(path: string): boolean {
 	for (const candidate of [resolve(path), canonicalStoragePath(path)]) {
 		const components = candidate.slice(parse(candidate).root.length).split(sep);

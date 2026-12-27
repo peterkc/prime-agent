@@ -525,6 +525,19 @@ describe("agent trace upload", () => {
 		expect(delays.buffered()).toBe(0);
 	});
 
+	it("skips transcripts left in the folder of a deleted session (#709)", async () => {
+		const sessionDir = join(tempDir, "sessions");
+		const artifacts = join(tempDir, "session-artifacts");
+		const kept = writeSession(tempDir, join(artifacts, "kept-parent", "sub-12345678"), "kept-child");
+		writeSession(
+			tempDir,
+			join(artifacts, ".deleted-6f1c1f0e-3a53-4c0e-9d8e-0d3b8a4f2c11", "sub-87654321"),
+			"deleted-child",
+		);
+
+		expect(await findAgentTraceFiles(sessionDir)).toEqual([sessionFileOf(kept)]);
+	});
+
 	it("discovers and uploads saved parent and subagent traces", async () => {
 		const cwd = join(tempDir, "project");
 		const sessionDir = join(tempDir, "sessions");
