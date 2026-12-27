@@ -15,7 +15,7 @@ import {
 } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
-import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { KeybindingsManager, useWindowsKeybindings } from "../src/core/keybindings.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
@@ -342,7 +342,7 @@ it("shows a plain editor error when the queue-restore shortcut cannot put back a
 	await view.init();
 	await runtime.session.followUp("queued follow-up");
 	expect(runtime.session.getFollowUpMessages()).toEqual(["queued follow-up"]);
-	const shortcut = process.platform === "win32" ? "\x1b[113;3u" : "\x1b[1;3A";
+	const shortcut = useWindowsKeybindings() ? "\x1b[113;3u" : "\x1b[1;3A";
 	expect(() => terminal.sendInput(shortcut)).not.toThrow();
 	expect(ui).toBeDefined();
 	ui!.renderNow();

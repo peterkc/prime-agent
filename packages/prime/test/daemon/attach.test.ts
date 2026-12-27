@@ -1701,6 +1701,10 @@ it.for(["create", "reopen", "move"] as const)(
 			const source = mode === "move" ? await attach(client, f.activeSessionId, f.locations) : undefined;
 			if (source) await wirePaint(client, "answer-saved");
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			// After a test timeout, the daemon cleanup needs real timers before this row's finally runs.
+			f.cleanups.push(() => {
+				vi.useRealTimers();
+			});
 			if (source) wireType(client, source.bindingId, "/new");
 			else {
 				client.send(
