@@ -3958,6 +3958,29 @@ describe("pi-hpdal worker restart readiness", () => {
 		},
 	);
 
+	// The other store stands for an earlier process that left its claim, or for another worker that runs the job now.
+	it("#684 does not report a claim of another process on the same jobs file", async () => {
+		const { root, session, worker, sample } = fixture();
+		try {
+			const { filePath } = worker.cronStore as unknown as { filePath: string };
+			const other = new AgentCronJobStore(filePath);
+			await other.create({
+				activeSessionId: "private",
+				sessionId: "private-session",
+				sessionFile: join(root, "private.jsonl"),
+				cwd: root,
+				scheduleText: "in 1m",
+				prompt: "private prompt",
+			});
+			expect(await other.claimDue(new Date(Date.now() + 120_000))).toHaveLength(1);
+
+			expect(worker.cronStore.list()).toMatchObject([{ sessionId: "private-session" }]);
+			expect(sample()).toMatchObject([{ sessionId: session.sessionId, busyReasons: [], dueJobs: [] }]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("pi-hpdal preserves busy facts but reports failure to read worker schedules", () => {
 		const { root, worker, session, sample } = fixture();
 		try {

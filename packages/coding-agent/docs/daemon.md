@@ -881,8 +881,9 @@ Add `--json` for one report per daemon. Each report shows the sample time,
 work in progress, child status, and pending dialog methods without dialog text.
 It also shows overdue jobs and active cron jobs or heartbeats due within 15
 minutes. Change that window with `--horizon <minutes>`. Paused jobs do not count.
-A scheduled job that has started counts as work until its run has ended. A session
-that is still starting makes the coverage unknown, also when it is client-owned.
+A scheduled job that a running worker has started counts as work until its result is
+saved. A session that is still starting makes the coverage unknown, also when it is
+client-owned.
 Unavailable worker or schedule data is unknown, not idle. Client-owned sessions
 are not inspected. A check can become stale as soon as work changes.
 

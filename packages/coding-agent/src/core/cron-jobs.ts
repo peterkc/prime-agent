@@ -200,6 +200,8 @@ export class AgentCronJobStore {
 	private readonly heartbeatChangeListeners = new Set<() => void>();
 	/** The runs that a recovery found first; kept until it succeeds. */
 	private interruptedDispatchIds: readonly string[] | undefined;
+	/** Runs that this store claimed and has not saved a result for. A saved claim alone can be left over or belong to another process. */
+	private readonly ownDispatchIds = new Set<string>();
 	/** Parsed-state snapshot per jobs file, keyed by path; the stat identity decides when a snapshot is still current. */
 	private readonly stateSnapshots = new Map<string, CronJobsStateSnapshot>();
 
@@ -763,10 +765,10 @@ export class AgentCronJobStore {
 		return dispatches;
 	}
 
-	/** Jobs whose run was claimed and has no saved result yet. A claim advances the due time, so they no longer look due. */
+	/** Jobs that this store claimed and has no saved result for yet. A claim advances the due time, so they no longer look due. */
 	listClaimed(): AgentCronJob[] {
 		return this.readStates().flatMap(({ jobs, dispatches }) =>
-			jobs.filter((job) => dispatches.some((dispatch) => dispatch.jobId === job.id)),
+			jobs.filter((job) => dispatches.some(({ id, jobId }) => jobId === job.id && this.ownDispatchIds.has(id))),
 		);
 	}
 
@@ -787,6 +789,7 @@ export class AgentCronJobStore {
 		const results = await this.mutateDispatches([dispatchId], (state) =>
 			recordDispatchResultInState(state, dispatchId, result),
 		);
+		this.ownDispatchIds.delete(dispatchId);
 		return results[0];
 	}
 
@@ -965,6 +968,8 @@ export class AgentCronJobStore {
 							heartbeatCatalogSignature(state.jobs) !== heartbeatCatalogSignature(current.jobs);
 					}
 					mutation.dispatches.push(...mutated.dispatches);
+					// In the same step as the save, so that a job never looks neither due nor claimed.
+					for (const { id } of mutated.dispatches) this.ownDispatchIds.add(id);
 					mutation.results.push(...mutated.results);
 				} catch (error) {
 					failures.push(error);
