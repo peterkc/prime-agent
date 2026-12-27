@@ -323,12 +323,18 @@ describe("AgentSession MCP integration", () => {
 	});
 
 	/** A session with codemode and a stdio server that supports events; `poll` answers each `events/poll`. */
-	async function eventsHarness(poll: (reply: () => void, polls: number) => void) {
+	async function eventsHarness(
+		poll: (reply: () => void, polls: number) => void,
+		/** `--tools` and `--exclude-tools`. */
+		filters: { allowedToolNames?: string[]; excludedToolNames?: string[] } = {},
+	) {
 		let polls = 0;
 		const harness = await createHarness({
-			initialActiveToolNames: [],
+			initialActiveToolNames: filters.allowedToolNames ?? [],
+			...filters,
 			extensionFactories: [
 				createCodemodeExtension(),
+				createToolSearchExtension(),
 				createMcpExtension({
 					// A stdio server on the stateless revision, the only kind that can serve events.
 					loadConfig: () => ({
@@ -389,6 +395,48 @@ describe("AgentSession MCP integration", () => {
 
 		expect(getMessageText(toolResult(harness, "codemode"))).toContain("Watch active");
 		expect(harness.session.getActiveToolNames()).toEqual(["codemode"]);
+	});
+
+	const registeredTools = (harness: Harness) => harness.session.getAllTools().map((tool) => tool.name);
+
+	it("keeps the event watch tool callable from codemode when --tools names no MCP tool", async () => {
+		const { harness } = await eventsHarness((reply) => reply(), { allowedToolNames: ["read", "codemode"] });
+		await harness.session.prompt("watch");
+
+		expect(getMessageText(toolResult(harness, "codemode"))).toContain("Watch active");
+		expect(harness.session.getActiveToolNames()).toEqual(["read", "codemode"]);
+	});
+
+	it("lets tool_search load the event watch tool when --tools names tool_search", async () => {
+		const { harness } = await eventsHarness((reply) => reply(), { allowedToolNames: ["tool_search"] });
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("tool_search", { query: "watch for events", limit: 1 })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("watch");
+
+		expect(harness.session.getActiveToolNames()).toEqual(["tool_search", "watch_mcp_event"]);
+	});
+
+	it.each([
+		["--tools is empty", { allowedToolNames: [] }, false],
+		["--tools names other MCP tools", { allowedToolNames: ["codemode", "mcp__docs__s*"] }, false],
+		[
+			"--tools names it beside an MCP entry",
+			{ allowedToolNames: ["codemode", "mcp__docs__s*", "watch_mcp_event"] },
+			true,
+		],
+		["--exclude-tools names it", { excludedToolNames: ["watch_mcp_event"] }, false],
+		[
+			"--exclude-tools names it beside --tools",
+			{ allowedToolNames: ["codemode"], excludedToolNames: ["watch_mcp_event"] },
+			false,
+		],
+	])("registers the event watch tool as the filters say when %s", async (_case, filters, registered) => {
+		const { harness } = await eventsHarness((reply) => reply(), filters);
+		expect(registeredTools(harness).includes("watch_mcp_event")).toBe(registered);
 	});
 
 	it.each(["before the next poll", "while a poll is in flight"])(

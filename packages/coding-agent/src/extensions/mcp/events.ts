@@ -16,12 +16,12 @@ import {
 } from "@earendil-works/pi-mcp";
 import type { TSchema } from "typebox";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
+import { WATCH_MCP_EVENT_TOOL } from "../../core/mcp-servers.ts";
 import type { McpExposure, McpServerEntry } from "./config.ts";
 import type { McpServerConnection } from "./runtime.ts";
 import { type McpToolDetails, toToolExposure } from "./tools.ts";
 
 export const MCP_EVENTS_EXTENSION = "io.modelcontextprotocol/events";
-export const WATCH_MCP_EVENT_TOOL = "watch_mcp_event";
 
 const MAX_EVENTS = 20;
 const DEFAULT_POLL_MS = 5_000;

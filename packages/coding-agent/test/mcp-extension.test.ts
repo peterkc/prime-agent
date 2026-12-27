@@ -1101,6 +1101,8 @@ describe("MCP event watches", () => {
 			errorMessage?: string;
 			/** A transport's `close` settles when this does. */
 			closing?: Promise<void>;
+			/** `server/discover` is answered once this settles, so the server is still connecting. */
+			discovering?: Promise<void>;
 		} = {},
 	) {
 		const methods: string[] = [];
@@ -1133,7 +1135,8 @@ describe("MCP event watches", () => {
 							})
 						: fail(-32601));
 				} else if (method === "server/discover") {
-					void complete({ supportedVersions: ["2026-07-28"], capabilities: capabilities() });
+					const answer = () => complete({ supportedVersions: ["2026-07-28"], capabilities: capabilities() });
+					void (options.discovering ? options.discovering.then(answer) : answer());
 				} else if (method === "tools/list") {
 					void complete({ tools: [] });
 				} else if (method === "tools/call") {
@@ -1205,8 +1208,14 @@ describe("MCP event watches", () => {
 	/** The MCP extension on a recording extension API, with `servers` connected. */
 	async function open(
 		servers: Record<string, ReturnType<typeof eventsServer>>,
-		options: { configs?: Record<string, McpServerEntry["config"]>; registered?: string[] } = {},
+		options: {
+			configs?: Record<string, McpServerEntry["config"]>;
+			registered?: string[];
+			/** A server is still connecting: return once the watch tool is there, without waiting for all. */
+			connecting?: true;
+		} = {},
 	) {
+		const registration = Promise.withResolvers<void>();
 		const tools = new Map<string, ToolDefinition>();
 		const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
 		const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
@@ -1217,7 +1226,10 @@ describe("MCP event watches", () => {
 			.filter((entry) => options.registered?.includes(entry.name))
 			.map(({ name, config }) => ({ name, config, extensionPath: "fixture" }));
 		const pi = {
-			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			registerTool: (tool: ToolDefinition) => {
+				tools.set(tool.name, tool);
+				if (tool.name === TOOL) registration.resolve();
+			},
 			registerToolRenderer: () => {},
 			registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) =>
 				commands.set(name, command.handler),
@@ -1258,7 +1270,7 @@ describe("MCP event watches", () => {
 		await emit("session_start");
 		cleanups.push(() => emit("session_shutdown"));
 		// The plain status waits for the startup connections.
-		await mcp("");
+		await (options.connecting ? registration.promise : mcp(""));
 
 		const watch = async (action: string, input: Record<string, unknown> = {}, signal?: AbortSignal) => {
 			const result = await tools.get(TOOL)!.execute("call", { action, ...input }, signal, undefined, ctx as never);
@@ -1269,8 +1281,15 @@ describe("MCP event watches", () => {
 			event: "process.exited",
 			arguments: args,
 		});
+		/** A call as the agent makes it: the `tool_call` hook, then the tool. */
+		const call = async (action: string, input: Record<string, unknown>) => {
+			const event = { type: "tool_call", toolName: TOOL, input: { action, ...input } };
+			await handlers.get("tool_call")!(event, ctx);
+			return watch(action, input);
+		};
 		return {
 			sent,
+			call,
 			watch,
 			key,
 			emit,
@@ -1957,6 +1976,53 @@ describe("MCP event watches", () => {
 		}
 		expect(docs.polls.items).toEqual([]);
 		expect(outsideData(await session.watch("discover", { server: "docs" }))).toHaveLength(2);
+	});
+
+	/** Server "a" is connected; "b" stays in `server/discover` until `release`. */
+	async function withConnecting() {
+		const discovering = Promise.withResolvers<void>();
+		const a = eventsServer();
+		const b = eventsServer({ discovering: discovering.promise });
+		const session = await open({ a, b }, { connecting: true });
+		cleanups.unshift(async () => discovering.resolve());
+		const release = async () => {
+			discovering.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+		};
+		return { a, b, session, release };
+	}
+
+	it.each(["start", "discover"])("holds %s of a server that is still connecting until it is", async (action) => {
+		const { b, session, release } = await withConnecting();
+		let settled = false;
+		const result = session.call(action, session.key({ pid: 1 }, "b")).finally(() => {
+			settled = true;
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(settled).toBe(false);
+		await release();
+		if (action === "start") await (await b.polls.next()).reply();
+		expect(await result).toContain(action === "start" ? "Watch active" : "process.exited");
+	});
+
+	it("does not hold other calls for a server that is still connecting", async () => {
+		const { a, session } = await withConnecting();
+		expect(await session.call("list", {})).toBe("[]");
+		expect(await session.call("stop", session.key({ pid: 1 }, "b"))).toContain("No such watch");
+		await expect(session.call("start", session.key({ pid: 1 }, "missing"))).rejects.toThrow("cannot watch");
+		const started = session.call("start", session.key({ pid: 1 }, "a"));
+		await (await a.polls.next()).reply();
+		expect(await started).toContain("Watch active");
+	});
+
+	it("refuses a disconnected server that nothing is connecting, without connecting it", async () => {
+		const docs = eventsServer();
+		const session = await open({ docs });
+		await docs.drop();
+		for (const action of ["start", "discover"]) {
+			await expect(session.call(action, session.key())).rejects.toThrow("cannot watch");
+		}
+		expect(docs.opened()).toBe(1);
 	});
 
 	it("lists event types, refuses one without poll, and polls without a cursor the server did not give", async () => {

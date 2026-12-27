@@ -1294,6 +1294,7 @@ still needed, including wiring covered by another entry.
 
 - **Files:**
   - `packages/coding-agent/.changes/mcp-events.md`
+  - `packages/coding-agent/src/core/mcp-servers.ts`
   - `packages/coding-agent/src/extensions/mcp/events.ts`
   - `packages/coding-agent/src/extensions/mcp/index.ts`
   - `packages/coding-agent/src/extensions/mcp/runtime.ts`

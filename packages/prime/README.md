@@ -114,7 +114,8 @@ Limits:
 - Only the first batch, up to 20 events, is reported. Changes that reverse between two polls can be missed.
 - A lost connection ends a watch with one notice. Reconnect the server with `/mcp reconnect <server>`, then start the watch again. It continues from its last position.
 - If one watch has reported a lost connection and the server is reconnected, its other watches that had not noticed the loss end without a message. They start from now.
-- Reload, restart, closing the session, and reconnecting, disabling or hiding a server end its watches without a message. Watches and positions live in memory only.
+- Reconnecting, disabling or hiding a server ends its running watches without a message and forgets their positions. The position of a watch that already reported is kept for the next start.
+- Reload, restart and closing the session end watches without a message and clear all positions. Watches and positions live in memory only.
 - An active watch keeps retrying, at most once a second, while its server answers with a timeout or an internal error. Only `list` shows the error. During `start`, the same error ends the watch and is the result of `start`.
 - A one-shot run (`pi-agent -p`) does not wait for an open watch.
 - A reply with more than 20 events or 20 KiB of data ends the watch with an error instead of a report. For a server error message over 20 KiB, only the error code is shown.

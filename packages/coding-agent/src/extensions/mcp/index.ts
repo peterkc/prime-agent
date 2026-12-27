@@ -44,6 +44,7 @@ import type {
 	ExtensionFactory,
 	ToolDefinition,
 } from "../../core/extensions/types.ts";
+import { WATCH_MCP_EVENT_TOOL } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
@@ -1301,6 +1302,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				waiting = readyServers.filter((server) => reachesServer(reach, server.entry.name));
 			} else if (RESOURCE_TOOL_NAMES.has(tool.name)) {
 				waiting = readyServers;
+			} else if (tool.name === WATCH_MCP_EVENT_TOOL) {
+				// `list` and `stop` need no connection.
+				const { action, server: name } = event.input as { action?: unknown; server?: unknown };
+				const needs = action === "discover" || action === "start";
+				waiting = needs ? readyServers.filter((server) => server.entry.name === name) : [];
 			} else {
 				const owner = toolOwners.get(event.toolName)?.split("\0", 1)[0];
 				waiting = readyServers.filter((server) => server.entry.name === owner);
