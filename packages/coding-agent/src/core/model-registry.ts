@@ -1098,14 +1098,18 @@ export class ModelRegistry {
 	 * Reload local state and private authorization. Public Prime Inference models
 	 * return from the disk/bundled fallback immediately and refresh in the background.
 	 */
-	async refreshAvailableModels(options?: { skipDiscovery?: boolean }): Promise<Model<Api>[]> {
+	async refreshAvailableModels(options?: {
+		skipDiscovery?: boolean;
+		/** Ask this provider for its models even if it failed moments ago. */
+		neededProvider?: string;
+	}): Promise<Model<Api>[]> {
 		this.startCatalogRefreshTimer();
 		return this.runSerializedEntitlementRefresh(async () => {
 			const previousPrivateModelIds = new Set(this.authorizedPrivatePrimeInferenceModelIds);
 			const previousTeamId = this.authorizedPrivatePrimeInferenceTeamId;
 			const previousPrivateModels = this.authorizedPrivatePrimeInferenceModels;
 			this.refresh();
-			if (!options?.skipDiscovery) await this.refreshDiscoveredModels();
+			if (!options?.skipDiscovery) await this.refreshDiscoveredModels(options?.neededProvider);
 			const cachePath = this.primeInferenceCatalogCachePath();
 			if (cachePath) {
 				const primeInferenceApiKey = await this.authStorage.getApiKey(PRIME_INFERENCE_PROVIDER_ID);
@@ -1174,23 +1178,27 @@ export class ModelRegistry {
 	/** Refresh one provider's models.json discovery without starting the background catalog refreshes. */
 	async refreshModelDiscovery(provider: string): Promise<void> {
 		if (!isOfflineModeEnabled() && this.hasModelDiscovery(provider)) {
-			await this.runSerializedEntitlementRefresh(() => this.refreshDiscoveredModels(provider));
+			await this.runSerializedEntitlementRefresh(() => this.refreshDiscoveredModels(provider, true));
 		}
 	}
 
-	/** A named refresh ignores a recorded failure: its caller needs this provider now. */
-	private async refreshDiscoveredModels(targetProvider?: string): Promise<void> {
+	/** A recorded failure does not delay the needed provider: the caller cannot go on without it. */
+	private async refreshDiscoveredModels(neededProvider?: string, onlyNeeded = false): Promise<void> {
 		if (isOfflineModeEnabled()) return;
 		const requests: DiscoveryRequest[] = [];
-		for (const [provider, config] of [...this.discoveryConfigs]) {
-			if (targetProvider !== undefined && provider !== targetProvider) continue;
+		for (const provider of [...this.discoveryConfigs.keys()]) {
+			const isNeeded = provider.toLowerCase() === neededProvider?.toLowerCase();
+			if (onlyNeeded && !isNeeded) continue;
+			// A reload during an earlier step can change or remove this provider.
+			const config = this.discoveryConfigs.get(provider);
+			if (!config) continue;
 			try {
 				const request = await this.discoveryFingerprint(provider, config);
 				const cached = this.discoveryCache.get(provider);
 				if (cached?.fingerprint === request.fingerprint && Date.now() - cached.refreshedAt < 300_000) continue;
 				const failed = this.discoveryFailures.get(provider);
 				if (
-					targetProvider === undefined &&
+					!isNeeded &&
 					failed?.fingerprint === request.fingerprint &&
 					Date.now() - failed.failedAt < DISCOVERY_RETRY_DELAY_MS
 				)
@@ -1557,12 +1565,12 @@ export class ModelRegistry {
 		);
 	}
 
-	async getExecutableModels(): Promise<Model<Api>[]> {
+	async getExecutableModels(options?: { neededProvider?: string }): Promise<Model<Api>[]> {
 		this.startCatalogRefreshTimer();
 		await this.refreshProviderCatalog(false);
 		// Subagent discovery must start the same credential-scoped Prime Inference
 		// refresh as the picker, even when no picker has opened in this session.
-		await this.refreshAvailableModels();
+		await this.refreshAvailableModels(options);
 		await this.waitForPendingModelRefreshes(5_000);
 		const availableModels = this.getAvailable();
 		const codexModels = availableModels.filter((model) => model.provider === "openai-codex");

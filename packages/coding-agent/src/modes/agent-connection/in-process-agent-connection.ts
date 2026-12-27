@@ -497,7 +497,7 @@ export class InProcessAgentConnection implements AgentConnection {
 
 	async setModel(provider: string, modelId: string): Promise<AgentConnectionModel> {
 		const registry = this.session.modelRegistry;
-		const availableModels = await registry.refreshAvailableModels();
+		const availableModels = await registry.refreshAvailableModels({ neededProvider: provider });
 		const model =
 			availableModels.find((candidate) => candidate.provider === provider && candidate.id === modelId) ??
 			// Stale-auth providers are excluded from the available list; the lookup

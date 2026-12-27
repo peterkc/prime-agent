@@ -9,10 +9,14 @@ import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai"
 import { getApiProvider, getModels } from "@earendil-works/pi-ai";
 import { getOAuthProvider, registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.js";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { getBundledModels } from "../src/core/bundled-model-catalog.js";
 import { ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.js";
 import { findSessionModelWithReadinessWait } from "../src/core/model-resolver.js";
+import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 const realFetch = globalThis.fetch;
 
@@ -550,8 +554,8 @@ describe("ModelRegistry", () => {
 					discover: {},
 				});
 				writeRawModelsJson({
-					command: { ...provider("command"), headers: { "X-Slow": "!sleep 1.6; echo value" } },
 					delayed: provider("delayed"),
+					command: { ...provider("command"), headers: { "X-Slow": "!sleep 1.6; echo value" } },
 				});
 				vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
 					url.startsWith(origin) ? realFetch(url, init) : Promise.resolve(new Response(null, { status: 404 })),
@@ -565,9 +569,11 @@ describe("ModelRegistry", () => {
 				expect(registry.find("delayed", "delayed-model")).toBeDefined();
 				expect(warn).not.toHaveBeenCalled();
 			} finally {
-				const closed = once(child, "close");
-				child.kill("SIGKILL");
-				await closed;
+				if (child.exitCode === null && child.signalCode === null) {
+					const closed = once(child, "close");
+					child.kill("SIGKILL");
+					await closed;
+				}
 			}
 		});
 		it("keeps every rotated OAuth token of an in-memory auth store", async () => {
@@ -612,7 +618,7 @@ describe("ModelRegistry", () => {
 				for (const id of names) unregisterOAuthProvider(id);
 			}
 		});
-		it.each(["a named lookup", "a session restore"])(
+		it.each(["a named lookup", "a session restore", "a model switch", "a subagent model"])(
 			"asks a failed provider again at once for %s",
 			async (lookup) => {
 				vi.spyOn(Date, "now").mockReturnValue(1000000);
@@ -626,11 +632,78 @@ describe("ModelRegistry", () => {
 				await registry.refreshAvailableModels();
 				respond = (response) => response.end(JSON.stringify(catalog));
 				if (lookup === "a named lookup") await registry.refreshModelDiscovery("discovery");
-				else expect(await findSessionModelWithReadinessWait(registry, "discovery", "remote", 0)).toBeDefined();
+				else if (lookup === "a session restore")
+					expect(await findSessionModelWithReadinessWait(registry, "discovery", "remote", 0)).toBeDefined();
+				else if (lookup === "a model switch") {
+					const session = { modelRegistry: registry, setModel: async () => {}, subscribe: () => () => {} };
+					const runtime = { session, setRebindSession: () => {} } as unknown as AgentSessionRuntime;
+					await new InProcessAgentConnection(runtime).setModel("discovery", "remote");
+				} else {
+					const session = Object.assign(Object.create(AgentSession.prototype), {
+						_modelRegistry: registry,
+						agent: { state: { model: { provider: "other", id: "parent" } } },
+					}) as { _resolveRlmSubagentModel(reference: string): Promise<object> };
+					await session._resolveRlmSubagentModel("Discovery/remote");
+				}
 				expect(registry.find("discovery", "remote")).toBeDefined();
 				expect(requests).toHaveLength(2);
 			},
 		);
+		it("asks only the new address when a session restore follows a models.json change", async () => {
+			const urls: string[] = [];
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url.startsWith(baseUrl)) urls.push(url);
+				return Response.json(catalog);
+			});
+			configure({ baseUrl: `${baseUrl}/old` });
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			configure({ baseUrl: `${baseUrl}/new` });
+			expect(await findSessionModelWithReadinessWait(registry, "discovery", "remote", 0)).toBeDefined();
+			expect(urls).toEqual([`${baseUrl}/new/models`]);
+		});
+		it("uses the new address of a provider that a reload changes while an earlier key is resolved", async () => {
+			const urls: string[] = [];
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url.startsWith(baseUrl)) urls.push(url.slice(baseUrl.length));
+				return Response.json(catalog);
+			});
+			const provider = (name: string) => ({
+				baseUrl: `${baseUrl}/${name}`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			const next = join(tempDir, "next-models.json");
+			const first = { ...provider("first"), headers: { "X-Swap": `!cp '${next}' '${modelsJsonPath}'; echo value` } };
+			writeFileSync(next, JSON.stringify({ providers: { first, second: provider("new") } }));
+			writeRawModelsJson({ first, second: provider("old") });
+			await ModelRegistry.create(authStorage, modelsJsonPath).refreshAvailableModels();
+			expect(urls).toEqual(["/first/models", "/new/models"]);
+		});
+		it("asks the other providers at the same time as the one a session restore needs", async () => {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 5_000 ? 200 : ms));
+			const siblingAsked = createDeferred();
+			// The needed provider answers only once the sibling was asked too, or runs into its time limit.
+			vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+				if (url === `${baseUrl}/sibling/models`) siblingAsked.resolve();
+				if (url === `${baseUrl}/needed/models`) {
+					const limit = new Promise((_, reject) => init?.signal?.addEventListener("abort", reject));
+					await Promise.race([siblingAsked.promise, limit]);
+				}
+				return Response.json(catalog);
+			});
+			const provider = (name: string) => ({
+				baseUrl: `${baseUrl}/${name}`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			writeRawModelsJson({ needed: provider("needed"), sibling: provider("sibling") });
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			expect(await findSessionModelWithReadinessWait(registry, "needed", "remote", 0)).toBeDefined();
+		});
 	});
 
 	describe("baseUrl override (no custom models)", () => {

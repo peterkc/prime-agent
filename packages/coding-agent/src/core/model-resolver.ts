@@ -640,9 +640,7 @@ export async function findSessionModelWithReadinessWait(
 	if (direct) {
 		return direct;
 	}
-	// A full refresh skips a provider that failed moments ago, so ask the needed one by name first.
-	await modelRegistry.refreshModelDiscovery(provider);
-	await modelRegistry.refreshAvailableModels();
+	await modelRegistry.refreshAvailableModels({ neededProvider: provider });
 	await modelRegistry.waitForPendingModelRefreshes(readinessTimeoutMs);
 	return findRestorable();
 }

@@ -14944,8 +14944,8 @@ export class AgentSession {
 		assertAgentSessionNameAvailable(catalog, input);
 	}
 
-	private async _authenticatedRlmModels(): Promise<Model<Api>[]> {
-		return (await this._modelRegistry.getExecutableModels()).filter((model) => {
+	private async _authenticatedRlmModels(neededProvider?: string): Promise<Model<Api>[]> {
+		return (await this._modelRegistry.getExecutableModels({ neededProvider })).filter((model) => {
 			const status = this._modelRegistry.getProviderAuthStatus(model.provider);
 			return status.source !== "stale" && status.label !== "expired";
 		});
@@ -14985,7 +14985,8 @@ export class AgentSession {
 			}
 			return { model: parentModel };
 		}
-		const candidates = await this._authenticatedRlmModels();
+		// In "provider/id", the first part names the provider. Any other first part matches none.
+		const candidates = await this._authenticatedRlmModels(reference.split("/", 1)[0]);
 		// The parent model can be missing from the authenticated catalog (offline
 		// discovery or expired credentials) while staying selectable, so it backs
 		// the short-form lookup when the catalog has no match. Several catalog
