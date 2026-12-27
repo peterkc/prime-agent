@@ -1,0 +1,1 @@
+- Fixed due scheduled jobs of other sessions not running after they were claimed, when saving the claims of one session failed ([#710](https://github.com/peterkc/prime-agent/issues/710)).

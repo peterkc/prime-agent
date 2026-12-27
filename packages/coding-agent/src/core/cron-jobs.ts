@@ -920,7 +920,6 @@ export class AgentCronJobStore {
 		lockAll = false,
 	): Promise<CronJobsStateMutation<T>> {
 		const paths = this.sessionArtifactMode ? [...this.sessionArtifactFiles.values()] : [this.requireFilePath()];
-		const previousHeartbeats = heartbeatCatalogSignature(this.readJobs());
 		const changedPaths: string[] = [];
 		for (const path of lockAll ? [] : paths) {
 			const probe = roundTripJobsState(this.readState(path));
@@ -933,7 +932,7 @@ export class AgentCronJobStore {
 		// An empty probe locks every path instead: a change landing in the
 		// probe->lock gap is applied under the locks, not missed until restart.
 		const pathsToLock = changedPaths.length > 0 ? changedPaths : paths;
-		let changed = false;
+		let heartbeatsChanged = false;
 		const outcome = await withCronJobsStateLocks(pathsToLock, (locked) => {
 			const mutation: CronJobsStateMutation<T> = { dispatches: [], results: [] };
 			// A job can have moved to a session that had no folder, or was not registered, when the locks were taken.
@@ -941,25 +940,33 @@ export class AgentCronJobStore {
 				(path) => lockAll && !locked.has(path) && existsSync(dirname(path)),
 			);
 			if (unlocked !== undefined) throw new Error(`Cron jobs state changed concurrently: ${unlocked}`);
-			for (const path of locked) {
-				// Mutators work on a private clone, so a mid-edit throw or a cached read
-				// never leaks into the published snapshot; the frozen view stays intact.
-				const state = roundTripJobsState(this.readState(path));
-				const before = JSON.stringify(state);
-				const mutated = mutator(state);
-				if (JSON.stringify(state) !== before) {
-					if (!this.writeState(path, state)) continue;
-					changed = true;
+			// Read every locked file before the first save, so that an unreadable one stops the call while nothing is changed.
+			const currentStates = [...locked].map((path) => ({ path, current: this.readState(path) }));
+			const failures: unknown[] = [];
+			for (const { path, current } of currentStates) {
+				try {
+					// Mutators work on a private clone, so a mid-edit throw or a cached read
+					// never leaks into the published snapshot; the frozen view stays intact.
+					const state = roundTripJobsState(current);
+					const before = JSON.stringify(state);
+					const mutated = mutator(state);
+					if (JSON.stringify(state) !== before) {
+						if (!this.writeState(path, state)) continue;
+						heartbeatsChanged ||=
+							heartbeatCatalogSignature(state.jobs) !== heartbeatCatalogSignature(current.jobs);
+					}
+					mutation.dispatches.push(...mutated.dispatches);
+					mutation.results.push(...mutated.results);
+				} catch (error) {
+					failures.push(error);
 				}
-				mutation.dispatches.push(...mutated.dispatches);
-				mutation.results.push(...mutated.results);
 			}
+			// Saved claims must reach the scheduler. A job whose save failed stays due, so a later claim that saves nothing reports the error.
+			if (failures.length > 0 && mutation.dispatches.length === 0) throw failures[0];
 			return mutation;
 		});
 		// Only this mutation's own writes notify; an external racing write must not fire a spurious event.
-		if (changed && heartbeatCatalogSignature(this.readJobs()) !== previousHeartbeats) {
-			this.notifyHeartbeatChange();
-		}
+		if (heartbeatsChanged) this.notifyHeartbeatChange();
 		return outcome;
 	}
 

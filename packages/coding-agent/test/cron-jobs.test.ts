@@ -1381,6 +1381,133 @@ describe("AgentCronScheduler", () => {
 		}
 	});
 
+	it.each(["first", "last"])(
+		"#710 runs the due jobs of other sessions when the save of the %s one fails",
+		async (position) => {
+			const root = makeTempDir(tempDirs);
+			const store = AgentCronJobStore.forSessionArtifacts();
+			for (const id of ["a", "b", "c"]) {
+				store.registerSessionArtifact(id, join(root, id));
+				await store.create({
+					activeSessionId: id,
+					sessionId: id,
+					sessionFile: join(root, `${id}.jsonl`),
+					cwd: root,
+					scheduleText: "in 1m",
+					prompt: id,
+					now: start,
+				});
+			}
+			const failing = position === "first" ? "a" : "c";
+			const write = atomicFile.writeFileAtomicSync;
+			const save = vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, ...rest) => {
+				if (path.startsWith(join(root, failing))) throw new Error("disk full");
+				write(path, ...rest);
+			});
+			const ran: string[] = [];
+			const scheduler = new AgentCronScheduler(store, {
+				now: () => new Date("2026-01-01T12:35:00.000Z"),
+				runJob: async (job) => {
+					ran.push(job.prompt);
+					return undefined;
+				},
+			});
+			const others = ["a", "b", "c"].filter((id) => id !== failing);
+			// Only the explicit calls below run due jobs, not the scheduler's own timer.
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				expect(await scheduler.runDue()).toBe(2);
+				expect(ran.sort()).toEqual(others);
+				await expect(scheduler.runDue()).rejects.toThrow("disk full");
+				save.mockRestore();
+				expect(await scheduler.runDue()).toBe(1);
+				expect(ran).toEqual([...others, failing]);
+				expect(store.list().map(({ status, runCount }) => [status, runCount])).toEqual(
+					Array(3).fill(["completed", 1]),
+				);
+			} finally {
+				save.mockRestore();
+				scheduler.stop();
+			}
+		},
+	);
+
+	it.each(["a", "b"])("#710 claims nothing when job file %s is unreadable under the lock", async (bad) => {
+		const root = makeTempDir(tempDirs);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		for (const id of ["a", "b"]) {
+			store.registerSessionArtifact(id, join(root, id));
+			await store.create({
+				activeSessionId: id,
+				sessionId: id,
+				sessionFile: join(root, `${id}.jsonl`),
+				cwd: root,
+				scheduleText: "in 1m",
+				prompt: id,
+				now: start,
+			});
+		}
+		const file = join(root, bad, SESSION_SCHEDULED_JOBS_FILENAME);
+		const good = JSON.stringify(store["readState"](file));
+		const ran: string[] = [];
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const scheduler = new AgentCronScheduler(store, {
+			now: () => new Date("2026-01-01T12:35:00.000Z"),
+			runJob: async (job) => {
+				ran.push(job.prompt);
+				return undefined;
+			},
+		});
+		const mkdir = lockFs.mkdir;
+		const lock = vi.spyOn(lockFs, "mkdir").mockImplementationOnce(((
+			path: string,
+			callback: (error: Error | null) => void,
+		) => {
+			writeFileSync(file, "{ damaged");
+			mkdir(path, callback);
+		}) as typeof lockFs.mkdir);
+		try {
+			await expect(scheduler.runDue()).rejects.toThrow(SyntaxError);
+			expect(ran).toEqual([]);
+			writeFileSync(file, good);
+			await scheduler.runDue();
+			expect(ran.sort()).toEqual(["a", "b"]);
+		} finally {
+			scheduler.stop();
+			lock.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("#710 claimDue returns its claims when a job file is damaged after the last save", async () => {
+		const root = makeTempDir(tempDirs);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		for (const id of ["a", "b"]) {
+			store.registerSessionArtifact(id, join(root, id));
+			await store.create({
+				activeSessionId: id,
+				sessionId: id,
+				sessionFile: join(root, `${id}.jsonl`),
+				cwd: root,
+				scheduleText: "in 1m",
+				prompt: id,
+				now: start,
+			});
+		}
+		const write = atomicFile.writeFileAtomicSync;
+		const save = vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, ...rest) => {
+			write(path, ...rest);
+			if (path.startsWith(join(root, "b")))
+				writeFileSync(join(root, "a", SESSION_SCHEDULED_JOBS_FILENAME), "{ damaged");
+		});
+		try {
+			const claims = await store.claimDue(new Date("2026-01-01T12:35:00.000Z"));
+			expect(claims.map(({ job }) => job.prompt)).toEqual(["a", "b"]);
+		} finally {
+			save.mockRestore();
+		}
+	});
+
 	it("reports a timer-run store error and retries in 30s instead of rejecting unhandled (pi-wdod5)", async () => {
 		vi.useFakeTimers();
 		const store = new AgentCronJobStore(makeStorePath(tempDirs));
@@ -2004,6 +2131,20 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 			scheduler.stop();
 			vi.useRealTimers();
 		}
+	});
+
+	it("sends only the notice of the move when recovery also ends another heartbeat (#710)", async () => {
+		const { store, deleted: source, kept: target } = fixture();
+		await store.createHeartbeat(source.heartbeat);
+		await store.createHeartbeat({ ...source.heartbeat, activeSessionId: "stayed" });
+		await store.claimDue(new Date(start.getTime() + 300_000));
+		const onChange = vi.fn();
+		store.onHeartbeatChange(onChange);
+		onNextLock(async () => {
+			await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+		});
+		expect(await store.recoverInterruptedDispatches()).toHaveLength(2);
+		expect(onChange).toHaveBeenCalledOnce();
 	});
 
 	it("saves a run result although its job tries to move before every lock (#706)", async () => {
