@@ -4686,7 +4686,7 @@ describe("mesh supervisor compatibility", () => {
 		try {
 			expect(internals.shuttingDown).toBe(true);
 			// The stop of the session moves comes first, so the mesh stop starts a moment later.
-			await meshStarted;
+			await Promise.race([meshStarted, stopped]);
 			expect(events).toEqual(["mesh-start"]);
 			finish();
 			if (mode === "cleanup") {

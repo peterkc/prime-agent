@@ -1970,6 +1970,8 @@ export class DaemonSupervisor {
 		while (this.sessionMoveCount > 0) await this.sessionMoves;
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
+			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
+			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
 			await this.mutationDrain.waitForDrain(0, AbortSignal.timeout(IDLE_EVICTION_DRAIN_TIMEOUT_MS), drainMessage);
 			await action();
 		} finally {
@@ -3405,6 +3407,9 @@ export class DaemonSupervisor {
 						// A move deletes the original jobs file, so a late change to it would be lost.
 						if (this.activeSessionMoves.has(root))
 							throw new Error("The session of this job is being moved; try again when the move ends");
+						// A published move can leave the original jobs file, which no session uses any more.
+						if (!existsSync(passive.rootSessionFile))
+							throw new Error("The session of this job was moved or deleted; list the jobs again");
 					});
 					if (job) {
 						this.onPassiveScheduledJobMutated(job);

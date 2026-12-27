@@ -849,6 +849,7 @@ function digest(bytes: Buffer): string {
 
 /** Artifact folders can hold gigabytes, so hashing and copying them must let other daemon requests run. */
 async function fileDigest(path: string, signal?: AbortSignal): Promise<string> {
+	signal?.throwIfAborted();
 	const file = await open(path, "r");
 	try {
 		const hash = createHash("sha256");
@@ -1393,6 +1394,10 @@ async function removeOriginalMoveArtifacts(
 		}
 	}
 	prune(journal.sourceArtifacts);
+	if (!present(journal.sourceArtifacts)) return;
+	for (const file of artifactPaths(journal.sourceArtifacts))
+		if (!file.endsWith(".relocated"))
+			throw new Error(`New original artifact was not copied: ${join(journal.sourceArtifacts, file)}`);
 }
 
 /** Normal flow only. The caller still holds its pre-publication target-file lease. */
@@ -1609,6 +1614,7 @@ export async function relocateSession(options: {
 		writeJournal(journal);
 		const endpointSuspended = await callbacks.suspend(journal);
 		for (const endpoint of moveEndpoints(journal).slice(1)) await callbacks.suspend(endpoint);
+		signal?.throwIfAborted();
 		if ((await artifactDigest(paths.sourceArtifacts, signal)) !== journal.artifactSha256) {
 			throw new Error("Source artifacts changed while suspending the endpoint; try the move again");
 		}
