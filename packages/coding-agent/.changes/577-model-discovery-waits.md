@@ -1,0 +1,1 @@
+- Fixed `models.json` model discovery waiting for each provider in turn and asking a failed provider again on every refresh ([#577](https://github.com/peterkc/prime-agent/issues/577)).

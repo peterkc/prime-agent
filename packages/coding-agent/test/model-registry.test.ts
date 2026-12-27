@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -5,11 +7,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
 import { getApiProvider, getModels } from "@earendil-works/pi-ai";
-import { getOAuthProvider, registerOAuthProvider } from "@earendil-works/pi-ai/oauth";
+import { getOAuthProvider, registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { afterEach, beforeEach, describe, expect, it, test, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.js";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { getBundledModels } from "../src/core/bundled-model-catalog.js";
 import { ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.js";
+import { findSessionModelWithReadinessWait } from "../src/core/model-resolver.js";
+import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
+import { createDeferred } from "./suite/scheduling.js";
+
+const realFetch = globalThis.fetch;
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
@@ -438,6 +447,263 @@ describe("ModelRegistry", () => {
 				expect(warn.mock.calls).toEqual([["Provider discovery: model discovery failed (HTTP 500)"]]);
 			},
 		);
+		it("starts every provider's discovery without waiting for another one", async () => {
+			const provider = (name: string) => ({
+				baseUrl: `https://${name}.example.com/v1`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			writeRawModelsJson({ slow: provider("slow"), broken: provider("broken"), fast: provider("fast") });
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			let releaseSlow!: (response: Response) => void;
+			let fastRequested!: () => void;
+			const slowResponse = new Promise<Response>((resolve) => {
+				releaseSlow = resolve;
+			});
+			const fastStarted = new Promise<void>((resolve) => {
+				fastRequested = resolve;
+			});
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url === "https://slow.example.com/v1/models") return slowResponse;
+				if (url === "https://broken.example.com/v1/models") throw new Error("unreachable");
+				if (url === "https://fast.example.com/v1/models") {
+					fastRequested();
+					return new Response(JSON.stringify({ data: [{ id: "fast-model" }] }));
+				}
+				return new Response(null, { status: 404 });
+			});
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const refresh = registry.refreshAvailableModels();
+			await fastStarted;
+			releaseSlow(new Response(JSON.stringify({ data: [{ id: "slow-model" }] })));
+			await refresh;
+			expect(registry.find("slow", "slow-model")).toBeDefined();
+			expect(registry.find("fast", "fast-model")).toBeDefined();
+			expect(getModelsForProvider(registry, "broken")).toEqual([]);
+		});
+		it("skips a failed provider for 30 seconds, then asks it again", async () => {
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1000000);
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			configure();
+			respond = (response) => {
+				response.statusCode = 500;
+				response.end();
+			};
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1029999);
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(1);
+			expect(warn).toHaveBeenCalledTimes(1);
+			clock.mockReturnValue(1030000);
+			respond = (response) => response.end(JSON.stringify(catalog));
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
+		it.each(["key", "settings"])("asks a failed provider again at once after a %s change", async (change) => {
+			vi.spyOn(Date, "now").mockReturnValue(1000000);
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			vi.stubEnv("DISCOVERY_TEST_KEY", "key-one");
+			configure({ apiKey: "DISCOVERY_TEST_KEY" });
+			respond = (response) => {
+				response.statusCode = 401;
+				response.end();
+			};
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			respond = (response) => response.end(JSON.stringify(catalog));
+			if (change === "key") vi.stubEnv("DISCOVERY_TEST_KEY", "key-two");
+			else configure({ apiKey: "DISCOVERY_TEST_KEY", discover: { defaults: { maxTokens: 777 } } });
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
+		it("keeps the last discovered models while a failed provider is skipped", async () => {
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1000000);
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			configure();
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1300000);
+			respond = (response) => {
+				response.statusCode = 500;
+				response.end();
+			};
+			await registry.refreshAvailableModels();
+			clock.mockReturnValue(1300001);
+			await registry.refreshAvailableModels();
+			expect(requests).toHaveLength(2);
+			expect(registry.find("discovery", "remote")).toBeDefined();
+		});
+		it("does not count another provider's slow header command against a request's time limit", async () => {
+			// A separate process answers, because the header command blocks this one.
+			const script = `require("node:http").createServer((request, response) => {
+				const id = request.url.split("/")[1];
+				setTimeout(() => response.end(JSON.stringify({ data: [{ id: id + "-model" }] })), id === "delayed" ? 700 : 0);
+			}).listen(0, "127.0.0.1", function () { console.log(this.address().port); });`;
+			const child = spawn(process.execPath, ["--eval", script], { stdio: ["ignore", "pipe", "inherit"] });
+			try {
+				const [port] = await once(child.stdout, "data");
+				const origin = `http://127.0.0.1:${String(port).trim()}`;
+				const provider = (name: string) => ({
+					baseUrl: `${origin}/${name}/v1`,
+					api: "openai-completions",
+					apiKey: "dummy-key",
+					discover: {},
+				});
+				writeRawModelsJson({
+					delayed: provider("delayed"),
+					command: { ...provider("command"), headers: { "X-Slow": "!sleep 1.6; echo value" } },
+				});
+				vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+					url.startsWith(origin) ? realFetch(url, init) : Promise.resolve(new Response(null, { status: 404 })),
+				);
+				const timeout = AbortSignal.timeout.bind(AbortSignal);
+				vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 5_000 ? 1_500 : ms));
+				const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+				const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+				await registry.refreshAvailableModels();
+				expect(registry.find("command", "command-model")).toBeDefined();
+				expect(registry.find("delayed", "delayed-model")).toBeDefined();
+				expect(warn).not.toHaveBeenCalled();
+			} finally {
+				if (child.exitCode === null && child.signalCode === null) {
+					const closed = once(child, "close");
+					child.kill("SIGKILL");
+					await closed;
+				}
+			}
+		});
+		it("keeps every rotated OAuth token of an in-memory auth store", async () => {
+			const names = ["rotating-one", "rotating-two"];
+			const usedTokens: string[] = [];
+			const registerProviders = () => {
+				for (const id of names) {
+					registerOAuthProvider({
+						id,
+						name: id,
+						login: async () => ({ access: "", refresh: "", expires: 0 }),
+						refreshToken: async (credential) => {
+							usedTokens.push(credential.refresh);
+							return { access: `${id}-new`, refresh: `${id}-refresh-new`, expires: Date.now() + 3_600_000 };
+						},
+						getApiKey: (credential) => credential.access,
+					});
+				}
+			};
+			try {
+				const storage = AuthStorage.inMemory(
+					Object.fromEntries(
+						names.map((id) => [
+							id,
+							{ type: "oauth" as const, access: `${id}-old`, refresh: `${id}-refresh-old`, expires: 0 },
+						]),
+					),
+				);
+				writeRawModelsJson(
+					Object.fromEntries(names.map((id) => [id, { baseUrl, api: "openai-completions", discover: {} }])),
+				);
+				const registry = ModelRegistry.create(storage, modelsJsonPath);
+				registry.setOnOAuthProvidersReset(registerProviders);
+				await registry.refreshAvailableModels();
+				// A provider accepts a refresh token once, so no old token may come back.
+				expect.soft(usedTokens).toEqual(names.map((id) => `${id}-refresh-old`));
+				for (const id of names) {
+					expect.soft(storage.get(id)).toMatchObject({ refresh: `${id}-refresh-new` });
+					expect.soft(registry.find(id, "remote")).toBeDefined();
+				}
+			} finally {
+				for (const id of names) unregisterOAuthProvider(id);
+			}
+		});
+		it.each(["a named lookup", "a session restore", "a model switch", "a subagent model"])(
+			"asks a failed provider again at once for %s",
+			async (lookup) => {
+				vi.spyOn(Date, "now").mockReturnValue(1000000);
+				vi.spyOn(console, "warn").mockImplementation(() => {});
+				configure();
+				respond = (response) => {
+					response.statusCode = 500;
+					response.end();
+				};
+				const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+				await registry.refreshAvailableModels();
+				respond = (response) => response.end(JSON.stringify(catalog));
+				if (lookup === "a named lookup") await registry.refreshModelDiscovery("discovery");
+				else if (lookup === "a session restore")
+					expect(await findSessionModelWithReadinessWait(registry, "discovery", "remote", 0)).toBeDefined();
+				else if (lookup === "a model switch") {
+					const session = { modelRegistry: registry, setModel: async () => {}, subscribe: () => () => {} };
+					const runtime = { session, setRebindSession: () => {} } as unknown as AgentSessionRuntime;
+					await new InProcessAgentConnection(runtime).setModel("discovery", "remote");
+				} else {
+					const session = Object.assign(Object.create(AgentSession.prototype), {
+						_modelRegistry: registry,
+						agent: { state: { model: { provider: "other", id: "parent" } } },
+					}) as { _resolveRlmSubagentModel(reference: string): Promise<object> };
+					await session._resolveRlmSubagentModel("Discovery/remote");
+				}
+				expect(registry.find("discovery", "remote")).toBeDefined();
+				expect(requests).toHaveLength(2);
+			},
+		);
+		it("asks only the new address when a session restore follows a models.json change", async () => {
+			const urls: string[] = [];
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url.startsWith(baseUrl)) urls.push(url);
+				return Response.json(catalog);
+			});
+			configure({ baseUrl: `${baseUrl}/old` });
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			configure({ baseUrl: `${baseUrl}/new` });
+			expect(await findSessionModelWithReadinessWait(registry, "discovery", "remote", 0)).toBeDefined();
+			expect(urls).toEqual([`${baseUrl}/new/models`]);
+		});
+		it("uses the new address of a provider that a reload changes while an earlier key is resolved", async () => {
+			const urls: string[] = [];
+			vi.stubGlobal("fetch", async (url: string) => {
+				if (url.startsWith(baseUrl)) urls.push(url.slice(baseUrl.length));
+				return Response.json(catalog);
+			});
+			const provider = (name: string) => ({
+				baseUrl: `${baseUrl}/${name}`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			const next = join(tempDir, "next-models.json");
+			const first = { ...provider("first"), headers: { "X-Swap": `!cp '${next}' '${modelsJsonPath}'; echo value` } };
+			writeFileSync(next, JSON.stringify({ providers: { first, second: provider("new") } }));
+			writeRawModelsJson({ first, second: provider("old") });
+			await ModelRegistry.create(authStorage, modelsJsonPath).refreshAvailableModels();
+			expect(urls).toEqual(["/first/models", "/new/models"]);
+		});
+		it("asks the other providers at the same time as the one a session restore needs", async () => {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			const timeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 5_000 ? 200 : ms));
+			const siblingAsked = createDeferred();
+			// The needed provider answers only once the sibling was asked too, or runs into its time limit.
+			vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+				if (url === `${baseUrl}/sibling/models`) siblingAsked.resolve();
+				if (url === `${baseUrl}/needed/models`) {
+					const limit = new Promise((_, reject) => init?.signal?.addEventListener("abort", reject));
+					await Promise.race([siblingAsked.promise, limit]);
+				}
+				return Response.json(catalog);
+			});
+			const provider = (name: string) => ({
+				baseUrl: `${baseUrl}/${name}`,
+				api: "openai-completions",
+				apiKey: "dummy-key",
+				discover: {},
+			});
+			writeRawModelsJson({ needed: provider("needed"), sibling: provider("sibling") });
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			expect(await findSessionModelWithReadinessWait(registry, "needed", "remote", 0)).toBeDefined();
+		});
 	});
 
 	describe("baseUrl override (no custom models)", () => {

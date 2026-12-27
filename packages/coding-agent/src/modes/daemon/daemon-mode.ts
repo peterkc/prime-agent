@@ -5700,7 +5700,9 @@ export class AgentDaemon {
 			case "set_model": {
 				const state = this.getSessionState(command.activeSessionId);
 				const session = state.runtime.session;
-				const availableModels = await session.modelRegistry.refreshAvailableModels();
+				const availableModels = await session.modelRegistry.refreshAvailableModels({
+					neededProvider: command.provider,
+				});
 				const model =
 					availableModels.find(
 						(candidate) => candidate.provider === command.provider && candidate.id === command.modelId,

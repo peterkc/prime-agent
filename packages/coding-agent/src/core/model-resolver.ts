@@ -640,7 +640,7 @@ export async function findSessionModelWithReadinessWait(
 	if (direct) {
 		return direct;
 	}
-	await modelRegistry.refreshAvailableModels();
+	await modelRegistry.refreshAvailableModels({ neededProvider: provider });
 	await modelRegistry.waitForPendingModelRefreshes(readinessTimeoutMs);
 	return findRestorable();
 }
