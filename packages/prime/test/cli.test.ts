@@ -472,25 +472,93 @@ it("reports the stack of a non-daemon startup error", async () => {
 	expect(logged.stack).toContain("at failDuringStartup");
 });
 
-it("AC-36: native startup hands eligible parsed arguments to the host before a plain writer", async () => {
-	const cwd = join(dir, "project");
-	mkdirSync(cwd);
+function interactiveSessionLaunch(cwd: string) {
 	vi.spyOn(process, "cwd").mockReturnValue(cwd);
 	vi.stubEnv("PI_AGENT_HOME", join(dir, "product"));
 	vi.stubEnv("PI_STARTUP_BENCHMARK", undefined);
-	const create = vi.spyOn(SessionManager, "create").mockImplementation(() => {
-		throw new Error("Hosted launch reached the plain writer");
-	});
 	const terminal = [process.stdin, process.stdout].map((stream) => ({
 		stream,
 		descriptor: Object.getOwnPropertyDescriptor(stream, "isTTY"),
 	}));
-	const refusal = new Error("fixture refused hosted open");
-	const open = vi.fn().mockResolvedValue(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(refusal);
+	for (const { stream } of terminal) Object.defineProperty(stream, "isTTY", { configurable: true, value: true });
+	return () => {
+		for (const { stream, descriptor } of terminal) {
+			if (descriptor) Object.defineProperty(stream, "isTTY", descriptor);
+			else Reflect.deleteProperty(stream, "isTTY");
+		}
+	};
+}
+
+it("AC-36: native startup hands read-only session selections to the host before any plain writer", async () => {
+	const cwd = realpathSync(dir);
+	const sessions = join(dir, "sessions");
+	vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+	const file = join(sessions, "saved.jsonl");
+	const transcript = JSON.stringify({
+		type: "session",
+		version: 3,
+		id: "saved-id",
+		timestamp: "2026-01-01T00:00:00.000Z",
+		cwd,
+	});
+	put(file, transcript);
+	const alias = join(cwd, "alias.jsonl");
+	symlinkSync(file, alias);
+	const empty = join(cwd, "empty.jsonl");
+	put(empty, "");
+	const absent = join(cwd, "absent.jsonl");
+	// Native open accepts headers and prefixes past the 1 MiB discovery scan. No trailing newline, so a repair would show.
+	const largeId = "a".repeat(1024 * 1024 + 1);
+	const largeHeader = join(cwd, "large-header.jsonl");
+	const largeHeaderText = JSON.stringify({ type: "session", version: 3, id: largeId, cwd });
+	put(largeHeader, largeHeaderText);
+	const largePrefix = join(cwd, "large-prefix.jsonl");
+	const largePrefixText = `${"x".repeat(1024 * 1024 + 1)}\n${JSON.stringify({ type: "session", version: 3, id: "large-prefix", cwd })}`;
+	put(largePrefix, largePrefixText);
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const denied = new Error("fixture refused hosted open");
+	const writerReached = new Error("Reached the plain writer");
+	const create = vi.spyOn(SessionManager, "create").mockImplementation(() => {
+		throw writerReached;
+	});
+	const openPlain = vi.spyOn(SessionManager, "open").mockImplementation(() => {
+		throw writerReached;
+	});
+	const open = vi.fn().mockResolvedValue(undefined);
 	try {
-		for (const { stream } of terminal) Object.defineProperty(stream, "isTTY", { configurable: true, value: true });
-		await main([], { interactiveLaunch: { open } });
-		expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+		for (const [args, target] of [
+			[[], { type: "create" }],
+			[["--continue"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", alias], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", "saved"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", "saved-id"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session-id", "saved-id"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", absent], { type: "create", path: absent }],
+			[["--session", empty], { type: "create", path: empty }],
+			[["--session", largeHeader], { type: "open", path: largeHeader, sessionId: largeId }],
+			[["--session", largePrefix], { type: "open", path: largePrefix, sessionId: "large-prefix" }],
+			[["--fork", file], { type: "fork", sourcePath: file }],
+		] as const) {
+			open.mockClear();
+			await main([...args], { interactiveLaunch: { open } });
+			expect(open).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					cwd,
+					target,
+					locations: expect.objectContaining({ sessionRoot: expect.objectContaining({ path: sessions }) }),
+				}),
+			);
+		}
+		const invalid = join(cwd, "invalid.jsonl");
+		put(invalid, "not a transcript");
+		open.mockClear();
+		await expect(main(["--session", invalid], { interactiveLaunch: { open } })).rejects.toThrow(
+			`Invalid session file: ${invalid}`,
+		);
+		expect(open).not.toHaveBeenCalled();
+		expect(readFileSync(invalid, "utf8")).toBe("not a transcript");
+
+		open.mockRejectedValueOnce(denied);
 		await expect(
 			main(
 				[
@@ -507,64 +575,149 @@ it("AC-36: native startup hands eligible parsed arguments to the host before a p
 					"--thinking",
 					"medium",
 					"--no-approve",
-					"first",
-					"@note.md",
-					"--",
-					"--offline",
-					"mcp",
 				],
 				{ interactiveLaunch: { open } },
 			),
-		).rejects.toBe(refusal);
+		).rejects.toBe(denied);
 		expect(open).toHaveBeenLastCalledWith(
 			expect.objectContaining({
+				target: { type: "create", sessionId: "exact-id" },
 				args: expect.objectContaining({
 					mode: "text",
-					sessionId: "exact-id",
 					name: "--no-mcp",
 					provider: "fixture",
 					model: "fixture-model",
 					thinking: "medium",
 					projectTrustOverride: false,
-					messages: ["first", "--offline", "mcp"],
-					fileArgs: ["note.md"],
 				}),
 			}),
 		);
-		for (const [args, parsed] of [
-			[["--continue"], { continue: true }],
-			[["--resume"], { resume: true }],
-			[["--session", "saved.jsonl"], { session: "saved.jsonl" }],
-			[["--session", "saved-id"], { session: "saved-id" }],
-			[["--fork", "saved.jsonl"], { fork: "saved.jsonl" }],
-			[["--approve"], { projectTrustOverride: true }],
-		] as const) {
-			open.mockClear();
-			await main([...args], { interactiveLaunch: { open } });
-			expect(open).toHaveBeenCalledExactlyOnceWith(
-				expect.objectContaining({ args: expect.objectContaining(parsed) }),
-			);
-		}
-		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
-		open.mockClear();
-		await main(["--no-approve"], { interactiveLaunch: { open } });
-		expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
-		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(dir, "environment-sessions"));
-		open.mockClear();
-		await main(["--approve"], { interactiveLaunch: { open } });
-		expect(open).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({
-				locations: expect.objectContaining({
-					sessionRoot: expect.objectContaining({ path: join(dir, "environment-sessions") }),
-				}),
-			}),
-		);
+		expect(openPlain).not.toHaveBeenCalled();
 		expect(create).not.toHaveBeenCalled();
-	} finally {
-		for (const { stream, descriptor } of terminal) {
-			if (descriptor) Object.defineProperty(stream, "isTTY", descriptor);
-			else Reflect.deleteProperty(stream, "isTTY");
+		expect(readFileSync(file, "utf8")).toBe(transcript);
+		expect(readFileSync(empty, "utf8")).toBe("");
+		expect(readFileSync(largeHeader, "utf8") === largeHeaderText).toBe(true);
+		expect(readFileSync(largePrefix, "utf8") === largePrefixText).toBe(true);
+		expect(existsSync(absent)).toBe(false);
+
+		open.mockClear();
+		for (const args of [["--", "--offline", "mcp"], ["@note.md"]]) {
+			await expect(main(args, { interactiveLaunch: { open } })).rejects.toBe(writerReached);
 		}
+		const missingFolder = join(cwd, "missing-folder");
+		const unavailable = join(dir, "unavailable.jsonl");
+		put(unavailable, JSON.stringify({ type: "session", version: 3, id: "unavailable", cwd: missingFolder }));
+		const resolveUnavailable = vi.spyOn(SessionManager, "findById").mockImplementationOnce(() => unavailable);
+		await expect(main(["--session-id", "unavailable"], { interactiveLaunch: { open } })).rejects.toBe(writerReached);
+		expect(resolveUnavailable).toHaveBeenCalledExactlyOnceWith(cwd, "unavailable", sessions);
+		expect(openPlain).toHaveBeenCalledExactlyOnceWith(unavailable, sessions);
+		expect(open).not.toHaveBeenCalled();
+	} finally {
+		restoreTty();
+	}
+});
+
+it("AC-70: launch trust is decided for the selected project and saved only after open", async () => {
+	const cwd = realpathSync(dir);
+	const target = join(cwd, "target");
+	const called: string[] = [];
+	const agentDir = join(dir, "agent");
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const sessionPath = join(cwd, "saved.jsonl");
+	put(sessionPath, JSON.stringify({ type: "session", version: 3, id: "saved", cwd: target }));
+	const sentinel = join(cwd, "unexpected-project-load");
+	put(
+		join(target, ".prime", "agent", "extensions", "forbidden.ts"),
+		`
+import { writeFileSync } from "node:fs";
+export default () => writeFileSync(${JSON.stringify(sentinel)}, "loaded");`,
+	);
+	const options: NonNullable<Parameters<typeof main>[1]> = {
+		extensionFactories: [
+			(pi) => {
+				pi.on("project_trust", ({ cwd }) => {
+					called.push(cwd);
+					return { trusted: "no", remember: true };
+				});
+			},
+		],
+	};
+	const trust = new ProjectTrustStore(agentDir);
+	const refused = new Error("fixture refused hosted open");
+	vi.spyOn(SessionManager, "open").mockImplementation(() => {
+		throw new Error("Hosted trust fixture reached the plain writer");
+	});
+	try {
+		await expect(
+			main(["--session", sessionPath], {
+				...options,
+				interactiveLaunch: {
+					open: async (launch) => {
+						expect(launch.cwd).toBe(target);
+						expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+						expect(trust.get(target)).toBeNull();
+						throw refused;
+					},
+				},
+			}),
+		).rejects.toBe(refused);
+		expect(trust.get(target)).toBeNull();
+		await main(["--session", sessionPath], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(true)).toBeUndefined();
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target]);
+		await main(["--session", sessionPath], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+					expect(trust.get(target)).toBeNull();
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target, target]);
+		expect(trust.get(target)).toBe(false);
+		expect(trust.get(cwd)).toBeNull();
+		expect(existsSync(sentinel)).toBe(false);
+
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"not-selected"}');
+		await main([], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target, target, cwd]);
+		expect(trust.get(cwd)).toBe(false);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(dir, "environment-sessions"));
+		for (const [flag, trusted] of [
+			["--no-approve", false],
+			["--approve", true],
+		] as const) {
+			await main([flag, "--session", sessionPath], {
+				...options,
+				interactiveLaunch: {
+					open: async (launch) => {
+						expect(await launch.resolveTrust(true)).toEqual({ kind: "explicit", trusted });
+						launch.onOpened();
+					},
+				},
+			});
+		}
+		expect(called).toEqual([target, target, cwd]);
+		expect(trust.get(target)).toBe(false);
+	} finally {
+		restoreTty();
 	}
 });
 

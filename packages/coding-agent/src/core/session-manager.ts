@@ -760,7 +760,14 @@ function parseSessionHeaderCandidate(line: string): SessionHeader | null | undef
 	return entry;
 }
 
-function readSessionHeader(filePath: string): SessionHeader | null {
+/**
+ * Read transcript identity and working directory without repairing or opening a session. Throws when the
+ * header is not within `scanLimit` bytes. Pass `Infinity` to accept every file that opening accepts.
+ */
+export function readSessionHeader(
+	filePath: string,
+	scanLimit: number = MAX_SESSION_HEADER_SCAN_BYTES,
+): SessionHeader | null {
 	const fd = openSync(filePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
@@ -768,8 +775,8 @@ function readSessionHeader(filePath: string): SessionHeader | null {
 		const lineChunks: string[] = [];
 		let scannedBytes = 0;
 
-		while (scannedBytes < MAX_SESSION_HEADER_SCAN_BYTES) {
-			const readLength = Math.min(buffer.length, MAX_SESSION_HEADER_SCAN_BYTES - scannedBytes);
+		while (scannedBytes < scanLimit) {
+			const readLength = Math.min(buffer.length, scanLimit - scannedBytes);
 			const bytesRead = readSync(fd, buffer, 0, readLength, null);
 			if (bytesRead === 0) {
 				lineChunks.push(decoder.end());

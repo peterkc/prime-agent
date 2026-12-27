@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
@@ -75,7 +76,12 @@ import {
 	getMissingSessionCwdOptions,
 	MissingSessionCwdError,
 } from "./core/session-cwd.ts";
-import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
+import {
+	assertValidSessionId,
+	findMostRecentSession,
+	readSessionHeader,
+	SessionManager,
+} from "./core/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
@@ -411,16 +417,27 @@ function forkSessionOrExit(sourcePath: string, cwd: string, sessionDir?: string,
 	}
 }
 
-export async function createSessionManager(
+type NewSessionSelection = { type: "create"; sessionId?: string };
+type ForkSessionSelection = { type: "fork"; sourcePath: string; sessionId?: string };
+type StartupSessionSelection =
+	| NewSessionSelection
+	| ForkSessionSelection
+	| { type: "recent" }
+	| { type: "open" | "session"; path: string };
+
+type HostedLaunchTarget =
+	| (NewSessionSelection & { path?: string })
+	| ForkSessionSelection
+	| { type: "open"; path: string; sessionId: string };
+
+type SessionLocation = ReturnType<typeof resolveSessionLocation>;
+
+async function selectStartupSession(
 	parsed: Args,
 	cwd: string,
 	sessionDir: string | undefined,
 	settingsManager: SettingsManager,
-): Promise<SessionManager> {
-	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
-		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
-	}
-
+): Promise<StartupSessionSelection> {
 	if (parsed.fork) {
 		if (parsed.sessionId) {
 			const existingTarget = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
@@ -436,7 +453,7 @@ export async function createSessionManager(
 			case "path":
 			case "local":
 			case "global":
-				return forkSessionOrExit(resolved.path, cwd, sessionDir, parsed.sessionId);
+				return { type: "fork", sourcePath: resolved.path, sessionId: parsed.sessionId };
 
 			case "not_found":
 				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
@@ -450,7 +467,7 @@ export async function createSessionManager(
 		switch (resolved.type) {
 			case "path":
 			case "local":
-				return openSessionOrExit(resolved.path, sessionDir);
+				return { type: "session", path: resolved.path };
 
 			case "global": {
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
@@ -459,7 +476,7 @@ export async function createSessionManager(
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
-				return forkSessionOrExit(resolved.path, cwd, sessionDir);
+				return { type: "fork", sourcePath: resolved.path };
 			}
 
 			case "not_found":
@@ -479,20 +496,20 @@ export async function createSessionManager(
 				console.log(chalk.dim("No session selected"));
 				process.exit(0);
 			}
-			return SessionManager.open(selectedPath, sessionDir);
+			return { type: "open", path: selectedPath };
 		} finally {
 			stopThemeWatcher();
 		}
 	}
 
 	if (parsed.continue) {
-		return SessionManager.continueRecent(cwd, sessionDir);
+		return { type: "recent" };
 	}
 
 	if (parsed.sessionId) {
 		const existingSession = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
 		if (existingSession) {
-			return SessionManager.open(existingSession.path, sessionDir);
+			return { type: "open", path: existingSession.path };
 		}
 		console.error(
 			chalk.yellow(
@@ -501,7 +518,64 @@ export async function createSessionManager(
 		);
 	}
 
-	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
+	return { type: "create", sessionId: parsed.sessionId };
+}
+
+function openStartupSession(
+	selection: StartupSessionSelection,
+	cwd: string,
+	sessionDir: string | undefined,
+): SessionManager {
+	switch (selection.type) {
+		case "session":
+			return openSessionOrExit(selection.path, sessionDir);
+		case "open":
+			return SessionManager.open(selection.path, sessionDir);
+		case "fork":
+			return forkSessionOrExit(selection.sourcePath, cwd, sessionDir, selection.sessionId);
+		case "recent":
+			return SessionManager.continueRecent(cwd, sessionDir);
+		case "create":
+			return SessionManager.create(cwd, sessionDir, { id: selection.sessionId });
+	}
+}
+
+export async function createSessionManager(
+	parsed: Args,
+	cwd: string,
+	sessionDir: string | undefined,
+	settingsManager: SettingsManager,
+): Promise<SessionManager> {
+	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
+		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
+	}
+	return openStartupSession(await selectStartupSession(parsed, cwd, sessionDir, settingsManager), cwd, sessionDir);
+}
+
+function resolveHostedLaunchTarget(
+	selection: StartupSessionSelection,
+	cwd: string,
+	sessionLocation: SessionLocation,
+): { cwd: string; target: HostedLaunchTarget } {
+	const launchCwd = canonicalizePath(cwd);
+	if (selection.type === "create") return { cwd: launchCwd, target: selection };
+	if (selection.type === "fork") {
+		return { cwd: launchCwd, target: { ...selection, sourcePath: canonicalizePath(selection.sourcePath) } };
+	}
+	const selectedPath =
+		selection.type === "recent"
+			? findMostRecentSession(sessionLocation.path, sessionLocation.layout === "flat" ? cwd : undefined)
+			: selection.path;
+	if (!selectedPath) return { cwd: launchCwd, target: { type: "create" } };
+	const path = canonicalizePath(selectedPath);
+	const stat = statSync(path, { throwIfNoEntry: false });
+	if (!stat || (stat.isFile() && stat.size === 0)) return { cwd: launchCwd, target: { type: "create", path } };
+	const header = stat.isFile() ? readSessionHeader(path, Number.POSITIVE_INFINITY) : undefined;
+	if (!header) throw new Error(`Invalid session file: ${path}`);
+	return {
+		cwd: typeof header.cwd === "string" && header.cwd ? canonicalizePath(resolvePath(header.cwd)) : launchCwd,
+		target: { type: "open", path, sessionId: header.id },
+	};
 }
 
 function buildSessionOptions(
@@ -619,12 +693,19 @@ export interface MainOptions {
 	agentDirFlag?: string;
 	/** Executable entry points only: keep locations visible outside the startup async scope. */
 	useCliLocationFallback?: boolean;
-	/** Executable integration at the native interactive decision, before selecting a transcript. */
+	/** Executable integration at the native interactive decision, before opening a transcript. */
 	interactiveLaunch?: {
 		readonly open?: (launch: {
 			readonly args: Args;
 			readonly cwd: string;
 			readonly locations: ResolvedLocations;
+			readonly target: HostedLaunchTarget;
+			readonly programResumeToken: ReturnType<typeof takeProgramResumeToken>;
+			readonly resolveTrust: (
+				resident: boolean,
+			) => Promise<{ kind: "explicit" | "choice"; trusted: boolean } | undefined>;
+			/** Called once the matching window open commits, not on refusal or interruption. */
+			readonly onOpened: () => void;
 		}) => Promise<void>;
 		readonly onPlainOptOut?: (option: string) => void;
 	};
@@ -814,7 +895,7 @@ async function runMain(
 	const startupTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	function decideTrust(
 		cwd: string,
-		extensionsResult: LoadExtensionsResult,
+		extensionsResult: LoadExtensionsResult | undefined,
 		context: ProjectTrustContext,
 		diagnostics: AgentSessionRuntimeDiagnostic[],
 		onRemember?: (updates: ProjectTrustUpdate[]) => void,
@@ -853,6 +934,16 @@ async function runMain(
 		extensionFactories,
 	} satisfies Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
 
+	function loadStartupTrustExtensions(cwd: string, settingsManager: SettingsManager, eventBus: EventBus) {
+		return new DefaultResourceLoader({
+			...resourceLoaderOptions,
+			eventBus,
+			cwd,
+			agentDir,
+			settingsManager,
+		}).loadProjectTrustExtensions();
+	}
+
 	// Select the transcript after native trust, but defer project resource loading until the target cwd is known.
 	let startupTrust: { extensions: LoadExtensionsResult; eventBus: EventBus; trusted: boolean } | undefined;
 	let startupTrustUpdates: ProjectTrustUpdate[] | undefined;
@@ -867,14 +958,7 @@ async function runMain(
 	) {
 		if (startupTrusted === undefined) {
 			const eventBus = createEventBus();
-			const loader = new DefaultResourceLoader({
-				...resourceLoaderOptions,
-				eventBus,
-				cwd,
-				agentDir,
-				settingsManager: startupSettingsManager,
-			});
-			const extensions = await loader.loadProjectTrustExtensions();
+			const extensions = await loadStartupTrustExtensions(cwd, startupSettingsManager, eventBus);
 			applyStartupTheme();
 			startupTrusted = await decideTrust(
 				cwd,
@@ -928,13 +1012,66 @@ async function runMain(
 			: undefined;
 	const plainOptOut =
 		parsed.plainOnlyOption ?? (sessionLocation.source === "project settings" ? "project sessionDir" : undefined);
-	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
-	else if (launch?.open && parsed.unknownFlags.size === 0) {
-		// A hosted refusal is terminal: never run the native transcript path after opening it.
-		return await launch.open({ args: parsed, cwd, locations });
-	}
 	const sessionDir = sessionLocation.layout === "flat" ? sessionLocation.path : undefined;
-	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
+	let selectedPlain: StartupSessionSelection | undefined;
+	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
+	// Keep initial input and missing-cwd recovery on the native route until the hosted handlers exist.
+	else if (launch?.open && parsed.unknownFlags.size === 0 && !parsed.messages.length && !parsed.fileArgs.length) {
+		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager);
+		const selected = resolveHostedLaunchTarget(selection, cwd, sessionLocation);
+		if (existsSync(selected.cwd)) {
+			const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
+			if (collision) throw new Error(collision);
+			const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
+			let remember = reuseStartupTrust ? startupTrustUpdates : undefined;
+			// A hosted refusal is terminal: never run the native transcript path after attempting it.
+			return await launch.open({
+				args: parsed,
+				locations,
+				programResumeToken,
+				...selected,
+				async resolveTrust(resident) {
+					if (parsed.projectTrustOverride !== undefined)
+						return { kind: "explicit", trusted: parsed.projectTrustOverride };
+					if (reuseStartupTrust) return { kind: "choice", trusted: reuseStartupTrust.trusted };
+					if (resident) return;
+					const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+					const extensions = hasTrustRequiringProjectResources(selected.cwd)
+						? await loadStartupTrustExtensions(
+								selected.cwd,
+								SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
+								createEventBus(),
+							)
+						: undefined;
+					const trusted = await decideTrust(
+						selected.cwd,
+						extensions,
+						createProjectTrustContext({
+							cwd: selected.cwd,
+							mode: "interactive",
+							settingsManager: startupSettingsManager,
+							hasUI: true,
+						}),
+						diagnostics,
+						(updates) => {
+							remember = updates;
+						},
+					);
+					writeDiagnosticsToStderr(diagnostics);
+					return { kind: "choice", trusted };
+				},
+				onOpened() {
+					if (remember) trustStore.setMany(remember);
+					remember = undefined;
+				},
+			});
+		}
+		selectedPlain = selection;
+	}
+	let sessionManager = selectedPlain
+		? openStartupSession(selectedPlain, cwd, sessionDir)
+		: await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
 	if (selectedFolderMessage) {
 		console.error(chalk.red(`Error: ${selectedFolderMessage}`));
@@ -980,7 +1117,6 @@ async function runMain(
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
 			? sessionCwd
 			: undefined;
-	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	function takeStartupTrust(runtimeCwd: string) {
 		const prepared = startupTrust;
 		startupTrust = undefined;
