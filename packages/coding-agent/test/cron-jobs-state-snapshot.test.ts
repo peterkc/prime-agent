@@ -8,10 +8,17 @@ import { type AgentCronJob, AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME }
 const readCounts = vi.hoisted(() => new Map<string, number>());
 const renameFault = vi.hoisted(() => ({ remaining: 0, path: "" }));
 const renameAfterHook = vi.hoisted(() => ({ after: undefined as (() => void) | undefined }));
+const missingFolderHook = vi.hoisted(() => ({ after: undefined as (() => void) | undefined }));
 vi.mock("node:fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof FsModule>();
 	return {
 		...actual,
+		existsSync: (path: FsModule.PathLike) => {
+			const exists = actual.existsSync(path);
+			// Fires after a missing path is seen, so a test can emulate another process creating it.
+			if (!exists) missingFolderHook.after?.();
+			return exists;
+		},
 		readFileSync: ((path, options) => {
 			const key = String(path);
 			readCounts.set(key, (readCounts.get(key) ?? 0) + 1);
@@ -76,6 +83,7 @@ describe("AgentCronJobStore state snapshots", () => {
 		renameFault.remaining = 0;
 		renameFault.path = "";
 		renameAfterHook.after = undefined;
+		missingFolderHook.after = undefined;
 	});
 
 	it("serves repeated reads of an unchanged file from the in-memory snapshot", async () => {
@@ -480,6 +488,33 @@ describe("AgentCronJobStore state snapshots", () => {
 		const cancelled = await store.cancel("external-raced");
 		expect(cancelled?.status).toBe("cancelled");
 		expect(store.list()[0]?.status).toBe("cancelled");
+	});
+
+	it("does not recover a running job whose folder appears after the lock was skipped", async () => {
+		const root = makeTempDir(tempDirs);
+		const folder = join(root, "session");
+		const away = join(root, "away");
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact("session-1", folder);
+		const job = await store.create({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/session-1.jsonl",
+			cwd: "/tmp/project",
+			scheduleText: "every 5m",
+			prompt: "running",
+			now: start,
+		});
+		await store.claimDue(new Date("2026-01-01T13:00:00.000Z"));
+		renameSync(folder, away);
+		missingFolderHook.after = () => {
+			missingFolderHook.after = undefined;
+			renameSync(away, folder);
+		};
+
+		expect(await store.recoverSessionArtifact("session-1")).toEqual([]);
+		expect(missingFolderHook.after).toBeUndefined();
+		expect(store.getClaimedJob(job.id)).toMatchObject({ id: job.id, status: "active" });
 	});
 });
 

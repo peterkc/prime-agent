@@ -1,0 +1,1 @@
+- Fixed scheduled-job activity recreating the folder of a deleted session, and making a session delete fail after its transcript was already removed ([#533](https://github.com/peterkc/prime-agent/issues/533)).

@@ -25,6 +25,8 @@ import * as atomicFile from "../src/utils/atomic-file.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 const start = new Date("2026-01-01T12:34:00.000Z");
+// The module instance proper-lockfile itself uses.
+const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof FsModule;
 
 describe("parseAgentCronSchedule", () => {
 	it("parses one-shot relative schedules", () => {
@@ -1747,10 +1749,129 @@ describe("AgentCronJobStore mutation locks", () => {
 	});
 });
 
+describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
+	const tempDirs: string[] = [];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+	});
+
+	function fixture() {
+		const root = makeTempDir(tempDirs);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		const session = (id: string) => {
+			const folder = join(root, "session-artifacts", id);
+			store.registerSessionArtifact(id, folder);
+			const heartbeat = {
+				activeSessionId: `active-${id}`,
+				sessionId: id,
+				sessionFile: join(root, "sessions", `${id}.jsonl`),
+				cwd: root,
+				scheduleText: "every 5m",
+				prompt: "check",
+				now: start,
+			};
+			return { folder, heartbeat, remove: () => rmSync(folder, { recursive: true, force: true }) };
+		};
+		return { store, deleted: session("deleted"), kept: session("kept") };
+	}
+
+	/** Deletes the folder during its next save, after the read under the lock. */
+	function removeDuringSave({ folder, remove }: { folder: string; remove: () => void }) {
+		const write = atomicFile.writeFileAtomicSync;
+		vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, ...rest) => {
+			if (path.startsWith(folder)) remove();
+			write(path, ...rest);
+		});
+	}
+
+	it("creates a folder only for the first job, not when no job changes", async () => {
+		const { store, deleted, kept } = fixture();
+		await store.createHeartbeat(deleted.heartbeat);
+		const job = await store.createHeartbeat(kept.heartbeat);
+		deleted.remove();
+
+		await store.clearHeartbeat("unknown");
+		await store.claimDue(new Date(0));
+		expect(existsSync(deleted.folder)).toBe(false);
+		expect(store.list().map(({ id }) => id)).toEqual([job.id]);
+	});
+
+	it.each(["before the lock", "under the lock"])("drops a job change when the folder goes %s", async (moment) => {
+		const { store, deleted } = fixture();
+		await store.createHeartbeat(deleted.heartbeat);
+		const now = new Date(start);
+		if (moment === "under the lock") removeDuringSave(deleted);
+		else {
+			// The store formats the time after its first read, before it takes the lock.
+			vi.spyOn(now, "toISOString").mockImplementationOnce(() => {
+				deleted.remove();
+				return start.toISOString();
+			});
+		}
+		await store.clearHeartbeat("active-deleted", now);
+		expect(existsSync(deleted.folder)).toBe(false);
+		expect(store.list()).toEqual([]);
+	});
+
+	it("does not start a due job when the folder goes under the lock", async () => {
+		const { store, deleted, kept } = fixture();
+		await store.createHeartbeat(deleted.heartbeat);
+		const job = await store.createHeartbeat(kept.heartbeat);
+		removeDuringSave(deleted);
+		expect((await store.claimDue()).map((dispatch) => dispatch.job.id)).toEqual([job.id]);
+		expect(existsSync(deleted.folder)).toBe(false);
+	});
+
+	it("refuses a new job when the folder goes under the lock, also after earlier jobs", async () => {
+		const { store, deleted } = fixture();
+		await store.createHeartbeat(deleted.heartbeat);
+		removeDuringSave(deleted);
+		await expect(store.create(deleted.heartbeat)).rejects.toThrow("its folder was deleted");
+		expect(existsSync(deleted.folder)).toBe(false);
+	});
+
+	it.each([
+		["before the lock", "changed concurrently"],
+		["during the save", "its folder was deleted"],
+	])("keeps a job in its session when the folder it moves to goes %s", async (moment, error) => {
+		// The old session is registered first, so only the save order protects its job.
+		const { store, deleted: source, kept: target } = fixture();
+		// The target has a job of its own, so the move does not create its folder.
+		await store.createHeartbeat({ ...target.heartbeat, activeSessionId: "other" });
+		const job = await store.createHeartbeat(source.heartbeat);
+		if (moment === "during the save") removeDuringSave(target);
+		else {
+			const mkdir = lockFs.mkdir;
+			vi.spyOn(lockFs, "mkdir").mockImplementationOnce(((path: string, callback: (error: Error | null) => void) => {
+				target.remove();
+				mkdir(path, callback);
+			}) as typeof lockFs.mkdir);
+		}
+		await expect(
+			store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId }),
+		).rejects.toThrow(error);
+		expect(store.list()).toMatchObject([{ id: job.id, sessionId: "deleted" }]);
+	});
+
+	it("reports a lock that another process removed, and keeps the job", async () => {
+		const { store, kept } = fixture();
+		const job = await store.createHeartbeat(kept.heartbeat);
+		const mkdir = lockFs.mkdir;
+		vi.spyOn(lockFs, "mkdir").mockImplementationOnce(((path: string, callback: (error: Error | null) => void) => {
+			mkdir(path, (error) => {
+				rmSync(path, { recursive: true });
+				callback(error);
+			});
+		}) as typeof lockFs.mkdir);
+		await expect(store.recordRunResult(job.id, {})).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await store.recordRunResult(job.id, {})).toMatchObject({ id: job.id, runCount: 1 });
+	});
+});
+
 describe("scheduled-jobs lock at daemon exit (#381)", () => {
 	const tempDirs: string[] = [];
-	// The module instance proper-lockfile itself uses.
-	const lockFs = createRequire(import.meta.url)("graceful-fs") as typeof FsModule;
 	const heldSteps: Array<() => void> = [];
 	const startedWork: Promise<unknown>[] = [];
 

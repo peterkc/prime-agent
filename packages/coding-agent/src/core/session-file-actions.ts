@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { rm, unlink } from "node:fs/promises";
+import { rename, rm, unlink } from "node:fs/promises";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { spawnSyncHidden } from "../utils/child-process.js";
 import {
@@ -127,7 +128,17 @@ export interface DeleteSessionFileOptions {
 export async function deleteSessionArtifacts(sessionPath: string): Promise<void> {
 	// A degenerate name (".jsonl") would resolve to the artifacts root itself.
 	if (!basename(sessionPath).replace(/\.jsonl$/, "")) return;
-	await rm(getSessionArtifactPathForFile(sessionPath), { recursive: true, force: true });
+	const artifacts = getSessionArtifactPathForFile(sessionPath);
+	// Move the folder away first: a scheduled-jobs lock taken in it during a recursive remove makes the remove fail.
+	// The new name is short, because a longer one than the folder's own can exceed the file system's limit.
+	const removed = join(dirname(artifacts), `.deleted-${randomUUID()}`);
+	try {
+		await rename(artifacts, removed);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw error;
+	}
+	await rm(removed, { recursive: true, force: true });
 }
 
 /** Remove the session `.jsonl`, trying the `trash` CLI first, then falling back to unlink. */
