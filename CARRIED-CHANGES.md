@@ -1112,7 +1112,9 @@ still needed, including wiring covered by another entry.
   reattaching that binding or stopping a target worker that opened successfully. The native interface replaces
   the old projected history and dialog protocol. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
-  `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.
+  Eligible interactive launches start or join the selected daemon and use the same window
+  relay as explicit attach. Retire this routing when upstream offers the same selectors,
+  project trust, plain opt-outs and startup custody. `cli.ts` also sets up the kernel and handles `notify`.
 - **Kind:** required integration
 - **Removal condition:** Retire each path only when the replacement preserves
   its socket and transcript custody, stop and recovery behavior, remote input

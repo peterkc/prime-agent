@@ -1016,10 +1016,16 @@ async function runMain(
 	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	let selectedPlain: StartupSessionSelection | undefined;
 	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
-	// Keep initial input and missing-cwd recovery on the native route until the hosted handlers exist.
+	// Temporary plain routing: (c) handles initial input and (e) handles a missing saved cwd.
 	else if (launch?.open && parsed.unknownFlags.size === 0 && !parsed.messages.length && !parsed.fileArgs.length) {
 		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager);
-		const selected = resolveHostedLaunchTarget(selection, cwd, sessionLocation);
+		let selected: ReturnType<typeof resolveHostedLaunchTarget>;
+		try {
+			selected = resolveHostedLaunchTarget(selection, cwd, sessionLocation);
+		} catch (error) {
+			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+			process.exit(1);
+		}
 		if (existsSync(selected.cwd)) {
 			const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
 			if (collision) throw new Error(collision);

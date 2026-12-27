@@ -16,7 +16,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
-import { attachWindow } from "./daemon/attach.ts";
+import { attachWindow, launchWindow } from "./daemon/attach.ts";
 import { meshError } from "./daemon/cotal-names.ts";
 import { withPlainSessionWrite } from "./daemon/lease.ts";
 import { normalizeAgentSessionMessage } from "./daemon/messages.ts";
@@ -244,6 +244,10 @@ export async function run(
 					agentDirFlag: parsed.agentDir,
 					useCliLocationFallback: true,
 					interactiveLaunch: {
+						open: (launch) =>
+							launchWindow(launch, () =>
+								daemon(["start", "--socket", launch.locations.daemonSocket.path], parsed.agentDir),
+							),
 						onPlainOptOut: (option) => console.error(`Starting a plain session because of ${option}.`),
 					},
 				});
