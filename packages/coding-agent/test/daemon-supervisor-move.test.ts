@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,6 +33,7 @@ import { serializeJsonLine } from "../src/modes/rpc/jsonl.js";
 import * as atomic from "../src/utils/atomic-file.js";
 
 vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
+vi.mock("node:fs/promises", async (original) => ({ ...(await original<typeof fsp>()) }));
 vi.mock("../src/utils/atomic-file.js", async (original) => ({ ...(await original<typeof atomic>()) }));
 vi.mock("@cotal-ai/core", async (original) => ({
 	...(await original<typeof core>()),
@@ -60,6 +62,8 @@ interface Harness {
 	roster(): { write(entry: object): void };
 	recoverSessionMoves(): Promise<SessionMoveReport[]>;
 	cleanupSupervisorResources(): Promise<void>;
+	finishShutdown(fate: { kind: "archive" }): Promise<void>;
+	withEvictionFence(message: string, action: () => Promise<void>): Promise<void>;
 }
 const roots: string[] = [];
 const supervisors: DaemonSupervisor[] = [];
@@ -150,6 +154,18 @@ async function fixture(startNow = true, id: string = randomUUID()) {
 		targetSocket,
 	};
 	return { root, paths, meshRoot, id, sourceDir, targetDir, socket, targetSocket, supervisor, command };
+}
+/** Holds the first artifact copy open until `release`, as a large file would. */
+function holdCopy() {
+	const started = deferred();
+	const held = deferred();
+	const copyFile = fsp.copyFile;
+	const copies = vi.spyOn(fsp, "copyFile").mockImplementationOnce(async (...args) => {
+		started.resolve();
+		await held.promise;
+		return copyFile(...args);
+	});
+	return { started: started.promise, release: held.resolve, copies };
 }
 async function dispatch(
 	f: Awaited<ReturnType<typeof fixture>>,
@@ -312,6 +328,12 @@ describe("supervisor session move", () => {
 			if (handles.get(fd) === fault) throw new Error("fsync refused");
 			return sync(fd);
 		});
+		const openFile = fsp.open;
+		vi.spyOn(fsp, "open").mockImplementation(async (path, flags, mode) => {
+			const file = await openFile(path, flags, mode);
+			if (path === fault) vi.spyOn(file, "sync").mockRejectedValue(new Error("fsync refused"));
+			return file;
+		});
 		const response = await dispatch(f);
 		const supported = platform === "win32" && kind === "directory";
 		if (supported || scope === "mesh")
@@ -451,6 +473,107 @@ describe("supervisor session move", () => {
 			enrollment.readDirectory(f.meshRoot, "target")!.principal,
 			"hi",
 		);
+	});
+
+	it("#550 serves other requests while a move copies artifacts", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const listed = await dispatch(f, { type: "list" });
+		const during = fs.existsSync(f.paths.targetFile);
+		copy.release();
+		expect(listed).toMatchObject({ success: true });
+		expect(during).toBe(false);
+		expect(await move).toMatchObject({ success: true, data: { moved: true } });
+		expect(fs.readFileSync(join(f.paths.targetArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+	});
+
+	it.each(["shutdown", "lease loss"])(
+		"#550 a daemon %s during a copy rolls the move back before it gives up the mesh",
+		async (stop) => {
+			const f = await fixture();
+			const supervisor = harness(f.supervisor!);
+			const copy = holdCopy();
+			const move = dispatch(f).catch(() => undefined);
+			await copy.started;
+			const atMeshStop: object[] = [];
+			const stopMesh = supervisor.mesh.stop.bind(supervisor.mesh);
+			vi.spyOn(supervisor.mesh, "stop").mockImplementation(async () => {
+				atMeshStop.push({
+					source: fs.existsSync(f.paths.sourceFile),
+					copy: fs.existsSync(f.paths.artifactTemporary),
+					journal: fs.existsSync(f.paths.journalPath),
+				});
+				await stopMesh();
+			});
+			const stopped =
+				stop === "shutdown"
+					? supervisor.finishShutdown({ kind: "archive" })
+					: supervisor.cleanupSupervisorResources();
+			copy.release();
+			await stopped;
+			await move;
+			expect(atMeshStop).toEqual([{ source: true, copy: false, journal: false }]);
+			expect(fs.existsSync(f.paths.targetFile)).toBe(false);
+			expect(fs.readFileSync(join(f.paths.sourceArtifacts, "keep.txt"), "utf8")).toBe("artifact");
+			freeLeases(f.paths);
+		},
+	);
+
+	it("#550 a second move waits for the first, so two sessions cannot take one name in the target", async () => {
+		const f = await fixture();
+		const id = randomUUID();
+		const sessionPath = join(f.sourceDir, `${id}.jsonl`);
+		fs.writeFileSync(sessionPath, fs.readFileSync(f.paths.sourceFile, "utf8").replace(f.id, id));
+		const copy = holdCopy();
+		const first = dispatch(f);
+		await copy.started;
+		const second = dispatch(f, { ...f.command, sessionPath });
+		await dispatch(f, { type: "list" });
+		copy.release();
+		expect(await first).toMatchObject({ success: true });
+		expect(await second).toMatchObject({
+			success: false,
+			error: "Target already has a top-level session named moving",
+		});
+		expect(fs.existsSync(sessionPath)).toBe(true);
+	});
+
+	it("#550 an update restart is refused during a move and prepared after it", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const readiness = { type: "restart_readiness" as const, horizonMinutes: 5 };
+		const checked = await dispatch(f, readiness);
+		const during = await dispatch(f, { type: "prepare_update_restart" });
+		copy.release();
+		expect(await move).toMatchObject({ success: true });
+		expect(during).toMatchObject({
+			success: false,
+			error: "Cannot prepare update restart while a session move is running; try again when it ends",
+		});
+		expect(checked).toMatchObject({ success: true, data: { unknown: ["session move in progress"] } });
+		expect(await dispatch(f, readiness)).toMatchObject({ success: true, data: { unknown: [] } });
+		expect(await dispatch(f, { type: "prepare_update_restart" })).toMatchObject({ success: true });
+	});
+
+	it("#550 idle eviction waits for a move without blocking other mutations", async () => {
+		const f = await fixture();
+		const copy = holdCopy();
+		const move = dispatch(f);
+		await copy.started;
+		const order: string[] = [];
+		const evicted = harness(f.supervisor!).withEvictionFence("drain", async () => {
+			order.push("evicted");
+		});
+		const renamed = await dispatch(f, { type: "rename_saved_session", sessionPath: "/missing.jsonl", name: "x" });
+		order.push("mutation answered");
+		copy.release();
+		await Promise.all([move, evicted]);
+		expect(renamed).toMatchObject({ success: false });
+		expect(order).toEqual(["mutation answered", "evicted"]);
 	});
 
 	it("AC-13/#55 dispatch moves an enrolled ID and releases custody", async () => {

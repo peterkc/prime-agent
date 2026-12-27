@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	closeSync,
 	constants,
-	copyFileSync,
 	existsSync,
 	fsyncSync,
 	linkSync,
@@ -21,6 +20,7 @@ import {
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { copyFile, open } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -847,16 +847,19 @@ function digest(bytes: Buffer): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
-function fileDigest(path: string): string {
-	const descriptor = openSync(path, "r");
+/** Artifact folders can hold gigabytes, so hashing and copying them must let other daemon requests run. */
+async function fileDigest(path: string, signal?: AbortSignal): Promise<string> {
+	const file = await open(path, "r");
 	try {
 		const hash = createHash("sha256");
-		const buffer = Buffer.alloc(64 * 1024);
-		for (let count = readSync(descriptor, buffer); count > 0; count = readSync(descriptor, buffer))
-			hash.update(buffer.subarray(0, count));
+		const buffer = Buffer.alloc(1024 * 1024);
+		for (let read = await file.read(buffer); read.bytesRead > 0; read = await file.read(buffer)) {
+			signal?.throwIfAborted();
+			hash.update(buffer.subarray(0, read.bytesRead));
+		}
 		return hash.digest("hex");
 	} finally {
-		closeSync(descriptor);
+		await file.close();
 	}
 }
 
@@ -879,8 +882,10 @@ function* artifactPaths(root: string, relative = ""): Generator<string> {
 	}
 }
 
-function artifactFiles(root: string): Map<string, string> {
-	return new Map([...artifactPaths(root)].map((file) => [file, fileDigest(join(root, file))]));
+async function artifactFiles(root: string, signal?: AbortSignal): Promise<Map<string, string>> {
+	const files = new Map<string, string>();
+	for (const file of [...artifactPaths(root)]) files.set(file, await fileDigest(join(root, file), signal));
+	return files;
 }
 
 function artifactFilesDigest(files: ReadonlyMap<string, string>): string {
@@ -888,8 +893,8 @@ function artifactFilesDigest(files: ReadonlyMap<string, string>): string {
 }
 
 /** The session-file lease does not fence artifact writers. */
-function artifactDigest(path: string): string | undefined {
-	return present(path) ? artifactFilesDigest(artifactFiles(path)) : undefined;
+async function artifactDigest(path: string, signal?: AbortSignal): Promise<string | undefined> {
+	return present(path) ? artifactFilesDigest(await artifactFiles(path, signal)) : undefined;
 }
 
 function artifactIdentity(path: string): string {
@@ -897,15 +902,22 @@ function artifactIdentity(path: string): string {
 	return `${dev}:${ino}`;
 }
 
-function copyArtifacts(source: string, target: string): void {
+async function copyArtifacts(source: string, target: string, signal?: AbortSignal): Promise<void> {
+	signal?.throwIfAborted();
 	const metadata = lstatSync(source);
 	if (metadata.isDirectory()) {
 		mkdirSync(target, { mode: metadata.mode & 0o777 });
-		for (const name of artifactEntryNames(source)) copyArtifacts(join(source, name), join(target, name));
+		for (const name of artifactEntryNames(source))
+			await copyArtifacts(join(source, name), join(target, name), signal);
 		fsyncPath(target);
 	} else if (metadata.isFile()) {
-		copyFileSync(source, target, constants.COPYFILE_EXCL);
-		fsyncPath(target);
+		await copyFile(source, target, constants.COPYFILE_EXCL);
+		const file = await open(target, "r");
+		try {
+			await file.sync();
+		} finally {
+			await file.close();
+		}
 	} else {
 		throw new Error(`Artifact is not a regular file or folder: ${source}`);
 	}
@@ -1066,11 +1078,12 @@ function publishMoveRedirectFile(sourceFile: string, sessionId: string, targetFi
 }
 
 /** Verify the actual disk copy, including the transformed leaf and equal-size artifact corruption. */
-export function verifySessionMoveCopy(
+export async function verifySessionMoveCopy(
 	journal: SessionMoveJournal,
 	sourceEntries: readonly FileEntry[],
 	git: GitContext | undefined,
-): SessionMoveResult<string | undefined> {
+	signal?: AbortSignal,
+): Promise<SessionMoveResult<string | undefined>> {
 	try {
 		const expected = transformSessionMoveEntries(moveEntries(journal, sourceEntries), journal.targetCwd, git);
 		const actual = readMoveEntries(journal.fileTemporary);
@@ -1093,9 +1106,9 @@ export function verifySessionMoveCopy(
 		if (actualLeaf !== expectedLeaf) return failure("Session leaf differs");
 		let targetArtifactSha256: string | undefined;
 		if (journal.artifactsPresent) {
-			const source = artifactFiles(journal.sourceArtifacts);
+			const source = await artifactFiles(journal.sourceArtifacts, signal);
 			for (const [path, bytes] of moveArtifactRewrites(journal, git)) source.set(path, digest(bytes));
-			const target = artifactFiles(journal.artifactTemporary);
+			const target = await artifactFiles(journal.artifactTemporary, signal);
 			for (const path of new Set([...source.keys(), ...target.keys()])) {
 				if (source.get(path) !== target.get(path)) return failure(`Artifact differs: ${path}`);
 			}
@@ -1180,10 +1193,10 @@ function report(
 	};
 }
 
-function destinationBackupReason(journal: SessionMoveJournal): string | undefined {
+async function destinationBackupReason(journal: SessionMoveJournal): Promise<string | undefined> {
 	if (!journal.targetArtifactSha256) return "Move journal has no digest for the destination artifacts";
 	try {
-		if (artifactDigest(journal.targetArtifacts) !== journal.targetArtifactSha256)
+		if ((await artifactDigest(journal.targetArtifacts)) !== journal.targetArtifactSha256)
 			return "Destination artifacts changed after copying";
 	} catch (error) {
 		return `Could not verify destination artifacts: ${errorMessage(error)}`;
@@ -1253,7 +1266,7 @@ export async function rollbackSessionMove(
 				if (!present(path)) continue;
 				if (!kept) throw new Error("Artifact ownership is unknown; keep the journal for recovery");
 				if (artifactIdentity(path) !== identity) continue;
-				const reason = destinationBackupReason(journal);
+				const reason = await destinationBackupReason(journal);
 				if (reason) {
 					renameAbsent(path, kept, onRename);
 					backups.push({ path: kept, reason });
@@ -1347,17 +1360,17 @@ function verifyMovedChildren(journal: SessionMoveJournal): void {
 }
 
 /** Preserve only intentional relocation stubs in the original artifact tree. */
-function removeOriginalMoveArtifacts(journal: SessionMoveJournal): void {
+async function removeOriginalMoveArtifacts(journal: SessionMoveJournal): Promise<void> {
 	if (!journal.children?.some((child) => child.previousPaths)) {
 		rmSync(journal.sourceArtifacts, { recursive: true });
 		return;
 	}
-	const originals = artifactFiles(journal.sourceArtifacts);
+	const originals = await artifactFiles(journal.sourceArtifacts);
 	publishChildMoveRedirects(journal);
 	for (const [file, hash] of originals) {
 		if (file.endsWith(".relocated")) continue;
 		const path = join(journal.sourceArtifacts, file);
-		if (fileDigest(path) !== hash) throw new Error(`Original artifact changed: ${path}`);
+		if ((await fileDigest(path)) !== hash) throw new Error(`Original artifact changed: ${path}`);
 		unlinkSync(path);
 		fsyncPath(dirname(path));
 	}
@@ -1395,7 +1408,7 @@ export async function deleteSessionMoveOriginal(
 			const verified = verifySessionMovePrefix(journal);
 			if (!verified.ok) reason = verified.reason;
 		}
-		if (!reason && artifactDigest(journal.sourceArtifacts) !== journal.artifactSha256) {
+		if (!reason && (await artifactDigest(journal.sourceArtifacts)) !== journal.artifactSha256) {
 			reason = "Source artifacts changed during the move; original kept";
 		}
 		if (!reason) {
@@ -1408,10 +1421,10 @@ export async function deleteSessionMoveOriginal(
 			if (!removed.ok) reason = removed.error;
 			else method = removed.method;
 		}
-		if (!reason && artifactDigest(journal.sourceArtifacts) !== journal.artifactSha256) {
+		if (!reason && (await artifactDigest(journal.sourceArtifacts)) !== journal.artifactSha256) {
 			reason = "Source artifacts changed during original-file removal; artifacts kept";
 		}
-		if (!reason && present(journal.sourceArtifacts)) removeOriginalMoveArtifacts(journal);
+		if (!reason && present(journal.sourceArtifacts)) await removeOriginalMoveArtifacts(journal);
 		if (!reason && journal.archiveMove) {
 			verifyMoveArchives(journal, false);
 			if (journal.archiveMove.sourceIdentity !== undefined) rmSync(journal.archiveMove.source, { recursive: true });
@@ -1510,8 +1523,10 @@ export async function relocateSession(options: {
 	readonly targetCwd: string;
 	readonly targetSocket: string;
 	readonly callbacks: SessionMoveCallbacks;
+	/** Rolls the move back unless its commit has started. */
+	readonly signal?: AbortSignal;
 }): Promise<SessionMoveReport> {
-	const { paths, callbacks } = options;
+	const { paths, callbacks, signal } = options;
 	let journal: SessionMoveJournal | undefined;
 	let committed = false;
 	let meshRecordsWritten = false;
@@ -1577,7 +1592,7 @@ export async function relocateSession(options: {
 			targetSocket: options.targetSocket,
 			endpointSuspended: false,
 			artifactsPresent,
-			artifactSha256: artifactDigest(paths.sourceArtifacts),
+			artifactSha256: await artifactDigest(paths.sourceArtifacts, signal),
 			createdDirectories,
 			...(archiveMove ? { archiveMove } : {}),
 			...(children.length ? { children } : {}),
@@ -1587,7 +1602,7 @@ export async function relocateSession(options: {
 		writeJournal(journal);
 		const endpointSuspended = await callbacks.suspend(journal);
 		for (const endpoint of moveEndpoints(journal).slice(1)) await callbacks.suspend(endpoint);
-		if (artifactDigest(paths.sourceArtifacts) !== journal.artifactSha256) {
+		if ((await artifactDigest(paths.sourceArtifacts, signal)) !== journal.artifactSha256) {
 			throw new Error("Source artifacts changed while suspending the endpoint; try the move again");
 		}
 		journal = { ...journal, endpointSuspended, phase: "copying" };
@@ -1601,7 +1616,7 @@ export async function relocateSession(options: {
 		if (artifactsPresent) {
 			mkdirSync(paths.targetArtifactRoot, { recursive: true });
 			if (createdDirectories.includes(paths.targetArtifactRoot)) fsyncPath(dirname(paths.targetArtifactRoot));
-			copyArtifacts(paths.sourceArtifacts, paths.artifactTemporary);
+			await copyArtifacts(paths.sourceArtifacts, paths.artifactTemporary, signal);
 			const rewrites = moveArtifactRewrites(journal, git);
 			for (const [file, bytes] of rewrites)
 				writeFileAtomicSync(join(paths.artifactTemporary, file), bytes.toString("utf8"), {
@@ -1629,17 +1644,18 @@ export async function relocateSession(options: {
 			journal = { ...journal, archiveMove: { ...archiveMove, identity: artifactIdentity(archiveMove.temporary) } };
 			writeJournal(journal);
 			for (const file of archiveMove.files)
-				copyArtifacts(join(archiveMove.source, file.name), join(archiveMove.temporary, file.name));
+				await copyArtifacts(join(archiveMove.source, file.name), join(archiveMove.temporary, file.name), signal);
 			fsyncPath(archiveMove.temporary);
 		}
-		const verified = verifySessionMoveCopy(journal, sourceEntries, git);
+		const verified = await verifySessionMoveCopy(journal, sourceEntries, git, signal);
 		if (!verified.ok) throw new Error(verified.reason);
-		if (artifactDigest(paths.sourceArtifacts) !== journal.artifactSha256) {
+		if ((await artifactDigest(paths.sourceArtifacts, signal)) !== journal.artifactSha256) {
 			throw new Error("Source artifacts changed while copying; try the move again");
 		}
 		if (archiveMove && digest(readFileSync(paths.sourceFile)) !== archiveMove.sourceFileSha256)
 			throw new Error("Source transcript changed during archive move");
 		await prepareMoveDeletions(journal);
+		signal?.throwIfAborted();
 		journal = { ...journal, phase: "committing", targetArtifactSha256: verified.value };
 		writeJournal(journal);
 		renameAbsent(paths.sourceFile, paths.sourceBackup);
