@@ -35,6 +35,7 @@ export function createToolNameMatcher(entries: readonly string[]): (name: string
 export const LIST_MCP_RESOURCES_TOOL = "list_mcp_resources";
 export const LIST_MCP_RESOURCE_TEMPLATES_TOOL = "list_mcp_resource_templates";
 export const READ_MCP_RESOURCE_TOOL = "read_mcp_resource";
+export const WATCH_MCP_EVENT_TOOL = "watch_mcp_event";
 
 const MCP_RESOURCE_TOOLS: ReadonlySet<string> = new Set([
 	LIST_MCP_RESOURCES_TOOL,
@@ -42,9 +43,9 @@ const MCP_RESOURCE_TOOLS: ReadonlySet<string> = new Set([
 	READ_MCP_RESOURCE_TOOL,
 ]);
 
-/** Whether a tool comes from MCP: a server tool (`mcp__<server>__<tool>`) or a resource tool. */
+/** Whether a tool comes from MCP: a server tool (`mcp__<server>__<tool>`), a resource tool or the watch tool. */
 export function isMcpToolName(name: string): boolean {
-	return name.startsWith("mcp__") || MCP_RESOURCE_TOOLS.has(name);
+	return name.startsWith("mcp__") || MCP_RESOURCE_TOOLS.has(name) || name === WATCH_MCP_EVENT_TOOL;
 }
 
 /** The exposures a server or tool may have, as validated configs name them. */

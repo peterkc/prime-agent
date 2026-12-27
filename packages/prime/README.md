@@ -103,6 +103,23 @@ Use `await rlm.mcp.list_tools("server")` or `await rlm.mcp.call_tool("server", "
 
 For stdio, use absolute paths for `command` and `cwd` if they depend on the session directory. The Python helper does not expand `~` in the command, arguments or working directory. Relative `cwd` resolves against the kernel's current working directory, which a cell can change.
 
+### MCP event watches
+
+The agent can watch an MCP server for changes with the `watch_mcp_event` tool. The tool appears only while a connected server supports it: a stdio server that speaks MCP protocol 2026-07-28 and offers [MCP Events](https://modelcontextprotocol.io/extensions/events/overview) with poll delivery.
+
+`discover` lists a server's event types, `start` watches one, `list` shows the open watches, and `stop` ends one. A watch reports once, then ends. To keep watching, the agent must start it again. A change that is already there at the first poll is the result of `start`. A later one arrives as a message, and in an idle session it can start a turn.
+
+Limits:
+
+- Only the first batch, up to 20 events, is reported. Changes that reverse between two polls can be missed.
+- A lost connection ends a watch with one notice. Reconnect the server with `/mcp reconnect <server>`, then start the watch again. It continues from its last position.
+- If one watch has reported a lost connection and the server is reconnected, its other watches that had not noticed the loss end without a message. They start from now.
+- Reconnecting, disabling or hiding a server ends its running watches without a message and forgets their positions. The position of a watch that already reported is kept for the next start.
+- Reload, restart and closing the session end watches without a message and clear all positions. Watches and positions live in memory only.
+- An active watch keeps retrying, at most once a second, while its server answers with a timeout or an internal error. Only `list` shows the error. During `start`, the same error ends the watch and is the result of `start`.
+- A one-shot run (`pi-agent -p`) does not wait for an open watch.
+- A reply with more than 20 events or 20 KiB of data ends the watch with an error instead of a report. For a server error message over 20 KiB, only the error code is shown.
+
 ## Python kernel limits
 
 Each runtime owns its Python kernel, even when two runtimes share a session ID. A controlled daemon stop takes a final snapshot before it releases the session.

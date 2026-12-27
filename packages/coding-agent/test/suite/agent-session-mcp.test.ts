@@ -322,6 +322,149 @@ describe("AgentSession MCP integration", () => {
 		expect(registered).not.toContain("mcp__docs__fail");
 	});
 
+	/** A session with codemode and a stdio server that supports events; `poll` answers each `events/poll`. */
+	async function eventsHarness(
+		poll: (reply: () => void, polls: number) => void,
+		/** `--tools` and `--exclude-tools`. */
+		filters: { allowedToolNames?: string[]; excludedToolNames?: string[] } = {},
+	) {
+		let polls = 0;
+		const harness = await createHarness({
+			initialActiveToolNames: filters.allowedToolNames ?? [],
+			...filters,
+			extensionFactories: [
+				createCodemodeExtension(),
+				createToolSearchExtension(),
+				createMcpExtension({
+					// A stdio server on the stateless revision, the only kind that can serve events.
+					loadConfig: () => ({
+						servers: [{ name: "docs", config: { command: "unused" }, source: "test" }],
+						errors: [],
+					}),
+					createTransport: () => {
+						const pair = createInMemoryTransportPair();
+						pair.server.onMessage((message) => {
+							if (!("id" in message) || !("method" in message)) return;
+							const occurrence = { eventId: "1", name: "changed", timestamp: "2026-12-26T00:00:00Z", data: 7 };
+							// The first poll of a watch finds nothing, so it stays active.
+							const events = message.method === "events/poll" && ++polls > 1 ? [occurrence] : [];
+							const result = {
+								"server/discover": {
+									supportedVersions: ["2026-07-28"],
+									capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
+								},
+								"events/list": { events: [{ name: "changed", delivery: ["poll"] }] },
+								"events/poll": { events, cursor: "c", truncated: false, hasMore: false },
+							}[message.method];
+							const reply = () =>
+								void pair.server.send(
+									result === undefined
+										? { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }
+										: { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...result } },
+								);
+							if (message.method === "events/poll") poll(reply, polls);
+							else reply();
+						});
+						void pair.server.start();
+						return pair.client;
+					},
+				}),
+			],
+		});
+		harnesses.push(harness);
+		await harness.session.bindExtensions({ uiContext: createTestUiContext() });
+		// The status of `/mcp` waits for the startup connections.
+		await harness.session.prompt("/mcp");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("codemode", {
+						code: `text(await tools.watch_mcp_event({ action: "start", server: "docs", event: "changed", arguments: {} }));`,
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		return { harness, polls: () => polls };
+	}
+
+	it("reaches the event watch tool from codemode without declaring it to the model", async () => {
+		const { harness } = await eventsHarness((reply) => reply());
+		await harness.session.prompt("watch");
+
+		expect(getMessageText(toolResult(harness, "codemode"))).toContain("Watch active");
+		expect(harness.session.getActiveToolNames()).toEqual(["codemode"]);
+	});
+
+	const registeredTools = (harness: Harness) => harness.session.getAllTools().map((tool) => tool.name);
+
+	it("keeps the event watch tool callable from codemode when --tools names no MCP tool", async () => {
+		const { harness } = await eventsHarness((reply) => reply(), { allowedToolNames: ["read", "codemode"] });
+		await harness.session.prompt("watch");
+
+		expect(getMessageText(toolResult(harness, "codemode"))).toContain("Watch active");
+		expect(harness.session.getActiveToolNames()).toEqual(["read", "codemode"]);
+	});
+
+	it("lets tool_search load the event watch tool when --tools names tool_search", async () => {
+		const { harness } = await eventsHarness((reply) => reply(), { allowedToolNames: ["tool_search"] });
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("tool_search", { query: "watch for events", limit: 1 })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("watch");
+
+		expect(harness.session.getActiveToolNames()).toEqual(["tool_search", "watch_mcp_event"]);
+	});
+
+	it.each([
+		["--tools is empty", { allowedToolNames: [] }, false],
+		["--tools names other MCP tools", { allowedToolNames: ["codemode", "mcp__docs__s*"] }, false],
+		[
+			"--tools names it beside an MCP entry",
+			{ allowedToolNames: ["codemode", "mcp__docs__s*", "watch_mcp_event"] },
+			true,
+		],
+		["--exclude-tools names it", { excludedToolNames: ["watch_mcp_event"] }, false],
+		[
+			"--exclude-tools names it beside --tools",
+			{ allowedToolNames: ["codemode"], excludedToolNames: ["watch_mcp_event"] },
+			false,
+		],
+	])("registers the event watch tool as the filters say when %s", async (_case, filters, registered) => {
+		const { harness } = await eventsHarness((reply) => reply(), filters);
+		expect(registeredTools(harness).includes("watch_mcp_event")).toBe(registered);
+	});
+
+	it.each(["before the next poll", "while a poll is in flight"])(
+		"ends event watches quietly after a dispose without session_shutdown, %s",
+		async (when) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				let held: (() => void) | undefined;
+				const { harness, polls } = await eventsHarness((reply, count) => {
+					if (count > 1 && when === "while a poll is in flight") held = reply;
+					else reply();
+				});
+				await harness.session.prompt("watch");
+				if (held === undefined && when === "while a poll is in flight") {
+					await vi.advanceTimersByTimeAsync(5_000);
+				}
+				harness.session.dispose();
+				held?.();
+				// A throw from the watch's timer would be an unhandled rejection, which fails the run.
+				await vi.advanceTimersByTimeAsync(120_000);
+				expect(polls()).toBe(when === "while a poll is in flight" ? 2 : 1);
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	it("exposes codemode-only MCP tools through codemode and hides them from the model", async () => {
 		const { harness, calls } = await setup("codemode");
 		const searchName = createMcpToolName("docs", "search");

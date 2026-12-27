@@ -1289,3 +1289,26 @@ still needed, including wiring covered by another entry.
 - **Removal condition:** Remove when pi's session header records delegation depth
   for new sessions, forks keep the source's depth or its absence, and opening or
   importing adds none.
+
+## Stage 2e: MCP event watches
+
+- **Files:**
+  - `packages/coding-agent/.changes/mcp-events.md`
+  - `packages/coding-agent/src/core/mcp-servers.ts`
+  - `packages/coding-agent/src/extensions/mcp/events.ts`
+  - `packages/coding-agent/src/extensions/mcp/index.ts`
+  - `packages/coding-agent/src/extensions/mcp/runtime.ts`
+  - `packages/coding-agent/test/mcp-extension.test.ts`
+  - `packages/coding-agent/test/suite/agent-session-mcp.test.ts`
+  - `packages/prime/test/daemon/attach.test.ts`
+  - `packages/prime/test/daemon/events-fixture.ts`
+- **Reason:** The native MCP client can watch stdio servers that support the poll
+  part of MCP Events (SEP-3415) on protocol 2026-07-28. A watch reports once,
+  then ends: events already there at the first poll are the result of the start
+  call, and later ones arrive through Pi's follow-up input. Watches live in
+  memory. Stdio clients
+  declare the `io.modelcontextprotocol/events` capability, also in `initialize`
+  for servers of earlier revisions. `packages/mcp` is unchanged.
+- **Kind:** intentional difference.
+- **Removal condition:** Remove when pi's built-in MCP integration watches MCP
+  Events on stdio servers and hands each occurrence to the session as input.

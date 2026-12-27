@@ -1,0 +1,1 @@
+- Added documentation for MCP event watches and their limits.

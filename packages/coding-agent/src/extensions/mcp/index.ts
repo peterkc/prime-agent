@@ -44,6 +44,7 @@ import type {
 	ExtensionFactory,
 	ToolDefinition,
 } from "../../core/extensions/types.ts";
+import { WATCH_MCP_EVENT_TOOL } from "../../core/mcp-servers.ts";
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { sliceHead } from "../../core/tools/truncate.ts";
 import { openBrowser } from "../../utils/open-browser.ts";
@@ -58,6 +59,7 @@ import {
 	type McpServerEntry,
 	updateMcpServerConfig,
 } from "./config.ts";
+import { McpEventWatches } from "./events.ts";
 import type { McpOAuthCredentialStore, McpSignInPrompt } from "./oauth.ts";
 import {
 	createMcpResourceToolDefinitions,
@@ -485,6 +487,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			}
 			serverTools.set(server, new Set());
 			syncResourceTools();
+			syncEventWatches();
 		};
 
 		/** Enabled servers with resources whose exposure is not `hidden`, which the resource tools reach. */
@@ -514,6 +517,50 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				const names = new Set(resourceDefinitions.map((definition) => definition.name));
 				pi.setActiveTools(pi.getActiveTools().filter((name) => !names.has(name)));
 			}
+		};
+
+		const allowsEvents = (server: McpServer) =>
+			servers.includes(server) && isEnabled(server) && exposureOf(server.entry) !== "hidden";
+		const eventWatches = new McpEventWatches({
+			find: findServer,
+			allows: allowsEvents,
+			// The SDK's `session.dispose()` invalidates extensions without `session_shutdown`, and there is
+			// no signal for it: only a call into `pi` shows it.
+			stale: () => {
+				try {
+					pi.getActiveTools();
+					return false;
+				} catch {
+					return true;
+				}
+			},
+			send: (content) =>
+				pi.sendMessage(
+					{ customType: "mcp_event", content, display: true },
+					{ deliverAs: "followUp", triggerTurn: true },
+				),
+		});
+		/** Exposure the watch tool was last registered with; undefined until a server supports events. */
+		let eventToolExposure: McpExposure | undefined;
+		/**
+		 * End the watches that lost their server, and register the watch tool with the widest exposure of
+		 * the servers that can serve events now, or hidden when none can.
+		 */
+		const syncEventWatches = () => {
+			eventWatches.sync();
+			const exposures = new Set(
+				servers
+					.filter((server) => allowsEvents(server) && server.connection?.eventsClient)
+					.map((server) => exposureOf(server.entry)),
+			);
+			const next =
+				(["direct", "codemode", "deferred"] as const).find((candidate) => exposures.has(candidate)) ?? "hidden";
+			if (next === eventToolExposure || (eventToolExposure === undefined && next === "hidden")) return;
+			const wasDirect = eventToolExposure === "direct";
+			eventToolExposure = next;
+			const definition = eventWatches.createToolDefinition(next);
+			pi.registerTool(definition);
+			if (wasDirect) pi.setActiveTools(pi.getActiveTools().filter((name) => name !== definition.name));
 		};
 
 		/**
@@ -573,6 +620,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const onConnectionChange = (connection: McpServerConnection) => {
 			if (connection.state !== "needs-auth") tokensAtSignIn.delete(connection);
 			else if (!tokensAtSignIn.has(connection)) tokensAtSignIn.set(connection, storedTokens(connection));
+			syncEventWatches();
 			emitChange();
 		};
 		/** Reconnect servers that need a sign-in when their credentials were stored since. */
@@ -802,6 +850,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			if (failed) return failed;
 			if (server.connection?.state === "connected") registerTools(server.connection);
 			syncResourceTools();
+			syncEventWatches();
 			// Tools no longer exposed directly leave the declared set; direct tools are activated on registration.
 			const indirect = new Set(
 				pi
@@ -1253,6 +1302,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				waiting = readyServers.filter((server) => reachesServer(reach, server.entry.name));
 			} else if (RESOURCE_TOOL_NAMES.has(tool.name)) {
 				waiting = readyServers;
+			} else if (tool.name === WATCH_MCP_EVENT_TOOL) {
+				// `list` and `stop` need no connection.
+				const { action, server: name } = event.input as { action?: unknown; server?: unknown };
+				const needs = action === "discover" || action === "start";
+				waiting = needs ? readyServers.filter((server) => server.entry.name === name) : [];
 			} else {
 				const owner = toolOwners.get(event.toolName)?.split("\0", 1)[0];
 				waiting = readyServers.filter((server) => server.entry.name === owner);
@@ -1303,6 +1357,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		pi.on("session_shutdown", async () => {
 			session.abort();
+			eventWatches.close();
 			const closing = connections();
 			servers = [];
 			emitChange();
