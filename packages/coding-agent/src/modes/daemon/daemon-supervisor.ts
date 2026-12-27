@@ -76,6 +76,7 @@ import {
 	SessionAlreadyActiveError,
 } from "../../core/session-lease.js";
 import {
+	getDeletableSessionArtifactPath,
 	getSessionArtifactPathForFile,
 	getSessionArtifactsRoot,
 	readSessionInfo,
@@ -6029,9 +6030,8 @@ export class DaemonSupervisor {
 			const path = canonicalSessionPath(sessionPath);
 			deletion = { root: { id: session.id, path } };
 			if (this.activeSessionMoves.has(path)) return deletion;
-			// A degenerate name (".jsonl") would resolve to the artifacts root itself.
-			if (!basename(sessionPath).replace(/\.jsonl$/, "")) return deletion;
-			const artifacts = getSessionArtifactPathForFile(sessionPath);
+			const artifacts = getDeletableSessionArtifactPath(sessionPath);
+			if (!artifacts) return deletion;
 			// The delete removes a linked folder itself, not the sessions behind it.
 			if (!lstatSync(artifacts, { throwIfNoEntry: false })?.isDirectory()) return deletion;
 			const directory = canonicalSessionPath(artifacts);

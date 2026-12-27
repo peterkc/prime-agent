@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type * as FsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
-import { deleteSessionArtifacts, deleteSessionFile } from "../src/core/session-file-actions.js";
+import { acquireSessionDeleteLeases, deleteSessionFile } from "../src/core/session-file-actions.js";
+import { acquireSessionLease, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
 
 const hooks = vi.hoisted(() => ({ beforeRemove: undefined as undefined | (() => Promise<void>) }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -27,6 +28,7 @@ describe("deleteSessionFile removes the session artifact directory", () => {
 
 	afterEach(() => {
 		hooks.beforeRemove = undefined;
+		vi.unstubAllEnvs();
 		if (root) rmSync(root, { recursive: true, force: true });
 		root = "";
 	});
@@ -77,17 +79,31 @@ describe("deleteSessionFile removes the session artifact directory", () => {
 		expect(existsSync(artifactDir)).toBe(false);
 	});
 
-	it("never removes the artifacts root for a degenerate session file name", async () => {
-		const sessionsDir = join(root, "sessions");
-		mkdirSync(sessionsDir, { recursive: true });
-		const artifactsRoot = join(root, "session-artifacts");
-		mkdirSync(join(artifactsRoot, "live-session"), { recursive: true });
+	it.each([".jsonl", "..jsonl", "...jsonl"])(
+		"deletes only the session file when it is named %s (#695)",
+		async (name) => {
+			vi.stubEnv("PATH", "");
+			const agentDir = join(root, "agent");
+			const sessionPath = join(agentDir, "sessions", name);
+			const other = join(agentDir, "session-artifacts", "other", "child.jsonl");
+			for (const file of [sessionPath, other]) {
+				mkdirSync(dirname(file), { recursive: true });
+				writeFileSync(file, '{"type":"session"}\n');
+			}
 
-		// Basename ".jsonl" strips to an empty id, which would resolve to the root.
-		await deleteSessionArtifacts(join(sessionsDir, ".jsonl"));
+			const leases = acquireSessionDeleteLeases(sessionPath, agentDir);
+			try {
+				// The delete must not reserve the files of other sessions either.
+				acquireSessionLease(other, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" })?.release();
+				expect(await deleteSessionFile(sessionPath)).toMatchObject({ ok: true });
+			} finally {
+				leases.release();
+			}
 
-		expect(existsSync(join(artifactsRoot, "live-session"))).toBe(true);
-	});
+			expect(existsSync(sessionPath)).toBe(false);
+			expect(existsSync(other)).toBe(true);
+		},
+	);
 
 	it("succeeds when the session has no artifact directory", async () => {
 		const sessionsDir = join(root, "sessions");
