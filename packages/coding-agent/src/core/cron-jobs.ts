@@ -198,6 +198,8 @@ function latestHeartbeat(jobs: readonly AgentCronJob[], activeSessionId: string)
 export class AgentCronJobStore {
 	private readonly sessionArtifactFiles = new Map<string, string>();
 	private readonly heartbeatChangeListeners = new Set<() => void>();
+	/** The runs that a recovery found first; kept until it succeeds. */
+	private interruptedDispatchIds: readonly string[] | undefined;
 	/** Parsed-state snapshot per jobs file, keyed by path; the stat identity decides when a snapshot is still current. */
 	private readonly stateSnapshots = new Map<string, CronJobsStateSnapshot>();
 
@@ -780,9 +782,15 @@ export class AgentCronJobStore {
 	}
 
 	async recoverInterruptedDispatches(now = new Date()): Promise<AgentCronJob[]> {
-		const dispatchIds = this.readStates().flatMap((state) => state.dispatches.map((dispatch) => dispatch.id));
-		// The IDs above are read without locks and can miss a moving dispatch, so the first pass takes every dispatch.
-		return this.mutateDispatches(dispatchIds, recoverDispatches(now, new Set(dispatchIds)), recoverDispatches(now));
+		// A retry after a failure must not end a run that started meanwhile, so it takes only the runs of the first scan.
+		const isRetry = this.interruptedDispatchIds !== undefined;
+		this.interruptedDispatchIds ??= this.readStates().flatMap((state) => state.dispatches.map(({ id }) => id));
+		const recoverListed = recoverDispatches(now, new Set(this.interruptedDispatchIds));
+		// The scan reads without locks and can miss a moving dispatch, so the first pass takes every dispatch.
+		const firstPass = isRetry ? recoverListed : recoverDispatches(now);
+		const recovered = await this.mutateDispatches(this.interruptedDispatchIds, recoverListed, firstPass);
+		this.interruptedDispatchIds = undefined;
+		return recovered;
 	}
 
 	async recoverInterruptedDispatchesById(dispatchIds: readonly string[], now = new Date()): Promise<AgentCronJob[]> {

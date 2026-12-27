@@ -1975,6 +1975,37 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 		expect([moved.id, missed].map((id) => store.getClaimedJob(id))).toEqual([undefined, undefined]);
 	});
 
+	it("#711 leaves a run alone that another process started before a failed recovery is retried", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const { store, deleted: source, kept: target } = fixture();
+		const due = new Date(start.getTime() + 300_000);
+		const moved = await store.createHeartbeat(source.heartbeat);
+		const stayed = await store.createHeartbeat({ ...source.heartbeat, activeSessionId: "stayed" });
+		await store.claimDue(due);
+		const scheduler = new AgentCronScheduler(store, { now: () => due, runJob: vi.fn() });
+		scheduler.start();
+		try {
+			onNextLock(async () => {
+				await store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId });
+				// The first pass ends the run that stayed; the second pass fails.
+				onNextLock(async () => onNextLock(() => Promise.reject(new Error("denied"))));
+			});
+			await expect(scheduler.runDue()).rejects.toThrow("denied");
+			expect([moved.id, stayed.id].map((id) => store.getClaimedJob(id)?.id)).toEqual([moved.id, undefined]);
+
+			const other = AgentCronJobStore.forSessionArtifacts();
+			other.registerSessionArtifact("kept", target.folder);
+			const fresh = await other.create({ ...target.heartbeat, scheduleText: "in 1m", now: due });
+			await other.claimDue(new Date(due.getTime() + 60_000));
+			await scheduler.runDue();
+			expect(store.getClaimedJob(moved.id)).toBeUndefined();
+			expect(store.getClaimedJob(fresh.id)).toMatchObject({ id: fresh.id, status: "active" });
+		} finally {
+			scheduler.stop();
+			vi.useRealTimers();
+		}
+	});
+
 	it("saves a run result although its job tries to move before every lock (#706)", async () => {
 		const { store, deleted: source, kept: target } = fixture();
 		const job = await store.createHeartbeat(source.heartbeat);
