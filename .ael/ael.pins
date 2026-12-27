@@ -33,7 +33,7 @@
     "invariant.sigterm_preserve_stop": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-environment.test.ts": {
-          "content_hash": "dd414f5a45be004aa6db50a2bd494e8c2a4f68bccceea75f24542c09a775f3fb"
+          "content_hash": "2e7020355f7dad726bf29bde9389a8f6081f7e4136d4525cd6517ca160b9c0b9"
         },
         "packages/coding-agent/test/daemon-supervisor-process.test.ts": {
           "content_hash": "d2dd3c91f5b82b543f1ac7e8a9fb715710e3a6a1032a793cbc75306993dba400"
@@ -57,7 +57,7 @@
     "invariant.startup_shutdown_fence": {
       "verifier_files": {
         "packages/coding-agent/test/daemon-supervisor-environment.test.ts": {
-          "content_hash": "dd414f5a45be004aa6db50a2bd494e8c2a4f68bccceea75f24542c09a775f3fb"
+          "content_hash": "2e7020355f7dad726bf29bde9389a8f6081f7e4136d4525cd6517ca160b9c0b9"
         }
       }
     },
