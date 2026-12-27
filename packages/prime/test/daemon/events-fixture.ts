@@ -3,9 +3,9 @@
 // server entry run against stub `launchctl` and `ps` commands.
 
 import type { ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { readFileSync, watch, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import { whileWorkersLive } from "./wire.ts";
 
 export const SERVICE = "service";
@@ -403,15 +403,13 @@ export function eventsRig(options: {
 	};
 }
 
-/** Resolves once the file at `path` holds what `matches` looks for, woken by its folder's changes. */
+/** Resolves once the existing file at `path` holds what `matches` looks for, woken by its own changes. */
 async function fileHolds(path: string, matches: (text: string) => boolean, guard: Guard): Promise<void> {
 	const found = Promise.withResolvers<void>();
 	const check = () => {
-		if (existsSync(path) && matches(readFileSync(path, "utf8"))) found.resolve();
+		if (matches(readFileSync(path, "utf8"))) found.resolve();
 	};
-	const watcher = watch(dirname(path), (_event, file) => {
-		if (file === null || file.startsWith(basename(path))) check();
-	});
+	const watcher = watch(path, check);
 	try {
 		check();
 		await guard(found.promise, `text in ${basename(path)}`);
