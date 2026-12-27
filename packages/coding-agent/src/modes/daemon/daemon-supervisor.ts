@@ -4828,7 +4828,11 @@ export class DaemonSupervisor {
 				const exited = child.exitCode !== null || child.signalCode !== null;
 				if (exited && worker.descriptor.stopRequestedAt !== undefined) return;
 				// Nothing else cleans up an unregistered worker, so remove its descriptor, also after a relaunch.
-				return this.stopWorker(worker, true, true, false, false, directChild);
+				// A known start ID proves the process group; without one only the direct child is safe to signal.
+				// Do not wait for "close": a process the worker started can keep its stderr open.
+				const unprovenChild =
+					worker.descriptor.processStartId === undefined ? { child, closed: Promise.resolve() } : undefined;
+				return this.stopWorker(worker, true, true, false, false, unprovenChild);
 			};
 			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				let rolledBack = false;

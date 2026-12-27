@@ -11,7 +11,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import type { Socket } from "node:net";
+import { type AddressInfo, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
@@ -69,6 +69,7 @@ const workerLaunchTestState = vi.hoisted(() => ({
 	forceMissingProcessStartId: false,
 	fixtureMode: "worker" as "worker" | "close-gate" | "rollback-gate" | "successful-gate",
 	gateMarkerPath: "",
+	groupMember: undefined as { port: number; stderr: "ignore" | 2 } | undefined,
 	tsxCliPath: "",
 	cliEntrypoint: "",
 	spawnFailureCode: undefined as string | undefined,
@@ -138,11 +139,17 @@ vi.mock("../src/cli/subprocess-launch.js", async (importOriginal) => {
 			}
 			if (workerLaunchTestState.fixtureMode === "successful-gate") {
 				const markerPath = JSON.stringify(workerLaunchTestState.gateMarkerPath);
+				// A second process in the worker's group. Its connection closes when it ends, and it ends with the connection.
+				const { port, stderr } = workerLaunchTestState.groupMember ?? {};
+				const member = `require("node:net").connect(${port}, "127.0.0.1").on("close", () => process.exit());`;
+				const startMember = port
+					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(member)}], { stdio: ["ignore", "ignore", ${JSON.stringify(stderr)}] });`
+					: "";
 				return {
 					command: process.execPath,
 					args: [
 						"--eval",
-						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
+						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); ${startMember} fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
 					],
 				};
 			}
@@ -434,6 +441,7 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.forceMissingProcessStartId = false;
 		workerLaunchTestState.fixtureMode = "worker";
 		workerLaunchTestState.gateMarkerPath = "";
+		workerLaunchTestState.groupMember = undefined;
 		workerLaunchTestState.tsxCliPath = "";
 		workerLaunchTestState.cliEntrypoint = "";
 		workerLaunchTestState.spawnFailureCode = undefined;
@@ -993,7 +1001,11 @@ describe("daemon worker supervisor monitoring", () => {
 	});
 
 	// Launches a new or existing worker with a real child; onRefresh is what happens during the last awaits.
-	function createLostLaunchHarness(relaunch: boolean, onRefresh: (worker: LostLaunchWorker) => Promise<void>) {
+	function createLostLaunchHarness(
+		relaunch: boolean,
+		onRefresh: (worker: LostLaunchWorker) => Promise<void>,
+		started = () => waitForStartupMarker(workerLaunchTestState.gateMarkerPath),
+	) {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-lost-launch-test-"));
 		const descriptorDir = join(root, "descriptors");
 		const markerPath = join(root, "startup-marker");
@@ -1015,7 +1027,7 @@ describe("daemon worker supervisor monitoring", () => {
 			shuttingDown: false,
 			assertRecoveryAllowed: vi.fn(async () => undefined),
 			connectWorker: async (worker: LostLaunchWorker) => {
-				await waitForStartupMarker(markerPath);
+				await started();
 				const id = worker.descriptor.rootActiveSessionId;
 				return {
 					request: async () => ({ success: true, data: { id, activeSessionId: id, sessionId: "s", cwd: root } }),
@@ -1078,6 +1090,40 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
+	it.each([
+		["ends the whole process group when the worker's start ID is known", "ignore"],
+		["does not wait for a process that keeps the stderr of a worker without a start ID", 2],
+	] as const)("%s after its launch loses its registration", async (_name, stderr) => {
+		const server = createServer();
+		const connection = once(server, "connection").then(([socket]) => (socket as Socket).resume());
+		await once(server.listen(0, "127.0.0.1"), "listening");
+		// The second process connects only after the startup gate opened.
+		const harness = createLostLaunchHarness(
+			false,
+			async (worker) => harness.closeRootSession(worker),
+			async () => void (await connection),
+		);
+		workerLaunchTestState.forceMissingProcessStartId = stderr === 2;
+		workerLaunchTestState.groupMember = { port: (server.address() as AddressInfo).port, stderr };
+		// Ends the second process in the end, so that a launch that waits for it fails the assertions and does not hang.
+		const deadline = AbortSignal.timeout(2_000);
+		const released = connection.then((member) => {
+			deadline.addEventListener("abort", () => member.destroy());
+			return once(member, "close");
+		});
+		try {
+			await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+			if (stderr === "ignore") await released;
+			expect.soft(deadline.aborted).toBe(false);
+			expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+		} finally {
+			(await connection).destroy();
+			await released;
+			server.close();
+		}
+	});
+
 	it("leaves an unregistered worker's process alone when another daemon owns the socket", async () => {
 		const harness = createLostLaunchHarness(true, async (worker) => {
 			harness.closeRootSession(worker);
@@ -1107,9 +1153,12 @@ describe("daemon worker supervisor monitoring", () => {
 					},
 					close: () => undefined,
 				};
-				stopping = harness.supervisor.stopWorker(worker, true, false, true);
-				// The rollback joins the active stop; only then may that stop finish.
+				// The stop starts during the final ownership check, after the older check for a cancelled recovery.
 				const stopWorker = harness.supervisor.stopWorker;
+				harness.supervisor.assertRecoveryAllowed.mockImplementationOnce(async () => {
+					stopping = Reflect.apply(stopWorker, harness.supervisor, [worker, true, false, true]);
+				});
+				// The rollback joins the active stop; only then may that stop finish.
 				harness.supervisor.stopWorker = function (...args) {
 					const joined = Reflect.apply(stopWorker, this, args);
 					releaseStop.resolve();
