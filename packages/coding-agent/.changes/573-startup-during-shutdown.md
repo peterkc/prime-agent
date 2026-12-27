@@ -1,0 +1,1 @@
+- Fixed a background service starting to serve while a shutdown was in progress, if the shutdown began while the service loaded its repository environment ([#573](https://github.com/peterkc/prime-agent/issues/573)).
