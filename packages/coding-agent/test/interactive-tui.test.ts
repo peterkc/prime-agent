@@ -1,10 +1,11 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { getModel } from "@earendil-works/pi-ai/compat";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { getModel, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import type { AutocompleteProvider, Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import {
@@ -18,6 +19,7 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
+import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -311,6 +313,144 @@ it("logs a failed hosted session event after detach without closing a window", a
 	} finally {
 		stderr.mockRestore();
 		listen.mockRestore();
+	}
+});
+
+it("shows a plain editor error when the queue-restore shortcut cannot put back a draft", async (ctx) => {
+	const terminal = new RecordingTerminal(110, 28);
+	let ui: TUI | undefined;
+	const { runtime, view } = await scenarioView(
+		ctx,
+		terminal,
+		[
+			(pi) => {
+				pi.on("session_start", (_event, context) => {
+					context.ui.setEditorComponent((tui, theme, keybindings) => {
+						ui = tui;
+						return new (class extends CustomEditor {
+							override setText(text: string) {
+								if (text.includes("queued follow-up")) throw new Error("fixture editor refused the draft");
+								super.setText(text);
+							}
+						})(tui, theme, keybindings);
+					});
+				});
+			},
+		],
+		"plain",
+	);
+	await view.init();
+	await runtime.session.followUp("queued follow-up");
+	expect(runtime.session.getFollowUpMessages()).toEqual(["queued follow-up"]);
+	const shortcut = process.platform === "win32" ? "\x1b[113;3u" : "\x1b[1;3A";
+	expect(() => terminal.sendInput(shortcut)).not.toThrow();
+	expect(ui).toBeDefined();
+	ui!.renderNow();
+	expect((await terminal.flushAndGetViewport()).join("\n")).toContain(
+		"Could not restore queued messages: fixture editor refused the draft",
+	);
+});
+
+it("fills the finished plain tool row after a notice change rebuilds the chat during a parallel batch", async (ctx) => {
+	const terminal = new RecordingTerminal(110, 36);
+	const finished = Promise.withResolvers<void>();
+	const running = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let ui: TUI | undefined;
+	const { runtime, view, credentials } = await scenarioView(
+		ctx,
+		terminal,
+		[
+			(pi) => {
+				pi.on("session_start", (_event, context) => {
+					context.ui.setWidget("batch", (tui) => {
+						ui = tui;
+						return { render: () => [], invalidate() {} };
+					});
+				});
+				pi.registerTool({
+					name: "fast_witness",
+					label: "Finished tool",
+					description: "Finish before the notice changes",
+					parameters: Type.Object({}),
+					async execute() {
+						return { content: [{ type: "text", text: "first tool result" }], details: undefined };
+					},
+				});
+				pi.registerTool({
+					name: "slow_witness",
+					label: "Running tool",
+					description: "Wait until the notice changes",
+					parameters: Type.Object({}),
+					async execute() {
+						running.resolve();
+						await release.promise;
+						return { content: [{ type: "text", text: "second tool result" }], details: undefined };
+					},
+				});
+			},
+		],
+		"plain",
+	);
+	const faux = registerFauxProvider();
+	try {
+		const model = faux.getModel();
+		await credentials.modify(model.provider, async () => ({ type: "api_key", key: "faux-key" }));
+		runtime.session.modelRuntime.registerProvider(model.provider, {
+			baseUrl: model.baseUrl,
+			api: model.api,
+			models: [model],
+		});
+		await runtime.session.setModel(model);
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("fast_witness", {}), fauxToolCall("slow_witness", {})], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("parallel batch done"),
+		]);
+		await view.init();
+		async function display() {
+			expect(ui).toBeDefined();
+			ui!.renderNow();
+			return (await terminal.flushAndGetViewport()).join("\n");
+		}
+		const unsubscribe = runtime.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "fast_witness") finished.resolve();
+		});
+		const turn = runtime.session.prompt("run the parallel batch");
+		try {
+			await Promise.race([
+				Promise.all([finished.promise, running.promise]),
+				turn.then(() => {
+					throw new Error("The turn ended before the parallel batch was held");
+				}),
+			]);
+			expect(await display()).toContain("first tool result");
+			const before = runtime.session.settingsManager.getNotices().cacheMisses;
+			terminal.sendInput("/settings");
+			terminal.sendInput("\r");
+			terminal.sendInput("Notices");
+			terminal.sendInput("\r");
+			expect(await display()).toContain("Cache misses");
+			terminal.sendInput("\r");
+			expect(runtime.session.settingsManager.getNotices().cacheMisses).toBe(!before);
+			terminal.sendInput("\x1b");
+			terminal.sendInput("\x1b");
+			const rebuilt = await display();
+			expect(rebuilt).not.toContain("first tool result");
+			expect(rebuilt).not.toContain("second tool result");
+		} finally {
+			release.resolve();
+			try {
+				await turn;
+			} finally {
+				unsubscribe();
+			}
+		}
+		const settled = await display();
+		expect(settled).toMatch(/first tool result[\s\S]*second tool result[\s\S]*parallel batch done/);
+	} finally {
+		faux.unregister();
 	}
 });
 

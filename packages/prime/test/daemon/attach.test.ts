@@ -37,6 +37,7 @@ import {
 	type Reply,
 	request,
 	TERMINAL_BACKLOG_BYTES,
+	TERMINAL_INPUT_BYTES,
 	type WorkerInbound,
 	type WorkerOutbound,
 	type WorkerRequest,
@@ -45,7 +46,7 @@ import {
 import * as storage from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { cliEntry, runCli, writeLocalModel } from "./fixtures.ts";
-import { attachWireWindow, whileWorkersLive, wire, wirePaint } from "./wire.ts";
+import { attachWireWindow, nextWireWindow, whileWorkersLive, wire, wirePaint, wireType } from "./wire.ts";
 
 // test-policy: allow explicit-test-timeout -- Only stops a hung row, so it fails by name. Rows take seconds even on a busy machine.
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
@@ -721,6 +722,76 @@ it("refuses mismatched, absent and competing claims and prompts, but keeps opera
 	await wirePaint(window, "answer-next");
 	expect(await f.wait()).toEqual({ text: "answer-next" });
 	expect(f.calls).toEqual(["saved", "split", "next"]);
+});
+
+it("does not draw detached stream updates and repaints the same response on reattach", async (ctx) => {
+	const f = await fixture(ctx);
+	const witness = join(f.dir, "stream-draw.log");
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "stream-draw.js"),
+		`
+		import { appendFileSync } from "node:fs";
+		const log = (line) => appendFileSync(${JSON.stringify(witness)}, line + "\\n");
+		export default (pi) => {
+			let terminalUI;
+			pi.registerCommand("count-stream-draws", { handler: (_args, ctx) => {
+				ctx.ui.setWidget("stream-draw", (tui) => {
+					terminalUI = tui;
+					return { render() { log("draw"); return ["Counting stream draws"]; }, invalidate() {} };
+				});
+			} });
+			pi.on("message_update", ({ assistantMessageEvent }) => {
+				if (assistantMessageEvent.type !== "text_delta" || !assistantMessageEvent.delta.includes("stream-last")) return;
+				terminalUI.renderNow(true);
+				log("stream update requested a draw");
+			});
+		};`,
+	);
+	const { workerPid } = (await f.send({ type: "restart", activeSessionId: f.activeSessionId })) as {
+		workerPid: number;
+	};
+	const worker = f.workers.get(workerPid)!;
+	const first = terminal(f, f.path);
+	await first.rendered("answer-saved");
+	first.send("/count-stream-draws\r");
+	await first.rendered(/Counting stream draws|answer-\/count-stream-draws/);
+	expect(first.output()).toContain("Counting stream draws");
+	first.send("split\r");
+	await first.rendered("stream-first");
+	const detached = Promise.withResolvers<Reply>();
+	let detachId: string | undefined;
+	const send = worker.send.bind(worker);
+	const sent = vi.spyOn(worker, "send").mockImplementation((frame, ...args) => {
+		const request = frame as WorkerRequest;
+		if (request.command?.type === "detach") detachId = request.id;
+		return Reflect.apply(send, worker, [frame, ...args]);
+	});
+	const onReply = (reply: Reply) => {
+		if (detachId && reply.id === detachId) detached.resolve(reply);
+	};
+	worker.on("message", onReply);
+	try {
+		await first.disconnect();
+		expect(await whileWorkersLive(detached.promise, "detach acknowledgment", worker)).toMatchObject({
+			success: true,
+		});
+	} finally {
+		sent.mockRestore();
+		worker.off("message", onReply);
+	}
+	const countDraws = () =>
+		readFileSync(witness, "utf8")
+			.split("\n")
+			.filter((line) => line === "draw").length;
+	const before = countDraws();
+	expect(before).toBeGreaterThan(0);
+	f.releaseStream.resolve();
+	await f.wait();
+	expect(readFileSync(witness, "utf8")).toContain("stream update requested a draw");
+	expect(countDraws()).toBe(before);
+	const second = terminal(f, f.path);
+	await second.rendered("stream-first stream-last");
+	expect(countDraws()).toBeGreaterThan(before);
 });
 
 it("reattaches during streaming with one current partial and displays host extension input", async (ctx) => {
@@ -1465,19 +1536,156 @@ it.for(["pair", "system", "in-memory", "missing"] as const)(
 	},
 );
 
-it.for(["create", "reopen"] as const)(
-	"reserves a window before %s and admits only the startup question",
+it("repaints the same presentation for a new terminal size, color depth and keyboard profile", async (ctx) => {
+	const f = await fixture(ctx);
+	const agent = f.env[ENV_AGENT_DIR];
+	const settings = join(agent, "settings.json");
+	writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), theme: "dark" }));
+	writeFileSync(
+		join(agent, "extensions", "terminal-profile.js"),
+		`export default (pi) => pi.registerCommand("show-terminal-profile", { handler: (_args, ctx) => {
+			ctx.ui.setWidget("profile", (tui, theme) => ({
+				render(width) {
+					return [theme.fg("success", "Profile: " + width + "x" + tui.terminal.rows + ", Kitty " + tui.terminal.kittyProtocolActive)];
+				},
+				invalidate() {},
+			}));
+		} });`,
+	);
+	const { workerPid } = (await f.send({ type: "restart", activeSessionId: f.activeSessionId })) as {
+		workerPid: number;
+	};
+	const worker = f.workers.get(workerPid)!;
+	async function open(profile: { columns: number; rows: number; kittyProtocolActive: boolean; trueColor: boolean }) {
+		const client = await f.connect();
+		client.send(
+			"profile",
+			{ type: "attach", activeSessionId: f.activeSessionId, window: true },
+			["attach"],
+			f.locations,
+		);
+		const binding = await nextWireWindow(
+			client,
+			{ id: "profile", activeSessionId: f.activeSessionId, sessionId: f.activeSessionId },
+			profile,
+		);
+		return { client, ...binding };
+	}
+	const first = await open({ columns: 97, rows: 24, kittyProtocolActive: false, trueColor: false });
+	await whileWorkersLive(wirePaint(first.client, "answer-saved"), "first terminal paint", worker);
+	wireType(first.client, first.bindingId, "/show-terminal-profile");
+	const initial = await whileWorkersLive(
+		wirePaint(first.client, /Profile: [^\r\n]*Kitty (?:true|false)/),
+		"profile paint",
+		worker,
+	);
+	expect(initial).toMatch(/\x1b\[38;5;\d+mProfile: 97x24, Kitty false/);
+	await first.client.end();
+	const second = await open({ columns: 113, rows: 33, kittyProtocolActive: true, trueColor: true });
+	expect(second.bindingId).not.toBe(first.bindingId);
+	const repaint = await whileWorkersLive(wirePaint(second.client, completeWindowRepaint), "profile repaint", worker);
+	expect(repaint).toMatch(/\x1b\[38;2;\d+;\d+;\d+mProfile: 113x33, Kitty true/);
+	second.client.sendFrame({
+		type: "terminal_input",
+		bindingId: second.bindingId,
+		bytes: [Buffer.from("kitty submits").toString("base64"), Buffer.from("\x1b[13;1:1u").toString("base64")],
+	});
+	await whileWorkersLive(wirePaint(second.client, "answer-kitty submits"), "Kitty Enter submits the draft", worker);
+	expect(await f.wait()).toEqual({ text: "answer-kitty submits" });
+});
+
+it("keeps real relay bytes ordered on reconnect and refuses stale and oversized input", async (ctx) => {
+	const f = await fixture(ctx);
+	const inputLog = join(f.dir, "admitted-input.jsonl");
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "relay-order.js"),
+		`import { appendFileSync } from "node:fs";
+		export default (pi) => pi.registerCommand("track-relay-order", { handler: (_args, ctx) => {
+			ctx.ui.setWidget("relay", (tui) => {
+				ctx.ui.onTerminalInput((data) => {
+					if (data.length > 128) {
+						appendFileSync(${JSON.stringify(inputLog)}, '"oversized"\\n');
+						return { consume: true };
+					}
+					appendFileSync(${JSON.stringify(inputLog)}, JSON.stringify(data) + "\\n");
+					if (data !== "\\r") tui.terminal.write("\\x1b]0;relay:" + data + "\\x07");
+				});
+				return { render: () => ["Tracking relay input"], invalidate() {} };
+			});
+		} });`,
+	);
+	const { workerPid } = (await f.send({ type: "restart", activeSessionId: f.activeSessionId })) as {
+		workerPid: number;
+	};
+	const worker = f.workers.get(workerPid)!;
+	const first = await f.connect();
+	const retired = await attach(first, f.activeSessionId, f.locations);
+	await whileWorkersLive(wirePaint(first, "answer-saved"), "first relay paint", worker);
+	wireType(first, retired.bindingId, "/track-relay-order");
+	await whileWorkersLive(wirePaint(first, "Tracking relay input"), "relay listener installed", worker);
+	await first.end();
+	const current = await f.connect();
+	const live = await attach(current, f.activeSessionId, f.locations);
+	expect(live.bindingId).not.toBe(retired.bindingId);
+	await whileWorkersLive(
+		wirePaint(current, "Tracking relay input"),
+		"listener on the reattached presentation",
+		worker,
+	);
+	const input = (bindingId: string, ...events: string[]) =>
+		current.sendFrame({
+			type: "terminal_input",
+			bindingId,
+			bytes: events.map((event) => Buffer.from(event).toString("base64")),
+		});
+	input(retired.bindingId, "retired key");
+	input(live.bindingId, `\x1b[200~${"x".repeat(TERMINAL_INPUT_BYTES - 11)}\x1b[201~`);
+	input(live.bindingId, "α ", "β ");
+	input(live.bindingId, "💡", "\r");
+	const notices: unknown[] = [];
+	const echoed: string[] = [];
+	for (;;) {
+		const frame = (await whileWorkersLive(current.read(), "ordered relay response", worker)) as {
+			type?: string;
+			bytes?: string;
+			reason?: string;
+		};
+		if (frame.type === "terminal_notice") notices.push(frame);
+		if (frame.type === "terminal_closed") throw new Error(frame.reason);
+		if (frame.type !== "terminal_output") continue;
+		const text = Buffer.from(frame.bytes!, "base64").toString();
+		if (text.startsWith("\x1b]0;relay:")) echoed.push(text);
+		if (text.includes("answer-") && text.includes("💡")) break;
+	}
+	expect(notices).toEqual([expect.objectContaining({ bindingId: live.bindingId, code: "terminal_input_too_large" })]);
+	expect(echoed).toEqual(["\x1b]0;relay:α \x07", "\x1b]0;relay:β \x07", "\x1b]0;relay:💡\x07"]);
+	expect(
+		readFileSync(inputLog, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line)),
+	).toEqual(["α ", "β ", "💡", "\r"]);
+	expect(await f.wait()).toEqual({ text: "answer-α β 💡" });
+});
+
+it.for(["create", "reopen", "move"] as const)(
+	"reserves a window before %s and admits only the startup question past the open deadline",
 	async (mode, ctx) => {
 		const f = await fixture(ctx);
+		const events = join(f.dir, "startup-events.log");
 		writeFileSync(
 			join(f.dir, "agent", "extensions", "native-start.js"),
-			`export default function (pi) {
-		pi.on("session_start", async (_event, ctx) => {
-			if (!ctx.hasUI) return;
-			const answer = await ctx.ui.select("Native startup question", ["Continue"]);
-			ctx.ui.setWidget("startup-witness", ["Startup settled: " + answer]);
-		});
-	}`,
+			`import { appendFileSync } from "node:fs";
+			export default function (pi) {
+				pi.on("session_start", async (_event, ctx) => {
+					const log = (event) => appendFileSync(${JSON.stringify(events)}, event + "\\n");
+					log("start:" + ctx.hasUI);
+					if (!ctx.hasUI) return;
+					const answer = await ctx.ui.select("Native startup question", ["Continue"]);
+					log("answer:" + answer);
+					ctx.ui.setWidget("startup-witness", ["Startup settled: " + answer]);
+				});
+			}`,
 		);
 		if (mode === "reopen") {
 			const oldWorker = f.workers.get(f.root.workerPid)!;
@@ -1485,19 +1693,48 @@ it.for(["create", "reopen"] as const)(
 			oldWorker.kill("SIGKILL");
 			await exited;
 		}
-		const client = await wire(f.path);
+		const client = await f.connect();
 		try {
-			client.send(
-				"create",
-				mode === "create"
-					? { type: "create", cwd: f.dir, name: "window-first", model: "local/echo", window: true }
-					: { type: "attach", activeSessionId: f.activeSessionId, window: true },
-				["attach"],
-				f.locations,
-			);
-			const reserved = (await client.read()) as { type: string; bindingId: string; activeSessionId: string };
-			expect(reserved).toMatchObject({ type: "terminal_reserved", id: "create" });
-			const { bindingId, activeSessionId } = reserved;
+			const source = mode === "move" ? await attach(client, f.activeSessionId, f.locations) : undefined;
+			if (source) await wirePaint(client, "answer-saved");
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+			if (source) wireType(client, source.bindingId, "/new");
+			else {
+				client.send(
+					"opening",
+					mode === "create"
+						? { type: "create", cwd: f.dir, name: "window-first", model: "local/echo", window: true }
+						: { type: "attach", activeSessionId: f.activeSessionId, window: true },
+					["attach"],
+					f.locations,
+				);
+			}
+			type OpeningFrame = {
+				type?: string;
+				id?: string;
+				success?: boolean;
+				bindingId?: string;
+				activeSessionId?: string;
+				bytes?: string;
+				sequence?: number;
+				reason?: string;
+			};
+			async function readOpening() {
+				const frame = (await client.read()) as OpeningFrame;
+				if (frame.type === "terminal_closed") throw new Error(frame.reason);
+				return frame;
+			}
+			let reserved = await readOpening();
+			while (source && reserved.bindingId === source.bindingId && reserved.type !== "terminal_reserved") {
+				reserved = await readOpening();
+			}
+			expect(reserved).toMatchObject({
+				type: "terminal_reserved",
+				id: source ? expect.any(String) : "opening",
+				bindingId: expect.any(String),
+				activeSessionId: expect.any(String),
+			});
+			const { id, bindingId, activeSessionId } = reserved;
 			const key = (data: string) =>
 				client.sendFrame({ type: "terminal_input", bindingId, bytes: [Buffer.from(data).toString("base64")] });
 			key("must not become a draft\r");
@@ -1512,56 +1749,53 @@ it.for(["create", "reopen"] as const)(
 				images: null,
 			});
 			let painted = "";
-			while (true) {
-				const frame = (await client.read()) as {
-					type?: string;
-					bytes?: string;
-					shown?: boolean;
-					sequence?: number;
-				};
-				if (frame.type === "terminal_output") painted += Buffer.from(frame.bytes!, "base64").toString();
+			for (;;) {
+				const frame = await readOpening();
+				if (frame.type === "terminal_output" && frame.bindingId === bindingId)
+					painted += Buffer.from(frame.bytes!, "base64").toString();
 				else if (frame.type === "terminal_question") {
-					expect(frame).toMatchObject({ type: "terminal_question", bindingId, shown: true });
+					expect(frame).toMatchObject({ bindingId, shown: true });
 					expect(painted).toContain("Native startup question");
 					client.sendFrame({ type: "terminal_question_seen", bindingId, sequence: frame.sequence });
 					break;
-				} else expect(["terminal_mode", "terminal_settings", "terminal_status"]).toContain(frame.type);
+				} else
+					expect(["terminal_output", "terminal_mode", "terminal_settings", "terminal_status"]).toContain(
+						frame.type,
+					);
 			}
-			client.send("early", { type: "prompt", activeSessionId, message: "must not run" }, undefined, f.locations);
-			expect(await client.read()).toMatchObject({ id: "early", success: false, code: "command_not_dispatched" });
+			const earlyPrompt = async (probe: string) => {
+				client.send(probe, { type: "prompt", activeSessionId, message: "must not run" }, undefined, f.locations);
+				for (;;) {
+					const frame = await readOpening();
+					if (!frame.id) continue;
+					expect(frame).toMatchObject({ id: probe, success: false, code: "command_not_dispatched" });
+					return;
+				}
+			};
+			await earlyPrompt("before-deadline");
+			await vi.advanceTimersByTimeAsync(65_000);
+			await earlyPrompt("after-deadline");
+			expect(readFileSync(events, "utf8")).toBe("start:true\n");
 			key("\r");
 			for (;;) {
-				const frame = (await client.read()) as { id?: string };
-				if (frame.id !== "create") continue;
-				expect(frame).toMatchObject({ success: true, data: { activeSessionId, bindingId } });
+				const frame = await readOpening();
+				if (!frame.id) continue;
+				expect(frame).toMatchObject({ id, success: true, data: { activeSessionId, bindingId } });
 				break;
 			}
+			vi.useRealTimers();
 			expect(f.calls).not.toContain("must not run");
 			expect(painted).not.toContain("must not become a draft");
 			await client.end();
 			const reopened = await f.connect();
-			reopened.send("reattach", { type: "attach", activeSessionId, window: true }, ["attach"], f.locations);
-			const next = (await reopened.read()) as { type: string; bindingId: string };
-			expect(next).toMatchObject({ type: "terminal_reserved", id: "reattach" });
+			const next = await attach(reopened, activeSessionId!, f.locations);
 			expect(next.bindingId).not.toBe(bindingId);
-			reopened.sendFrame({
-				type: "terminal_capabilities",
-				bindingId: next.bindingId,
-				columns: 120,
-				rows: 24,
-				kittyProtocolActive: false,
-				trueColor: true,
-				hyperlinks: false,
-				images: null,
-			});
-			let redrawn = "";
-			while (!redrawn.includes("Startup settled: Continue")) {
-				const frame = (await reopened.read()) as { type?: string; bytes?: string };
-				if (frame.type === "terminal_output") redrawn += Buffer.from(frame.bytes!, "base64").toString();
-			}
+			const redrawn = await wirePaint(reopened, "Startup settled: Continue");
 			expect(redrawn).not.toContain("Native startup question");
 			expect(redrawn).not.toContain("must not become a draft");
+			expect(readFileSync(events, "utf8")).toBe("start:true\nanswer:Continue\n");
 		} finally {
+			vi.useRealTimers();
 			client.close();
 		}
 	},
@@ -2582,8 +2816,23 @@ it("uses the edited theme when a hosted reload finishes detached", async (ctx) =
 	expect(result).toContain("\x1b[38;2;118;84;50mreload theme probe after");
 });
 
-it("keeps one native interface through reload, disconnect and reattach", async (ctx) => {
+it("keeps session-only trust and the native interface through reload, disconnect and reattach", async (ctx) => {
 	const f = await fixture(ctx);
+	const project = join(f.dir, "reload-project");
+	const extensions = join(project, CONFIG_DIR_NAME, "extensions");
+	mkdirSync(extensions, { recursive: true });
+	writeFileSync(
+		join(extensions, "trusted-command.js"),
+		`export default (pi) => pi.registerCommand("trusted-reload-command", { handler: (args, ctx) => {
+			ctx.ui.setWidget("trust", ["Project command: " + args]);
+		} });`,
+	);
+	const agent = f.env[ENV_AGENT_DIR];
+	const trust = new ProjectTrustStore(agent);
+	const trustFile = join(agent, "trust.json");
+	trust.set(join(f.dir, "unrelated"), false);
+	const beforeTrust = readFileSync(trustFile, "utf8");
+	expect(trust.get(project)).toBeNull();
 	const events = join(f.dir, "native-lifecycle.log");
 	writeFileSync(
 		join(f.dir, "agent", "extensions", "native-reload.js"),
@@ -2591,12 +2840,17 @@ it("keeps one native interface through reload, disconnect and reattach", async (
 		import { appendFileSync } from "node:fs";
 		const log = (text) => appendFileSync(${JSON.stringify(events)}, text + "\\n");
 		export default function (pi) {
+			pi.on("project_trust", ({ cwd }) => {
+				if (cwd !== ${JSON.stringify(project)}) return;
+				log("session-only trust requested");
+				return { trusted: "yes", remember: false };
+			});
 			pi.registerCommand("reload-detached-ask", { handler: async (_args, ctx) => {
 				const answer = await ctx.ui.confirm("Detached reload witness", "Do not display this");
 				log("detached:" + ctx.hasUI + ":" + answer);
 			} });
 			pi.on("session_start", async (event, ctx) => {
-				log(event.reason + ":" + ctx.hasUI);
+				log(event.reason + ":" + ctx.hasUI + ":" + ctx.isProjectTrusted());
 				if (event.reason !== "reload") return;
 				const answer = await ctx.ui.select("Native reload question", ["Finish reload"]);
 				log("answer:" + answer);
@@ -2607,23 +2861,32 @@ it("keeps one native interface through reload, disconnect and reattach", async (
 	);
 	const { activeSessionId } = (await f.send({
 		type: "create",
-		cwd: f.dir,
+		cwd: project,
 		model: "local/echo",
 		message: "headless seed",
 	})) as Descriptor;
 	await f.send({ type: "wait_for_idle", activeSessionId });
 	const first = terminal(f, f.path, activeSessionId);
 	await first.rendered("answer-headless seed");
-	expect(readFileSync(events, "utf8")).toBe("startup:false\n");
+	expect(readFileSync(events, "utf8")).toBe("session-only trust requested\nstartup:false:true\n");
+	expect(readFileSync(trustFile, "utf8")).toBe(beforeTrust);
+	first.send("/trusted-reload-command before\r");
+	await first.rendered(/Project command: before|answer-\/trusted-reload-command before/);
+	expect(first.output()).toContain("Project command: before");
 	first.send("\x1b[200~/reload\x1b[201~\r");
 	await first.rendered("Native reload question");
 	await first.disconnect();
-	expect(readFileSync(events, "utf8")).toBe("startup:false\nreload:true\n");
+	expect(readFileSync(events, "utf8")).toBe("session-only trust requested\nstartup:false:true\nreload:true:true\n");
 	const second = terminal(f, f.path, activeSessionId);
 	await second.rendered("Native reload question");
 	second.send("\r");
 	await second.rendered("Reload answer accepted");
 	await second.rendered("Reloaded keybindings");
+	second.send("/trusted-reload-command after\r");
+	await second.rendered(/Project command: after|answer-\/trusted-reload-command after/);
+	expect(second.output()).toContain("Project command: after");
+	expect(trust.get(project)).toBeNull();
+	expect(readFileSync(trustFile, "utf8")).toBe(beforeTrust);
 	second.send("editor-restored\r");
 	await second.rendered("answer-editor-restored");
 	second.send("\x1b[200~/quit\x1b[201~\r");
@@ -2632,7 +2895,7 @@ it("keeps one native interface through reload, disconnect and reattach", async (
 	await f.send({ type: "prompt", activeSessionId, message: "/reload-detached-ask" });
 	await f.send({ type: "wait_for_idle", activeSessionId });
 	expect(readFileSync(events, "utf8")).toBe(
-		"startup:false\nreload:true\nanswer:Finish reload\ndetached:false:false\n",
+		"session-only trust requested\nstartup:false:true\nreload:true:true\nanswer:Finish reload\ndetached:false:false\n",
 	);
 });
 
@@ -2884,14 +3147,15 @@ it.for(["/new", "/clone"])("routes Escape to the %s veto instead of stopping a h
 	expect(f.calls).toEqual(["saved", "split", "after veto"]);
 });
 
-it("cancels only the move veto when its window is lost", async (ctx) => {
+it.for(["/new", "/clone"] as const)("cancels only the move veto when its window is lost: %s", async (command, ctx) => {
 	const f = await fixture(ctx, { vetoQuestion: true });
 	const ui = terminal(f, f.path);
 	await ui.rendered("answer-saved");
 	ui.send("/fixture-waiting-question\r");
 	await ui.rendered("Independent question scheduled");
-	ui.send("/new\r");
-	await ui.rendered("Veto witness");
+	ui.send(`${command}\r`);
+	await ui.rendered(/Veto witness|Session replacement is not available/);
+	expect(ui.output()).toContain("Veto witness");
 	f.releaseBeforeStart.resolve();
 	await ui.rendered("Not part of the move");
 	await ui.disconnect();
@@ -4023,6 +4287,121 @@ it("keeps a reading window through a burst and drops only a window above the out
 	await reconnected.rendered("stream-first stream-last");
 	expect(await f.send({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: f.activeSessionId, workerPid: f.root.workerPid }],
+	});
+});
+
+it("detaches only the window whose real socket stops reading", async (ctx) => {
+	const f = await fixture(ctx);
+	const fragmentSize = 512 * 1024;
+	const marker = "\x1b]0;fixture burst complete\x07";
+	writeFileSync(
+		join(f.env[ENV_AGENT_DIR], "extensions", "socket-burst.js"),
+		`const fragment = "x".repeat(${fragmentSize});
+		export default (pi) => pi.registerCommand("prepare-socket-burst", { handler: (_args, ctx) => {
+			ctx.ui.setWidget("socket-burst", (tui) => {
+				ctx.ui.onTerminalInput((data) => {
+					if (data !== "burst packet") return;
+					tui.terminal.write(fragment);
+					tui.terminal.write(${JSON.stringify(marker)});
+					return { consume: true };
+				});
+				return { render: () => ["Socket burst ready"], invalidate() {} };
+			});
+		} });`,
+	);
+	const root = (await f.send({ type: "restart", activeSessionId: f.activeSessionId })) as Descriptor & {
+		workerPid: number;
+	};
+	const peer = (await f.send({
+		type: "create",
+		cwd: f.dir,
+		model: "local/echo",
+		message: "peer seed",
+	})) as Descriptor & {
+		workerPid: number;
+	};
+	await f.send({ type: "wait_for_idle", activeSessionId: peer.activeSessionId });
+	const peerClient = await f.connect();
+	const peerWindow = await attach(peerClient, peer.activeSessionId, f.locations);
+	await wirePaint(peerClient, "answer-peer seed");
+	const window = await f.connect();
+	const writes = vi.spyOn(Socket.prototype, "write");
+	let output: Socket;
+	let binding: Awaited<ReturnType<typeof attach>>;
+	try {
+		binding = await attach(window, root.activeSessionId, f.locations);
+		const index = writes.mock.calls.findIndex(
+			([line]) =>
+				typeof line === "string" && line.includes('"type":"terminal_reserved"') && line.includes(binding.bindingId),
+		);
+		const socket = writes.mock.contexts[index];
+		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment output socket");
+		output = socket;
+	} finally {
+		writes.mockRestore();
+	}
+	await wirePaint(window, "answer-saved");
+	wireType(window, binding.bindingId, "/prepare-socket-burst");
+	await wirePaint(window, "Socket burst ready");
+	const worker = f.workers.get(root.workerPid)!;
+	const stopped = Promise.withResolvers<void>();
+	const sent = worker.send.bind(worker);
+	const send = vi.spyOn(worker, "send").mockImplementation((frame, ...args) => {
+		const result = Reflect.apply(sent, worker, [frame, ...args]);
+		const request = frame as WorkerRequest;
+		if (request.command?.type === "detach" && request.command.bindingId === binding.bindingId) stopped.resolve();
+		return result;
+	});
+	const markerBytes = Buffer.from(marker).toString("base64");
+	let packet = Promise.withResolvers<void>();
+	const onMessage = (frame: WorkerOutbound) => {
+		if (frame.type === "terminal_output" && frame.bindingId === binding.bindingId && frame.bytes === markerBytes)
+			packet.resolve();
+	};
+	worker.on("message", onMessage);
+	window.pause();
+	let peakQueued = 0;
+	try {
+		const packetLimit = Math.ceil((TERMINAL_BACKLOG_BYTES + 8 * 1024 * 1024) / (fragmentSize * (4 / 3)));
+		for (let i = 0; i < packetLimit && !output.writableEnded; i++) {
+			packet = Promise.withResolvers<void>();
+			window.sendFrame({
+				type: "terminal_input",
+				bindingId: binding.bindingId,
+				bytes: [Buffer.from("burst packet").toString("base64")],
+			});
+			await whileWorkersLive(Promise.race([packet.promise, stopped.promise]), "socket burst packet", worker);
+			peakQueued = Math.max(peakQueued, output.writableLength);
+		}
+		expect(peakQueued).toBeGreaterThan(TERMINAL_BACKLOG_BYTES - 2 * fragmentSize);
+		expect(output.writableEnded).toBe(true);
+		await expect(
+			f.send({ type: "prompt", activeSessionId: root.activeSessionId, message: "slow worker still answers" }),
+		).resolves.toBeDefined();
+		expect(await f.wait()).toEqual({ text: "answer-slow worker still answers" });
+		wireType(peerClient, peerWindow.bindingId, "other window still answers");
+		await wirePaint(peerClient, "answer-other window still answers");
+	} finally {
+		send.mockRestore();
+		worker.off("message", onMessage);
+	}
+	window.resume();
+	for (;;) {
+		const frame = (await window.read()) as { type?: string; bindingId?: string; reason?: string };
+		if (frame.type !== "terminal_closed") continue;
+		expect(frame).toMatchObject({
+			bindingId: binding.bindingId,
+			reason: expect.stringMatching(/64 MiB.*session still runs/i),
+		});
+		break;
+	}
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: expect.arrayContaining(
+			[
+				{ activeSessionId: root.activeSessionId, workerPid: root.workerPid, state: "running" },
+				{ activeSessionId: peer.activeSessionId, workerPid: peer.workerPid, state: "running" },
+			].map((session) => expect.objectContaining(session)),
+		),
 	});
 });
 

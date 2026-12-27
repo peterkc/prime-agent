@@ -1,0 +1,1 @@
+- Added regression coverage for attached windows, and corrected the README on which questions survive a failed session move.

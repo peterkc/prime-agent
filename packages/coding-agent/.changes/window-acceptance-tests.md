@@ -1,0 +1,1 @@
+- Added regression coverage for a failed queue restore and for a parallel tool's result after a notice change.
