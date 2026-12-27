@@ -414,6 +414,17 @@ export function getSessionArtifactPathForFile(sessionFile: string, sessionId?: s
 	return getSessionArtifactPath(dirname(sessionFile), sessionId ?? basename(sessionFile).replace(/\.jsonl$/, ""));
 }
 
+/**
+ * The folder a delete of this session may remove. Undefined when the file name does not lead to a folder directly
+ * in `session-artifacts`: ".jsonl" and "..jsonl" lead to that folder itself, "...jsonl" to its parent.
+ */
+export function getDeletableSessionArtifactPath(sessionFile: string): string | undefined {
+	const artifacts = getSessionArtifactPathForFile(sessionFile);
+	// Windows can drop a trailing dot or space, which would lead to another folder.
+	if (process.platform === "win32" && /[. ]$/.test(artifacts)) return undefined;
+	return dirname(artifacts) === getSessionArtifactsRoot(dirname(sessionFile)) ? artifacts : undefined;
+}
+
 function assertRotationHeaderBeforeWrite(path: string): void {
 	if (!existsSync(path)) return;
 	let header: SessionHeader;

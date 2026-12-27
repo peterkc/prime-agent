@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rename, rm, unlink } from "node:fs/promises";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { spawnSyncHidden } from "../utils/child-process.js";
 import {
 	acquireSessionLease,
@@ -11,7 +11,7 @@ import {
 	SESSION_LEASES_ENABLED_ENV,
 	type SessionLease,
 } from "./session-lease.js";
-import { getSessionArtifactPathForFile, type SessionHeader } from "./session-manager.js";
+import { getDeletableSessionArtifactPath, type SessionHeader } from "./session-manager.js";
 import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotation-state.js";
 import {
 	assertSessionArchiveOwnerAvailable,
@@ -103,8 +103,9 @@ export function acquireSessionDeleteLeases(sessionPath: string, agentDir: string
 	};
 	try {
 		acquire(sessionPath, true);
-		if (basename(sessionPath).replace(/\.jsonl$/, "")) {
-			for (const path of sessionArtifactFiles(getSessionArtifactPathForFile(sessionPath), agentDir))
+		const artifacts = getDeletableSessionArtifactPath(sessionPath);
+		if (artifacts) {
+			for (const path of sessionArtifactFiles(artifacts, agentDir))
 				acquire(path, leaseSessionPath(path).endsWith(".jsonl"));
 		}
 		return { release };
@@ -127,9 +128,8 @@ export interface DeleteSessionFileOptions {
  * Only invoked on delete, never on deactivation.
  */
 export async function deleteSessionArtifacts(sessionPath: string): Promise<void> {
-	// A degenerate name (".jsonl") would resolve to the artifacts root itself.
-	if (!basename(sessionPath).replace(/\.jsonl$/, "")) return;
-	const artifacts = getSessionArtifactPathForFile(sessionPath);
+	const artifacts = getDeletableSessionArtifactPath(sessionPath);
+	if (!artifacts) return;
 	// Move the folder away first: a scheduled-jobs lock taken in it during a recursive remove makes the remove fail.
 	// The new name is short, because a longer one than the folder's own can exceed the file system's limit.
 	const removed = join(dirname(artifacts), `${DELETED_ARTIFACTS_PREFIX}${randomUUID()}`);

@@ -799,6 +799,26 @@ describe("mesh enrollment", () => {
 		}
 	});
 
+	it("keeps the children of other sessions when a session file is named ..jsonl (#695)", async () => {
+		const f = await deletionFixture();
+		const sessionPath = join(dirname(f.sessionFile), "..jsonl");
+		writeFileSync(sessionPath, readFileSync(f.sessionFile, "utf8").replaceAll(f.sessionId, "dot-session"));
+		f.remove.mockImplementation(async (path) => {
+			const result = await deleteSessionFile(path);
+			rmSync(f.child.path); // The child is moved away during the delete.
+			return result;
+		});
+		try {
+			expect(await f.supervisor.handleCommand({}, { type: "delete_saved_session", sessionPath })).toMatchObject({
+				data: { ok: true },
+			});
+			expect(existsSync(sessionPath)).toBe(false);
+			expect([f.sessionId, f.child.id].map(f.enrolled)).toEqual([true, true]);
+		} finally {
+			await f.supervisor.cleanupSupervisorResources();
+		}
+	});
+
 	it("peterkc/prime-agent#560 keeps a missing child whose enrollment was unreadable before the delete", async () => {
 		const f = await deletionFixture();
 		const record = enrollmentPath(f.meshRoot, f.child.id);
