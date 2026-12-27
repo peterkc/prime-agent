@@ -3,7 +3,7 @@
 // server entry run against stub `launchctl` and `ps` commands.
 
 import type { ChildProcess } from "node:child_process";
-import { readFileSync, watch, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { basename, join } from "node:path";
 import { whileWorkersLive } from "./wire.ts";
@@ -23,9 +23,11 @@ const ask = async (from, message) =>
 // Left open: the test fails its waits when it closes without a "bye", so this process or its service died.
 request(url, { method: "POST" }).on("error", () => {}).end(JSON.stringify({ from: "alive", pid: process.pid }));
 let leaving = false;
+// A notification, such as a cancel, reaches the test before the "bye" does.
+let notified = Promise.resolve();
 const leave = (code) => {
 	leaving = true;
-	return ask("bye").finally(() => process.exit(code));
+	return notified.then(() => ask("bye")).finally(() => process.exit(code));
 };
 // SIGTERM is how the client ends the process group.
 process.on("SIGTERM", () => leave(143));
@@ -34,7 +36,9 @@ child?.on("exit", (_code, signal) => {
 });
 createInterface({ input: process.stdin }).on("line", async (line) => {
 	const message = JSON.parse(line);
-	const answer = await ask("client", message);
+	const asked = ask("client", message);
+	if (message.id === undefined) notified = asked.catch(() => {});
+	const answer = await asked;
 	if (answer.exit !== undefined) {
 		process.stderr.write(answer.exit);
 		return leave(1);
@@ -70,6 +74,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	if (method !== "events/poll") return fail(-32601);
 	const state = JSON.parse(readFileSync(process.env.EVENTS_STATE, "utf8"));
 	const { label, pid } = params.arguments;
+	if (label !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(label)) return fail(-32602);
 	const now = label === undefined ? (state.processes[pid] ?? null) : (state.labels[label] ?? null);
 	if (now === "exit") process.exit(1);
 	const seen = params.cursor ? JSON.parse(params.cursor) : undefined;
@@ -85,6 +90,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 `;
 
 const LAUNCHCTL = `
+require("node:fs").appendFileSync(process.env.EVENTS_STATE + ".launchctl", process.argv[3] + "\\n");
 const state = JSON.parse(require("node:fs").readFileSync(process.env.EVENTS_STATE, "utf8"));
 const value = state.labels[process.argv[3].split("/").at(-1)];
 if (value === undefined) process.exit(113);
@@ -136,6 +142,9 @@ export interface ModelRequest {
 
 /** One held `events/poll` request. */
 export interface PollRequest {
+	/** Process ID of the relay that holds it, and the request's ID there. */
+	pid: number;
+	id: number;
 	cursor: unknown;
 	arguments: Record<string, unknown>;
 	/** Let the server answer it. */
@@ -152,7 +161,7 @@ interface Wire {
 	message: {
 		id?: number;
 		method?: string;
-		params?: { cursor?: unknown; arguments?: Record<string, unknown> };
+		params?: { cursor?: unknown; arguments?: Record<string, unknown>; requestId?: number };
 		result?: { cursor?: unknown; events?: unknown[] };
 		error?: { code: number };
 	};
@@ -170,6 +179,13 @@ export function eventsRig(options: {
 	died.promise.catch(() => {});
 	/** Relays that are meant to end. */
 	const left = new Set<number>();
+	/** Resolved by each relay's "bye". */
+	const departures = new Map<number, PromiseWithResolvers<void>>();
+	const departure = (pid: number) => {
+		const found = departures.get(pid) ?? Promise.withResolvers<void>();
+		departures.set(pid, found);
+		return found;
+	};
 	/** Once resolved, `agent_settled` handlers are answered as they arrive. */
 	const release = Promise.withResolvers<void>();
 	/** A wait that fails when a worker or a server it depends on is gone; rows run without a time limit. */
@@ -195,6 +211,7 @@ export function eventsRig(options: {
 	};
 	let auto = false;
 	let calls = 0;
+	const conversations: string[][] = [];
 
 	function write() {
 		writeFileSync(statePath, JSON.stringify(state));
@@ -217,8 +234,10 @@ export function eventsRig(options: {
 		response: ServerResponse,
 	) {
 		const last = payload.messages.at(-1)!;
-		const text =
-			typeof last.content === "string" ? last.content : last.content.map((part) => part.text ?? "").join("");
+		const textOf = ({ content }: Message) =>
+			typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join("");
+		const text = textOf(last);
+		conversations.push(payload.messages.map(textOf));
 		const request: ModelRequest = {
 			role: last.role,
 			text,
@@ -247,6 +266,7 @@ export function eventsRig(options: {
 		}
 		if (body.from === "bye") {
 			left.add(body.pid);
+			departure(body.pid).resolve();
 			response.end("{}");
 			return;
 		}
@@ -259,6 +279,8 @@ export function eventsRig(options: {
 		if (from === "server" || message.id === undefined) return answer({});
 		if (message.method === "events/poll") {
 			polls.push({
+				pid: body.pid,
+				id: message.id,
 				cursor: message.params?.cursor,
 				arguments: message.params?.arguments ?? {},
 				forward: () => answer({}),
@@ -386,11 +408,20 @@ export function eventsRig(options: {
 			edit(state);
 			write();
 		},
+		/** Text of every message in each model request so far. */
+		conversations,
 		/** The last cursor a relayed server replied with. */
 		lastCursor: () =>
 			wire.findLast((line) => line.from === "server" && line.message.result?.cursor !== undefined)?.message.result
 				?.cursor,
 		serverPid: () => wire.at(-1)!.pid,
+		/** Resolves once the relay at `pid` has said "bye" and is ending. */
+		gone: (pid: number) => Promise.race([departure(pid).promise, died.promise]),
+		/** The targets the `launchctl` stand-in was run for. */
+		launchctlRuns: () =>
+			existsSync(`${statePath}.launchctl`)
+				? readFileSync(`${statePath}.launchctl`, "utf8").split("\n").filter(Boolean)
+				: [],
 		/** Kill a relay as part of the test, so its end fails no wait. */
 		kill(pid: number) {
 			left.add(pid);
