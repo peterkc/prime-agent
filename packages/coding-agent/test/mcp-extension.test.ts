@@ -1389,7 +1389,9 @@ describe("MCP event watches", () => {
 		const docs = eventsServer();
 		const session = await open({ docs });
 		const started = session.watch("start", session.key());
-		await (await docs.polls.next()).reply({ events: [occurrence(1)], cursor: "c2", hasMore: true });
+		const poll = await docs.polls.next();
+		const before = docs.methods.length;
+		await poll.reply({ events: [occurrence(1)], cursor: "c2", hasMore: true });
 		const result = await started;
 		expect(result).toMatch(/has ended. hasMore: true/);
 		expect(result).toContain("<mcp_event_data>");
@@ -1397,12 +1399,14 @@ describe("MCP event watches", () => {
 		await vi.advanceTimersByTimeAsync(120_000);
 		expect(docs.polls.items).toEqual([]);
 		expect(session.sent).toEqual([]);
+		expect(docs.methods.slice(before).filter((method) => method.startsWith("events/"))).toEqual([]);
 
 		const again = session.watch("start", session.key());
 		const second = await docs.polls.next();
 		expect(second.params.cursor).toBe("c2");
 		await second.reply({ events: [occurrence(2)], cursor: "c3" });
 		expect(await again).toMatch(/has ended. hasMore: false/);
+		expect(outsideData(await again)).toMatchObject({ events: [occurrence(2)] });
 		expect(session.sent).toEqual([]);
 		expect((await activate(session, docs)).params.cursor).toBe("c3");
 	});
@@ -1790,32 +1794,64 @@ describe("MCP event watches", () => {
 			"active",
 		]);
 		expect(docs.polls.items).toEqual([]);
+
+		// Each active watch reports once and sends nothing more, although its server has more.
+		await vi.advanceTimersByTimeAsync(5_000);
+		for (const poll of [await docs.polls.next(), await docs.polls.next()]) {
+			await poll.reply({ events: [occurrence(1)], hasMore: true });
+		}
+		const before = docs.methods.length;
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(docs.methods.slice(before).filter((method) => method.startsWith("events/"))).toEqual([]);
+		expect(session.sent.map((message) => (outsideData(message.content) as { arguments: unknown }).arguments)).toEqual(
+			[{ pid: 1, label: "a" }, { pid: 2 }],
+		);
 	});
 
-	it("keeps a stopped watch's late reply away from its successor, and stop forgets the cursor", async () => {
+	it("gives a held first reply's event to the first start only", async () => {
 		const docs = eventsServer();
 		const session = await open({ docs });
-		const retired = session.watch("start", session.key()).catch((error: Error) => error.message);
-		const held = await docs.polls.next();
-		expect(await session.watch("stop", session.key())).toContain("stopped");
-		const successor = session.watch("start", session.key());
-		const next = await docs.polls.next();
-		await held.reply({ events: [occurrence("retired")], cursor: "retired" });
-		expect(await retired).toContain("ended before its first reply");
-		await next.reply({ cursor: "b1" });
-		expect(await successor).toContain("active");
-		expect((await pollAfter(docs, 5_000)).params.cursor).toBe("b1");
+		const started = session.watch("start", session.key({ pid: 1, label: "a" }));
+		const first = await docs.polls.next();
+		const duplicate = await session.watch("start", session.key({ label: "a", pid: 1 }));
+		expect(duplicate).toContain("already starting");
+		await first.reply({ events: [occurrence("held")] });
+		expect(outsideData(await started)).toMatchObject({ events: [occurrence("held")] });
+		expect(duplicate).not.toContain("held");
 		expect(session.sent).toEqual([]);
-
-		await session.watch("stop", session.key());
-		await vi.advanceTimersByTimeAsync(120_000);
-		expect(docs.polls.items).toEqual([]);
-		expect((await activate(session, docs)).params.cursor).toBeNull();
-		// Stop also forgets the cursor that a report kept.
-		await (await pollAfter(docs, 5_000)).reply({ events: [occurrence(1)], cursor: "kept" });
-		await session.watch("stop", session.key());
-		expect((await activate(session, docs)).params.cursor).toBeNull();
 	});
+
+	it.each(["while its successor is starting", "after its successor accepted a cursor"])(
+		"keeps a stopped watch's late reply away from its successor %s, and stop forgets the cursor",
+		async (when) => {
+			const docs = eventsServer();
+			const session = await open({ docs });
+			const retired = session.watch("start", session.key()).catch((error: Error) => error.message);
+			const held = await docs.polls.next();
+			expect(await session.watch("stop", session.key())).toContain("stopped");
+			const successor = session.watch("start", session.key());
+			const next = await docs.polls.next();
+			const release = () => held.reply({ events: [occurrence("retired")], cursor: "retired" });
+			if (when === "while its successor is starting") await release();
+			await next.reply({ cursor: "b1" });
+			expect(await successor).toContain("active");
+			if (when === "after its successor accepted a cursor") await release();
+			const stopped = await retired;
+			expect(stopped).toContain("ended before its first reply");
+			expect(stopped).not.toMatch(/retired|mcp_event_data/);
+			expect((await pollAfter(docs, 5_000)).params.cursor).toBe("b1");
+			expect(session.sent).toEqual([]);
+
+			await session.watch("stop", session.key());
+			await vi.advanceTimersByTimeAsync(120_000);
+			expect(docs.polls.items).toEqual([]);
+			expect((await activate(session, docs)).params.cursor).toBeNull();
+			// Stop also forgets the cursor that a report kept.
+			await (await pollAfter(docs, 5_000)).reply({ events: [occurrence(1)], cursor: "kept" });
+			await session.watch("stop", session.key());
+			expect((await activate(session, docs)).params.cursor).toBeNull();
+		},
+	);
 
 	it("reports a lost connection once, and only an explicit start resumes from the kept cursor", async () => {
 		const docs = eventsServer();
@@ -2060,10 +2096,12 @@ describe("MCP event watches", () => {
 		const session = await open({ docs });
 		await activate(session, docs);
 		options.capability = false;
+		const before = docs.methods.length;
 		await session.mcp("reconnect docs");
 		expect(session.available()).toBe(false);
 		await expect(session.watch("start", session.key())).rejects.toThrow("cannot watch");
 		await vi.advanceTimersByTimeAsync(120_000);
+		expect(docs.methods.slice(before).filter((method) => method.startsWith("events/"))).toEqual([]);
 		expect(docs.polls.items).toEqual([]);
 		expect(session.sent).toEqual([]);
 	});
