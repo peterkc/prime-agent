@@ -543,6 +543,31 @@ function isOfflineModeEnabled(): boolean {
 /** How long a failed models.json discovery is skipped for the same settings and key. */
 const DISCOVERY_RETRY_DELAY_MS = 30_000;
 
+type DiscoveryRequest = {
+	provider: string;
+	baseUrl: string;
+	settings: string;
+	fingerprint: string;
+	headers: Record<string, string>;
+};
+type DiscoveryResult = ReturnType<typeof parseDiscoveredModels>;
+
+async function fetchDiscoveredModels({ baseUrl, headers }: DiscoveryRequest): Promise<DiscoveryResult> {
+	let failure = "network or timeout";
+	try {
+		const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, {
+			headers,
+			signal: AbortSignal.timeout(5_000),
+		});
+		failure = `HTTP ${response.status}`;
+		if (!response.ok) return { ok: false, kind: failure };
+		failure = "invalid JSON";
+		return parseDiscoveredModels(await response.json());
+	} catch {
+		return { ok: false, kind: failure };
+	}
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -1153,74 +1178,67 @@ export class ModelRegistry {
 		}
 	}
 
+	/** A named refresh ignores a recorded failure: its caller needs this provider now. */
 	private async refreshDiscoveredModels(targetProvider?: string): Promise<void> {
 		if (isOfflineModeEnabled()) return;
-		const targets = [...this.discoveryConfigs].filter(
-			([provider]) => targetProvider === undefined || provider === targetProvider,
-		);
-		await Promise.all(targets.map(([provider, config]) => this.discoverProviderModels(provider, config)));
+		const requests: DiscoveryRequest[] = [];
+		for (const [provider, config] of [...this.discoveryConfigs]) {
+			if (targetProvider !== undefined && provider !== targetProvider) continue;
+			try {
+				const request = await this.discoveryFingerprint(provider, config);
+				const cached = this.discoveryCache.get(provider);
+				if (cached?.fingerprint === request.fingerprint && Date.now() - cached.refreshedAt < 300_000) continue;
+				const failed = this.discoveryFailures.get(provider);
+				if (
+					targetProvider === undefined &&
+					failed?.fingerprint === request.fingerprint &&
+					Date.now() - failed.failedAt < DISCOVERY_RETRY_DELAY_MS
+				)
+					continue;
+				if (cached?.fingerprint !== request.fingerprint) {
+					this.discoveryCache.delete(provider);
+					this.reloadModelsAfterCatalogChange();
+				}
+				requests.push({ provider, baseUrl: config.baseUrl!, ...request });
+			} catch {
+				this.dropUnresolvedDiscovery(provider);
+			}
+		}
+		// Only the requests overlap. Key and header commands block the process, so none may run while a time limit counts.
+		const responses = await Promise.all(requests.map(fetchDiscoveredModels));
+		for (const [index, request] of requests.entries()) await this.storeDiscoveryResult(request, responses[index]);
 	}
 
-	private async discoverProviderModels(provider: string, config: Static<typeof ProviderConfigSchema>): Promise<void> {
-		let failure = "auth resolution";
+	private async storeDiscoveryResult(request: DiscoveryRequest, parsed: DiscoveryResult): Promise<void> {
+		const { provider, settings, fingerprint } = request;
 		try {
-			const request = await this.discoveryFingerprint(provider, config);
-			const cached = this.discoveryCache.get(provider);
-			if (cached?.fingerprint === request.fingerprint && Date.now() - cached.refreshedAt < 300_000) return;
-			const failed = this.discoveryFailures.get(provider);
-			if (failed?.fingerprint === request.fingerprint && Date.now() - failed.failedAt < DISCOVERY_RETRY_DELAY_MS)
-				return;
-			if (cached?.fingerprint !== request.fingerprint) {
-				this.discoveryCache.delete(provider);
-				this.reloadModelsAfterCatalogChange();
-			}
-			let parsed: ReturnType<typeof parseDiscoveredModels>;
-			try {
-				failure = "network or timeout";
-				const response = await fetch(`${config.baseUrl!.replace(/\/+$/, "")}/models`, {
-					headers: request.headers,
-					signal: AbortSignal.timeout(5_000),
-				});
-				failure = `HTTP ${response.status}`;
-				if (!response.ok) throw new Error(failure);
-				failure = "invalid JSON";
-				parsed = parseDiscoveredModels(await response.json());
-			} catch {
-				parsed = { ok: false, kind: failure };
-			}
 			// Neither an auth rotation nor a config reload may publish an old response.
-			failure = "auth resolution";
 			const current = this.discoveryConfigs.get(provider);
-			if (!current || (await this.discoveryFingerprint(provider, current)).fingerprint !== request.fingerprint) {
-				if (this.discoveryCache.get(provider)?.fingerprint === request.fingerprint)
-					this.discoveryCache.delete(provider);
+			if (!current || (await this.discoveryFingerprint(provider, current)).fingerprint !== fingerprint) {
+				if (this.discoveryCache.get(provider)?.fingerprint === fingerprint) this.discoveryCache.delete(provider);
 				this.reloadModelsAfterCatalogChange();
 				return;
 			}
-			if (!parsed.ok) {
-				failure = parsed.kind;
-				this.discoveryFailures.set(provider, { fingerprint: request.fingerprint, failedAt: Date.now() });
-				throw new Error(failure);
-			}
-			this.discoveryFailures.delete(provider);
-			this.discoveryCache.set(provider, {
-				settings: request.settings,
-				fingerprint: request.fingerprint,
-				models: parsed.models,
-				refreshedAt: Date.now(),
-			});
-			this.reloadModelsAfterCatalogChange();
-			if (parsed.invalidFields)
-				console.warn(
-					`Provider ${provider}: model discovery ignored ${parsed.invalidFields} invalid metadata fields`,
-				);
 		} catch {
-			if (failure === "auth resolution") {
-				this.discoveryCache.delete(provider);
-				this.reloadModelsAfterCatalogChange();
-			}
-			console.warn(`Provider ${provider}: model discovery failed (${failure})`);
+			this.dropUnresolvedDiscovery(provider);
+			return;
 		}
+		if (!parsed.ok) {
+			this.discoveryFailures.set(provider, { fingerprint, failedAt: Date.now() });
+			console.warn(`Provider ${provider}: model discovery failed (${parsed.kind})`);
+			return;
+		}
+		this.discoveryFailures.delete(provider);
+		this.discoveryCache.set(provider, { settings, fingerprint, models: parsed.models, refreshedAt: Date.now() });
+		this.reloadModelsAfterCatalogChange();
+		if (parsed.invalidFields)
+			console.warn(`Provider ${provider}: model discovery ignored ${parsed.invalidFields} invalid metadata fields`);
+	}
+
+	private dropUnresolvedDiscovery(provider: string): void {
+		this.discoveryCache.delete(provider);
+		this.reloadModelsAfterCatalogChange();
+		console.warn(`Provider ${provider}: model discovery failed (auth resolution)`);
 	}
 
 	private scheduleCatalogRefresh(): Promise<void> {
