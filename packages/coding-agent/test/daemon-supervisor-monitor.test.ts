@@ -69,7 +69,7 @@ const workerLaunchTestState = vi.hoisted(() => ({
 	forceMissingProcessStartId: false,
 	fixtureMode: "worker" as "worker" | "close-gate" | "rollback-gate" | "successful-gate",
 	gateMarkerPath: "",
-	groupMember: undefined as { port: number; stderr: "ignore" | 2 } | undefined,
+	groupMemberPort: 0,
 	tsxCliPath: "",
 	cliEntrypoint: "",
 	spawnFailureCode: undefined as string | undefined,
@@ -139,11 +139,11 @@ vi.mock("../src/cli/subprocess-launch.js", async (importOriginal) => {
 			}
 			if (workerLaunchTestState.fixtureMode === "successful-gate") {
 				const markerPath = JSON.stringify(workerLaunchTestState.gateMarkerPath);
-				// A second process in the worker's group. Its connection closes when it ends, and it ends with the connection.
-				const { port, stderr } = workerLaunchTestState.groupMember ?? {};
+				// A second process in the worker's group that holds its stderr. It ends when its connection closes.
+				const port = workerLaunchTestState.groupMemberPort;
 				const member = `require("node:net").connect(${port}, "127.0.0.1").on("close", () => process.exit());`;
 				const startMember = port
-					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(member)}], { stdio: ["ignore", "ignore", ${JSON.stringify(stderr)}] });`
+					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(member)}], { stdio: ["ignore", "ignore", 2] });`
 					: "";
 				return {
 					command: process.execPath,
@@ -265,6 +265,7 @@ type LostLaunchWorker = {
 type LostLaunchSupervisor = {
 	launchWorker(command: object, existing?: object): Promise<unknown>;
 	stopWorker(worker: object, removeDescriptor: boolean, force?: boolean, archiveSession?: boolean): Promise<void>;
+	persistWorkerStopTombstone(worker: object, archiveSession: boolean): void;
 	assertRecoveryAllowed: Mock<() => Promise<void>>;
 	deferWorkerRecovery: Mock;
 	finalizeArchivedWorkerStop: Mock;
@@ -441,7 +442,7 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.forceMissingProcessStartId = false;
 		workerLaunchTestState.fixtureMode = "worker";
 		workerLaunchTestState.gateMarkerPath = "";
-		workerLaunchTestState.groupMember = undefined;
+		workerLaunchTestState.groupMemberPort = 0;
 		workerLaunchTestState.tsxCliPath = "";
 		workerLaunchTestState.cliEntrypoint = "";
 		workerLaunchTestState.spawnFailureCode = undefined;
@@ -1091,37 +1092,52 @@ describe("daemon worker supervisor monitoring", () => {
 	);
 
 	it.each([
-		["ends the whole process group when the worker's start ID is known", "ignore"],
-		["does not wait for a process that keeps the stderr of a worker without a start ID", 2],
-	] as const)("%s after its launch loses its registration", async (_name, stderr) => {
-		const server = createServer();
-		const connection = once(server, "connection").then(([socket]) => (socket as Socket).resume());
-		await once(server.listen(0, "127.0.0.1"), "listening");
-		// The second process connects only after the startup gate opened.
-		const harness = createLostLaunchHarness(
-			false,
-			async (worker) => harness.closeRootSession(worker),
-			async () => void (await connection),
-		);
-		workerLaunchTestState.forceMissingProcessStartId = stderr === 2;
-		workerLaunchTestState.groupMember = { port: (server.address() as AddressInfo).port, stderr };
-		// Ends the second process in the end, so that a launch that waits for it fails the assertions and does not hang.
-		const deadline = AbortSignal.timeout(2_000);
-		const released = connection.then((member) => {
-			deadline.addEventListener("abort", () => member.destroy());
-			return once(member, "close");
+		["known", true],
+		["unknown", false],
+	] as const)(
+		"ends the process group of a lost worker at once when its start ID is %s and its stderr stays open",
+		async (_name, startIdKnown) => {
+			const server = createServer();
+			const connection = once(server, "connection").then(([socket]) => (socket as Socket).resume());
+			await once(server.listen(0, "127.0.0.1"), "listening");
+			// The second process connects only after the startup gate opened.
+			const harness = createLostLaunchHarness(
+				false,
+				async (worker) => harness.closeRootSession(worker),
+				async () => void (await connection),
+			);
+			workerLaunchTestState.forceMissingProcessStartId = !startIdKnown;
+			workerLaunchTestState.groupMemberPort = (server.address() as AddressInfo).port;
+			// Ends the second process if the rollback does not, so that the assertions fail instead of a hang.
+			const deadline = AbortSignal.timeout(2_000);
+			const ended = connection.then((member) => {
+				deadline.addEventListener("abort", () => member.destroy());
+				return once(member, "close");
+			});
+			try {
+				await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+				await ended;
+				expect.soft(deadline.aborted).toBe(false);
+				expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+				expect.soft(harness.descriptorFiles()).toEqual([]);
+			} finally {
+				(await connection).destroy();
+				server.close();
+			}
+		},
+	);
+
+	it("stops a lost worker with a known start ID when its stop record cannot be written", async () => {
+		const harness = createLostLaunchHarness(false, async (worker) => {
+			harness.closeRootSession(worker);
+			vi.spyOn(harness.supervisor, "persistWorkerStopTombstone").mockImplementation(() => {
+				throw new Error("disk full");
+			});
 		});
-		try {
-			await expect(harness.launch()).rejects.toThrow("removed while it was starting");
-			if (stderr === "ignore") await released;
-			expect.soft(deadline.aborted).toBe(false);
-			expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
-			expect.soft(harness.descriptorFiles()).toEqual([]);
-		} finally {
-			(await connection).destroy();
-			await released;
-			server.close();
-		}
+		workerLaunchTestState.forceMissingProcessStartId = false;
+		await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+		expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+		expect.soft(harness.descriptorFiles()).toEqual([]);
 	});
 
 	it("leaves an unregistered worker's process alone when another daemon owns the socket", async () => {

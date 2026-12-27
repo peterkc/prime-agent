@@ -4828,11 +4828,8 @@ export class DaemonSupervisor {
 				const exited = child.exitCode !== null || child.signalCode !== null;
 				if (exited && worker.descriptor.stopRequestedAt !== undefined) return;
 				// Nothing else cleans up an unregistered worker, so remove its descriptor, also after a relaunch.
-				// A known start ID proves the process group; without one only the direct child is safe to signal.
 				// Do not wait for "close": a process the worker started can keep its stderr open.
-				const unprovenChild =
-					worker.descriptor.processStartId === undefined ? { child, closed: Promise.resolve() } : undefined;
-				return this.stopWorker(worker, true, true, false, false, unprovenChild);
+				return this.stopWorker(worker, true, true, false, false, { child, closed: Promise.resolve() });
 			};
 			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				let rolledBack = false;
@@ -8729,6 +8726,13 @@ export class DaemonSupervisor {
 		worker.transcriptCaches.clear();
 		worker.snapshotCache.clear();
 		worker.snapshotGenerations?.clear();
+		const signalDirectChildGroup = (signal: NodeJS.Signals) => {
+			const child = directChild?.child;
+			// Until this process reaps its own child, no other process or group can have that pid.
+			if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				signalProcessGroupOrProcess(child.pid, signal);
+			}
+		};
 		const client = worker.client;
 		if (client) {
 			if (worker.descriptor.archiveOnStop || archiveSession) {
@@ -8742,7 +8746,7 @@ export class DaemonSupervisor {
 			client.close();
 			if (worker.client === client) worker.client = undefined;
 		} else if (directChild) {
-			directChild.child.kill("SIGTERM");
+			signalDirectChildGroup("SIGTERM");
 		} else if (this.processIdentity(entryPid, entryStartId) === "current") {
 			signalProcessGroupOrProcess(entryPid, "SIGTERM");
 		}
@@ -8773,7 +8777,8 @@ export class DaemonSupervisor {
 		let sigkillSent = false;
 		if (force && isWorkerProcessAlive()) {
 			if (directChild) {
-				sigkillSent = directChild.child.kill("SIGKILL");
+				signalDirectChildGroup("SIGKILL");
+				sigkillSent = true;
 			} else if (this.processIdentity(entryPid, entryStartId) === "current") {
 				// Recheck without the cache: the pid may have been recycled.
 				signalProcessGroupOrProcess(entryPid, "SIGKILL");
