@@ -969,15 +969,22 @@ export class AgentCronJobStore {
 			result = await withCronJobsStateLocks(pathsToLock, (locked) => {
 				const current = readAll();
 				const { mutation, next, changedSessionIds } = apply(current);
-				for (const sessionId of changedSessionIds) {
-					// A concurrent writer must not make an unlocked path changeable: fail closed.
-					const path = this.sessionArtifactFiles.get(sessionId)!;
-					if (!locked.has(path)) {
-						throw new Error(`Cron jobs state changed concurrently for session ${sessionId}`);
-					}
-					if (this.writeState(path, next.get(sessionId)!)) continue;
+				// A concurrent writer must not make an unlocked path changeable: fail closed, before the first save.
+				const unlocked = changedSessionIds.find(
+					(sessionId) => !locked.has(this.sessionArtifactFiles.get(sessionId)!),
+				);
+				if (unlocked !== undefined) {
+					throw new Error(`Cron jobs state changed concurrently for session ${unlocked}`);
+				}
+				const gainsJob = (sessionId: string) => {
 					const knownIds = new Set(current.get(sessionId)!.jobs.map((job) => job.id));
-					if (next.get(sessionId)!.jobs.some((job) => !knownIds.has(job.id))) {
+					return next.get(sessionId)!.jobs.some((job) => !knownIds.has(job.id));
+				};
+				// Save a moved job in its new session first, so a refused move leaves it in the old one.
+				const gaining = changedSessionIds.filter(gainsJob);
+				for (const sessionId of new Set([...gaining, ...changedSessionIds])) {
+					const written = this.writeState(this.sessionArtifactFiles.get(sessionId)!, next.get(sessionId)!);
+					if (!written && gaining.includes(sessionId)) {
 						throw new Error(`Cannot save a new job for session ${sessionId}: its folder was deleted`);
 					}
 				}

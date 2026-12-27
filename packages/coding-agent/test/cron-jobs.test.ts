@@ -1832,6 +1832,29 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 		expect(existsSync(deleted.folder)).toBe(false);
 	});
 
+	it.each([
+		["before the lock", "changed concurrently"],
+		["during the save", "its folder was deleted"],
+	])("keeps a job in its session when the folder it moves to goes %s", async (moment, error) => {
+		// The old session is registered first, so only the save order protects its job.
+		const { store, deleted: source, kept: target } = fixture();
+		// The target has a job of its own, so the move does not create its folder.
+		await store.createHeartbeat({ ...target.heartbeat, activeSessionId: "other" });
+		const job = await store.createHeartbeat(source.heartbeat);
+		if (moment === "during the save") removeDuringSave(target);
+		else {
+			const mkdir = lockFs.mkdir;
+			vi.spyOn(lockFs, "mkdir").mockImplementationOnce(((path: string, callback: (error: Error | null) => void) => {
+				target.remove();
+				mkdir(path, callback);
+			}) as typeof lockFs.mkdir);
+		}
+		await expect(
+			store.rebindSessionJobs({ ...target.heartbeat, activeSessionId: source.heartbeat.activeSessionId }),
+		).rejects.toThrow(error);
+		expect(store.list()).toMatchObject([{ id: job.id, sessionId: "deleted" }]);
+	});
+
 	it("reports a lock that another process removed, and keeps the job", async () => {
 		const { store, kept } = fixture();
 		const job = await store.createHeartbeat(kept.heartbeat);
