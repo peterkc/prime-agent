@@ -1585,13 +1585,15 @@ it("repaints the same presentation for a new terminal size, color depth and keyb
 	expect(second.bindingId).not.toBe(first.bindingId);
 	const repaint = await whileWorkersLive(wirePaint(second.client, completeWindowRepaint), "profile repaint", worker);
 	expect(repaint).toMatch(/\x1b\[38;2;\d+;\d+;\d+mProfile: 113x33, Kitty true/);
+	// The same sequence is Shift+Enter with Kitty and Alt+Enter in legacy mode.
 	second.client.sendFrame({
 		type: "terminal_input",
 		bindingId: second.bindingId,
-		bytes: [Buffer.from("kitty submits").toString("base64"), Buffer.from("\x1b[13;1:1u").toString("base64")],
+		bytes: ["kitty", "\x1b\r", "submits", "\r"].map((data) => Buffer.from(data).toString("base64")),
 	});
-	await whileWorkersLive(wirePaint(second.client, "answer-kitty submits"), "Kitty Enter submits the draft", worker);
-	expect(await f.wait()).toEqual({ text: "answer-kitty submits" });
+	await whileWorkersLive(wirePaint(second.client, "answer-kitty"), "response after Kitty input", worker);
+	await f.wait();
+	expect(f.calls).toEqual(["saved", "kitty\nsubmits"]);
 });
 
 it("keeps real relay bytes ordered on reconnect and refuses stale and oversized input", async (ctx) => {
@@ -1641,7 +1643,8 @@ it("keeps real relay bytes ordered on reconnect and refuses stale and oversized 
 	input(retired.bindingId, "retired key");
 	input(live.bindingId, `\x1b[200~${"x".repeat(TERMINAL_INPUT_BYTES - 11)}\x1b[201~`);
 	input(live.bindingId, "α ", "β ");
-	input(live.bindingId, "💡", "\r");
+	input(live.bindingId, "💡");
+	input(live.bindingId, "\r");
 	const notices: unknown[] = [];
 	const echoed: string[] = [];
 	for (;;) {
@@ -1658,13 +1661,13 @@ it("keeps real relay bytes ordered on reconnect and refuses stale and oversized 
 		if (text.includes("answer-") && text.includes("💡")) break;
 	}
 	expect(notices).toEqual([expect.objectContaining({ bindingId: live.bindingId, code: "terminal_input_too_large" })]);
-	expect(echoed).toEqual(["\x1b]0;relay:α \x07", "\x1b]0;relay:β \x07", "\x1b]0;relay:💡\x07"]);
 	expect(
 		readFileSync(inputLog, "utf8")
 			.trim()
 			.split("\n")
 			.map((line) => JSON.parse(line)),
 	).toEqual(["α ", "β ", "💡", "\r"]);
+	expect(echoed).toEqual(["\x1b]0;relay:α \x07", "\x1b]0;relay:β \x07", "\x1b]0;relay:💡\x07"]);
 	expect(await f.wait()).toEqual({ text: "answer-α β 💡" });
 });
 
@@ -4250,26 +4253,26 @@ it("can stop a run from a window opened while only a hosted tool is running", as
 	expect(f.calls).toEqual(["saved", "wait-tool"]);
 });
 
-it("keeps a reading window through a burst and drops only a window above the output cap", async (ctx) => {
-	const f = await fixture(ctx);
-	const window = await f.connect();
+async function attachWithOutputSocket(client: Client, activeSessionId: string, locations: Record<string, string>) {
 	const writes = vi.spyOn(Socket.prototype, "write");
-	let attached: Awaited<ReturnType<typeof attach>>;
-	let output: Socket;
 	try {
-		attached = await attach(window, f.activeSessionId, f.locations);
+		const binding = await attach(client, activeSessionId, locations);
 		const reserved = writes.mock.calls.findIndex(
 			([line]) =>
-				typeof line === "string" &&
-				line.includes('"type":"terminal_reserved"') &&
-				line.includes(attached.bindingId),
+				typeof line === "string" && line.includes('"type":"terminal_reserved"') && line.includes(binding.bindingId),
 		);
-		const socket = writes.mock.contexts[reserved];
-		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment output socket");
-		output = socket;
+		const output = writes.mock.contexts[reserved];
+		if (!(output instanceof Socket)) throw new Error("Could not identify the attachment output socket");
+		return { binding, output };
 	} finally {
 		writes.mockRestore();
 	}
+}
+
+it("keeps a reading window through a burst and drops only a window above the output cap", async (ctx) => {
+	const f = await fixture(ctx);
+	const window = await f.connect();
+	const { binding: attached, output } = await attachWithOutputSocket(window, f.activeSessionId, f.locations);
 	promptInWindow(window, attached, f.locations, "burst");
 	await wirePaint(window, "one two three");
 	await f.wait();
@@ -4325,21 +4328,7 @@ it("detaches only the window whose real socket stops reading", async (ctx) => {
 	const peerWindow = await attach(peerClient, peer.activeSessionId, f.locations);
 	await wirePaint(peerClient, "answer-peer seed");
 	const window = await f.connect();
-	const writes = vi.spyOn(Socket.prototype, "write");
-	let output: Socket;
-	let binding: Awaited<ReturnType<typeof attach>>;
-	try {
-		binding = await attach(window, root.activeSessionId, f.locations);
-		const index = writes.mock.calls.findIndex(
-			([line]) =>
-				typeof line === "string" && line.includes('"type":"terminal_reserved"') && line.includes(binding.bindingId),
-		);
-		const socket = writes.mock.contexts[index];
-		if (!(socket instanceof Socket)) throw new Error("Could not identify the attachment output socket");
-		output = socket;
-	} finally {
-		writes.mockRestore();
-	}
+	const { binding, output } = await attachWithOutputSocket(window, root.activeSessionId, f.locations);
 	await wirePaint(window, "answer-saved");
 	wireType(window, binding.bindingId, "/prepare-socket-burst");
 	await wirePaint(window, "Socket burst ready");
