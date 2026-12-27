@@ -117,7 +117,7 @@ class DaemonSupervisorOwnershipLostError extends Error {
 	}
 }
 
-class DaemonShutdownAdmissionError extends Error {
+export class DaemonShutdownAdmissionError extends Error {
 	readonly code = "daemon_shutdown_in_progress" as const;
 
 	constructor(message = "Daemon shutdown is in progress") {

@@ -197,6 +197,7 @@ import {
 } from "./daemon-socket.js";
 import {
 	acquireDaemonSupervisorOwnership,
+	DaemonShutdownAdmissionError,
 	isDaemonShutdownAdmissionActive,
 	waitForDaemonStartupFence,
 } from "./daemon-supervisor-ownership.js";
@@ -1012,6 +1013,9 @@ export class DaemonSupervisor {
 			this.ownsSocketPath = true;
 			this.assertSupervisorServing();
 			restrictDaemonSocketPath(this.socketPath);
+			// A shutdown that began while the environment loaded may have looked for daemons before this one listened.
+			if (await isDaemonShutdownAdmissionActive(this.socketPath)) throw new DaemonShutdownAdmissionError();
+			this.assertSupervisorServing();
 			const ownedSessionFiles = new Set(
 				[...this.workers.values()]
 					.flatMap((worker) => [worker.descriptor.sessionFile, worker.descriptor.createCommand.sessionPath])

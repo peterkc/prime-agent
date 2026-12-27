@@ -26,7 +26,10 @@ import { DaemonClient, getDaemonSocketCloseReason } from "../src/modes/daemon/da
 import { direnvLookup } from "../src/modes/daemon/daemon-environment.js";
 import { type DaemonSocketPathLease, defaultDaemonSocketDir } from "../src/modes/daemon/daemon-socket.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
-import { acquireDaemonSupervisorOwnership } from "../src/modes/daemon/daemon-supervisor-ownership.js";
+import {
+	acquireDaemonShutdownAdmission,
+	acquireDaemonSupervisorOwnership,
+} from "../src/modes/daemon/daemon-supervisor-ownership.js";
 import type { DaemonWorkerDescriptor } from "../src/modes/daemon/daemon-worker-protocol.js";
 import * as childProcesses from "../src/utils/child-process.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -739,6 +742,39 @@ function writeWorkerDescriptor(f: Fixture, pid: number, processStartId: string |
 	writeFileSync(descriptorPath, JSON.stringify(descriptor));
 	return descriptorPath;
 }
+
+it.each([
+	["all daemons", false],
+	["this daemon", false],
+	["another daemon", true],
+] as const)("#573 a shutdown of %s before the listener opens (start finishes: %j)", (target, starts) =>
+	fixture(async (f) => {
+		const socket = { "all daemons": undefined, "this daemon": f.socket, "another daemon": `${f.socket}-other` }[
+			target
+		];
+		const listen = f.internals.listen.bind(f.internals);
+		let admission: Awaited<ReturnType<typeof acquireDaemonShutdownAdmission>> | undefined;
+		vi.spyOn(f.internals, "listen").mockImplementation(async () => {
+			admission = await acquireDaemonShutdownAdmission(socket);
+			await listen();
+		});
+		const ready = f.internals.ready.then(
+			() => true,
+			() => false,
+		);
+		try {
+			const failure = await f.start().then(
+				() => undefined,
+				(error: Error) => error.message,
+			);
+			expect(failure).toBe(starts ? undefined : "Daemon shutdown is in progress");
+			expect(await ready).toBe(starts);
+			expect(existsSync(f.socket)).toBe(starts);
+		} finally {
+			await admission?.release();
+		}
+	}),
+);
 
 it("stops the previous generation on SIGTERM after socket preparation but before descriptor load", () =>
 	fixture(async (f) => {
