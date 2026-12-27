@@ -3348,14 +3348,14 @@ export class AgentSession {
 		if (!this._autonomousState.enabled) {
 			return false;
 		}
-		if (message.stopReason === "error" || message.stopReason === "aborted") {
-			return false;
-		}
-		if (autonomousLimitReason(this._autonomousState)) {
-			// The run is over: hold nothing so the hook can apply the limit.
-			return false;
-		}
-		if (!this._hasUnsettledRlmQuiescenceWork() && !this._hasLiveBackgroundBashHandles()) {
+		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
+		if (
+			message.stopReason === "error" ||
+			message.stopReason === "aborted" ||
+			autonomousLimitReason(this._autonomousState) ||
+			(!this._hasUnsettledRlmQuiescenceWork() && !this._hasLiveBackgroundBashHandles())
+		) {
+			this._clearAutonomousContinuationAwait();
 			return false;
 		}
 		// An active goal's own continuation gate owns the wake-up discipline;
@@ -5469,6 +5469,10 @@ export class AgentSession {
 
 			const compaction = await this._checkCompaction(msg);
 			this._compactionStopNoticeShown = false;
+			// A run that ends with a failed turn skips the continuation hook. Nothing is owed after it.
+			if (compaction !== "retry" && (msg.stopReason === "error" || msg.stopReason === "aborted")) {
+				this._clearAutonomousContinuationAwait();
+			}
 			const recoveringFirstRun = compaction === "retry" && this._rlmSpawnRun?.status === "running";
 			// A scheduled continuation can be stopped before it produces an assistant message.
 			if (recoveringFirstRun) this._recordRlmTurnError(undefined);
@@ -14646,14 +14650,18 @@ export class AgentSession {
 		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
 	}
 
+	/** True when a wait must resume nothing in this session or below it. */
+	private _refusesHeldContinuations(): boolean {
+		return this._sessionInputPumpSuspended || this._disposing || this._disposed;
+	}
+
 	/** True while a continuation is held that the wait with these observations has not tried to resume. */
 	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
 		return (
 			observedHolds !== null &&
-			(this._owesGoalContinuation() || this._autonomousContinuationAwaitsRlmWork) &&
-			!this._disposed &&
-			!this._disposing &&
-			!this._sessionInputPumpSuspended &&
+			(this._owesGoalContinuation() ||
+				(this._autonomousContinuationAwaitsRlmWork && !this._goalOwnsContinuationWakeup())) &&
+			!this._refusesHeldContinuations() &&
 			observedHolds.get(this) !== this._continuationHoldEpoch
 		);
 	}
@@ -14671,7 +14679,7 @@ export class AgentSession {
 				child._owesContinuation(observedHolds) ||
 				child._hasUnsettledRlmQuiescenceWork(
 					includeChildGates,
-					child._sessionInputPumpSuspended ? null : observedHolds,
+					child._refusesHeldContinuations() ? null : observedHolds,
 				),
 		);
 	}
@@ -14695,7 +14703,7 @@ export class AgentSession {
 		mode: "execution" | "collect",
 		oneShot?: RlmQuiescenceOneShotOptions,
 		// Shared with the waits of nested children: don't retry a failed decision for the same
-		// hold, but a resumed turn can create a new hold. A stopped session (null) resumes nothing.
+		// hold, but a resumed turn can create a new hold. Null resumes nothing.
 		sharedHolds: Map<AgentSession, number> | null = new Map(),
 	): Promise<void> {
 		const cancellation = new AbortController();
@@ -14729,7 +14737,7 @@ export class AgentSession {
 					continue;
 				}
 				// Read on each pass: a stop can arrive during the wait.
-				const observedHolds = this._sessionInputPumpSuspended ? null : sharedHolds;
+				const observedHolds = this._refusesHeldContinuations() ? null : sharedHolds;
 				const resume = this._autonomousContinuationResumeTask;
 				if (resume) {
 					// A gate can still admit another turn. The task clears itself before settling.

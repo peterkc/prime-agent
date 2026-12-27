@@ -1097,7 +1097,7 @@ describe("AgentSession goals", () => {
 		}
 	});
 
-	async function heldGoalFixture(rlmDepth = 0) {
+	async function heldGoalFixture(rlmDepth = 0, maxTurns = 2) {
 		const h = await createHarness({ persistSession: true, rlmDepth });
 		const child = await createHarness({ rlmDepth: rlmDepth + 1 });
 		harnesses.push(h, child);
@@ -1118,14 +1118,14 @@ describe("AgentSession goals", () => {
 			await child.session.waitForIdle();
 		};
 		await started.promise;
-		await startConfirmedGoal(h, "finish the artifact", 2, [
+		await startConfirmedGoal(h, "finish the artifact", maxTurns, [
 			fauxAssistantMessage("Waiting for the child."),
 			fauxAssistantMessage("Continued the goal."),
 		]);
 		await h.session.waitForIdle();
 		expect(getAssistantTexts(h)).toContain("Waiting for the child.");
 		expect(h.session.goalState.status).toBe("active");
-		return { h, finishChild };
+		return { h, child, finishChild };
 	}
 
 	it("peterkc/prime-agent#473 resumes a held goal before a one-shot run returns", async () => {
@@ -1133,6 +1133,40 @@ describe("AgentSession goals", () => {
 		await finishChild();
 		await waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
 		expect(getAssistantTexts(h)).toContain("Continued the goal.");
+	});
+
+	it("peterkc/prime-agent#473 resumes a goal that is held twice during one wait", async () => {
+		const { h, child, finishChild } = await heldGoalFixture(0, 3);
+		await finishChild();
+		const started = createDeferred();
+		const release = createDeferred();
+		let childTurn: Promise<unknown> | undefined;
+		child.setResponses([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Finished the second task.");
+			},
+		]);
+		h.setResponses([
+			async () => {
+				childTurn = child.session.promptAndWait("Do another task.", { source: "extension" });
+				await started.promise;
+				return fauxAssistantMessage("Waiting again.");
+			},
+			fauxAssistantMessage("Used the last goal turn."),
+		]);
+		const completion = waitForHeadlessCompletion(h.session, { waitForRlmQuiescence: true, oneShot: {} });
+		try {
+			await started.promise;
+			await h.session.waitForIdle();
+			expect(getAssistantTexts(h).at(-1)).toBe("Waiting again.");
+		} finally {
+			release.resolve();
+			await childTurn;
+			await completion;
+		}
+		expect(getAssistantTexts(h).at(-1)).toBe("Used the last goal turn.");
 	});
 
 	it("peterkc/prime-agent#473 does not resume the held goal of a subagent, whose turns are not counted", async () => {

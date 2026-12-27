@@ -1067,8 +1067,8 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		};
 	}
 
-	async function nestedHoldFixture() {
-		const parent = await createHarness();
+	async function nestedHoldFixture(options: { parent?: Harness; leafStaysBusy?: boolean } = {}) {
+		const parent = options.parent ?? (await createHarness());
 		const child = await createHarness({ rlmDepth: 1, autonomous: { enabled: true, maxContinuations: 1 } });
 		const leaf = await createHarness({ rlmDepth: 2 });
 		harnesses.push(parent, child, leaf);
@@ -1078,8 +1078,8 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		child.setResponses([fauxAssistantMessage("Waiting for the leaf."), fauxAssistantMessage("Continued.")]);
 		await leafTurn.started;
 		await child.session.promptAndWait("Check progress.");
-		await leafTurn.finish();
-		return { parent, child };
+		if (!options.leafStaysBusy) await leafTurn.finish();
+		return { parent, child, leafTurn };
 	}
 
 	it("peterkc/prime-agent#473 drains a retained child's owed continuation after its retained child goes idle", async () => {
@@ -1123,6 +1123,72 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		middle.session.requestAbort({ userStop: true });
 		await waitForHeadlessCompletion(root.session, { waitForRlmQuiescence: true, oneShot: {} });
 		expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+	});
+
+	it.each(["reached its limit", "had a failed turn", "finished after its child"] as const)(
+		"peterkc/prime-agent#473 does not wait for paused input when a held run %s",
+		async (ending) => {
+			const parent = await createHarness({
+				autonomous: {
+					enabled: true,
+					maxTurns: ending === "reached its limit" ? 2 : 5,
+					maxContinuations: 3,
+					gates: { commands: [`"${process.execPath}" -e "process.exit(0)"`] },
+				},
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("worker", child.session);
+			const childTurn = startRetainedTurn(child);
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				async () => {
+					if (ending === "had a failed turn") {
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" });
+					}
+					if (ending === "finished after its child") await childTurn.finish();
+					return fauxAssistantMessage("Last turn.");
+				},
+			]);
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			await parent.session.promptAndWait("Check again.").catch(() => undefined);
+			const pause = parent.session.acquireSessionInputPause();
+			try {
+				await childTurn.finish();
+				await parent.session.waitForRlmQuiescence();
+			} finally {
+				pause.release();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#473 collect does not wait for a paused hold below the collected subagent", async () => {
+		const middle = await createHarness({ rlmDepth: 1 });
+		const root = await createHarness({
+			subagentRuntimeHost: {
+				createRlmSubagentRuntime: async () => ({ session: middle.session }),
+				deleteRlmSubagentRuntime: async () => {},
+			},
+		});
+		harnesses.push(root, middle);
+		middle.setResponses([fauxAssistantMessage("Middle result.")]);
+		root.setResponses([fauxAssistantMessage("Read the middle result.")]);
+		const { rlm_child_id: middleId } = await root.session.runRlmChild("First task.", { name: "middle" });
+		await root.session.waitForRlmQuiescence();
+		const { child, leafTurn } = await nestedHoldFixture({ parent: middle, leafStaysBusy: true });
+		const pause = child.session.acquireSessionInputPause();
+		try {
+			const collected = root.session.collectRlmChildren([middleId], 60_000);
+			await setImmediate();
+			await leafTurn.finish();
+			expect(await collected).toMatchObject({
+				results: [{ status: "done", settled: true, answer_preview: "Middle result." }],
+			});
+			expect(getAssistantTexts(child)).toEqual(["Waiting for the leaf."]);
+		} finally {
+			pause.release();
+		}
 	});
 
 	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
