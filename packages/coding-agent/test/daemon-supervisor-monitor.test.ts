@@ -1032,6 +1032,11 @@ describe("daemon worker supervisor monitoring", () => {
 			supervisor,
 			workers,
 			launch: () => supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing),
+			// Refuses the check in the failure path; a new launch still passes the final check before it.
+			refuseRollbackCheck: (code: Parameters<typeof recoveryDeniedError>[0]) => {
+				if (!relaunch) supervisor.assertRecoveryAllowed.mockResolvedValueOnce(undefined);
+				supervisor.assertRecoveryAllowed.mockRejectedValueOnce(recoveryDeniedError(code));
+			},
 			// As handleWorkerFrame does when the root session closes.
 			closeRootSession: (worker: LostLaunchWorker) => {
 				worker.intentionalStop = true;
@@ -1047,15 +1052,22 @@ describe("daemon worker supervisor monitoring", () => {
 		["a new launch", false, undefined],
 		["a relaunch", true, undefined],
 		["a relaunch that a daemon shutdown cancels", true, "supervisor_recovery_cancelled"],
+		["a new launch whose rollback check a daemon shutdown refuses", false, "rollback"],
+		["a relaunch whose rollback check a daemon shutdown refuses", true, "rollback"],
 	] as const)(
 		"leaves no worker record or process after %s loses its registration",
-		async (_name, relaunch, denied) => {
+		async (_name, relaunch, refusal) => {
+			const denied = refusal ? "supervisor_recovery_cancelled" : undefined;
 			const harness = createLostLaunchHarness(relaunch, async (worker) => {
-				if (!denied) return harness.closeRootSession(worker);
+				if (refusal !== "supervisor_recovery_cancelled") {
+					harness.closeRootSession(worker);
+					if (refusal === "rollback") harness.refuseRollbackCheck("supervisor_recovery_cancelled");
+					return;
+				}
 				// Close the session during the final ownership check, which a daemon shutdown then refuses.
 				harness.supervisor.assertRecoveryAllowed.mockImplementationOnce(async () => {
 					harness.closeRootSession(worker);
-					throw recoveryDeniedError(denied);
+					throw recoveryDeniedError("supervisor_recovery_cancelled");
 				});
 			});
 			await expect(harness.launch()).rejects.toThrow(denied);
@@ -1065,6 +1077,22 @@ describe("daemon worker supervisor monitoring", () => {
 			expect.soft(harness.workers.size).toBe(0);
 		},
 	);
+
+	it("leaves an unregistered worker's process alone when another daemon owns the socket", async () => {
+		const harness = createLostLaunchHarness(true, async (worker) => {
+			harness.closeRootSession(worker);
+			harness.refuseRollbackCheck("supervisor_generation_stale");
+		});
+		const stopWorker = vi.spyOn(harness.supervisor, "stopWorker");
+		try {
+			await expect(harness.launch()).rejects.toThrow("supervisor_generation_stale");
+			expect.soft(stopWorker).not.toHaveBeenCalled();
+		} finally {
+			const closed = waitForCapturedChildClose(harness.child());
+			harness.child().kill("SIGKILL");
+			await closed;
+		}
+	});
 
 	it.each([false, true])(
 		"fails a launch whose worker is being stopped and joins that stop (relaunch: %s)",

@@ -4850,7 +4850,17 @@ export class DaemonSupervisor {
 				}
 				throw error;
 			}
-			await this.assertRecoveryAllowed();
+			try {
+				await this.assertRecoveryAllowed();
+			} catch (recoveryError) {
+				// A shutdown stops registered workers itself, but it cannot find an unregistered one.
+				if (isSupervisorShutdownAdmissionCancelled(recoveryError) && this.workers.get(workerId) !== worker) {
+					await rollBack().catch((cleanupError) =>
+						this.reportCleanupFailure(`cancelled worker launch ${workerId}`, cleanupError),
+					);
+				}
+				throw recoveryError;
+			}
 			const shouldResumeRecovery = existing !== undefined && stillRegisteredForRecovery();
 			await rollBack().catch((stopError) =>
 				this.log(`Could not stop failed worker ${workerId}: ${String(stopError)}`),
