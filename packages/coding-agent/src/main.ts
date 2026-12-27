@@ -619,6 +619,15 @@ export interface MainOptions {
 	agentDirFlag?: string;
 	/** Executable entry points only: keep locations visible outside the startup async scope. */
 	useCliLocationFallback?: boolean;
+	/** Executable integration at the native interactive decision, before selecting a transcript. */
+	interactiveLaunch?: {
+		readonly open?: (launch: {
+			readonly args: Args;
+			readonly cwd: string;
+			readonly locations: ResolvedLocations;
+		}) => Promise<void>;
+		readonly onPlainOptOut?: (option: string) => void;
+	};
 }
 
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
@@ -672,7 +681,16 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	});
 	const bindLocations = options?.useCliLocationFallback ? withCliResolvedLocations : withResolvedLocations;
 	return bindLocations(locations, () =>
-		runMain(args, parsed, cwd, locations, extensionFactories, programResumeToken, offlineMode),
+		runMain(
+			args,
+			parsed,
+			cwd,
+			locations,
+			extensionFactories,
+			programResumeToken,
+			offlineMode,
+			options?.interactiveLaunch,
+		),
 	);
 }
 
@@ -684,6 +702,7 @@ async function runMain(
 	extensionFactories: InlineExtension[],
 	programResumeToken: ReturnType<typeof takeProgramResumeToken>,
 	offlineMode: boolean,
+	interactiveLaunch: MainOptions["interactiveLaunch"],
 ) {
 	const agentDir = locations.agent.path;
 	const startupFolderMessage = getConfigFolderCollisionMessage(cwd, agentDir);
@@ -898,6 +917,22 @@ async function runMain(
 		cwd,
 		startupSettingsManager.getProjectSettings().sessionDir,
 	);
+	const launch =
+		appMode === "interactive" &&
+		!parsed.help &&
+		parsed.listModels === undefined &&
+		!parsed.noSession &&
+		parsed.diagnostics.length === 0 &&
+		!isTruthyEnvFlag(process.env.PI_STARTUP_BENCHMARK)
+			? interactiveLaunch
+			: undefined;
+	const plainOptOut =
+		parsed.plainOnlyOption ?? (sessionLocation.source === "project settings" ? "project sessionDir" : undefined);
+	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
+	else if (launch?.open && parsed.unknownFlags.size === 0) {
+		// A hosted refusal is terminal: never run the native transcript path after opening it.
+		return await launch.open({ args: parsed, cwd, locations });
+	}
 	const sessionDir = sessionLocation.layout === "flat" ? sessionLocation.path : undefined;
 	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
@@ -1100,6 +1135,10 @@ async function runMain(
 		...runtime.takeUnreportedDiagnostics(),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+	// Unknown long options keep the native path. Announce only those it actually recognized.
+	if (launch?.onPlainOptOut && !plainOptOut && !hasRuntimeErrors && parsed.unknownFlags.size > 0) {
+		launch.onPlainOptOut(`--${parsed.unknownFlags.keys().next().value}`);
+	}
 
 	if (parsed.help) {
 		writeDiagnosticsToStderr(startupDiagnostics);

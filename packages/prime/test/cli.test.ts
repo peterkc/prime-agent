@@ -472,6 +472,102 @@ it("reports the stack of a non-daemon startup error", async () => {
 	expect(logged.stack).toContain("at failDuringStartup");
 });
 
+it("AC-36: native startup hands eligible parsed arguments to the host before a plain writer", async () => {
+	const cwd = join(dir, "project");
+	mkdirSync(cwd);
+	vi.spyOn(process, "cwd").mockReturnValue(cwd);
+	vi.stubEnv("PI_AGENT_HOME", join(dir, "product"));
+	vi.stubEnv("PI_STARTUP_BENCHMARK", undefined);
+	const create = vi.spyOn(SessionManager, "create").mockImplementation(() => {
+		throw new Error("Hosted launch reached the plain writer");
+	});
+	const terminal = [process.stdin, process.stdout].map((stream) => ({
+		stream,
+		descriptor: Object.getOwnPropertyDescriptor(stream, "isTTY"),
+	}));
+	const refusal = new Error("fixture refused hosted open");
+	const open = vi.fn().mockResolvedValue(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(refusal);
+	try {
+		for (const { stream } of terminal) Object.defineProperty(stream, "isTTY", { configurable: true, value: true });
+		await main([], { interactiveLaunch: { open } });
+		expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+		await expect(
+			main(
+				[
+					"--mode",
+					"text",
+					"--session-id",
+					"exact-id",
+					"--name",
+					"--no-mcp",
+					"--provider",
+					"fixture",
+					"--model",
+					"fixture-model",
+					"--thinking",
+					"medium",
+					"--no-approve",
+					"first",
+					"@note.md",
+					"--",
+					"--offline",
+					"mcp",
+				],
+				{ interactiveLaunch: { open } },
+			),
+		).rejects.toBe(refusal);
+		expect(open).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				args: expect.objectContaining({
+					mode: "text",
+					sessionId: "exact-id",
+					name: "--no-mcp",
+					provider: "fixture",
+					model: "fixture-model",
+					thinking: "medium",
+					projectTrustOverride: false,
+					messages: ["first", "--offline", "mcp"],
+					fileArgs: ["note.md"],
+				}),
+			}),
+		);
+		for (const [args, parsed] of [
+			[["--continue"], { continue: true }],
+			[["--resume"], { resume: true }],
+			[["--session", "saved.jsonl"], { session: "saved.jsonl" }],
+			[["--session", "saved-id"], { session: "saved-id" }],
+			[["--fork", "saved.jsonl"], { fork: "saved.jsonl" }],
+			[["--approve"], { projectTrustOverride: true }],
+		] as const) {
+			open.mockClear();
+			await main([...args], { interactiveLaunch: { open } });
+			expect(open).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ args: expect.objectContaining(parsed) }),
+			);
+		}
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
+		open.mockClear();
+		await main(["--no-approve"], { interactiveLaunch: { open } });
+		expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cwd }));
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(dir, "environment-sessions"));
+		open.mockClear();
+		await main(["--approve"], { interactiveLaunch: { open } });
+		expect(open).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				locations: expect.objectContaining({
+					sessionRoot: expect.objectContaining({ path: join(dir, "environment-sessions") }),
+				}),
+			}),
+		);
+		expect(create).not.toHaveBeenCalled();
+	} finally {
+		for (const { stream, descriptor } of terminal) {
+			if (descriptor) Object.defineProperty(stream, "isTTY", descriptor);
+			else Reflect.deleteProperty(stream, "isTTY");
+		}
+	}
+});
+
 // Only stop a hung test or launch. The assertions use process results, never elapsed time.
 const LAUNCH_HANG_GUARD_MS = 90_000;
 const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
@@ -615,6 +711,35 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
+async function watchDaemonContact() {
+	const path = join(dir, "route.sock");
+	let accepted = 0;
+	const server = net.createServer((socket) => {
+		accepted++;
+		socket.end();
+	});
+	cleanups.push(async () => {
+		if (server.listening) await new Promise<void>((done) => server.close(() => done()));
+	});
+	server.listen(path);
+	await once(server, "listening");
+	return {
+		env: { PI_AGENT_DAEMON_SOCKET: path },
+		async expectUnused() {
+			// Drain the accept queue after the synchronous child has exited. A control
+			// connection proves the listener was reachable and counts as exactly one accept.
+			const control = net.createConnection(path);
+			try {
+				control.resume();
+				await once(control, "end");
+				expect(accepted, "Unexpected connection to the daemon socket").toBe(1);
+			} finally {
+				control.destroy();
+			}
+		},
+	};
+}
+
 function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: NodeJS.ProcessEnv = {}) {
 	return launchInteractiveSteps(args, selectWhen ? [[selectWhen, keys]] : [], { PI_STARTUP_BENCHMARK: "1", ...extra });
 }
@@ -624,14 +749,24 @@ function launchInteractiveSteps(
 	steps: readonly (readonly [string, string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
+	pipe?: "stdin" | "stdout",
 ) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, json, os, pty, struct, sys, termios, fcntl
 steps = [(prompt.encode().split(b"|"), keys.encode()) for prompt, keys in json.loads(sys.argv[1])]
+pipe = sys.argv[2]
+piped_stdout = os.dup(1) if pipe == "stdout" else None
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[2], sys.argv[2:])
+    if pipe == "stdin":
+        with open(os.devnull, "rb") as empty_input:
+            os.dup2(empty_input.fileno(), 0)
+    if piped_stdout is not None:
+        os.dup2(piped_stdout, 1)
+    os.execv(sys.argv[3], sys.argv[3:])
+if piped_stdout is not None:
+    os.close(piped_stdout)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 rendered = b""
 try:
@@ -657,7 +792,7 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), process.execPath, entry, ...args], {
+	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), pipe ?? "", process.execPath, entry, ...args], {
 		cwd,
 		env: {
 			PATH: process.env.PATH,
@@ -952,6 +1087,239 @@ it("AC-2: picker delete refuses a live owner and excludes acquisition through un
 
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	it.each(
+		[
+			["--print"],
+			["-p"],
+			["--mode", "json"],
+			["--mode", "rpc"],
+			["--help"],
+			["--version"],
+			["--list-models", "fixture-model"],
+			["--export", "saved.jsonl", "export.html"],
+			...["auth", "install", "remove", "uninstall", "update", "list", "config", "mcp"].map((command) => [
+				command,
+				"--help",
+			]),
+		].map((args) => ({ args })),
+	)("AC-44: preserves plain output and exit for $args", async ({ args }) => {
+		const daemon = await watchDaemonContact();
+		const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const cwd = join(dir, "project");
+		const agent = join(dir, ".pi-agent", "agent");
+		seedModel(agent);
+		put(
+			join(cwd, "saved.jsonl"),
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "route-parity",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					cwd,
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "fixture",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					message: { role: "user", content: "saved prompt", timestamp: 0 },
+				}),
+			].join("\n")}\n`,
+		);
+		const invocation = ["--print", "-p", "--mode"].includes(args[0])
+			? [...args, "--session", "saved.jsonl", "--model", "fixture-model"]
+			: args;
+		const env = { ...daemon.env, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
+		const run = (exe: string) =>
+			launch(invocation, env, args[1] === "rpc" ? '{"type":"get_state","id":"plain"}\n' : "", cwd, exe);
+		const plain = run(entry);
+		const candidate = run(binEntry);
+		await daemon.expectUnused();
+		expect(plain.error).toBeUndefined();
+		expect(plain.status, plain.stderr).toBe(0);
+		expect(candidate.error).toBeUndefined();
+		expect(candidate.status).toBe(plain.status);
+		expect(candidate.stdout).toBe(plain.stdout);
+		expect(candidate.stderr).toBe(plain.stderr);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(["stdin", "stdout"] as const)("AC-44: stays plain with only %s piped", async (pipe) => {
+		const daemon = await watchDaemonContact();
+		const args = ["--model", "fixture-model", "--no-mcp"];
+		const env = { ...daemon.env, PI_OFFLINE: "1" };
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const plain = launchInteractiveSteps(args, [], env, entry, pipe);
+		const result = launchInteractiveSteps(args, [], env, binEntry, pipe);
+		await daemon.expectUnused();
+		expect(plain.status, plain.error?.message ?? plain.stdout).toBe(0);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toBe(plain.stdout);
+		expect(result.stderr).toBe(plain.stderr);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(["--no-session", "PI_STARTUP_BENCHMARK"])("AC-44: %s opts out without a notice", async (mode) => {
+		const daemon = await watchDaemonContact();
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const env = {
+			...daemon.env,
+			PI_OFFLINE: "1",
+			...(mode === "PI_STARTUP_BENCHMARK" && { PI_STARTUP_BENCHMARK: "1" }),
+		};
+		const args = ["--model", "fixture-model", "--no-mcp", ...(mode === "--no-session" ? [mode] : [])];
+		const steps = mode === "--no-session" ? [["Press ctrl+o to show full startup help", "/quit\r"] as const] : [];
+		const result = launchInteractiveSteps(args, steps, env);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Press ctrl+o to show full startup help");
+		expect(result.stdout).not.toContain("Starting a plain session because of");
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(
+		[
+			["--no-mcp"],
+			["--no-extensions"],
+			["-ne"],
+			["--extension", "extra.ts"],
+			["-e", "extra.ts"],
+			["--skill", "skill.md"],
+			["--no-skills"],
+			["-ns"],
+			["--prompt-template", "prompt.md"],
+			["--no-prompt-templates"],
+			["-np"],
+			["--theme", "fixture-theme.json"],
+			["--use-theme", "dark"],
+			["--no-themes"],
+			["--no-context-files"],
+			["-nc"],
+			["--verbose"],
+			["--tui-mode", "regular"],
+			["--tools", "read"],
+			["-t", "read"],
+			["--exclude-tools", "bash"],
+			["-xt", "bash"],
+			["--no-tools"],
+			["-nt"],
+			["--no-builtin-tools"],
+			["-nbt"],
+			["--system-prompt", "test-system"],
+			["--append-system-prompt", "test-append"],
+			["--models", "fixture-model"],
+			["--api-key", "sensitive-fixture-value"],
+			["--offline"],
+			["--session-dir", "flag-sessions"],
+			["--route-fixture=sensitive-fixture-value"],
+		].map((args) => ({ args, flag: args[0].split("=")[0] })),
+	)("AC-105: interactive $flag stays plain and names only the option", async ({ args, flag }) => {
+		const daemon = await watchDaemonContact();
+		const shared = join(dir, ".pi-agent", "agent");
+		const cwd = join(dir, "project");
+		const extensionMarker = join(dir, "extension-started");
+		const mcpMarker = join(dir, "mcp-started");
+		seedModel(shared);
+		put(join(shared, "settings.json"), '{"quietStartup":false,"theme":"dark","seenChangelogVersion":"1.9.0"}');
+		put(join(cwd, "extra.ts"), "export default () => {};");
+		put(join(cwd, "skill.md"), "---\nname: skill\ndescription: Fixture\n---\nFixture body.\n");
+		put(join(cwd, "prompt.md"), "Fixture prompt.\n");
+		put(
+			join(cwd, "fixture-theme.json"),
+			readFileSync(new URL("../../coding-agent/src/modes/interactive/theme/dark.json", import.meta.url), "utf8"),
+		);
+		put(
+			join(shared, "extensions", "route-fixture.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default pi => {
+	pi.registerFlag("route-fixture", { type: "string", description: "Route fixture" });
+	pi.on("session_start", () => writeFileSync(${JSON.stringify(extensionMarker)}, String(pi.getFlag("route-fixture"))));
+};`,
+		);
+		const noExtensions = flag === "--no-extensions" || flag === "-ne";
+		const mcpEnabled = flag === "--offline";
+		if (flag === "--no-mcp" || noExtensions || mcpEnabled) {
+			put(
+				join(shared, "mcp.json"),
+				JSON.stringify({
+					mcpServers: {
+						fixture: {
+							command: process.execPath,
+							args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(mcpMarker)}, 'started')`],
+						},
+					},
+				}),
+			);
+		}
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", ...args],
+			[[mcpEnabled ? "MCP servers need attention:" : "Pi can explain its own features", "/quit\r"]],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.error, result.stdout).toBeUndefined();
+		expect(result.status, result.stdout).toBe(0);
+		expect(
+			result.stdout.split(/\r?\n/).filter((line) => line.startsWith("Starting a plain session because of ")),
+		).toEqual([`Starting a plain session because of ${flag}.`]);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+		if (flag === "--no-mcp" || noExtensions || mcpEnabled) {
+			expect(existsSync(mcpMarker)).toBe(mcpEnabled);
+			expect(existsSync(extensionMarker)).toBe(!noExtensions);
+		}
+		if (flag === "--route-fixture") expect(readFileSync(extensionMarker, "utf8")).toBe("sensitive-fixture-value");
+	});
+
+	it.each([
+		{ args: ["--mode"], diagnostic: "Error: --mode requires text, json, or rpc", status: 1 },
+		{ args: ["--mode", "bogus"], diagnostic: 'Invalid mode "bogus".', status: 1 },
+		{ args: ["--mode", "rpc", "@note.md"], diagnostic: "@file arguments are not supported in RPC mode", status: 1 },
+		{ args: ["--model"], diagnostic: "Unknown option: --model", status: 1 },
+		{ args: ["-z"], diagnostic: "Error: Unknown option: -z", status: 1 },
+		{ args: ["--not-a-flag=ignored"], diagnostic: "Unknown option: --not-a-flag", status: 1 },
+		{ args: ["--thinking", "wrong"], diagnostic: 'Warning: Invalid thinking level "wrong".', status: 0 },
+	])("AC-105: preserves native diagnostics for $args", async ({ args, diagnostic, status }) => {
+		const daemon = await watchDaemonContact();
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", ...args],
+			status === 0 ? [["Pi can explain its own features", "/quit\r"]] : [],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(status);
+		expect(result.stdout).toContain(diagnostic);
+		expect(result.stdout).not.toContain("Starting a plain session because of");
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it("AC-105: applies a trusted project sessionDir before planning hosted launch", async () => {
+		const daemon = await watchDaemonContact();
+		const cwd = join(dir, "project");
+		const agent = join(dir, ".pi-agent", "agent");
+		seedModel(agent);
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
+		const source = SessionManager.create(cwd, join(cwd, "project-sessions"));
+		source.appendMessage({ role: "user", content: "belongs to project-sessions", timestamp: 0 });
+		const result = launchInteractiveSteps(
+			["--continue", "--model", "fixture-model"],
+			[
+				["Trust project folder?", "\r"],
+				["belongs to project-sessions", "/quit\r"],
+			],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Starting a plain session because of project sessionDir.");
+		expect(result.stdout.match(/Trust project folder\?/g)).toHaveLength(1);
+		expect(new ProjectTrustStore(agent).get(cwd)).toBe(true);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
 	it.each([
 		["terminal", "flag"],
 		["coding-agent terminal", "flag"],

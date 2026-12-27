@@ -243,6 +243,9 @@ export async function run(
 					extensionFactories: [ipython],
 					agentDirFlag: parsed.agentDir,
 					useCliLocationFallback: true,
+					interactiveLaunch: {
+						onPlainOptOut: (option) => console.error(`Starting a plain session because of ${option}.`),
+					},
 				});
 			} finally {
 				restore();

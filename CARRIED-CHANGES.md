@@ -1312,3 +1312,16 @@ still needed, including wiring covered by another entry.
 - **Kind:** intentional difference.
 - **Removal condition:** Remove when pi's built-in MCP integration watches MCP
   Events on stdio servers and hands each occurrence to the session as input.
+
+## Stage 2e: native interactive launch routing (D5)
+
+- **Files:**
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/main.ts`
+- **Reason:** The Prime entry can use Pi’s parsed interactive launch and the
+  trusted session location before Pi opens a transcript. Pi identifies plain-only
+  options without exposing their values, and still owns the plain dispatch,
+  extension flags and diagnostics.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when Pi exposes the same pre-transcript launch
+  decision with native mode, option, and trusted session-location handling.
