@@ -43,6 +43,8 @@ _COMPLETION_SUFFIX = b"\x1f"
 # wait for a confirmed group exit before CancelledError propagates.
 _CANCEL_TERM_GRACE = 0.5
 _CANCEL_KILL_WAIT = 2.0
+# rlm.repl imports this module before any user cell can change the environment.
+_COMPLETION_NOTICES_ENABLED = os.environ.get("PI_AGENT_KERNEL_BASH_COMPLETION") == "1"
 _COMPLETION_NOTICE_COMMAND_CAP = 1000
 _ASYNCIO_WRAPPER_CALLBACKS = {
     ("asyncio.tasks", "gather.<locals>._done_callback"),
@@ -712,7 +714,12 @@ class BashHandle:
             # The cell may do other work before awaiting this handle. Do not classify
             # it as detached until that whole cell has crossed its completion barrier.
             await cell_finished.wait()
-            if self._awaited_by_creating_cell or self._result_consumed or not repl.is_active():
+            if (
+                self._awaited_by_creating_cell
+                or self._result_consumed
+                or not repl.is_active()
+                or not _COMPLETION_NOTICES_ENABLED
+            ):
                 return
             command = self.command
             if len(command) > _COMPLETION_NOTICE_COMMAND_CAP:
@@ -723,26 +730,25 @@ class BashHandle:
                     "pid": self._pid,
                     "command": command,
                     "exitCode": result.exit_code,
-                }
+                },
+                on_sent=functools.partial(self._arm_consumed_notice, command),
             )
-            if isinstance(reply, dict) and reply.get("status") == "ok":
-                # Notice accepted by the host; later reads must ask it to withdraw.
-                self._arm_consumed_notice(command)
-            else:
+            if reply.get("status") != "ok":
                 sys.stderr.write(
                     f"Background bash completion follow-up for pid {self._pid} was not accepted. "
                     "Inspect the saved handle with poll(), output(), or tail().\n"
                 )
         except (OSError, RuntimeError):
-            # Standalone runtimes have no host handler, and teardown can close
-            # the bridge while a process is finishing. Shell results stay usable.
+            # Teardown can close the bridge while a process is finishing.
+            # Shell results stay usable.
             return
         finally:
             # Reap and deliver (or report rejection) before releasing kernel residency.
             repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
 
     def _arm_consumed_notice(self, command: str) -> None:
-        # Armed only post-acceptance: the withdrawal can never overtake its notice.
+        # An interrupted send may have written the frame already. A read before
+        # this callback still needs to withdraw it; an unwritten frame has no match.
         dispatch = functools.partial(self._notify_result_consumed, command)
 
         with self._callback_lock:

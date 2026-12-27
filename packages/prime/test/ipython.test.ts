@@ -51,7 +51,13 @@ import { run } from "../src/cli.ts";
 import { openHostedSession } from "../src/daemon/worker.ts";
 import ipython from "../src/ipython.ts";
 import { ReplKernelManager } from "../src/kernel/repl-manager.ts";
-import { DEFAULT_MAX_OUTPUT_CHARS, type ExecuteOptions, type ExecuteResult } from "../src/kernel/shared.ts";
+import {
+	BASH_ACTIVITY_DISPLAY_MIME,
+	DEFAULT_MAX_OUTPUT_CHARS,
+	type ExecuteOptions,
+	type ExecuteResult,
+	isRecord,
+} from "../src/kernel/shared.ts";
 import { processGroupHasLiveMember } from "../src/utils/child-process.ts";
 
 const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
@@ -152,6 +158,25 @@ function text(result: ToolResultMessage): string {
 		.filter((block) => block.type === "text")
 		.map((block) => block.text)
 		.join("\n");
+}
+
+async function plainBashGate(afterReceive: string) {
+	const connection = Promise.withResolvers<net.Socket>();
+	const server = net.createServer((socket) => {
+		cleanups.push(() => {
+			socket.destroy();
+		});
+		connection.resolve(socket);
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	cleanups.push(
+		() => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+	);
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("Expected a TCP address");
+	const code = `import socket; s=socket.create_connection(('127.0.0.1', ${address.port})); s.recv(1); ${afterReceive}`;
+	return { command: `exec ${JSON.stringify(python)} -c ${JSON.stringify(code)}`, connected: connection.promise };
 }
 
 function positiveProcessId(value: string): number {
@@ -1109,6 +1134,93 @@ finally:
 		release.resolve();
 		await disposal;
 		expect(errors.join("\n")).toMatch(/session_shutdown: .*snapshot/i);
+	});
+
+	it("#254: a plain kernel reaps and reads background Bash without completion traffic", async () => {
+		const { cell } = await host(false);
+		// A parent's hosted capability must not leak into a plain kernel.
+		vi.stubEnv("PI_AGENT_KERNEL_BASH_COMPLETION", "1");
+		const inactive = Promise.withResolvers<void>();
+		const requests: string[] = [];
+		const activityChanges: unknown[] = [];
+		const stderr: string[] = [];
+		interface KernelEvents {
+			readonly kernelStderr: string;
+			handleEvent(event: Record<string, unknown>): void;
+		}
+		const wire = ReplKernelManager.prototype as unknown as KernelEvents;
+		const handleEvent = wire.handleEvent;
+		let kernelStderr = "";
+		vi.spyOn(wire, "handleEvent").mockImplementation(function (this: KernelEvents, event) {
+			handleEvent.call(this, event);
+			if (event.event === "stderr" && typeof event.text === "string") stderr.push(event.text);
+			if (!isRecord(event.data)) return;
+			if (
+				event.event === "host_request" &&
+				typeof event.data.type === "string" &&
+				event.data.type.startsWith("bash.")
+			)
+				requests.push(event.data.type);
+			const activity = event.data[BASH_ACTIVITY_DISPLAY_MIME];
+			if (event.event === "display" && isRecord(activity)) {
+				activityChanges.push(activity.active);
+				if (activity.active === false) {
+					kernelStderr = this.kernelStderr;
+					inactive.resolve();
+				}
+			}
+		});
+		const { command, connected } = await plainBashGate("print('plain result')");
+		expect((await cell(`h = bash(${JSON.stringify(command)})\nh.pid`)).isError).toBe(false);
+		const socket = await connected;
+		socket.end("x");
+		await inactive.promise;
+		const result = await cell("h.poll().exit_code, (await h).output.strip()");
+		expect(result.isError).toBe(false);
+		expect(text(result).trim()).toBe("(0, 'plain result')");
+		expect(activityChanges).toEqual([true, false]);
+		expect(requests).toEqual([]);
+		expect(stderr.join("")).not.toContain("Background bash completion follow-up");
+		expect(kernelStderr).not.toMatch(/host request failed|bash\.completed/);
+	});
+
+	it.for(["owned", "released"] as const)("#254: plain Bash keeps %s await cancellation behavior", async (mode) => {
+		const { runtime, cell } = await host(false);
+		const waiting = Promise.withResolvers<void>();
+		const wire = ReplKernelManager.prototype as unknown as { handleEvent(event: Record<string, unknown>): void };
+		const handleEvent = wire.handleEvent;
+		vi.spyOn(wire, "handleEvent").mockImplementation(function (this: typeof wire, event) {
+			handleEvent.call(this, event);
+			if (event.event === "display" && isRecord(event.data) && event.data["test-bash-awaiting"] === true)
+				waiting.resolve();
+		});
+		const { command, connected } = await plainBashGate("print('still here')");
+		const cancelled = cell(`from rlm import repl
+h = bash(${JSON.stringify(command)})
+${mode === "released" ? "_ = h.pid" : ""}
+entered = asyncio.Event()
+async def wait_for_handle():
+    entered.set()
+    return await h
+task = asyncio.create_task(wait_for_handle())
+await entered.wait()
+repl.emit({'test-bash-awaiting': True})
+await task`);
+		const [socket] = await Promise.race([
+			Promise.all([connected, waiting.promise]),
+			cancelled.then(() => {
+				throw new Error("Awaiting cell ended before cancellation");
+			}),
+		]);
+		const closed = once(socket, "close");
+		await runtime.session.abort();
+		expect((await cancelled).isError).toBe(true);
+		if (mode === "released") {
+			expect(socket.destroyed).toBe(false);
+			socket.end("x");
+			expect(text(await cell("(await h).output.strip()")).trim()).toBe("'still here'");
+		}
+		await closed;
 	});
 
 	it("F7: hard kernel kill reaps its bash process group", async () => {

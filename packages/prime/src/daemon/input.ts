@@ -107,7 +107,14 @@ function writeHeldFile(lease: SessionLease, items: ReturnType<typeof decodeHeldI
 	writeAtomic(heldPath(lease), JSON.stringify(record));
 }
 
-type ActionCustody = { readonly kind: "local" | "broker"; readonly id: string };
+interface BashCompletionKey {
+	readonly pid: number;
+	readonly command: string;
+}
+
+type ActionCustody =
+	| { readonly kind: "local" | "broker"; readonly id: string }
+	| { readonly kind: "bash"; readonly id: string; readonly key: BashCompletionKey };
 
 type UnwrittenPhase =
 	| { readonly kind: "queued"; readonly missedNextTurn: boolean }
@@ -175,6 +182,7 @@ function requeueUnwritten(phase: UnwrittenPhase, chargeMiss: boolean): "exhauste
 function toHeldRow(a: Action, paused: boolean) {
 	if (a.phase.kind === "written") return undefined;
 	switch (a.custody.kind) {
+		case "bash":
 		case "broker":
 			return undefined;
 		case "local":
@@ -188,7 +196,7 @@ function toHeldRow(a: Action, paused: boolean) {
 				paused,
 			};
 		default: {
-			const exhaustive: never = a.custody.kind;
+			const exhaustive: never = a.custody;
 			return exhaustive;
 		}
 	}
@@ -232,7 +240,7 @@ export class DaemonInput implements SessionInputController {
 		this.port = port;
 	}
 	admit(input: SessionInput, prepareUser?: () => Promise<boolean>): InputTicket {
-		return this.admitLocal(input, randomUUID(), { prepareUser });
+		return this.admitAction(input, { kind: "local", id: randomUUID() }, { prepareUser });
 	}
 	/** Read the stop before binding extensions; recovery still owns dequeue and quarantine. */
 	loadPause(lease: SessionLease) {
@@ -325,12 +333,37 @@ export class DaemonInput implements SessionInputController {
 	/** Broker custody ends only when pi reports its durable host append. */
 	async admitCotal(message: Extract<SessionInput, { type: "custom" }>["message"], behavior: "steer" | "followUp") {
 		if (this.pendingAgentMessages(message) >= 20) throw new Error("Target session has too many pending messages");
-		const ticket = this.admitLocal(
+		const ticket = this.admitAction(
 			markCompactionResumeInput({ type: "custom", message, triggerTurn: true, behavior }),
-			randomUUID(),
-			{ broker: true },
+			{ kind: "broker", id: randomUUID() },
 		);
 		await ticket.delivered;
+	}
+	/** Acknowledge admission without waiting for the current cell or the next model turn. */
+	admitBashCompletion(details: BashCompletionKey & { readonly exitCode: number }): void {
+		this.admitAction(
+			{
+				type: "custom",
+				message: {
+					customType: "async_bash_completion",
+					content: `[bash-done pid:${details.pid} exit:${details.exitCode}]\n\nCommand: ${JSON.stringify(details.command)}`,
+					display: true,
+					details,
+				},
+				triggerTurn: true,
+				behavior: "steer",
+			},
+			{ kind: "bash", id: randomUUID(), key: details },
+		);
+	}
+	/** Remove the oldest exact match that Pi has not started or taken as steering. */
+	withdrawBashCompletion({ pid, command }: BashCompletionKey): void {
+		for (const a of this.actions.values()) {
+			if (a.custody.kind !== "bash" || a.phase.kind !== "queued" || this.injected.includes(a)) continue;
+			if (a.custody.key.pid !== pid || a.custody.key.command !== command) continue;
+			this.notDelivered(a.input, { handled: true });
+			return;
+		}
 	}
 	/** Capture outside activity before claiming a tick, so its own prompts cannot defer siblings. */
 	heartbeatDeferral(activity: HeartbeatActivity) {
@@ -358,7 +391,7 @@ export class DaemonInput implements SessionInputController {
 		for (const a of this.actions.values()) if (a.custody.id === key && !isWritten(a)) return false;
 		const input = prepare();
 		if (!input) return false;
-		await this.admitLocal(markCompactionResumeInput(input), key).accepted;
+		await this.admitAction(markCompactionResumeInput(input), { kind: "local", id: key }).accepted;
 		return true;
 	}
 	/** A keyed edit retracts host-held prompts. Close also discards submitted prompts from the restart snapshot. */
@@ -374,17 +407,13 @@ export class DaemonInput implements SessionInputController {
 			if (key === undefined || id === key) this.notDelivered(a.input, { error: new Error("Heartbeat retracted") });
 		}
 	}
-	private admitLocal(
+	private admitAction(
 		input: SessionInput,
-		id: string,
-		{
-			broker,
-			prepareUser,
-			holdContext,
-		}: { broker?: true; prepareUser?: () => Promise<boolean>; holdContext?: boolean } = {},
+		custody: ActionCustody,
+		{ prepareUser, holdContext }: { prepareUser?: () => Promise<boolean>; holdContext?: boolean } = {},
 	): InputTicket {
 		if (this.suspended) throw new Error("Session input is suspended");
-		const a = createAction(input, { kind: broker ? "broker" : "local", id });
+		const a = createAction(input, custody);
 		this.actions.set(input, a);
 		const note = contextOnly(input);
 		if (note && !holdContext) {
@@ -416,6 +445,11 @@ export class DaemonInput implements SessionInputController {
 			if (this.paused) {
 				this.savePause(false);
 				this.paused = false;
+				// The user's input, not a stale notice, starts the resumed run.
+				this.queue = [
+					...this.queue.filter((item) => item.custody.kind !== "bash"),
+					...this.queue.filter((item) => item.custody.kind === "bash"),
+				];
 			}
 			a.preparingResume = undefined;
 			if (
@@ -474,7 +508,7 @@ export class DaemonInput implements SessionInputController {
 		for (const a of this.actions.values()) {
 			if (a.preparingResume)
 				this.notDelivered(a.input, { error: reason === "user-stop" ? inputInterrupted : sessionDisposed });
-			else if (reason === "dispose" || (reason === "restart" && a.custody.kind === "broker" && !isWritten(a)))
+			else if (reason === "dispose" || (reason === "restart" && a.custody.kind !== "local" && !isWritten(a)))
 				this.notDelivered(a.input, { error: sessionDisposed });
 		}
 		if (reason === "user-stop") for (const a of this.queue) a.accepted.resolve("queued");
@@ -538,7 +572,7 @@ export class DaemonInput implements SessionInputController {
 			else writeHeldFile(lease, [...retained, ...held.items.slice(index + 1)], this.paused);
 			let ticket: InputTicket;
 			try {
-				ticket = this.admitLocal(input, item.id, { holdContext });
+				ticket = this.admitAction(input, { kind: "local", id: item.id }, { holdContext });
 			} catch (error) {
 				if (!holdContext) writeHeldFile(lease, [...retained, ...held.items.slice(index)], this.paused);
 				throw error;
@@ -587,6 +621,22 @@ export class DaemonInput implements SessionInputController {
 			this.notDelivered(a.input, { error });
 		}
 	}
+	private holdBashAfterStop(action: Action, epoch: number): boolean {
+		if (
+			action.custody.kind !== "bash" ||
+			isWritten(action) ||
+			epoch >= this.lastStopEpoch ||
+			this.actions.get(action.input) !== action
+		)
+			return false;
+		action.phase = { kind: "queued", missedNextTurn: false };
+		// The actions map keeps admission order even after the run takes a notice.
+		const order = [...this.actions.values()];
+		const index = order.indexOf(action);
+		const next = this.queue.findIndex((a) => a.custody.kind === "bash" && order.indexOf(a) > index);
+		this.queue.splice(next < 0 ? this.queue.length : next, 0, action);
+		return true;
+	}
 	private async run() {
 		while (!this.suspended && !this.paused && !this.port.busy()) {
 			const i = this.queue.findIndex((a) => a.input.behavior !== "nextTurn");
@@ -608,7 +658,11 @@ export class DaemonInput implements SessionInputController {
 					batch.map((a) => a.input),
 					() =>
 						epoch === this.epoch &&
-						batch.every((a) => !a.custody.id.startsWith("heartbeat:") || this.actions.has(a.input)),
+						batch.every(
+							(a) =>
+								(a.custody.kind !== "bash" && !a.custody.id.startsWith("heartbeat:")) ||
+								this.actions.has(a.input),
+						),
 				);
 				if (!chargeMiss) {
 					// Pi already started and appended this context-only trigger. Only the held notes remain.
@@ -618,12 +672,18 @@ export class DaemonInput implements SessionInputController {
 						continue;
 					}
 					if (this.suspended === "restart" && epoch >= this.lastStopEpoch) return;
-					for (const a of this.injected) this.notDelivered(a.input, { error: inputInterrupted });
-					if (epoch !== this.epoch) this.notDelivered(trigger.input, { error: inputInterrupted });
-					else if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
+					for (const a of this.injected) {
+						if (!this.holdBashAfterStop(a, epoch)) this.notDelivered(a.input, { error: inputInterrupted });
+					}
+					if (epoch === this.epoch) {
+						if (this.actions.has(trigger.input)) this.queue.unshift(trigger);
+					} else if (!this.holdBashAfterStop(trigger, epoch)) {
+						this.notDelivered(trigger.input, { error: inputInterrupted });
+					}
 					return;
 				}
 				for (const a of [trigger, ...this.injected]) {
+					if (this.holdBashAfterStop(a, epoch)) continue;
 					if (!isWritten(a) && epoch < this.lastStopEpoch) a.delivered.reject(inputInterrupted);
 					else if (this.suspended === "restart" && !isWritten(a)) continue;
 					else if (a === trigger && a.custody.kind === "broker" && !isWritten(a)) {
@@ -638,7 +698,9 @@ export class DaemonInput implements SessionInputController {
 			} catch (error) {
 				// Pi writes the trigger before the notes. A throw before that write does not charge a miss.
 				chargeMiss ||= isWritten(trigger);
-				for (const a of [trigger, ...this.injected]) this.notDelivered(a.input, { error });
+				for (const a of [trigger, ...this.injected]) {
+					if (!this.holdBashAfterStop(a, epoch)) this.notDelivered(a.input, { error });
+				}
 			} finally {
 				// Restart snapshots still-owned notes from actions; only a live worker puts them back in the queue.
 				const unwritten: Action[] = [];

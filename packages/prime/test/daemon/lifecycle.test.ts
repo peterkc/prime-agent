@@ -1,4 +1,5 @@
 import { type ChildProcess, fork, type SpawnSyncReturns, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	existsSync,
@@ -12,20 +13,27 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createTcpServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { contentText, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
 	DefaultPackageManager,
 	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	ModelRuntime,
 	resolveLocations,
 	SessionManager,
+	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
-import { loadWorkerResources } from "../../src/daemon/worker.ts";
+import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
+import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
+import { BASH_ACTIVITY_DISPLAY_MIME, isRecord } from "../../src/kernel/shared.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
 import { runCli, writeLocalModel } from "./fixtures.ts";
 import { wire } from "./wire.ts";
@@ -199,6 +207,646 @@ beforeEach(() => {
 afterEach(async ({ task }) => {
 	if (task.result?.state === "fail") f.reportFailure();
 	await f.clean();
+});
+
+function pythonCell(code: string) {
+	return fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" });
+}
+
+async function bashFixture({ onTestFinished }: TestContext) {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "bash-host-")));
+	const cleanups: Array<() => void | Promise<void>> = [];
+	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
+	const holdReply = Promise.withResolvers<void>();
+	let deferCompletionReply = false;
+	onTestFinished(async () => {
+		holdReply.resolve();
+		try {
+			while (cleanups.length) await cleanups.pop()!();
+		} finally {
+			try {
+				await hosted?.close("delete");
+			} finally {
+				vi.restoreAllMocks();
+				vi.unstubAllEnvs();
+				rmSync(dir, { recursive: true, force: true });
+			}
+		}
+	});
+	const agentDir = join(dir, "agent");
+	mkdirSync(agentDir);
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({
+			compaction: { enabled: false, keepRecentTokens: 1, reserveTokens: 128_000 },
+			cacheWarming: "off",
+		}),
+	);
+	vi.stubEnv(ENV_AGENT_DIR, agentDir);
+	vi.stubEnv(`${ENV_PREFIX}_HOME`, join(dir, "product"));
+	vi.stubEnv(`${ENV_PREFIX}_KERNEL_PYTHON`, fileURLToPath(new URL("../../runtime/.venv/bin/python", import.meta.url)));
+	const locations = resolveLocations();
+	const faux = fauxProvider();
+	const modelRuntime = await ModelRuntime.create({
+		authPath: locations.files.auth.path,
+		modelsPath: locations.files.models.path,
+	});
+	modelRuntime.registerNativeProvider(faux.provider);
+	const model = faux.getModel();
+	const descriptor = { activeSessionId: randomUUID(), cwd: dir, sessionPath: join(dir, "session.jsonl") };
+	async function open(mode: "create" | "reopen") {
+		hosted = await withResolvedLocations(locations, () =>
+			openHostedSession({ descriptor, agentDir, modelRuntime, mode, selection: { model } }),
+		);
+		return hosted;
+	}
+
+	interface KernelWire {
+		handleEvent(event: Record<string, unknown>): void;
+		writeLine(frame: Record<string, unknown>): Promise<void>;
+	}
+	const frames: Record<string, unknown>[] = [];
+	const observers = new Set<(frame: Record<string, unknown>) => void>();
+	function record(frame: Record<string, unknown>) {
+		frames.push(frame);
+		for (const observe of observers) observe(frame);
+	}
+	function when(predicate: (frame: Record<string, unknown>) => boolean) {
+		const seen = frames.find(predicate);
+		if (seen) return Promise.resolve(seen);
+		return new Promise<Record<string, unknown>>((resolve) => {
+			function observe(frame: Record<string, unknown>) {
+				if (!predicate(frame)) return;
+				observers.delete(observe);
+				resolve(frame);
+			}
+			observers.add(observe);
+		});
+	}
+	function isNotice(frame: Record<string, unknown>, type: string) {
+		return frame.event === "host_request" && isRecord(frame.data) && frame.data.type === type;
+	}
+	const proto = ReplKernelManager.prototype as unknown as KernelWire;
+	const { handleEvent, writeLine } = proto;
+	vi.spyOn(proto, "handleEvent").mockImplementation(function (this: KernelWire, event) {
+		handleEvent.call(this, event);
+		record(event);
+	});
+	vi.spyOn(proto, "writeLine").mockImplementation(async function (this: KernelWire, frame) {
+		if (frame.type !== "host_reply") {
+			if (frame.type === "execute") record(frame);
+			return writeLine.call(this, frame);
+		}
+		const completion = frames.some((event) => event.id === frame.id && isNotice(event, "bash.completed"));
+		if (completion && deferCompletionReply) {
+			record(frame);
+			await holdReply.promise;
+			return writeLine.call(this, frame);
+		}
+		await writeLine.call(this, frame);
+		record(frame);
+	});
+	async function gate() {
+		const connected = Promise.withResolvers<Socket>();
+		const server = createTcpServer((socket) => {
+			cleanups.push(() => {
+				socket.destroy();
+			});
+			connected.resolve(socket);
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		cleanups.push(
+			() => new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve()))),
+		);
+		const address = server.address();
+		if (!address || typeof address === "string") throw new Error("Expected a TCP address");
+		return { client: connected.promise, port: address.port };
+	}
+	const { session, inputController, close, stopWindowRun } = await open("create");
+	async function startHandle(setup = "") {
+		const commandGate = await gate();
+		const shellCode = `import socket; s=socket.create_connection(('127.0.0.1', ${commandGate.port})); s.recv(1); print('hosted result')`;
+		faux.setResponses([
+			pythonCell(
+				`from shlex import join\nfrom sys import executable\nh = bash(join([executable, '-c', ${JSON.stringify(shellCode)}]))\n${setup}\nh.pid`,
+			),
+			fauxAssistantMessage("Handle started"),
+		]);
+		await session.prompt("Start the detached command.");
+		expect(session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({ isError: false });
+		return commandGate;
+	}
+	async function completion(exitCode = 0) {
+		const request = await when(
+			(frame) => isNotice(frame, "bash.completed") && isRecord(frame.data) && frame.data.exitCode === exitCode,
+		);
+		expect(await when((frame) => frame.type === "host_reply" && frame.id === request.id)).toMatchObject({
+			data: { status: "ok" },
+		});
+		return request;
+	}
+	function shellNotices(current = session) {
+		return current.messages.filter(
+			(message) => message.role === "custom" && message.customType === "async_bash_completion",
+		);
+	}
+	return {
+		faux,
+		session,
+		inputController,
+		stopWindowRun,
+		close,
+		gate,
+		startHandle,
+		completion,
+		shellNotices,
+		when,
+		isNotice,
+		frames,
+		deferReply: () => {
+			deferCompletionReply = true;
+		},
+		allowReply: holdReply.resolve,
+		reopen: () => open("reopen"),
+		heldPath: `${descriptor.sessionPath}.held-inputs.json`,
+	};
+}
+
+it("#254: one unread Bash exit wakes one idle hosted turn", async (ctx) => {
+	const { faux, session, inputController, startHandle, completion, shellNotices, frames, isNotice } =
+		await bashFixture(ctx);
+	const command = await startHandle();
+	const before = faux.state.callCount;
+	faux.setResponses([fauxAssistantMessage("Saw completion")]);
+	(await command.client).end("x");
+	await completion();
+	await inputController.waitForIdle();
+	expect(session.getLastAssistantText()).toBe("Saw completion");
+	expect(faux.state.callCount - before).toBe(1);
+	expect(shellNotices()).toEqual([expect.objectContaining({ details: expect.objectContaining({ exitCode: 0 }) })]);
+
+	faux.setResponses([pythonCell("h.output().strip()"), fauxAssistantMessage("Read delivered result")]);
+	await session.prompt("Read the handle that already woke the session.");
+	await inputController.waitForIdle();
+	expect(frames.filter((frame) => isNotice(frame, "bash.consumed"))).toHaveLength(1);
+	expect(shellNotices()).toHaveLength(1);
+	expect(faux.state.callCount - before).toBe(3);
+});
+
+it("#254: a cell cannot disable Bash notices by clearing the startup flag", async (ctx) => {
+	const { faux, session, inputController, startHandle, shellNotices, when } = await bashFixture(ctx);
+	faux.setResponses([
+		pythonCell('import os\nassert os.environ.pop("PI_AGENT_KERNEL_BASH_COMPLETION") == "1"'),
+		fauxAssistantMessage("Cleared the environment flag"),
+	]);
+	await session.prompt("Clear the environment flag.");
+	expect(session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({ isError: false });
+	const command = await startHandle();
+	const before = faux.state.callCount;
+	faux.setResponses([fauxAssistantMessage("Saw completion")]);
+	(await command.client).end("x");
+	await when((frame) => {
+		const activity = isRecord(frame.data) ? frame.data[BASH_ACTIVITY_DISPLAY_MIME] : undefined;
+		return isRecord(activity) && activity.active === false;
+	});
+	await inputController.waitForIdle();
+	expect(shellNotices()).toEqual([expect.objectContaining({ details: expect.objectContaining({ exitCode: 0 }) })]);
+	expect(faux.state.callCount - before).toBe(1);
+});
+
+it("#254: two unread Bash handles finishing together each deliver their own notice", async (ctx) => {
+	const { faux, inputController, gate, startHandle, completion, shellNotices } = await bashFixture(ctx);
+	const other = await gate();
+	const otherCode = `import socket; s=socket.create_connection(('127.0.0.1', ${other.port})); s.recv(1); raise SystemExit(4)`;
+	const command = await startHandle(`other = bash(join([executable, '-c', ${JSON.stringify(otherCode)}]))`);
+	const clients = await Promise.all([command.client, other.client]);
+	const before = faux.state.callCount;
+	faux.setResponses([fauxAssistantMessage("First notice"), fauxAssistantMessage("Second notice")]);
+	for (const socket of clients) socket.end("x");
+	await Promise.all([completion(), completion(4)]);
+	await inputController.waitForIdle();
+	const notices = shellNotices();
+	expect(notices).toHaveLength(2);
+	expect(notices).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 0 }) }),
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 4 }) }),
+		]),
+	);
+	expect(faux.state.callCount - before).toBe(2);
+});
+
+const readBetweenWriteAndArm = `from rlm import repl
+from threading import Event
+read_requested, read_completed = Event(), Event()
+send_frame = repl._send
+def hold_after_send(frame):
+    send_frame(frame)
+    if frame.get('event') == 'host_request' and frame.get('data', {}).get('type') == 'bash.completed':
+        read_requested.set()
+        if not read_completed.wait(5):
+            raise RuntimeError('thread did not read between completion send and arm')
+repl._send = hold_after_send
+def read_in_thread():
+    if not read_requested.wait(5):
+        raise RuntimeError('completion frame was not written')
+    try:
+        return h.output().strip()
+    finally:
+        read_completed.set()`;
+
+const interruptAfterCompletionWrite = `from rlm import repl
+send_frame = repl._send
+def interrupt_after_completion_write(frame):
+    send_frame(frame)
+    if frame.get('event') == 'host_request' and frame.get('data', {}).get('type') == 'bash.completed':
+        repl._send = send_frame
+        raise KeyboardInterrupt
+repl._send = interrupt_after_completion_write`;
+
+it.for(["acknowledged", "reply held", "thread read inside send", "interrupted after write"] as const)(
+	"#254: a hosted cell withdraws the completion before done (%s)",
+	async (mode, ctx) => {
+		const {
+			faux,
+			session,
+			inputController,
+			gate,
+			startHandle,
+			completion,
+			shellNotices,
+			when,
+			frames,
+			isNotice,
+			deferReply,
+			allowReply,
+		} = await bashFixture(ctx);
+		const thread = mode === "thread read inside send";
+		const setup = thread
+			? readBetweenWriteAndArm
+			: mode === "interrupted after write"
+				? interruptAfterCompletionWrite
+				: "";
+		const command = await startHandle(setup);
+		if (mode !== "acknowledged") deferReply();
+		const reader = await gate();
+		const before = faux.state.callCount;
+		const code = `reader, writer = await asyncio.open_connection('127.0.0.1', ${reader.port})\n${thread ? "result = await asyncio.to_thread(read_in_thread)" : "await reader.read(1)\nresult = h.output().strip()"}\nwriter.close()\nresult`;
+		faux.setResponses([pythonCell(code), fauxAssistantMessage("Read the handle")]);
+		const prompt = session.prompt("Read the handle after it reaps.");
+		let active: Socket | undefined;
+		try {
+			active = await Promise.race([
+				reader.client,
+				prompt.then(() => {
+					throw new Error("Reader cell ended before its gate");
+				}),
+			]);
+			(await command.client).end("x");
+			await completion();
+			if (mode === "acknowledged") {
+				await when((frame) => {
+					const activity = isRecord(frame.data) ? frame.data[BASH_ACTIVITY_DISPLAY_MIME] : undefined;
+					return isRecord(activity) && activity.active === false;
+				});
+			}
+			if (!thread) {
+				expect(inputController.queuedCount).toBe(1);
+				active.end("x");
+			}
+			await prompt;
+			await inputController.waitForIdle();
+			const withdraw = frames.findIndex((frame) => isNotice(frame, "bash.consumed"));
+			expect(withdraw).toBeGreaterThan(-1);
+			const readerCall = frames.find((frame) => frame.type === "execute" && frame.code === code);
+			expect(readerCall?.id).toEqual(expect.any(String));
+			const readerDone = frames.findIndex((frame) => frame.event === "done" && frame.id === readerCall?.id);
+			expect(readerDone).toBeGreaterThan(withdraw);
+			expect(shellNotices()).toEqual([]);
+			expect(faux.state.callCount - before).toBe(2);
+			expect(session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({
+				content: [{ type: "text", text: "'hosted result'" }],
+				isError: false,
+			});
+		} finally {
+			allowReply();
+			active?.destroy();
+			await Promise.allSettled([prompt]);
+		}
+	},
+);
+
+it("#254: oldest exact Bash notice is withdrawn and the others steer the active run", async (ctx) => {
+	const { faux, session, inputController, gate, startHandle, completion, shellNotices } = await bashFixture(ctx);
+	const command = await startHandle();
+	const reader = await gate();
+	const before = faux.state.callCount;
+	const code = `from rlm import repl
+reader, writer = await asyncio.open_connection('127.0.0.1', ${reader.port})
+reply = await repl.host_request({'type': 'bash.completed', 'pid': h.pid + 1, 'command': h.command, 'exitCode': 5})
+assert reply['status'] == 'ok', reply
+await reader.read(1)
+writer.close()
+for command, exit_code in [(h.command + ' other', 7), (h.command, 9)]:
+    reply = await repl.host_request({'type': 'bash.completed', 'pid': h.pid, 'command': command, 'exitCode': exit_code})
+    assert reply['status'] == 'ok', reply
+h.output().strip()`;
+	let runs = 0;
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "agent_start") runs++;
+	});
+	faux.setResponses([
+		pythonCell(code),
+		(context) => {
+			expect(contentText(context.messages.at(-1)!.content)).toMatch(/^\[bash-done pid:\d+ exit:5\]/);
+			return fauxAssistantMessage("Saw the same command with a different PID");
+		},
+		(context) => {
+			expect(contentText(context.messages.at(-1)!.content)).toMatch(/^\[bash-done pid:\d+ exit:7\]/);
+			return fauxAssistantMessage("Saw the same PID with a different command");
+		},
+		(context) => {
+			expect(contentText(context.messages.at(-1)!.content)).toMatch(/^\[bash-done pid:\d+ exit:9\]/);
+			return fauxAssistantMessage("Saw the newer exact match");
+		},
+	]);
+	const prompt = session.prompt("Read one result and continue.");
+	let active: Socket | undefined;
+	try {
+		active = await Promise.race([
+			reader.client,
+			prompt.then(() => {
+				throw new Error("Reader cell ended before its gate");
+			}),
+		]);
+		await completion(5);
+		(await command.client).end("x");
+		await completion();
+		active.end("x");
+		await prompt;
+		await inputController.waitForIdle();
+		expect(shellNotices()).toEqual([
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 5 }) }),
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 7 }) }),
+			expect.objectContaining({ details: expect.objectContaining({ exitCode: 9 }) }),
+		]);
+		expect(session.getLastAssistantText()).toBe("Saw the newer exact match");
+		expect(faux.state.callCount - before).toBe(4);
+		expect(runs).toBe(1);
+	} finally {
+		unsubscribe();
+		active?.destroy();
+		await Promise.allSettled([prompt]);
+	}
+});
+
+it.for(["resume", "restart"] as const)("#254: paused Bash notices stay memory-only through %s", async (mode, ctx) => {
+	const {
+		faux,
+		session,
+		inputController,
+		stopWindowRun,
+		close,
+		reopen,
+		startHandle,
+		completion,
+		shellNotices,
+		heldPath,
+	} = await bashFixture(ctx);
+	const command = await startHandle();
+	const before = faux.state.callCount;
+	await stopWindowRun(); // The daemon abort command calls this same production operation.
+	(await command.client).end("x");
+	await completion();
+	await inputController.waitForIdle();
+	expect(faux.state.callCount).toBe(before);
+	expect(inputController.windowInput()).toMatchObject({ paused: true, count: 1, canRestore: false, user: [] });
+	const restore = vi.fn();
+	expect(inputController.restoreWindowInput(restore)).toBe(0);
+	expect(restore).not.toHaveBeenCalled();
+	expect(JSON.parse(readFileSync(heldPath, "utf8"))).toEqual({ paused: true });
+
+	if (mode === "restart") {
+		await close("restart");
+		expect(JSON.parse(readFileSync(heldPath, "utf8"))).toEqual({ paused: true });
+	}
+	const current = mode === "restart" ? await reopen() : { session, inputController };
+	faux.setResponses([
+		(context) => {
+			expect(contentText(context.messages.at(-1)!.content)).toBe("Resume with my own input.");
+			return fauxAssistantMessage("Resumed on user input");
+		},
+		fauxAssistantMessage("Then Bash"),
+	]);
+	await current.session.prompt("Resume with my own input.");
+	await current.inputController.waitForIdle();
+	expect(current.inputController.windowInput()).toMatchObject({ paused: false, count: 0 });
+	expect(faux.state.callCount - before).toBe(mode === "restart" ? 1 : 2);
+	expect(shellNotices(current.session)).toHaveLength(mode === "restart" ? 0 : 1);
+	expect(current.session.getLastAssistantText()).toBe(mode === "restart" ? "Resumed on user input" : "Then Bash");
+});
+
+it.for([
+	{ boundary: "idle preparation", afterStop: "resume", exits: [0] },
+	{ boundary: "idle agent_start", afterStop: "read", exits: [0] },
+	{ boundary: "idle compaction", afterStop: "restart", exits: [0] },
+	{ boundary: "between-turn compaction", afterStop: "resume", exits: [0, 4] },
+	{ boundary: "between-turn compaction", afterStop: "read", exits: [0] },
+] as const)(
+	"#254: an unwritten Bash notice survives a stop in $boundary ($afterStop)",
+	async ({ boundary, afterStop, exits }, ctx) => {
+		const {
+			faux,
+			session,
+			inputController,
+			stopWindowRun,
+			close,
+			reopen,
+			gate,
+			startHandle,
+			completion,
+			shellNotices,
+			heldPath,
+		} = await bashFixture(ctx);
+		const boundaryHeld = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		ctx.onTestFinished(() => release.resolve());
+		const runner = session.extensionRunner;
+		if (boundary === "idle preparation") {
+			const before = runner.emitBeforeAgentStart.bind(runner);
+			vi.spyOn(runner, "emitBeforeAgentStart").mockImplementation(async (...args) => {
+				if (args[0]?.messageType === "custom" && args[0].message.customType === "async_bash_completion") {
+					boundaryHeld.resolve();
+					await release.promise;
+				}
+				return before(...args);
+			});
+		} else if (boundary !== "idle agent_start") {
+			const handles = runner.hasHandlers.bind(runner);
+			vi.spyOn(runner, "hasHandlers").mockImplementation(
+				(event) => event === "session_before_compact" || handles(event),
+			);
+			const emit = runner.emit.bind(runner);
+			vi.spyOn(runner, "emit").mockImplementation(async (event) => {
+				if (event.type === "session_before_compact") {
+					boundaryHeld.resolve();
+					await release.promise;
+					return { cancel: true };
+				}
+				return emit(event);
+			});
+		}
+		faux.setResponses([fauxAssistantMessage("First answer")]);
+		await session.prompt(`Seed compactable history. ${"earlier context ".repeat(40)}`);
+		const second = exits.length === 2 ? await gate() : undefined;
+		const secondCode =
+			second &&
+			`import socket; s=socket.create_connection(('127.0.0.1', ${second.port})); s.recv(1); raise SystemExit(4)`;
+		const command = await startHandle(
+			secondCode ? `second = bash(join([executable, '-c', ${JSON.stringify(secondCode)}]))` : "",
+		);
+		if (boundary === "idle agent_start") {
+			const emit = runner.emit.bind(runner);
+			vi.spyOn(runner, "emit").mockImplementation(async (event) => {
+				if (event.type === "agent_start") {
+					boundaryHeld.resolve();
+					await release.promise;
+				}
+				return emit(event);
+			});
+		}
+		let busy: Promise<void> | undefined;
+		let cellGate: Socket | undefined;
+		try {
+			if (boundary === "between-turn compaction") {
+				const reader = await gate();
+				faux.setResponses([
+					pythonCell(
+						`r, w = await asyncio.open_connection('127.0.0.1', ${reader.port})\nawait r.read(1)\nw.close()`,
+					),
+				]);
+				busy = session.prompt("Keep this turn open until the notice is queued.");
+				cellGate = await Promise.race([
+					reader.client,
+					busy.then(() => {
+						throw new Error("Busy turn ended before its tool gate");
+					}),
+				]);
+				expect(session.requestCompaction()).toMatchObject({ scheduled: true });
+			} else if (boundary === "idle compaction") {
+				session.setAutoCompactionEnabled(true);
+			}
+			(await command.client).end("x");
+			await completion();
+			if (cellGate) {
+				expect(inputController.queuedCount).toBe(1);
+				cellGate.end("x");
+			}
+			await Promise.race([
+				boundaryHeld.promise,
+				inputController.waitForIdle().then(() => {
+					throw new Error("Input settled before the stop boundary");
+				}),
+			]);
+			expect(inputController.queuedCount).toBe(0);
+			expect(shellNotices()).toEqual([]);
+			if (second) {
+				(await second.client).end("x");
+				await completion(4);
+				expect(inputController.queuedCount).toBe(1);
+			}
+			const countAtStop = faux.state.callCount;
+			const stopping = stopWindowRun();
+			release.resolve();
+			await stopping;
+			await inputController.waitForIdle();
+			expect(faux.state.callCount).toBe(countAtStop);
+			expect(shellNotices()).toEqual([]);
+			expect(inputController.windowInput()).toMatchObject({ paused: true, count: exits.length, canRestore: false });
+			session.setAutoCompactionEnabled(false);
+			if (afterStop === "restart") {
+				await close("restart");
+				expect(JSON.parse(readFileSync(heldPath, "utf8"))).toEqual({ paused: true });
+			}
+			const current = afterStop === "restart" ? await reopen() : { session, inputController };
+			faux.setResponses([
+				(context) => {
+					expect(contentText(context.messages.at(-1)!.content)).toBe("Resume with my own input.");
+					return afterStop === "read"
+						? pythonCell("h.output().strip()")
+						: fauxAssistantMessage("User input first");
+				},
+				...(afterStop === "read" ? [fauxAssistantMessage("Handle read")] : []),
+				...(afterStop === "resume" ? exits.map(() => fauxAssistantMessage("Saw one notice")) : []),
+			]);
+			await current.session.prompt("Resume with my own input.");
+			await current.inputController.waitForIdle();
+			const persisted = current.session.sessionManager
+				.getBranch()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "async_bash_completion");
+			expect(persisted).toEqual(
+				afterStop === "resume"
+					? exits.map((exitCode) => expect.objectContaining({ details: expect.objectContaining({ exitCode }) }))
+					: [],
+			);
+			expect(faux.state.callCount - countAtStop).toBe(
+				afterStop === "resume" ? 1 + exits.length : afterStop === "read" ? 2 : 1,
+			);
+			if (afterStop === "read") {
+				expect(current.session.messages.findLast((message) => message.role === "toolResult")).toMatchObject({
+					content: [{ type: "text", text: "'hosted result'" }],
+					isError: false,
+				});
+			}
+		} finally {
+			release.resolve();
+			cellGate?.destroy();
+			await busy;
+		}
+	},
+);
+
+it("#254: a saved Bash notice is not replayed after stop and resume", async (ctx) => {
+	const { faux, session, inputController, stopWindowRun, startHandle, completion } = await bashFixture(ctx);
+	const command = await startHandle();
+	const responding = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	faux.setResponses([
+		async () => {
+			responding.resolve();
+			await release.promise;
+			return fauxAssistantMessage("Stopped notice turn");
+		},
+	]);
+	const savedNotices = () =>
+		SessionManager.open(session.sessionFile!)
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === "async_bash_completion");
+	try {
+		(await command.client).end("x");
+		await completion();
+		await Promise.race([
+			responding.promise,
+			inputController.waitForIdle().then(() => {
+				throw new Error("Notice turn settled before the model responded");
+			}),
+		]);
+		expect(savedNotices()).toHaveLength(1);
+		const stopping = stopWindowRun();
+		release.resolve();
+		await stopping;
+		await inputController.waitForIdle();
+
+		faux.setResponses([fauxAssistantMessage("Resumed on user input"), fauxAssistantMessage("Repeated notice")]);
+		await session.prompt("Resume with my own input.");
+		await inputController.waitForIdle();
+		expect(savedNotices()).toHaveLength(1);
+		expect(session.getLastAssistantText()).toBe("Resumed on user input");
+	} finally {
+		release.resolve();
+		await inputController.waitForIdle();
+	}
 });
 
 const wait = (activeSessionId: string) => request({ type: "wait_for_idle", activeSessionId });

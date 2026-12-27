@@ -205,7 +205,7 @@ def active_cell_task() -> asyncio.Task[Any] | None:
     return task if isinstance(task, asyncio.Task) and not task.done() else None
 
 
-async def host_request(data: dict[str, Any]) -> dict[str, Any]:
+async def host_request(data: dict[str, Any], *, on_sent: Callable[[], None] | None = None) -> dict[str, Any]:
     """Send one typed request to the host and await its raw reply dict."""
     if not is_active() or _loop is None:
         raise RuntimeError("repl runtime is not serving")
@@ -216,7 +216,12 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
     try:
-        _send({"event": "host_request", "id": rid, "cell_id": _current_cell.get(), "data": data})
+        try:
+            _send({"event": "host_request", "id": rid, "cell_id": _current_cell.get(), "data": data})
+        finally:
+            # A deferred interrupt can raise after the frame is on the wire.
+            if on_sent is not None:
+                on_sent()
         return await future
     finally:
         _pending_host.pop(rid, None)

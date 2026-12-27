@@ -1,0 +1,1 @@
+- Added a wake-up for unread background Bash completions in daemon sessions without resuming paused sessions ([#254](https://github.com/peterkc/prime-agent/issues/254)).
