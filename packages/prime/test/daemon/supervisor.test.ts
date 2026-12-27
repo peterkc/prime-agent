@@ -45,7 +45,7 @@ import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts"
 import { supervise } from "../../src/daemon/supervisor.ts";
 import type { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
 import { serveWorkerIpc } from "../../src/daemon/worker.ts";
-import { attachWireWindow, whileWorkersLive, wire } from "./wire.ts";
+import { attachWireWindow, nextWireWindow, whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
@@ -179,6 +179,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"prompt",
 				"notify",
 				"attach",
+				"launch",
 				"abort",
 				"wait_for_idle",
 				"kill",
@@ -197,6 +198,8 @@ it("advertises commands and optional features and rejects unsupported requests b
 		}
 		c.send("legacy-attach", { type: "attach", activeSessionId: "missing" });
 		expect(await c.read()).toMatchObject({ id: "legacy-attach", code: "invalid_command" });
+		c.send("headless-launch", { type: "launch", cwd: dir, target: { type: "create" } });
+		expect(await c.read()).toMatchObject({ id: "headless-launch", code: "invalid_command" });
 		for (const type of ["prompt", "abort"]) {
 			c.send(type, {
 				type,
@@ -433,6 +436,317 @@ function transcript(name: string) {
 	writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id: name, cwd: dir })}\n`);
 	return sessionPath;
 }
+
+function sendLaunch(client: Awaited<ReturnType<typeof wire>>, target: object, options = {}, id = "launch") {
+	client.send(
+		id,
+		{ type: "launch", window: true, cwd: dir, target, ...options },
+		["launch"],
+		workerLocationFrame(resolveLocations()),
+	);
+}
+
+it.each(["same file", "same exact ID", "detached winner"])(
+	"AC-51: launch reserves one worker for the %s",
+	async (kind) => {
+		const target =
+			kind !== "same exact ID"
+				? { type: "open", path: transcript("shared"), sessionId: "shared" }
+				: { type: "create", sessionId: "shared" };
+		const held = Promise.withResolvers<{ child: ChildProcess; frame: WorkerRequest }>();
+		const launch = vi.fn(() =>
+			childFor((child, frame) => {
+				if (frame.command.type !== "open") return;
+				held.resolve({ child, frame });
+				return true;
+			}),
+		);
+		await start(launch);
+		const winner = await wire(socketPath());
+		const other = await wire(socketPath());
+		let finish: (() => void) | undefined;
+		try {
+			sendLaunch(winner, target);
+			const reserved = await winner.read();
+			expect(reserved).toMatchObject({ type: "terminal_reserved" });
+			const { child, frame } = await held.promise;
+			if (frame.command.type !== "open") throw new Error("Fixture did not hold open");
+			const { descriptor } = frame.command;
+			finish = () =>
+				child.emit("message", {
+					id: frame.id,
+					success: true,
+					data: { opened: true, endpoint: { activeSessionId: descriptor.activeSessionId, sessionId: "shared" } },
+				});
+			if (kind === "detached winner") {
+				await winner.end();
+				sendLaunch(other, target);
+				finish();
+				finish = undefined;
+				expect(await nextWireWindow(other)).toMatchObject({
+					activeSessionId: descriptor.activeSessionId,
+					sessionId: "shared",
+				});
+			} else {
+				sendLaunch(other, target);
+				expect(await other.read()).toMatchObject({ id: "launch", success: false, code: "session_already_active" });
+				finish();
+				finish = undefined;
+				expect(await winner.read()).toMatchObject({ id: "launch", success: true, data: { sessionId: "shared" } });
+			}
+			expect(launch).toHaveBeenCalledTimes(1);
+		} finally {
+			finish?.();
+			winner.close();
+			other.close();
+		}
+	},
+);
+
+it("AC-53: launch preserves the header but drops custody when the worker fails after writing", async () => {
+	const path = join(dir, "late.jsonl");
+	const header = `${JSON.stringify({ type: "session", id: "late", cwd: dir })}\n`;
+	const child = childFor((worker, { id, command }) => {
+		if (command.type !== "open") return;
+		writeFileSync(command.descriptor.sessionPath, header);
+		worker.emit("message", failure(id, new Error("after writing fixture header")));
+		return true;
+	});
+	await start(() => child);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "create", path, sessionId: "late" });
+		expect(await client.read()).toMatchObject({ type: "terminal_reserved" });
+		expect(await client.read()).toMatchObject({
+			id: "launch",
+			success: false,
+			error: "after writing fixture header",
+		});
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		expect(existsSync(roster())).toBe(false);
+		expect(child.connected).toBe(false);
+		expect(readFileSync(path, "utf8")).toBe(header);
+	} finally {
+		client.close();
+	}
+});
+
+it("AC-53: launch keeps the worker after socket loss during the successful roster save", async () => {
+	const path = transcript("saved");
+	const child = sessionChild();
+	await start(() => child);
+	let serverSocket: Socket | undefined;
+	const emit = Server.prototype.emit;
+	const observeConnection = vi.spyOn(Server.prototype as EventEmitter, "emit").mockImplementation(function (
+		this: Server,
+		event,
+		...args
+	) {
+		if (event === "connection" && args[0] instanceof Socket) serverSocket = args[0];
+		return Reflect.apply(emit, this, [event, ...args]);
+	});
+	const saved = Promise.withResolvers<void>();
+	const write = storage.writeAtomic;
+	const observeSave = vi.spyOn(storage, "writeAtomic").mockImplementationOnce((path, data) => {
+		write(path, data);
+		expect(path).toBe(roster());
+		if (!serverSocket) throw new Error("Missing window socket at roster save");
+		serverSocket.destroy();
+		saved.resolve();
+	});
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "saved" });
+		const reservation = await client.read();
+		expect(reservation).toMatchObject({ type: "terminal_reserved" });
+		await saved.promise;
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ sessionPath: path, state: "running" }] });
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ sessionPath: path }]);
+		expect(child.connected).toBe(true);
+	} finally {
+		observeConnection.mockRestore();
+		observeSave.mockRestore();
+		client.close();
+	}
+});
+
+it("AC-97: launch refuses a selected path redirected to a different file with the same ID", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const path = transcript("selected");
+	const original = readFileSync(path, "utf8");
+	const other = join(dir, "other.jsonl");
+	writeFileSync(other, original);
+	rmSync(path);
+	symlinkSync(other, path);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "selected" });
+		expect(await client.read()).toMatchObject({ success: false, code: "location_mismatch" });
+		expect(launch).not.toHaveBeenCalled();
+		expect(readFileSync(other, "utf8")).toBe(original);
+	} finally {
+		client.close();
+	}
+});
+
+it("AC-43: a launch refuses an occupied roster name without applying resident options", async () => {
+	let applications = 0;
+	await start(() =>
+		sessionChild((_, { command }) => {
+			if (command.type === "apply_launch_options") applications++;
+		}),
+	);
+	const path = transcript("target");
+	await openTranscript(path);
+	await request({ type: "create", cwd: dir, sessionPath: transcript("other"), name: "Taken" });
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(
+			client,
+			{ type: "open", path, sessionId: "target" },
+			{ name: "taken", model: "other", thinking: "high" },
+		);
+		expect(await client.read()).toMatchObject({ success: false, code: "session_name_in_use" });
+		expect(applications).toBe(0);
+	} finally {
+		client.close();
+	}
+});
+
+it.each(["before options", "after options"])(
+	"AC-53: launch window loss %s preserves the right state",
+	async (point) => {
+		const paused = Promise.withResolvers<() => void>();
+		const detached = Promise.withResolvers<void>();
+		const pauseAt = point === "before options" ? "attach_terminal" : "apply_launch_options";
+		let applications = 0;
+		const path = transcript("target");
+		const child = sessionChild((worker, { id, command }) => {
+			if (command.type === "detach") detached.resolve();
+			if (command.type === "apply_launch_options") {
+				applications++;
+				writeFileSync(path, "applied", { flag: "a" });
+			}
+			if (command.type !== pauseAt) return;
+			paused.resolve(() => worker.emit("message", { id, success: true, data: { trusted: false } }));
+			return true;
+		});
+		await start(() => child);
+		await openTranscript(path);
+		const client = await wire(socketPath());
+		let resume: (() => void) | undefined;
+		try {
+			sendLaunch(client, { type: "open", path, sessionId: "target" }, { model: "other" });
+			expect(await client.read()).toMatchObject({ type: "terminal_reserved" });
+			resume = await paused.promise;
+			await client.end();
+			await detached.promise;
+			resume();
+			resume = undefined;
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ sessionPath: path, state: "running" }] });
+			expect(applications).toBe(point === "before options" ? 0 : 1);
+			expect(readFileSync(path, "utf8").endsWith("applied")).toBe(point === "after options");
+		} finally {
+			resume?.();
+			client.close();
+		}
+	},
+);
+
+it("AC-73: launch reports only its own mesh failure and refuses an already registered exact ID", async () => {
+	const meshRoot = join(dir, "mesh");
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot,
+		config: { space: "fixture", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const launch = vi.fn(() =>
+		childFor((child, { id, command }) => {
+			if (command.type !== "open") return;
+			const { activeSessionId, sessionPath: path } = command.descriptor;
+			const sessionId = command.launch?.target.sessionId ?? "first";
+			if (command.mode === "create")
+				writeFileSync(path, `${JSON.stringify({ type: "session", id: sessionId, cwd: dir })}\n`);
+			const endpoint = { activeSessionId, sessionId, runtimeKind: "top-level" };
+			child.once("family-result", (reply) => {
+				child.emit(
+					"message",
+					reply.success ? { id, success: true, data: { opened: true, endpoint } } : { ...reply, id },
+				);
+			});
+			child.emit("message", { type: "mesh_register", id: "register", session: { endpoint, path } });
+			return true;
+		}),
+	);
+	try {
+		await start(launch);
+		const first = transcript("first");
+		writeFileSync(
+			first,
+			`${readFileSync(first, "utf8")
+				.trimEnd()
+				.padEnd(64 * 1024)}\n`,
+		);
+		await openTranscript(first);
+		expect(await request({ type: "list", status: true })).toMatchObject({
+			meshError: "Enrollment transcript identity mismatch",
+		});
+		const next = transcript("next");
+		writeFileSync(next, `\n${readFileSync(next, "utf8")}`);
+		const client = await wire(socketPath());
+		const duplicate = await wire(socketPath());
+		try {
+			sendLaunch(client, { type: "open", path: next, sessionId: "next" });
+			expect(await nextWireWindow(client)).toMatchObject({ sessionId: "next" });
+			expect(await client.read()).toMatchObject({
+				type: "terminal_notice",
+				code: "launch_notice",
+				message: expect.stringMatching(/Unexpected end of JSON/),
+			});
+			const path = join(dir, "duplicate.jsonl");
+			sendLaunch(duplicate, { type: "create", path, sessionId: "first" });
+			expect(await duplicate.read()).toMatchObject({
+				success: false,
+				code: "session_already_active",
+				error: expect.stringContaining("already registered in this daemon"),
+			});
+			expect(existsSync(path)).toBe(false);
+			expect(existsSync(join(meshRoot, "enrollments", "first.json"))).toBe(false);
+			expect(launch).toHaveBeenCalledTimes(2);
+
+			mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+			const enrollment = join(meshRoot, "enrollments", "foreign.json");
+			const foreign = JSON.stringify({
+				sessionId: "foreign",
+				sessionFile: transcript("other-folder"),
+				identity: { id: `U${"A".repeat(55)}`, seed: "unused" },
+				lifecycleUid: "fixture",
+				allowSubscribe: [],
+			});
+			writeFileSync(enrollment, foreign, { mode: 0o600 });
+			const fresh = await wire(socketPath());
+			try {
+				sendLaunch(fresh, { type: "create", path: join(dir, "foreign-local.jsonl"), sessionId: "foreign" });
+				expect(await nextWireWindow(fresh)).toMatchObject({ sessionId: "foreign" });
+				expect(await fresh.read()).toMatchObject({
+					type: "terminal_notice",
+					message: "Enrollment belongs to a different transcript",
+				});
+				expect(readFileSync(enrollment, "utf8")).toBe(foreign);
+			} finally {
+				fresh.close();
+			}
+		} finally {
+			client.close();
+			duplicate.close();
+		}
+	} finally {
+		transport.mockRestore();
+	}
+});
 
 function relayChild(
 	receive?: (frame: { bindingId: string; bytes: string }) => void,

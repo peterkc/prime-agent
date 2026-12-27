@@ -22,6 +22,7 @@ export const capabilities = [
 	"prompt",
 	"notify",
 	"attach",
+	"launch",
 	"abort",
 	"wait_for_idle",
 	"kill",
@@ -51,6 +52,35 @@ const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("notify"), target: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text, window: Type.Literal(true) }),
+	Type.Object(
+		{
+			type: Type.Literal("launch"),
+			window: Type.Literal(true),
+			cwd: text,
+			target: Type.Union([
+				Type.Object({ type: Type.Literal("open"), path: text, sessionId: text }, { additionalProperties: false }),
+				Type.Object(
+					{ type: Type.Literal("create"), path: Type.Optional(text), sessionId: Type.Optional(text) },
+					{ additionalProperties: false },
+				),
+				Type.Object(
+					{ type: Type.Literal("fork"), sourcePath: text, sessionId: Type.Optional(text) },
+					{ additionalProperties: false },
+				),
+			]),
+			name: Type.Optional(text),
+			provider: Type.Optional(text),
+			model: Type.Optional(text),
+			thinking: Type.Optional(thinking),
+			trust: Type.Optional(
+				Type.Object(
+					{ kind: Type.Union([Type.Literal("explicit"), Type.Literal("choice")]), trusted: Type.Boolean() },
+					{ additionalProperties: false },
+				),
+			),
+		},
+		{ additionalProperties: false },
+	),
 	Type.Object({ type: Type.Literal("abort"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({
@@ -59,6 +89,7 @@ const commandSchema = Type.Union([
 	}),
 ]);
 export type Command = Static<typeof commandSchema>;
+export type LaunchCommand = Extract<Command, { type: "launch" }>;
 const protocolSchema = Type.Object({ name: Type.Literal(protocol.name), version: Type.Literal(protocol.version) });
 const envelope = Type.Object({
 	type: Type.Literal("command"),
@@ -126,16 +157,10 @@ export interface LaunchOptions {
 	readonly thinking?: ThinkingLevel;
 	readonly trust?: { readonly kind: "explicit" | "choice"; readonly trusted: boolean };
 }
-export type ExistingLaunch = LaunchOptions & {
-	readonly target: { readonly type: "open"; readonly path: string; readonly sessionId: string };
+export type WorkerLaunch = LaunchOptions & { readonly target: Readonly<LaunchCommand["target"]> };
+export type ExistingLaunch = WorkerLaunch & {
+	readonly target: Extract<WorkerLaunch["target"], { type: "open" }>;
 };
-export type WorkerLaunch =
-	| ExistingLaunch
-	| (LaunchOptions & {
-			readonly target:
-				| { readonly type: "create"; readonly path?: string; readonly sessionId?: string }
-				| { readonly type: "fork"; readonly sourcePath: string; readonly sessionId?: string };
-	  });
 export type WorkerCommand =
 	| {
 			type: "open";
@@ -381,7 +406,7 @@ export const terminalWindowOutput = Type.Union([
 		{
 			...terminalBinding,
 			type: Type.Literal("terminal_notice"),
-			code: Type.Literal("terminal_input_too_large"),
+			code: Type.Union([Type.Literal("terminal_input_too_large"), Type.Literal("launch_notice")]),
 			message: Type.String({ maxLength: 256 }),
 		},
 		{ additionalProperties: false },
@@ -438,7 +463,7 @@ export const reply = Type.Union([
 ]);
 
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" | "attach" | "delete" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "delete" | "launch" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -447,6 +472,7 @@ export function requiresMatchingLocations(command: Command): command is Location
 		command.type === "create" ||
 		command.type === "prompt" ||
 		command.type === "attach" ||
+		command.type === "launch" ||
 		command.type === "delete" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||

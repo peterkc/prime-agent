@@ -199,6 +199,14 @@ export class CotalMesh {
 		};
 	}
 
+	hasRegistration(sessionId: string): boolean {
+		return this.sessions.has(sessionId);
+	}
+
+	registrationFailure(sessionId: string): string | undefined {
+		return this.sessions.get(sessionId)?.failure;
+	}
+
 	async hasEndpoint(sessionId: string, owner: object): Promise<boolean> {
 		const row = this.sessions.get(sessionId);
 		if (!row || row.owner !== owner) return false;

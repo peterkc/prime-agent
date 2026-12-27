@@ -25,12 +25,14 @@ import {
 	ENV_PREFIX,
 	ModelRuntime,
 	ProjectTrustStore,
+	parseSessionEntries,
 	resolveLocations,
 	SessionManager,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
 import { CotalMesh } from "../../src/daemon/cotal.ts";
+import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
@@ -38,7 +40,7 @@ import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 import { BASH_ACTIVITY_DISPLAY_MIME, isRecord } from "../../src/kernel/shared.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
 import { runCli, writeLocalModel } from "./fixtures.ts";
-import { wire } from "./wire.ts";
+import { nextWireWindow, wire } from "./wire.ts";
 
 type Root = Descriptor & { workerPid: number };
 
@@ -1142,6 +1144,132 @@ describe("native launch worker", () => {
 			await hosted.close("delete");
 		}
 	});
+});
+
+it("AC-36: the launch command commits a real worker window with selected options", async () => {
+	await f.startModel();
+	await f.start();
+	const client = await wire(f.path);
+	const path = join(f.dir, "explicit.jsonl");
+	try {
+		client.send(
+			"launch",
+			{
+				type: "launch",
+				window: true,
+				cwd: f.dir,
+				target: { type: "create", path, sessionId: "picked" },
+				name: "Launch name",
+				provider: "local",
+				model: "other:high",
+				thinking: "low",
+				trust: { kind: "explicit", trusted: false },
+			},
+			["launch"],
+			workerLocationFrame(resolveLocations()),
+		);
+		const window = await nextWireWindow(client);
+		expect(client.hello).toMatchObject({ capabilities: expect.arrayContaining(["launch"]) });
+		expect(window.sessionId).toBe("picked");
+		expect(window.activeSessionId).not.toBe("picked");
+		const saved = SessionManager.inMemory(f.dir, undefined, parseSessionEntries(readFileSync(path, "utf8")));
+		expect(saved.getSessionName()).toBe("Launch name");
+		expect(saved.buildSessionContext()).toMatchObject({
+			model: { provider: "local", modelId: "other" },
+			thinkingLevel: "low",
+		});
+		await client.end();
+		const resume = await wire(f.path);
+		try {
+			resume.send(
+				"resume",
+				{
+					type: "launch",
+					window: true,
+					cwd: f.dir,
+					target: { type: "open", path, sessionId: "picked" },
+					trust: { kind: "choice", trusted: true },
+					model: "local/fixture-custom:high",
+				},
+				["launch"],
+				workerLocationFrame(resolveLocations()),
+			);
+			expect(await nextWireWindow(resume)).toMatchObject({
+				activeSessionId: window.activeSessionId,
+				sessionId: "picked",
+			});
+			expect(await resume.read()).toMatchObject({
+				type: "terminal_notice",
+				code: "launch_notice",
+				message: expect.stringMatching(/untrusted/i),
+			});
+			expect(await resume.read()).toMatchObject({
+				type: "terminal_notice",
+				code: "launch_notice",
+				message: expect.stringContaining("Using custom model id"),
+			});
+			await resume.end();
+		} finally {
+			resume.close();
+		}
+		const contradiction = await wire(f.path);
+		try {
+			const before = readFileSync(path, "utf8");
+			contradiction.send(
+				"contradict",
+				{
+					type: "launch",
+					window: true,
+					cwd: f.dir,
+					target: { type: "open", path, sessionId: "picked" },
+					trust: { kind: "explicit", trusted: true },
+					model: "echo",
+					name: "Unwanted",
+				},
+				["launch"],
+				workerLocationFrame(resolveLocations()),
+			);
+			await expect(nextWireWindow(contradiction)).rejects.toThrow(/trust_mismatch/);
+			expect(readFileSync(path, "utf8")).toBe(before);
+		} finally {
+			contradiction.close();
+		}
+	} finally {
+		client.close();
+	}
+});
+
+it.each(["invalid model", "foreign lease"])("AC-53: launch refuses before writing (%s)", async (fault) => {
+	await f.start();
+	const client = await wire(f.path);
+	const path = join(f.dir, "refused.jsonl");
+	const held = fault === "foreign lease" ? acquireSessionLease(path) : undefined;
+	try {
+		client.send(
+			"launch",
+			{
+				type: "launch",
+				window: true,
+				cwd: f.dir,
+				target: { type: "create", path, sessionId: "refused" },
+				...(held ? {} : { provider: "missing-fixture-provider", model: "unknown" }),
+			},
+			["launch"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await client.read()).toMatchObject({ type: "terminal_reserved" });
+		expect(await client.read()).toMatchObject({
+			id: "launch",
+			success: false,
+			code: held ? "session_already_active" : "unknown_model",
+		});
+		expect(existsSync(path)).toBe(false);
+		expect(existsSync(join(f.agent, "daemon", "roster.json"))).toBe(false);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+	} finally {
+		held?.release();
+		client.close();
+	}
 });
 
 describe("hosted roots", () => {

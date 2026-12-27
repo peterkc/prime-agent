@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -13,10 +13,12 @@ import {
 	unlinkSync,
 } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+	assertValidSessionId,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	readSessionHeader as readNativeSessionHeader,
 	resolveLocations,
 	resolveProjectLocation,
 	resolveSessionLocation,
@@ -49,6 +51,7 @@ import {
 	type ForkProjection,
 	failure,
 	greeting,
+	type LaunchCommand,
 	type OpenMode,
 	type Reply,
 	readSocketLines,
@@ -63,6 +66,7 @@ import {
 	type TerminalPaintFlushed,
 	type TerminalRenderFrame,
 	type WorkerCommand,
+	type WorkerLaunch,
 	type WorkerOpened,
 	type WorkerOutbound,
 	workerLocationFrame,
@@ -295,7 +299,9 @@ interface WindowRequest {
 	reservation?: Attachment;
 	draft?: HostedWindowDraft;
 	parking?: Promise<void>;
+	trusted?: boolean;
 }
+type OpenPreparation = Pick<Extract<WorkerCommand, { type: "open" }>, "checkedHeader" | "fork" | "launch">;
 interface Root {
 	attachment?: Attachment;
 	renamingTo?: string;
@@ -626,7 +632,7 @@ export async function supervise(
 		root: Root,
 		mode: OpenMode,
 		recovering?: true,
-		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+		preparation?: OpenPreparation,
 		window?: WindowRequest,
 	): Promise<RootWorker> {
 		if (stopping || root.removing || (roots.get(root.descriptor.activeSessionId) !== root && !creating.has(root)))
@@ -795,7 +801,8 @@ export async function supervise(
 		root.opening = (async () => {
 			let provisional: Attachment | undefined;
 			try {
-				if (window) provisional = reserveNativeWindow(root, worker, window, preparation?.checkedHeader?.sessionId);
+				const expectedId = preparation?.launch?.target.sessionId ?? preparation?.checkedHeader?.sessionId;
+				if (window) provisional = reserveNativeWindow(root, worker, window, expectedId);
 				const opened = bounded(
 					worker.send({
 						type: "open",
@@ -819,6 +826,7 @@ export async function supervise(
 				// Queue open before yielding to the terminal profile reply on the socket.
 				if (window?.source) parkMoveSource(window);
 				const result = (await opened) as WorkerOpened;
+				if (window && preparation?.launch) window.trusted = result.trusted;
 				root.lastError = undefined;
 				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
@@ -980,7 +988,7 @@ export async function supervise(
 	}
 	async function createRoot(
 		command: Extract<Command, { type: "create" }>,
-		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+		preparation?: OpenPreparation,
 		window?: WindowRequest,
 	) {
 		const id = randomUUID(),
@@ -1006,7 +1014,9 @@ export async function supervise(
 		creating.add(root);
 		let worker: RootWorker;
 		try {
-			worker = await open(root, command.sessionPath ? "import" : "create", undefined, preparation, window);
+			const target = preparation?.launch?.target;
+			const importing = target ? target.type === "open" : Boolean(command.sessionPath);
+			worker = await open(root, importing ? "import" : "create", undefined, preparation, window);
 			if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
 			if (root.removing) throw new DaemonError("command_not_dispatched", "Session closed while opening");
 			roots.set(id, root);
@@ -1029,6 +1039,131 @@ export async function supervise(
 	function checkedSession(path: string) {
 		if (!statSync(path).isFile()) throw new DaemonError("invalid_session", "Target is not a session file");
 		return readSessionHeader(path);
+	}
+	async function launchNativeWindow(command: LaunchCommand, socket: Socket, id: string) {
+		assertSocketOpen(socket);
+		if (attachments.has(socket))
+			throw new DaemonError("session_already_active", "An answering window is already attached");
+		const { cwd, target } = command;
+		if (canonicalSessionPath(cwd) !== cwd || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+			throw new DaemonError("location_mismatch", "Launch project must be an existing canonical directory");
+		const name = normalizeStoredSessionName(command.name);
+		if (command.name !== undefined && !name)
+			throw new DaemonError("invalid_command", "--name requires a non-empty value");
+		const requested = target.type === "fork" ? target.sourcePath : target.path;
+		const canonical = requested && canonicalSessionPath(requested);
+		if (requested && (!isAbsolute(requested) || (target.type !== "create" && requested !== canonical)))
+			throw new DaemonError("location_mismatch", "Launch transcript path changed before opening");
+		let path = target.type === "fork" ? undefined : canonical;
+		let existingId = target.type === "open" ? target.sessionId : undefined;
+		if (target.type !== "open" && target.sessionId !== undefined) {
+			const { sessionId } = target;
+			assertValidSessionId(sessionId);
+			const location = resolveSessionLocation(locations, cwd, undefined, () => sessionSetting);
+			const selected = withResolvedLocations(
+				locations,
+				() => SessionManager.findById(cwd, sessionId, location.layout === "flat" ? location.path : undefined),
+				sessionSetting ?? null,
+			);
+			if (selected) {
+				const found = canonicalSessionPath(selected);
+				if (target.type === "fork" || (path && found !== path))
+					throw new DaemonError(
+						"session_already_active",
+						`Session ID ${target.sessionId} already identifies another launch target`,
+					);
+				path = found;
+				existingId = target.sessionId;
+			}
+			// Pending exact-ID launches in this project compete for the same transcript lease.
+			if (!path) {
+				const key = createHash("sha256").update(cwd).update("\0").update(sessionId).digest("hex");
+				path = canonicalSessionPath(join(location.path, `${key}.jsonl`));
+			}
+		}
+		const root = path ? transcriptOwner(path) : undefined;
+		if (root?.attachment) throw new DaemonError("session_already_active", "An answering window is already attached");
+		if (root && (root.closing || root.removing || root.renamingTo !== undefined))
+			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+		if (root && target.type === "fork")
+			throw new DaemonError("session_already_active", "Fork target is already hosted");
+		const conflict = name && nameConflict(root, name);
+		if (conflict) throw conflict;
+		if (root && name) root.renamingTo = name;
+		const window: WindowRequest = { socket, id };
+		try {
+			if (root?.opening && target.type !== "open" && !existingId) await root.opening;
+			let launch: WorkerLaunch = command;
+			if (path && (existingId !== undefined || root)) {
+				const header = statSync(path).isFile() && readNativeSessionHeader(path, Number.POSITIVE_INFINITY);
+				const expected = existingId ?? target.sessionId;
+				if (
+					!header ||
+					(expected !== undefined && header.id !== expected) ||
+					(header.cwd && canonicalSessionPath(header.cwd) !== cwd) ||
+					(root && canonicalSessionPath(root.descriptor.cwd) !== cwd)
+				)
+					throw new DaemonError("location_mismatch", "Session identity or project changed before opening");
+				launch = { ...command, target: { type: "open", path, sessionId: header.id } };
+			}
+			let warning: string | undefined;
+			let ignoredTrust = false;
+			if (!root) {
+				const sessionId = launch.target.sessionId;
+				if (sessionId !== undefined && mesh?.hasRegistration(sessionId))
+					throw new DaemonError(
+						"session_already_active",
+						`Mesh session ${sessionId} is already registered in this daemon`,
+					);
+				await createRoot({ type: "create", cwd, name, sessionPath: path }, { launch }, window);
+			} else if (launch.target.type === "open") {
+				const sessionId = launch.target.sessionId;
+				assertTargetIdentity(root, sessionId, "before");
+				if (root.worker || root.opening) {
+					const worker = root.opening ? await root.opening : root.worker!;
+					assertTargetIdentity(root, sessionId, "after");
+					const binding = await reserveAndAttachWindow(root, worker, window);
+					assertAttachment(binding);
+					const applied = (await bounded(
+						worker.send({ type: "apply_launch_options", launch: { ...launch, target: launch.target } }),
+						OPEN_MS,
+						"Worker did not apply launch options",
+					)) as { trusted: boolean; warning?: string };
+					window.trusted = applied.trusted;
+					warning = applied.warning;
+					ignoredTrust = launch.trust?.kind === "choice";
+				} else await open(root, "reopen", undefined, { launch }, window);
+			}
+			const binding = window.reservation;
+			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
+			commitNativeWindow(binding, id);
+			const meshFailure =
+				transport.kind === "refused"
+					? transport.reason
+					: mesh?.registrationFailure(binding.root.endpoint!.sessionId);
+			for (const message of [
+				ignoredTrust
+					? `The running session stays ${window.trusted ? "trusted" : "untrusted"}.`
+					: !launch.trust && window.trusted === false
+						? "The session opened untrusted."
+						: undefined,
+				warning,
+				meshFailure,
+			])
+				if (message)
+					writeTerminal(binding, {
+						type: "terminal_notice",
+						bindingId: binding.id,
+						code: "launch_notice",
+						message: message.slice(0, 256),
+					});
+		} catch (error) {
+			const binding = window.reservation;
+			if (binding && !binding.committed) releaseAttachment(binding);
+			throw error;
+		} finally {
+			if (root && name) root.renamingTo = undefined;
+		}
 	}
 	async function moveAttachment(source: Attachment, operation: HostedWindowOperation, id: string) {
 		const { socket } = source;
@@ -1349,7 +1484,7 @@ export async function supervise(
 			throw failure;
 		}
 	}
-	async function dispatch(command: Exclude<Command, { type: "shutdown" | "attach" }>): Promise<unknown> {
+	async function dispatch(command: Exclude<Command, { type: "shutdown" | "attach" | "launch" }>): Promise<unknown> {
 		if (command.type === "list") {
 			const roster = Array.from(roots.values(), summary);
 			const visited = new Set<string>();
@@ -1557,7 +1692,10 @@ export async function supervise(
 						"Only the startup question may be answered before attachment",
 					);
 				if (command.type !== "attach" && requiresMatchingLocations(command)) {
-					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
+					const cwd =
+						command.type === "create" || command.type === "launch"
+							? command.cwd
+							: roots.get(command.activeSessionId)?.descriptor.cwd;
 					assertLocations(clientLocations, cwd);
 				}
 				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
@@ -1572,6 +1710,11 @@ export async function supervise(
 					const root = resolveAttachRoot(command.activeSessionId);
 					assertLocations(clientLocations, root.descriptor.cwd);
 					await attachNativeWindow(root, socket, id);
+					return;
+				}
+				if (command.type === "launch") {
+					windowRole = true;
+					await launchNativeWindow(command, socket, id);
 					return;
 				}
 				if (command.type === "create" && command.window) {
