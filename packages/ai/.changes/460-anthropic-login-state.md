@@ -1,0 +1,1 @@
+- Fixed the Anthropic login putting the PKCE verifier in the login URL as `state`. It now always uses a separate random value ([#460](https://github.com/peterkc/prime-agent/issues/460)).

@@ -234,8 +234,10 @@ export async function loginAnthropic(options: {
 	onManualCodeInput?: () => Promise<string>;
 }): Promise<OAuthCredentials> {
 	const { verifier, challenge } = await generatePKCE();
+	// Whoever receives the browser redirect sees the state, so it must not reveal the PKCE verifier.
+	const expectedState = crypto.randomUUID();
 	// Without the callback server the login can still finish by pasting the redirect URL.
-	const server = await startCallbackServer(verifier).catch((error: NodeJS.ErrnoException) => {
+	const server = await startCallbackServer(expectedState).catch((error: NodeJS.ErrnoException) => {
 		if (error.code !== "EADDRINUSE") throw error;
 		if (!options.onManualCodeInput) {
 			throw new Error(
@@ -245,8 +247,6 @@ export async function loginAnthropic(options: {
 		}
 		return undefined;
 	});
-	// Whoever holds a taken port receives the browser redirect, so its state must not reveal the PKCE verifier.
-	const expectedState = server ? verifier : crypto.randomUUID();
 
 	let code: string | undefined;
 	let state: string | undefined;
