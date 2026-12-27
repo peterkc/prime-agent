@@ -29,7 +29,8 @@ jobs:
     permissions:
       pull-requests: write
     concurrency:
-      group: review-labels-${{ github.event.pull_request.number }}
+      # An edit that both jobs skip gets its own group, so that it cannot replace a waiting run.
+      group: review-labels-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && !github.event.changes.base && '-skipped' || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -127,7 +128,7 @@ jobs:
       statuses: write
     # Serialize the live read and status write for each head SHA.
     concurrency:
-      group: review-gate-status-${{ github.event.pull_request.head.sha }}
+      group: review-gate-status-${{ github.event.pull_request.head.sha }}${{ github.event.action == 'edited' && !github.event.changes.base && '-skipped' || '' }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
