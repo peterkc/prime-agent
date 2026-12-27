@@ -60,6 +60,7 @@ export interface SessionInputPort {
  * clearQueue and extension hasPendingMessages) do not see host-held input.
  * The host owns its queue's idle state. Session waitForIdle() and abort() wait only for pi. */
 export interface SessionInputController {
+	noteDirectUserAction?(): void;
 	bind(port: SessionInputPort): void;
 	/** Custom nextTurn inputs wait for the next run. Other custom inputs with triggerTurn false append without a run.
 	 * For a live user prompt only, prepareUser returns whether pi prepared it without interception.

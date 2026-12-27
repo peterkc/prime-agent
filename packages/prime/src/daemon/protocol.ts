@@ -181,6 +181,7 @@ export type WorkerCommand =
 			mesh?: { root?: string };
 			windowBinding?: string;
 	  }
+	| { type: "retire_if_unused"; moved: boolean }
 	| { type: "apply_launch_options"; launch: ExistingLaunch }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }

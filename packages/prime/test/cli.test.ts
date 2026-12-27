@@ -1383,25 +1383,32 @@ it("AC-2: picker delete refuses a live owner and excludes acquisition through un
 
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	const nameAndClose = (name: string) =>
+		[
+			["Press ctrl+o to show full startup help", `/name ${name}\r`],
+			[`Session name set: ${name}`, "/quit\r"],
+		] as const;
+
 	it("AC-36: a bare packaged launch starts its daemon and the next window joins it", () => {
 		// The supervisor acknowledges shutdown before Node flushes its compile cache at process exit.
 		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
 		cleanups.push(async () => {
 			if (existsSync(env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], env);
 		});
-		const launchWindow = () =>
-			launchInteractiveSteps([], [["Press ctrl+o to show full startup help", "/quit\r"]], env);
-		const first = launchWindow();
+		const launchWindow = (name: string) => launchInteractiveSteps([], nameAndClose(name), env);
+		const first = launchWindow("first-window");
 		expect(first.error, first.stdout).toBeUndefined();
 		expect(first.status, first.stdout).toBe(0);
 		const daemon = JSON.parse(successful(["daemon", "list"], env));
-		expect(daemon.sessions).toHaveLength(1);
-		const next = launchWindow();
+		expect(daemon.sessions).toMatchObject([{ name: "first-window", state: "running" }]);
+		const next = launchWindow("second-window");
 		expect(next.status, next.error?.message ?? next.stdout).toBe(0);
 		const joined = JSON.parse(successful(["daemon", "list"], env));
 		expect(joined.pid).toBe(daemon.pid);
-		expect(joined.sessions).toHaveLength(2);
-		expect(joined.sessions.map(({ state }: { state: string }) => state)).toEqual(["running", "running"]);
+		expect(joined.sessions).toMatchObject([
+			{ name: "first-window", state: "running" },
+			{ name: "second-window", state: "running" },
+		]);
 	});
 
 	it("AC-38–42: packaged hosted continue, resume, explicit path, exact ID and fork keep native identity", () => {
@@ -1478,10 +1485,7 @@ export default pi => { pi.on('session_start', () => writeFileSync(${JSON.stringi
 		startDaemon(env);
 		const result = launchInteractiveSteps(
 			[],
-			[
-				["Do not trust (this session only)", keys],
-				["Press ctrl+o to show full startup help", "/quit\r"],
-			],
+			[["Do not trust (this session only)", keys], ...nameAndClose("trust-witness")],
 			env,
 		);
 		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
@@ -1558,7 +1562,7 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		const start = (winner: boolean) => {
 			const { python, argv, options } = interactiveInvocation(
 				[],
-				[["Press ctrl+o to show full startup help", "/quit\r"]],
+				nameAndClose(winner ? "race-winner" : "race-joiner"),
 				{
 					...env,
 					NODE_OPTIONS: `--import=${preload}`,

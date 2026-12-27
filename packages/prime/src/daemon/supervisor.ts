@@ -125,7 +125,10 @@ function launchWorker() {
 	});
 }
 class RootWorker {
-	readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+	readonly pending = new Map<
+		string,
+		{ type: WorkerCommand["type"]; resolve: (value: unknown) => void; reject: (error: Error) => void }
+	>();
 	readonly exited: Promise<void>;
 	readonly child: ReturnType<typeof launchWorker>;
 	readonly terminal: TerminalWrites<TerminalInput | TerminalPaintFlushed>;
@@ -133,7 +136,7 @@ class RootWorker {
 		child: ReturnType<typeof launchWorker>,
 		onExit: () => void,
 		onFamilyRequest: (request: FamilyRequest) => Promise<unknown>,
-		onTerminal: (event: TerminalRenderFrame | TerminalClosed) => void,
+		onTerminal: (event: TerminalRenderFrame | TerminalClosed, ipcFailed?: true) => void,
 	) {
 		this.child = child;
 		this.terminal = new TerminalWrites(
@@ -143,7 +146,7 @@ class RootWorker {
 					child.send(frame, (error) => (error ? reject(error) : resolve())),
 				);
 			},
-			(bindingId) => onTerminal({ type: "terminal_closed", bindingId }),
+			(bindingId) => onTerminal({ type: "terminal_closed", bindingId }, true),
 		);
 		this.child.on("message", async (reply: WorkerOutbound) => {
 			if (
@@ -203,7 +206,7 @@ class RootWorker {
 		if (!this.child.connected) throw new DaemonError("command_not_dispatched", "Worker is disconnected");
 		const id = randomUUID();
 		const waiter = Promise.withResolvers<unknown>();
-		this.pending.set(id, waiter);
+		this.pending.set(id, { type: command.type, ...waiter });
 		const request = { id, command };
 		const dispatch = () => {
 			try {
@@ -313,6 +316,8 @@ interface Root {
 	meshClosing?: Promise<void>;
 	wakeMeshId?: string;
 	wakeMeshClosing?: Promise<void>;
+	draftBinding?: string;
+	retiring?: Promise<void>;
 	removing?: boolean;
 	lastError?: string;
 }
@@ -518,7 +523,7 @@ export async function supervise(
 		assertSocketOpen(socket);
 		if (attachments.get(socket) !== source || root.attachment)
 			throw new DaemonError("session_already_active", "An answering window is already attached");
-		if (root.closing || root.removing)
+		if (root.closing || root.removing || root.retiring)
 			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 		const attachment: Attachment = {
 			id: randomUUID(),
@@ -570,12 +575,15 @@ export async function supervise(
 		input?: LaunchCommand["input"],
 	) {
 		assertAttachment(attachment);
-		if (attachment.source) {
-			assertAttachment(attachment.source);
-			releaseAttachment(attachment.source);
+		const source = attachment.source;
+		if (source) {
+			assertAttachment(source);
+			releaseAttachment(source);
 			attachment.source = undefined;
 		}
 		attachment.committed = true;
+		if (attachment.root.draftBinding !== attachment.id) attachment.root.draftBinding = undefined;
+		if (source) retireDraft(source, true);
 		// Activation (including any launch input) is ordered ahead of input from the acknowledged window.
 		void attachment.worker
 			.send({ type: "activate_terminal", bindingId: attachment.id, ...(move && { move }), ...(input && { input }) })
@@ -597,6 +605,8 @@ export async function supervise(
 			});
 	}
 	async function reserveAndAttachWindow(root: Root, worker: RootWorker, window: WindowRequest) {
+		if (root.retiring) await root.retiring;
+		if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 		const binding = reserveNativeWindow(root, worker, window, root.endpoint?.sessionId);
 		const ready = bounded(
 			worker.send({ type: "attach_terminal", bindingId: binding.id }),
@@ -612,6 +622,8 @@ export async function supervise(
 			throw new DaemonError("session_already_active", "An answering window is already attached");
 		const window: WindowRequest = { socket, id };
 		try {
+			if (root.retiring) await root.retiring;
+			if (root.removing) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 			let worker: RootWorker;
 			if (!root.worker && !root.opening) {
 				const { sessionId } = checkedSession(root.descriptor.sessionPath);
@@ -653,7 +665,10 @@ export async function supervise(
 			launch(),
 			() => {
 				disconnectAttachment(root, worker, { reason: "Session worker disconnected. Input was not resent." });
-				if (root.worker === worker) root.worker = undefined;
+				if (root.worker === worker) {
+					root.worker = undefined;
+					root.draftBinding = undefined;
+				}
 				if (mesh) {
 					const closing = mesh.close(worker).finally(() => {
 						if (root.meshClosing === closing) root.meshClosing = undefined;
@@ -768,11 +783,13 @@ export async function supervise(
 					delivery: { ...request.delivery, from: root.endpoint, fromRelationship: "sibling" },
 				});
 			},
-			(frame) => {
+			(frame, ipcFailed) => {
 				const binding = root.attachment;
 				if (binding?.worker !== worker || binding.id !== frame.bindingId || binding.socket.destroyed) return;
 				if (frame.type === "terminal_closed") {
+					const discard = !ipcFailed && frame.reason === undefined && !binding.moving;
 					disconnectAttachment(root, worker, frame);
+					if (discard) retireDraft(binding, false);
 				} else if (attachments.get(binding.socket) === binding) {
 					if (frame.type === "terminal_paint_end") {
 						// IPC completion alone does not mean the window socket has room for another repaint.
@@ -1086,6 +1103,7 @@ export async function supervise(
 			}
 		}
 		const root = path ? transcriptOwner(path) : undefined;
+		if (root?.retiring) await root.retiring;
 		if (root?.attachment) throw new DaemonError("session_already_active", "An answering window is already attached");
 		if (root && (root.closing || root.removing || root.renamingTo !== undefined))
 			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
@@ -1140,6 +1158,8 @@ export async function supervise(
 			}
 			const binding = window.reservation;
 			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
+			if (!root && target.type === "create" && !target.path && !target.sessionId && !name && !input)
+				binding.root.draftBinding = binding.id;
 			commitNativeWindow(binding, id, undefined, input);
 			const meshFailure =
 				transport.kind === "refused"
@@ -1204,6 +1224,7 @@ export async function supervise(
 						? transcriptOwner(pickerPath)
 						: undefined;
 			if (candidate) {
+				if (candidate.retiring) await candidate.retiring;
 				if (candidate.closing || candidate.removing)
 					throw new DaemonError("command_not_dispatched", "Target session is not available");
 				if (candidate.attachment)
@@ -1423,15 +1444,66 @@ export async function supervise(
 				"session_has_children",
 				`Delete refused: this session has children: ${children.map(({ id, sessionId }) => `${id} (${sessionId})`).join(", ")}`,
 			);
-		return { path, dev: file.dev, ino: file.ino };
+		return { path, dev: file.dev, ino: file.ino, size: file.size };
 	}
 	async function deleteRoot(root: Root) {
 		if (!mesh) throw new DaemonError("mesh_required", "Delete needs the shared mesh to prove session ownership");
 		if (root.attachment)
 			throw new DaemonError("session_already_active", "Delete refused while there is an attached window");
-		const { path, dev, ino } = ownedTranscript(root);
+		const file = ownedTranscript(root);
+		return removeOwnedRoot(root, file, mesh.rootEnrollment(root.descriptor.activeSessionId, file.path));
+	}
+	function retireDraft({ root, worker, id, committed }: Attachment, moved: boolean) {
+		if (
+			!committed ||
+			root.draftBinding !== id ||
+			root.worker !== worker ||
+			root.attachment ||
+			root.retiring ||
+			root.closing ||
+			root.removing ||
+			root.renamingTo ||
+			stopping ||
+			[...worker.pending.values()].some(
+				({ type }) => type === "prompt" || type === "mesh_deliver" || type === "family_deliver",
+			)
+		)
+			return;
+		const activeId = root.descriptor.activeSessionId;
+		const log = (error: unknown) => console.error(`Cannot discard draft ${activeId}: ${String(error)}`);
+		root.retiring = (async () => {
+			lease.assertHeld();
+			const file = ownedTranscript(root);
+			const proof = mesh?.rootEnrollment(activeId, file.path);
+			const result = await worker.send({ type: "retire_if_unused", moved });
+			if (
+				result === false ||
+				stopping ||
+				roots.get(activeId) !== root ||
+				root.worker !== worker ||
+				root.attachment ||
+				root.closing ||
+				root.removing
+			)
+				return;
+			const size = (result as { size?: number } | undefined)?.size;
+			if (typeof size !== "number") throw new Error("Worker did not confirm draft retirement");
+			const deletion = removeOwnedRoot(root, file, proof, size);
+			deletions.add(deletion);
+			void deletion.catch(log).finally(() => deletions.delete(deletion));
+		})()
+			.catch(log)
+			.finally(() => {
+				root.retiring = undefined;
+			});
+	}
+	async function removeOwnedRoot(
+		root: Root,
+		{ path, dev, ino }: ReturnType<typeof ownedTranscript>,
+		proof?: ReturnType<CotalMesh["rootEnrollment"]>,
+		unusedSize?: number,
+	) {
 		const id = root.descriptor.activeSessionId;
-		const proof = mesh.rootEnrollment(id, path);
 		root.removing = true;
 		let step = "worker close";
 		let transcriptRemoved = false;
@@ -1449,14 +1521,21 @@ export async function supervise(
 				};
 				const unlink = () => {
 					const checked = ownedTranscript(root);
-					if (checked.path !== path || checked.dev !== dev || checked.ino !== ino || writer.sessionPath !== path)
+					if (
+						checked.path !== path ||
+						checked.dev !== dev ||
+						checked.ino !== ino ||
+						writer.sessionPath !== path ||
+						(unusedSize !== undefined && checked.size !== unusedSize)
+					)
 						throw new Error("Transcript identity changed while closing the session");
 					assertCustody();
 					unlinkSync(path);
 					transcriptRemoved = true;
 					if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("Transcript still exists");
 				};
-				await mesh.deleteOwnedRoot(proof, assertCustody, unlink);
+				if (proof) await mesh!.deleteOwnedRoot(proof, assertCustody, unlink);
+				else unlink();
 				meshRemoved = true;
 			} finally {
 				try {
@@ -1480,7 +1559,7 @@ export async function supervise(
 					? error
 					: new DaemonError(
 							"delete_incomplete",
-							`Delete failed at ${step}: ${String(error)}. ${meshRemoved ? "Transcript and mesh records removed." : "Transcript and mesh records not removed; worker may have stopped."} ${step === "roster save" ? "Roster save unconfirmed." : "Roster kept."}`,
+							`Delete failed at ${step}: ${String(error)}. ${meshRemoved ? (proof ? "Transcript and mesh records removed." : "Transcript removed.") : "Transcript and mesh records not removed; worker may have stopped."} ${step === "roster save" ? "Roster save unconfirmed." : "Roster kept."}`,
 						);
 			root.lastError = failure.message;
 			// After unlink, keep any residual roster entry unavailable for this supervisor lifetime.
@@ -1673,6 +1752,7 @@ export async function supervise(
 			attachments.delete(socket);
 			releaseAttachment(attachment);
 			if (attachment.source) releaseAttachment(attachment.source);
+			else if (!attachment.moving) retireDraft(attachment, false);
 		};
 		socket.on("end", detach);
 		socket.on("close", () => {

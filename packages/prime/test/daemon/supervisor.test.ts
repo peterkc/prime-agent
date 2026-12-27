@@ -17,9 +17,15 @@ import {
 } from "node:fs";
 import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { ENV_AGENT_DIR, ENV_PREFIX, getCapabilities, resolveLocations } from "@earendil-works/pi-coding-agent";
+import {
+	AgentSession,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	getCapabilities,
+	resolveLocations,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -44,7 +50,7 @@ import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import type { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
-import { serveWorkerIpc } from "../../src/daemon/worker.ts";
+import { serveWorker, serveWorkerIpc } from "../../src/daemon/worker.ts";
 import { attachWireWindow, nextWireWindow, whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
@@ -445,6 +451,505 @@ function sendLaunch(client: Awaited<ReturnType<typeof wire>>, target: object, op
 		workerLocationFrame(resolveLocations()),
 	);
 }
+
+async function openDiscardFixture(options = {}, receive?: Receive) {
+	let retire: { child: ChildProcess; id: string } | undefined;
+	let size = 0;
+	const launch = vi.fn(() =>
+		sessionChild((child, frame) => {
+			if (receive?.(child, frame)) return true;
+			if (frame.command.type === "open" && frame.command.mode === "create") {
+				const { activeSessionId: id, sessionPath, cwd } = frame.command.descriptor;
+				mkdirSync(dirname(sessionPath), { recursive: true });
+				writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id, cwd, rlmDepth: 0 })}\n`, {
+					flag: "wx",
+				});
+				size = lstatSync(sessionPath).size;
+			}
+			if ((frame.command as { type: string }).type === "retire_if_unused") {
+				retire = { child, id: frame.id };
+				return true;
+			}
+		}),
+	);
+	await start(launch);
+	const window = await wire(socketPath());
+	sendLaunch(window, { type: "create" }, options);
+	const binding = await nextWireWindow(window);
+	const child = launch.mock.results[0].value;
+	const retireReply = (data: unknown) => {
+		const held = retire;
+		retire = undefined;
+		if (held?.child.connected) held.child.emit("message", { id: held.id, success: true, data });
+	};
+	return {
+		window,
+		binding,
+		child,
+		size,
+		retireReply,
+		get retiring() {
+			return !!retire;
+		},
+	};
+}
+
+it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft decision (%s)", async (state) => {
+	const fixture = await openDiscardFixture();
+	const { window, binding, child, retireReply } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
+		expect(fixture.retiring).toBe(true);
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		// This reply follows the attach request on the same socket. No reservation may precede it.
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		if (state === "exited") child.disconnect();
+		else retireReply(state === "used" ? false : { size: fixture.size });
+		if (state === "unused") {
+			expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "command_not_dispatched" });
+		} else {
+			const next = await nextWireWindow(contender);
+			expect(next).toMatchObject({ activeSessionId: binding.activeSessionId });
+			if (state === "used") {
+				child.emit("message", { type: "terminal_closed", bindingId: next.bindingId });
+				expect(await contender.read()).toMatchObject({ type: "terminal_closed", bindingId: next.bindingId });
+				expect(fixture.retiring).toBe(false);
+			}
+		}
+	} finally {
+		retireReply(false);
+		window.close();
+		contender.close();
+	}
+});
+
+it.each([{ name: "kept" }, { input: { files: [], messages: ["initial text"] } }])(
+	"AC-55: a named launch or one with input is not marked (%j)",
+	async (options) => {
+		const fixture = await openDiscardFixture(options);
+		try {
+			fixture.child.emit("message", { type: "terminal_closed", bindingId: fixture.binding.bindingId });
+			expect(await fixture.window.read()).toMatchObject({ type: "terminal_closed" });
+			expect(fixture.retiring).toBe(false);
+		} finally {
+			fixture.retireReply(false);
+			fixture.window.close();
+		}
+	},
+);
+
+async function discardWorker(openSource: string) {
+	const agent = join(dir, "extensions");
+	mkdirSync(agent);
+	writeFileSync(join(agent, "draft.js"), openSource);
+	const channel = Object.assign(new EventEmitter(), {
+		connected: true,
+		send(frame: { id?: string; type?: string; bindingId?: string; sequence?: number }, done: () => void) {
+			if (frame.type === "terminal_paint_end")
+				queueMicrotask(() =>
+					channel.emit("message", {
+						type: "terminal_paint_flushed",
+						bindingId: frame.bindingId,
+						sequence: frame.sequence,
+					}),
+				);
+			if (frame.type === undefined) channel.emit(`reply:${frame.id}`, frame);
+			if (frame.type === "window_move") channel.emit("move", frame);
+			done();
+			return true;
+		},
+	});
+	const running = serveWorker(channel);
+	const descriptor = { activeSessionId: "draft", cwd: dir, sessionPath: join(dir, "draft.jsonl") };
+	let next = 0;
+	async function send(command: WorkerRequest["command"]) {
+		const id = String(++next);
+		const result = once(channel, `reply:${id}`);
+		channel.emit("message", { id, command });
+		return (await result)[0];
+	}
+	async function close() {
+		channel.connected = false;
+		channel.emit("disconnect");
+		await running;
+	}
+	function capabilities(bindingId: string) {
+		channel.emit("message", {
+			type: "terminal_capabilities",
+			bindingId,
+			columns: 100,
+			rows: 30,
+			kittyProtocolActive: false,
+			trueColor: true,
+			hyperlinks: false,
+			images: null,
+		});
+	}
+	try {
+		const open = send({
+			type: "open",
+			mode: "create",
+			descriptor,
+			windowBinding: "draft",
+			sessionSetting: null,
+			locations: resolveLocations(),
+			launch: { cwd: dir, target: { type: "create" } },
+		});
+		capabilities("draft");
+		expect(await open).toMatchObject({ success: true });
+		expect(await send({ type: "activate_terminal", bindingId: "draft" })).toMatchObject({ success: true });
+		return {
+			send,
+			close,
+			descriptor,
+			capabilities,
+			moving: () => once(channel, "move"),
+			type(text: string) {
+				channel.emit("message", {
+					type: "terminal_input",
+					bindingId: "draft",
+					bytes: [Buffer.from(text).toString("base64")],
+				});
+			},
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+it.each([
+	"idle",
+	"startup entry",
+	"editor draft",
+	"extension command",
+	"extension shortcut",
+	"terminal input listener",
+	"custom editor key",
+	"running Pi Bash hook",
+	"job file",
+])("AC-54/55: the worker's discard decision for %s", async (state) => {
+	const worker = await discardWorker(`export default function (pi) {
+			pi.on("session_start", () => { ${state === "startup entry" ? 'pi.appendEntry("startup-fixture");' : ""} });
+			pi.registerCommand("draft-keep", { description: "Record use without a transcript entry", handler() {} });
+			pi.registerShortcut("f8", { description: "Use the draft", handler() {} });
+			${state === "terminal input listener" ? `pi.on("session_start", (_event, ctx) => ctx.ui.onTerminalInput(() => ({ consume: true })));` : ""}
+			${
+				state === "custom editor key"
+					? `pi.on("session_start", (_event, ctx) => ctx.ui.setEditorComponent(() => ({
+				getText: () => "", setText() {}, render: () => [""], invalidate() {}, handleInput() {},
+			})));`
+					: ""
+			}
+			${
+				state === "running Pi Bash hook"
+					? `pi.on("user_bash", () => new Promise(resolve => {
+				process.emit("draft-test-bash", () => resolve({ result: { output: "", exitCode: 0, cancelled: false, truncated: false } }));
+			}));`
+					: ""
+			}
+		}`);
+	const { send, descriptor, capabilities } = worker;
+	const prompt = { type: "prompt" as const, activeSessionId: descriptor.activeSessionId, message: "/draft-keep" };
+	let finishBash: (() => void) | undefined;
+	try {
+		if (state === "extension shortcut") worker.type("\x1b[19~");
+		if (state === "terminal input listener" || state === "custom editor key") worker.type("x");
+		if (state === "running Pi Bash hook") {
+			const entered = once(process, "draft-test-bash");
+			worker.type("!fixture");
+			worker.type("\r");
+			[finishBash] = await entered;
+		}
+		if (state === "editor draft") worker.type("unsent composer text");
+		if (state === "extension command") expect(await send(prompt)).toMatchObject({ success: true });
+		if (state === "job file") {
+			mkdirSync(`${descriptor.sessionPath}.artifacts`);
+			writeFileSync(`${descriptor.sessionPath}.artifacts/scheduled-jobs.json`, "unreadable job state");
+		}
+		await send({ type: "detach", bindingId: "draft" });
+		const decision = await send({ type: "retire_if_unused", moved: false });
+		if (state === "idle") {
+			expect(decision).toMatchObject({ success: true, data: { size: lstatSync(descriptor.sessionPath).size } });
+			expect(await send(prompt)).toMatchObject({ success: false, code: "command_not_dispatched" });
+		} else {
+			expect(decision).toMatchObject({ success: true, data: false });
+			if (state === "startup entry")
+				expect(readFileSync(descriptor.sessionPath, "utf8")).toContain("startup-fixture");
+			expect(await send(prompt)).toMatchObject({ success: true });
+			const attached = send({ type: "attach_terminal", bindingId: "kept" });
+			capabilities("kept");
+			expect(await attached).toMatchObject({ success: true });
+		}
+	} finally {
+		finishBash?.();
+		await worker.close();
+	}
+});
+
+it.each([false, true])("AC-54: a moved draft differs from late source text (%s)", async (late) => {
+	let setText: ((text: string) => void) | undefined;
+	const bind = AgentSession.prototype.bindExtensions;
+	const observe = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		bindings,
+	) {
+		setText = bindings.uiContext?.setEditorText;
+		await bind.call(this, bindings);
+	});
+	const worker = await discardWorker("export default function () {}");
+	try {
+		const move = worker.moving();
+		worker.type("/new");
+		worker.type("\r");
+		await move;
+		worker.type("parked draft");
+		const { send } = worker;
+		expect(await send({ type: "park_terminal", bindingId: "draft" })).toMatchObject({
+			success: true,
+			data: { text: "parked draft" },
+		});
+		if (late) {
+			if (!setText) throw new Error("Missing editor setter");
+			setText("parked draft with a late edit");
+		}
+		expect(await send({ type: "retire_if_unused", moved: true })).toMatchObject({
+			success: true,
+			data: late ? false : { size: expect.any(Number) },
+		});
+	} finally {
+		observe.mockRestore();
+		await worker.close();
+	}
+});
+
+it.each([false, true])("AC-131: a failed move never discards an unused source (window closes: %s)", async (closes) => {
+	const parked = Promise.withResolvers<void>();
+	const fixture = await openDiscardFixture({}, (child, { id, command }) => {
+		if (command.type !== (closes ? "park_terminal" : "before_switch")) return;
+		if (closes) parked.resolve();
+		else
+			child.emit("message", {
+				id,
+				success: false,
+				code: "session_change_cancelled",
+				error: "held move refused",
+			});
+		return true;
+	});
+	const { window, binding, child, retireReply } = fixture;
+	try {
+		if (closes) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const move = moveFrom(child, binding.bindingId, "move", { type: "new" });
+		if (closes) {
+			await parked.promise;
+			expect(await window.read()).toMatchObject({ type: "terminal_reserved" });
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(await window.read()).toMatchObject({
+				type: "terminal_closed",
+				reason: expect.stringContaining("finish parking"),
+			});
+		}
+		expect(await move).toMatchObject({ success: false });
+		if (!closes)
+			expect(await moveFrom(child, binding.bindingId, "again", { type: "new" })).toMatchObject({
+				code: "session_change_cancelled",
+			});
+		expect(fixture.retiring).toBe(false);
+		const status = await request({ type: "list" });
+		expect(status).toMatchObject({
+			sessions: [
+				expect.objectContaining({ activeSessionId: binding.activeSessionId }),
+				...(closes ? [expect.any(Object)] : []),
+			],
+		});
+	} finally {
+		retireReply(false);
+		window.close();
+	}
+});
+
+it.each([true, false])(
+	"AC-55: admission keeps a draft even after the unwritten queue is empty (%s)",
+	async (admitted) => {
+		const controller = new DaemonInput();
+		controller.bind({
+			busy: () => false,
+			transcript: () => [],
+			append: () => {},
+			inject: async () => {},
+			run: async () => false,
+		});
+		const draft = { type: "user", text: "held text", behavior: "followUp" } as const;
+		if (admitted) {
+			controller.suspend("user-stop");
+			const ticket = controller.admit(draft);
+			expect(await ticket.accepted).toBe("queued");
+			expect(controller.restoreWindowInput(() => {})).toBe(1);
+			await ticket.completed;
+		}
+		expect(controller.fenceUnused()).toBe(!admitted);
+		if (!admitted) {
+			try {
+				expect(() => controller.admit(draft)).toThrow("Session input is suspended");
+			} finally {
+				controller.suspend("dispose");
+			}
+		}
+	},
+);
+
+it("AC-54: losing an unused native launch removes its file and saved roster row", async () => {
+	writeFileSync(join(dir, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+	const removed = Promise.withResolvers<void>();
+	const write = storage.writeAtomic;
+	const observe = vi.spyOn(storage, "writeAtomic").mockImplementation((path, contents, ...rest) => {
+		write(path, contents, ...rest);
+		if (path === roster() && contents === "[]") removed.resolve();
+	});
+	const reached = Promise.withResolvers<void>();
+	let release: (() => void) | undefined;
+	await start(() => {
+		const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], { execArgv: [] });
+		const send = child.send.bind(child);
+		vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+			if ((frame as WorkerRequest).command?.type !== "retire_if_unused") return send(frame, ...args);
+			release = () => {
+				send(frame, ...args);
+			};
+			reached.resolve();
+			return true;
+		});
+		return child;
+	});
+	const window = await wire(socketPath());
+	const contender = await wire(socketPath());
+	try {
+		sendLaunch(window, { type: "create" });
+		const { activeSessionId } = await nextWireWindow(window);
+		const {
+			sessions: [{ sessionPath }],
+		} = (await request({ type: "list" })) as { sessions: Descriptor[] };
+		expect(existsSync(sessionPath)).toBe(true);
+		await window.end();
+		await reached.promise;
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		release?.();
+		release = undefined;
+		expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "command_not_dispatched" });
+		await removed.promise;
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(readFileSync(roster(), "utf8")).not.toContain(activeSessionId);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+	} finally {
+		release?.();
+		window.close();
+		contender.close();
+		observe.mockRestore();
+	}
+});
+
+it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft cleanup: %s", async (state) => {
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot: dir,
+		config: { space: "fixture", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const deprovision = vi.spyOn(
+		cotal.CotalMesh.prototype as unknown as { deprovision(): Promise<void> },
+		"deprovision",
+	);
+	if (state === "deprovision failed") deprovision.mockRejectedValue(new Error("deprovision refused"));
+	else deprovision.mockResolvedValue(undefined);
+	const cleaned = Promise.withResolvers<void>();
+	const remove = cotal.CotalMesh.prototype.deleteOwnedRoot;
+	const observe = vi.spyOn(cotal.CotalMesh.prototype, "deleteOwnedRoot").mockImplementation(async function (
+		this: cotal.CotalMesh,
+		...args
+	) {
+		try {
+			await remove.apply(this, args);
+		} finally {
+			cleaned.resolve();
+		}
+	});
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const fixture = await openDiscardFixture();
+	const { window, child, binding, retireReply } = fixture;
+	try {
+		const {
+			sessions: [{ sessionPath }],
+		} = (await request({ type: "list" })) as { sessions: Descriptor[] };
+		const principal = `U${"A".repeat(55)}`;
+		const record = join(dir, "enrollments", `${binding.sessionId}.json`);
+		const directory = join(dir, "directory", `${binding.sessionId}.json`);
+		mkdirSync(dirname(record));
+		mkdirSync(dirname(directory));
+		writeFileSync(
+			record,
+			JSON.stringify({
+				sessionId: binding.sessionId,
+				sessionFile: sessionPath,
+				identity: { id: principal, seed: "fixture" },
+				lifecycleUid: "a".repeat(26),
+				allowSubscribe: [],
+			}),
+			{ mode: 0o600 },
+		);
+		if (state !== "partial proof")
+			writeFileSync(
+				directory,
+				JSON.stringify({
+					sessionId: binding.sessionId,
+					principal: `local.${principal}`,
+					homeSocket: socketPath(),
+				}),
+			);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		if (state === "partial proof") {
+			expect(fixture.retiring).toBe(false);
+			expect(existsSync(sessionPath)).toBe(true);
+			expect(existsSync(record)).toBe(true);
+		} else {
+			expect(fixture.retiring).toBe(true);
+			retireReply({ size: fixture.size });
+			await cleaned.promise;
+			expect(existsSync(sessionPath)).toBe(false);
+			expect([existsSync(record), existsSync(directory)]).toEqual(Array(2).fill(state === "deprovision failed"));
+			if (state === "deprovision failed") {
+				await expect(
+					request({ type: "prompt", activeSessionId: binding.activeSessionId, message: "unavailable" }),
+				).rejects.toThrow("Session is not available");
+				expect(readFileSync(roster(), "utf8")).toContain(binding.activeSessionId);
+				expect(log).toHaveBeenCalledWith(expect.stringContaining("broker deprovision"));
+			} else expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		}
+	} finally {
+		retireReply(false);
+		window.close();
+		observe.mockRestore();
+		deprovision.mockRestore();
+		transport.mockRestore();
+		log.mockRestore();
+	}
+});
 
 it.each(["same file", "same exact ID", "detached winner"])(
 	"AC-51: launch reserves one worker for the %s",

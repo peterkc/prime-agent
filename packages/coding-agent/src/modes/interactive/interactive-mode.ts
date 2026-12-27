@@ -2562,6 +2562,11 @@ export class InteractiveMode {
 		return this.editor.getExpandedText?.() ?? this.editor.getText();
 	}
 
+	canDiscardHostedDraft(moved: boolean): boolean {
+		const text = this.hostedComposerText();
+		return !text || (moved && text === this.hostedMoving?.parkedText);
+	}
+
 	/** Remember exactly what left the source without consuming its draft yet. */
 	parkHostedWindowDraft(): HostedWindowDraft {
 		const text = this.hostedComposerText();
@@ -2832,6 +2837,7 @@ export class InteractiveMode {
 				if (matchesKey(data, shortcutStr as KeyId)) {
 					// Run handler async, don't block input
 					const context = this.options.hosted ? extensionRunner.createContext() : createContext();
+					this.session.noteDirectUserAction();
 					Promise.resolve(shortcut.handler(context)).catch((err) => {
 						this.showError(`Shortcut handler error: ${err instanceof Error ? err.message : String(err)}`);
 					});
@@ -3140,7 +3146,8 @@ export class InteractiveMode {
 	private addExtensionTerminalInputListener(
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 	): () => void {
-		const subscription = { handler, unsubscribe: this.ui.addInputListener(handler) };
+		const listener = this.session.trackDirectUserAction(handler);
+		const subscription = { handler: listener, unsubscribe: this.ui.addInputListener(listener) };
 		this.extensionTerminalInputSubscriptions.add(subscription);
 		return () => {
 			subscription.unsubscribe();
@@ -3415,6 +3422,8 @@ export class InteractiveMode {
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
 			const newEditor = factory(this.ui, getEditorTheme(), this.keybindings);
+			if (this.options.hosted && newEditor.handleInput)
+				newEditor.handleInput = this.session.trackDirectUserAction(newEditor.handleInput.bind(newEditor));
 
 			// Wire up callbacks from the default editor
 			newEditor.onSubmit = this.defaultEditor.onSubmit;
@@ -8048,6 +8057,7 @@ export class InteractiveMode {
 	}
 
 	private async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
+		this.session.noteDirectUserAction();
 		const extensionRunner = this.session.extensionRunner;
 
 		// Emit user_bash event to let extensions intercept

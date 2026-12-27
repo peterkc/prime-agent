@@ -1057,7 +1057,9 @@ still needed, including wiring covered by another entry.
   response before subscribing and shows startup diagnostics once per presentation. Only hosted views
   can create an assistant row from an update or end without a start. A move applies the draft before
   activating the target window. A failed move restores the prior text only if the target composer has
-  not changed since preparation. A successful move clears the source only if it still holds the parked text. Hosted
+  not changed since preparation. A successful move clears the source only if it still holds the parked text.
+  The discard check treats that transferred text as empty. `packages/coding-agent/src/core/input-controller.ts`
+  lets the daemon count extension commands, shortcuts and direct input handlers as use before they run. Hosted
   inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
   The coding-agent entry point exposes the terminal interface, `matchesKey`, `isKeyRelease`, and the
   existing settings diagnostic collector to Prime. While a reservation is pending, the foreground

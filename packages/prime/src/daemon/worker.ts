@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import {
@@ -31,7 +31,7 @@ import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
 import { assertMeshNameAvailable, listMeshPeers, readSessionHeader, withMeshName } from "./cotal-names.ts";
-import { SessionHeartbeats } from "./heartbeats.ts";
+import { SessionHeartbeats, scheduledJobsPath } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import {
 	acquireSessionLease,
@@ -841,6 +841,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				await stopping;
 			}
 		}
+		const initialEntryCount = sessionManager.getEntryCount();
 		const { window } = options;
 		if (!window || !(await showWindow(window.terminal, { startupSignal: window.startupSignal })))
 			await session.bindExtensions(headlessBindings);
@@ -858,6 +859,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		if (mode !== "create") rlm.recover(recovered);
 		meshReady.resolve();
 		return {
+			retireIfUnused(moved: boolean) {
+				if (
+					!presentation?.canDiscardHostedDraft(moved) ||
+					session.isBashRunning ||
+					session.hasPendingBashMessages ||
+					lstatSync(scheduledJobsPath(lease.sessionPath), { throwIfNoEntry: false }) ||
+					sessionManager.getEntryCount() !== initialEntryCount
+				)
+					return false;
+				lease.assertHeld();
+				const file = lstatSync(lease.sessionPath);
+				return file.isFile() && inputController.fenceUnused() && { size: file.size };
+			},
 			session,
 			inputController,
 			close,
@@ -961,6 +975,7 @@ export async function serveWorker(channel: WorkerChannel) {
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
 	let promptedBeforeAttach = false;
+	let retired = false;
 	const inputController = new DaemonInput(() => hosted?.stopDialogsUntilIdle());
 	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
 	let terminal: WorkerTerminalRelay | undefined;
@@ -982,6 +997,12 @@ export async function serveWorker(channel: WorkerChannel) {
 	await serveWorkerIpc(
 		channel,
 		withWorkerLocations(async (command, selected) => {
+			if (retired) throw new DaemonError("command_not_dispatched", "Session is not available");
+			if (command.type === "retire_if_unused") {
+				const proof = hosted?.retireIfUnused(command.moved) ?? false;
+				retired = proof !== false;
+				return proof;
+			}
 			if (command.type === "mesh_deliver") {
 				const entry = meshRecipients.get(command.sessionId);
 				await entry?.ready;
