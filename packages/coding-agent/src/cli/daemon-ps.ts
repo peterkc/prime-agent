@@ -685,7 +685,7 @@ export async function runShutdownSocket(target: string, json: boolean): Promise<
 		reason = error instanceof Error ? error.message : String(error);
 	} finally {
 		try {
-			await admission?.release({ shutdownEnded: reason === undefined });
+			await admission?.release();
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
 			reason = `${reason ?? "daemon stopped"}; could not release shutdown admission: ${detail}`;

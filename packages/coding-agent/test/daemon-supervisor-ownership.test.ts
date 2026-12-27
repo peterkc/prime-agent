@@ -426,6 +426,23 @@ describe("daemon supervisor ownership registry", () => {
 		else await expect(claim).rejects.toMatchObject({ code: "daemon_shutdown_in_progress" });
 	});
 
+	it("#717 a shutdown that cannot save its time still ends, and one that lost its admission saves none", async () => {
+		const paths = createPaths();
+		process.env[registryDirEnv] = paths.registryDir;
+		const admissionPath = join(paths.registryDir, "shutdown-admission.json");
+		const record = join(paths.registryDir, "last-shutdowns.json");
+		const failing = await acquireDaemonShutdownAdmission();
+		mkdirSync(record);
+		await expect(failing.release({ shutdownEnded: true })).rejects.toThrow();
+		expect(existsSync(admissionPath)).toBe(false);
+		rmSync(record, { recursive: true });
+
+		const lost = await acquireDaemonShutdownAdmission();
+		rmSync(admissionPath);
+		await lost.release({ shutdownEnded: true });
+		expect(existsSync(record)).toBe(false);
+	});
+
 	it("#717 an update restart leaves no shutdown record", async () => {
 		const paths = createPaths();
 		process.env[registryDirEnv] = paths.registryDir;

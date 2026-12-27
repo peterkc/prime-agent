@@ -3154,12 +3154,6 @@ export class DaemonSupervisor {
 				// attached windows need the "update" reason to recover instead of dying.
 				// Capture the reason now: a later phase change must not rewrite it.
 				const closingReason: DaemonClosingReason = this.updateRestartPhase === "prepared" ? "update" : "shutdown";
-				if (closingReason === "shutdown") {
-					// A replacement may already be waiting for this socket's lock. It must not take over.
-					await recordDaemonShutdown(this.socketPath).catch((error) =>
-						this.reportCleanupFailure("daemon shutdown record", error),
-					);
-				}
 				setImmediate(
 					() => void this.shutdown(0, { kind: "archive", force: command.force === true, reason: closingReason }),
 				);
@@ -9408,6 +9402,11 @@ export class DaemonSupervisor {
 		await this.idleEvictionSweep?.catch(() => undefined);
 		await this.commitWorkerFate();
 		await this.catalog.stop();
+		if (fate.kind === "archive" && fate.reason === "shutdown") {
+			// Refuses a replacement that already waits for the socket lock. A client can start the next daemon
+			// as soon as this one stops listening, so record the time before that.
+			await this.runCleanupStep("daemon shutdown record", () => recordDaemonShutdown(this.socketPath));
+		}
 		for (const client of this.clients) {
 			client.detachInput();
 			client.socket.end();

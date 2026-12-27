@@ -314,11 +314,12 @@ class DaemonShutdownAdmission {
 		this.released = true;
 		await this.renewal.stop();
 		await withDaemonSupervisorRegistryGuard(this.registryDir, () => {
-			// Same guard as the removal below, so a starting daemon sees the admission or this record.
-			if (options.shutdownEnded) recordShutdown(this.registryDir, this.record.socketPath);
 			const path = shutdownAdmissionPath(this.registryDir);
-			const current = readShutdownAdmission(path);
-			if (current?.token === this.record.token) {
+			if (readShutdownAdmission(path)?.token !== this.record.token) return;
+			try {
+				// Under the same guard as the removal, so a starting daemon sees the admission or this record.
+				if (options.shutdownEnded) recordShutdown(this.registryDir, this.record.socketPath);
+			} finally {
 				rmSync(path, { force: true });
 			}
 		});

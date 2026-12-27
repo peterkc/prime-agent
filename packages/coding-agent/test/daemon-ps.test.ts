@@ -194,9 +194,8 @@ it.skipIf(process.platform === "win32").each([false, true])(
 				]);
 				expect.soft(first).toBe("probe");
 				expect.soft(console.log).not.toHaveBeenCalled();
-				const claim = (socketPath: string, generation: string, startedAt?: number) =>
+				const claim = (socketPath: string, generation: string) =>
 					acquireDaemonSupervisorOwnership({
-						startedAt,
 						socketPath,
 						descriptorDir: join(root, generation),
 						agentDir: root,
@@ -208,12 +207,7 @@ it.skipIf(process.platform === "win32").each([false, true])(
 				await target.close();
 				await shutdown;
 
-				// #717: a daemon that was already starting stays refused after the shutdown.
-				await expect(claim(targetPath, "starting", performance.timeOrigin)).rejects.toMatchObject({
-					code: "daemon_shutdown_in_progress",
-				});
-				await expect(claim(peerPath, "peer", performance.timeOrigin)).resolves.toBeUndefined();
-				await expect(claim(targetPath, "relaunch", Date.now())).resolves.toBeUndefined();
+				await expect(claim(targetPath, "relaunch")).resolves.toBeUndefined();
 				expect(process.exitCode).toBeUndefined();
 				expect(await canConnectToDaemon(new DaemonClient(aliasPath), 250)).toBe(false);
 				expect(await canConnectToDaemon(new DaemonClient(peerPath), 250)).toBe(true);
@@ -249,7 +243,6 @@ it.each(["supervisorSocketPath", "socketPath"] as const)("rejects a hello with a
 			await once(peer.server.listen(peerPath), "listening");
 			await runShutdownSocket(targetPath, true);
 			expect(existsSync(join(root, "owners", "shutdown-admission.json"))).toBe(false);
-			expect(existsSync(join(root, "owners", "last-shutdowns.json"))).toBe(false);
 			expect(target.requests).toEqual([]);
 			expect(peer.requests).toEqual([]);
 			expect(process.exitCode).toBe(1);
