@@ -113,7 +113,7 @@ describe("scheduled catalog metadata scans", () => {
 		const readInfo = vi.spyOn(sessionManager, "readSessionInfo");
 		const store = AgentCronJobStore.forSessionArtifacts();
 		store.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
-		store.createHeartbeat({
+		await store.createHeartbeat({
 			activeSessionId: manager.getSessionId(),
 			sessionId: manager.getSessionId(),
 			sessionFile: file,

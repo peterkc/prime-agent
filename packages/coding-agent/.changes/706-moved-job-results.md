@@ -1,0 +1,2 @@
+- Fixed the result of a scheduled-job run being dropped without an error when its job moved to another session while the result was being saved ([#706](https://github.com/peterkc/prime-agent/issues/706)).
+- Fixed a startup recovery of scheduled jobs that failed after its first scan also ending, on its retry, runs that another process had started since that scan ([#711](https://github.com/peterkc/prime-agent/issues/711)).
