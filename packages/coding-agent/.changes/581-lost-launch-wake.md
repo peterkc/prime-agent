@@ -1,0 +1,2 @@
+- Fixed a scheduled job restarting at once, instead of after a minute, when its session closed while its worker was still starting ([#581](https://github.com/peterkc/prime-agent/issues/581)).
+- Fixed a session that closed or was stopped while its worker was starting being reported as started, or its worker record being left for the next daemon start ([#581](https://github.com/peterkc/prime-agent/issues/581)).

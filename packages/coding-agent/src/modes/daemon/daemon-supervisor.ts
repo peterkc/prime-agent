@@ -4794,6 +4794,10 @@ export class DaemonSupervisor {
 				throw new Error(`Session worker ${workerId} recovery was cancelled`);
 			}
 			await this.assertRecoveryAllowed();
+			// During the awaits above, a stop can start, or closing the root session can remove the registration.
+			if (this.workers.get(workerId) !== worker || this.isWorkerStopping(worker)) {
+				throw new Error(`Session worker ${workerId} was stopped or removed while it was starting`);
+			}
 			worker.descriptor.lifecycle = "ready";
 			worker.descriptor.consecutiveFailures = 0;
 			worker.deferredRecoveryRounds = 0;
@@ -4812,13 +4816,29 @@ export class DaemonSupervisor {
 			}
 			const stillRegisteredForRecovery = () =>
 				!this.isWorkerCleanupCancelled(worker) && worker.stopRevision === recoveryStopRevision;
+			const directChild = { child, closed: childClosed };
+			const rollBack = async (registeredChild?: typeof directChild) => {
+				if (this.workers.get(workerId) === worker) {
+					return this.stopWorker(
+						worker,
+						existing === undefined,
+						true,
+						false,
+						existing !== undefined,
+						registeredChild,
+					);
+				}
+				// A finished stop did the whole cleanup. Repeating an archive would cancel jobs twice.
+				const exited = child.exitCode !== null || child.signalCode !== null;
+				if (exited && worker.descriptor.stopRequestedAt !== undefined) return;
+				// Nothing else cleans up an unregistered worker, so remove its descriptor, also after a relaunch.
+				// Do not wait for "close": a process the worker started can keep its stderr open.
+				return this.stopWorker(worker, true, true, false, false, { child, closed: Promise.resolve() });
+			};
 			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				let rolledBack = false;
 				try {
-					await this.stopWorker(worker, existing === undefined, true, false, existing !== undefined, {
-						child,
-						closed: childClosed,
-					});
+					await rollBack(directChild);
 					rolledBack = true;
 				} catch (cleanupError) {
 					this.reportCleanupFailure(`cancelled worker launch ${workerId}`, cleanupError);
@@ -4835,9 +4855,19 @@ export class DaemonSupervisor {
 				}
 				throw error;
 			}
-			await this.assertRecoveryAllowed();
+			try {
+				await this.assertRecoveryAllowed();
+			} catch (recoveryError) {
+				// A shutdown stops registered workers itself, but it cannot find an unregistered one.
+				if (isSupervisorShutdownAdmissionCancelled(recoveryError) && this.workers.get(workerId) !== worker) {
+					await rollBack().catch((cleanupError) =>
+						this.reportCleanupFailure(`cancelled worker launch ${workerId}`, cleanupError),
+					);
+				}
+				throw recoveryError;
+			}
 			const shouldResumeRecovery = existing !== undefined && stillRegisteredForRecovery();
-			await this.stopWorker(worker, existing === undefined, true, false, existing !== undefined).catch((stopError) =>
+			await rollBack().catch((stopError) =>
 				this.log(`Could not stop failed worker ${workerId}: ${String(stopError)}`),
 			);
 			if (shouldResumeRecovery && stillRegisteredForRecovery()) {
@@ -8700,6 +8730,13 @@ export class DaemonSupervisor {
 		worker.transcriptCaches.clear();
 		worker.snapshotCache.clear();
 		worker.snapshotGenerations?.clear();
+		const signalDirectChildGroup = (signal: NodeJS.Signals) => {
+			const child = directChild?.child;
+			// Until this process reaps its own child, no other process or group can have that pid.
+			if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+				signalProcessGroupOrProcess(child.pid, signal);
+			}
+		};
 		const client = worker.client;
 		if (client) {
 			if (worker.descriptor.archiveOnStop || archiveSession) {
@@ -8713,7 +8750,7 @@ export class DaemonSupervisor {
 			client.close();
 			if (worker.client === client) worker.client = undefined;
 		} else if (directChild) {
-			directChild.child.kill("SIGTERM");
+			signalDirectChildGroup("SIGTERM");
 		} else if (this.processIdentity(entryPid, entryStartId) === "current") {
 			signalProcessGroupOrProcess(entryPid, "SIGTERM");
 		}
@@ -8744,7 +8781,8 @@ export class DaemonSupervisor {
 		let sigkillSent = false;
 		if (force && isWorkerProcessAlive()) {
 			if (directChild) {
-				sigkillSent = directChild.child.kill("SIGKILL");
+				signalDirectChildGroup("SIGKILL");
+				sigkillSent = true;
 			} else if (this.processIdentity(entryPid, entryStartId) === "current") {
 				// Recheck without the cache: the pid may have been recycled.
 				signalProcessGroupOrProcess(entryPid, "SIGKILL");

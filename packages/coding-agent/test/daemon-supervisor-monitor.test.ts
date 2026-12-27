@@ -11,12 +11,12 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import type { Socket } from "node:net";
+import { type AddressInfo, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { afterEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import { afterEach, describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
 import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
@@ -69,6 +69,8 @@ const workerLaunchTestState = vi.hoisted(() => ({
 	forceMissingProcessStartId: false,
 	fixtureMode: "worker" as "worker" | "close-gate" | "rollback-gate" | "successful-gate",
 	gateMarkerPath: "",
+	stderrHolderPort: 0,
+	stderrHolderDetached: false,
 	tsxCliPath: "",
 	cliEntrypoint: "",
 	spawnFailureCode: undefined as string | undefined,
@@ -138,11 +140,17 @@ vi.mock("../src/cli/subprocess-launch.js", async (importOriginal) => {
 			}
 			if (workerLaunchTestState.fixtureMode === "successful-gate") {
 				const markerPath = JSON.stringify(workerLaunchTestState.gateMarkerPath);
+				// A second process that holds the worker's stderr. It ends when its connection closes.
+				const port = workerLaunchTestState.stderrHolderPort;
+				const holder = `require("node:net").connect(${port}, "127.0.0.1").on("close", () => process.exit());`;
+				const startHolder = port
+					? `require("node:child_process").spawn(process.execPath, ["--eval", ${JSON.stringify(holder)}], { stdio: ["ignore", "ignore", 2], detached: ${workerLaunchTestState.stderrHolderDetached} });`
+					: "";
 				return {
 					command: process.execPath,
 					args: [
 						"--eval",
-						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
+						`const fs = require("node:fs"); const marker = fs.readFileSync(3, "utf8"); ${startHolder} fs.writeFileSync(${markerPath}, marker); fs.closeSync(2); setInterval(() => {}, 1000);`,
 					],
 				};
 			}
@@ -248,6 +256,22 @@ async function waitForStartupMarker(path: string): Promise<void> {
 	await finished(stderr, { cleanup: true, signal: AbortSignal.timeout(1000) });
 	expect(readFileSync(path, "utf8")).toBe("start\n");
 }
+
+type LostLaunchWorker = {
+	descriptor: { workerId: string; rootActiveSessionId: string };
+	descriptorPath: string;
+	intentionalStop: boolean;
+	client?: object;
+};
+type LostLaunchSupervisor = {
+	launchWorker(command: object, existing?: object): Promise<unknown>;
+	stopWorker(worker: object, removeDescriptor: boolean, force?: boolean, archiveSession?: boolean): Promise<void>;
+	persistWorkerStopTombstone(worker: object, archiveSession: boolean): void;
+	assertRecoveryAllowed: Mock<() => Promise<void>>;
+	deferWorkerRecovery: Mock;
+	finalizeArchivedWorkerStop: Mock;
+	reclaimStoppedWorkerCronLock: Mock;
+};
 
 function createExistingLaunchWorker(root: string, descriptorDir: string) {
 	const workerId = "existing-worker";
@@ -419,6 +443,8 @@ describe("daemon worker supervisor monitoring", () => {
 		workerLaunchTestState.forceMissingProcessStartId = false;
 		workerLaunchTestState.fixtureMode = "worker";
 		workerLaunchTestState.gateMarkerPath = "";
+		workerLaunchTestState.stderrHolderPort = 0;
+		workerLaunchTestState.stderrHolderDetached = false;
 		workerLaunchTestState.tsxCliPath = "";
 		workerLaunchTestState.cliEntrypoint = "";
 		workerLaunchTestState.spawnFailureCode = undefined;
@@ -893,6 +919,307 @@ describe("daemon worker supervisor monitoring", () => {
 		child.kill("SIGKILL");
 		await closed;
 	});
+
+	it("#581 backs off a scheduled wake when the new worker loses its registration while starting", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-lost-launch-test-"));
+		const descriptorDir = join(root, "descriptors");
+		const markerPath = join(root, "startup-marker");
+		const sessionPath = join(root, "due.jsonl");
+		mkdirSync(descriptorDir, { recursive: true });
+		supervisorRegistryDirs.add(root);
+		workerLaunchTestState.capture = true;
+		workerLaunchTestState.forceMissingProcessStartId = true;
+		workerLaunchTestState.fixtureMode = "successful-gate";
+		workerLaunchTestState.gateMarkerPath = markerPath;
+		process.env[supervisorRegistryDirEnv] = join(root, "owners");
+		const socketPath = join(root, "supervisor.sock");
+		const ownership = await acquireDaemonSupervisorOwnership({
+			socketPath,
+			descriptorDir,
+			generation: "wake",
+			appVersion: "test",
+			agentDir: root,
+		});
+		type Worker = { descriptor: { workerId: string; rootActiveSessionId: string }; intentionalStop: boolean };
+		const log = vi.fn();
+		const workers = new Map<string, Worker>();
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			defaultSessionConfig: { cwd: root, agentDir: root },
+			descriptorDir,
+			socketPath,
+			ownership,
+			workers,
+			shuttingDown: false,
+			activeSessionMoves: new Set<string>(),
+			scheduledWakeFailures: new Map<string, number>(),
+			scheduledWakeCandidates: async () => [
+				{ rootSessionFile: sessionPath, job: { status: "active", nextRunAt: new Date(0).toISOString() } },
+			],
+			sessionFileCovered: () => false,
+			scheduleScheduledSessionWakeRecompute: () => undefined,
+			createOrReuseWorker: (_clientId: string, command: object) => supervisor.launchWorker(command),
+			connectWorker: async (worker: Worker) => {
+				await waitForStartupMarker(markerPath);
+				const id = worker.descriptor.rootActiveSessionId;
+				return {
+					request: async () => ({
+						success: true,
+						data: { id, activeSessionId: id, sessionId: "due", cwd: root },
+					}),
+				};
+			},
+			subscribeWorker: async () => undefined,
+			// The root session closes before its worker is ready, as in handleWorkerFrame.
+			refreshWorkerSummaries: async (worker: Worker) => {
+				worker.intentionalStop = true;
+				workers.delete(worker.descriptor.workerId);
+				rmSync(join(descriptorDir, `${worker.descriptor.workerId}.json`));
+				const child = workerLaunchTestState.spawned.at(-1)!.child;
+				const closed = once(child, "close");
+				child.kill("SIGKILL");
+				await closed;
+			},
+			log,
+		}) as {
+			launchWorker(command: object): Promise<Worker>;
+			wakeDueScheduledSessions(): Promise<void>;
+			recomputeScheduledSessionWake(): Promise<void>;
+			clearScheduledWakeTimer(): void;
+		};
+		const timers = vi.spyOn(globalThis, "setTimeout");
+		try {
+			await supervisor.wakeDueScheduledSessions();
+			timers.mockClear();
+			await supervisor.recomputeScheduledSessionWake();
+			const delay = timers.mock.calls.at(-1)?.[1];
+			expect.soft(log).toHaveBeenCalledWith(expect.stringContaining("removed while it was starting"));
+			expect.soft(delay).toBeGreaterThan(50_000);
+		} finally {
+			timers.mockRestore();
+			supervisor.clearScheduledWakeTimer();
+			await ownership.release();
+		}
+		expect.soft(readdirSync(descriptorDir).filter((name) => name.endsWith(".json"))).toEqual([]);
+	});
+
+	// Launches a new or existing worker with a real child; onRefresh is what happens during the last awaits.
+	function createLostLaunchHarness(
+		relaunch: boolean,
+		onRefresh: (worker: LostLaunchWorker) => Promise<void>,
+		started = () => waitForStartupMarker(workerLaunchTestState.gateMarkerPath),
+	) {
+		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-lost-launch-test-"));
+		const descriptorDir = join(root, "descriptors");
+		const markerPath = join(root, "startup-marker");
+		mkdirSync(descriptorDir, { recursive: true });
+		supervisorRegistryDirs.add(root);
+		workerLaunchTestState.capture = true;
+		workerLaunchTestState.forceMissingProcessStartId = true;
+		workerLaunchTestState.fixtureMode = "successful-gate";
+		workerLaunchTestState.gateMarkerPath = markerPath;
+		const existing = relaunch ? createExistingLaunchWorker(root, descriptorDir) : undefined;
+		const workers = new Map<string, object>();
+		if (existing) workers.set(existing.descriptor.workerId, existing);
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			...createSupervisorSnapshotState(),
+			defaultSessionConfig: { cwd: root, agentDir: root },
+			descriptorDir,
+			socketPath: join(root, "supervisor.sock"),
+			workers,
+			shuttingDown: false,
+			assertRecoveryAllowed: vi.fn(async () => undefined),
+			connectWorker: async (worker: LostLaunchWorker) => {
+				await started();
+				const id = worker.descriptor.rootActiveSessionId;
+				return {
+					request: async () => ({ success: true, data: { id, activeSessionId: id, sessionId: "s", cwd: root } }),
+				};
+			},
+			subscribeWorker: async () => undefined,
+			refreshWorkerSummaries: onRefresh,
+			deferWorkerRecovery: vi.fn(),
+			finalizeArchivedWorkerStop: vi.fn(async () => undefined),
+			reclaimStoppedWorkerCronLock: vi.fn(),
+			log: vi.fn(),
+		}) as LostLaunchSupervisor;
+		return {
+			supervisor,
+			workers,
+			launch: () => supervisor.launchWorker({ type: "create", config: { cwd: root, agentDir: root } }, existing),
+			// Refuses the check in the failure path; a new launch still passes the final check before it.
+			refuseRollbackCheck: (code: Parameters<typeof recoveryDeniedError>[0]) => {
+				if (!relaunch) supervisor.assertRecoveryAllowed.mockResolvedValueOnce(undefined);
+				supervisor.assertRecoveryAllowed.mockRejectedValueOnce(recoveryDeniedError(code));
+			},
+			// As handleWorkerFrame does when the root session closes.
+			closeRootSession: (worker: LostLaunchWorker) => {
+				worker.intentionalStop = true;
+				workers.delete(worker.descriptor.workerId);
+				rmSync(worker.descriptorPath, { force: true });
+			},
+			descriptorFiles: () => readdirSync(descriptorDir).filter((name) => name.endsWith(".json")),
+			child: () => workerLaunchTestState.spawned.at(-1)!.child,
+		};
+	}
+
+	it.each([
+		["a new launch", false, undefined],
+		["a relaunch", true, undefined],
+		["a relaunch that a daemon shutdown cancels", true, "supervisor_recovery_cancelled"],
+		["a new launch whose rollback check a daemon shutdown refuses", false, "rollback"],
+		["a relaunch whose rollback check a daemon shutdown refuses", true, "rollback"],
+	] as const)(
+		"leaves no worker record or process after %s loses its registration",
+		async (_name, relaunch, refusal) => {
+			const denied = refusal ? "supervisor_recovery_cancelled" : undefined;
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				if (refusal !== "supervisor_recovery_cancelled") {
+					harness.closeRootSession(worker);
+					if (refusal === "rollback") harness.refuseRollbackCheck("supervisor_recovery_cancelled");
+					return;
+				}
+				// Close the session during the final ownership check, which a daemon shutdown then refuses.
+				harness.supervisor.assertRecoveryAllowed.mockImplementationOnce(async () => {
+					harness.closeRootSession(worker);
+					throw recoveryDeniedError("supervisor_recovery_cancelled");
+				});
+			});
+			await expect(harness.launch()).rejects.toThrow(denied);
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+			expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+			expect.soft(harness.supervisor.deferWorkerRecovery).not.toHaveBeenCalled();
+			expect.soft(harness.workers.size).toBe(0);
+		},
+	);
+
+	// test-policy: allow conditional-or-disabled-test -- Windows has no process groups; only the worker is signalled there.
+	it.skipIf(process.platform === "win32").each([
+		["ends a process in the group", "known", true, false],
+		["ends a process in the group", "unknown", false, false],
+		["does not wait for a process outside the group", "unknown", false, true],
+	] as const)(
+		"%s of a lost worker that keeps its stderr open, start ID %s",
+		async (_name, _startId, startIdKnown, detached) => {
+			const server = createServer();
+			const connection = once(server, "connection").then(([socket]) => (socket as Socket).resume());
+			await once(server.listen(0, "127.0.0.1"), "listening");
+			// The second process connects only after the startup gate opened.
+			const harness = createLostLaunchHarness(
+				false,
+				async (worker) => harness.closeRootSession(worker),
+				async () => void (await connection),
+			);
+			workerLaunchTestState.forceMissingProcessStartId = !startIdKnown;
+			workerLaunchTestState.stderrHolderPort = (server.address() as AddressInfo).port;
+			workerLaunchTestState.stderrHolderDetached = detached;
+			// Ends the second process if the rollback fails or waits for it, so that the assertions fail instead of a hang.
+			const endedByDeadline = connection.then(async (holder) => {
+				const deadline = AbortSignal.timeout(2_000);
+				deadline.addEventListener("abort", () => holder.destroy());
+				await once(holder, "close");
+				return deadline.aborted;
+			});
+			try {
+				await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+				// Nothing else ends this process before the deadline, so it is still connected here.
+				if (detached) (await connection).destroy();
+				expect.soft(await endedByDeadline).toBe(false);
+				expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+				expect.soft(harness.descriptorFiles()).toEqual([]);
+			} finally {
+				void connection.then((holder) => holder.destroy());
+				server.close();
+			}
+		},
+	);
+
+	it("stops a lost worker with a known start ID when its stop record cannot be written", async () => {
+		const harness = createLostLaunchHarness(false, async (worker) => {
+			harness.closeRootSession(worker);
+			vi.spyOn(harness.supervisor, "persistWorkerStopTombstone").mockImplementation(() => {
+				throw new Error("disk full");
+			});
+		});
+		workerLaunchTestState.forceMissingProcessStartId = false;
+		await expect(harness.launch()).rejects.toThrow("removed while it was starting");
+		expect.soft(harness.child().exitCode !== null || harness.child().signalCode !== null).toBe(true);
+		expect.soft(harness.descriptorFiles()).toEqual([]);
+	});
+
+	it("leaves an unregistered worker's process alone when another daemon owns the socket", async () => {
+		const harness = createLostLaunchHarness(true, async (worker) => {
+			harness.closeRootSession(worker);
+			harness.refuseRollbackCheck("supervisor_generation_stale");
+		});
+		const stopWorker = vi.spyOn(harness.supervisor, "stopWorker");
+		try {
+			await expect(harness.launch()).rejects.toThrow("supervisor_generation_stale");
+			expect.soft(stopWorker).not.toHaveBeenCalled();
+		} finally {
+			const closed = waitForCapturedChildClose(harness.child());
+			harness.child().kill("SIGKILL");
+			await closed;
+		}
+	});
+
+	it.each([false, true])(
+		"fails a launch whose worker is being stopped and joins that stop (relaunch: %s)",
+		async (relaunch) => {
+			const releaseStop = createDeferred();
+			let stopping: Promise<void> | undefined;
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				worker.client = {
+					requestWorker: async () => {
+						await releaseStop.promise;
+						// Wait for the real exit, so that a launch that does not wait for this stop ends before it.
+						const closed = waitForCapturedChildClose(harness.child());
+						harness.child().kill("SIGKILL");
+						await closed;
+					},
+					close: () => undefined,
+				};
+				// The stop starts during the final ownership check, after the older check for a cancelled recovery.
+				const stopWorker = harness.supervisor.stopWorker;
+				harness.supervisor.assertRecoveryAllowed.mockImplementationOnce(async () => {
+					stopping = Reflect.apply(stopWorker, harness.supervisor, [worker, true, false, true]);
+				});
+				// The rollback joins the active stop; only then may that stop finish.
+				harness.supervisor.stopWorker = function (...args) {
+					const joined = Reflect.apply(stopWorker, this, args);
+					releaseStop.resolve();
+					return joined;
+				};
+			});
+			try {
+				await expect(harness.launch()).rejects.toThrow();
+				// Check before the cleanup below, which would finish a stop that the rollback did not wait for.
+				expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
+				expect.soft(harness.descriptorFiles()).toEqual([]);
+				expect.soft(harness.workers.size).toBe(0);
+			} finally {
+				releaseStop.resolve();
+				await stopping;
+			}
+		},
+	);
+
+	it.each([false, true])(
+		"does not repeat an archive stop that finished during the launch (relaunch: %s)",
+		async (relaunch) => {
+			const harness = createLostLaunchHarness(relaunch, async (worker) => {
+				const closed = waitForCapturedChildClose(harness.child());
+				harness.child().kill("SIGKILL");
+				await closed;
+				await harness.supervisor.stopWorker(worker, true, true, true);
+				throw new Error("worker connection closed");
+			});
+			await expect(harness.launch()).rejects.toThrow("worker connection closed");
+			expect.soft(harness.supervisor.finalizeArchivedWorkerStop).toHaveBeenCalledOnce();
+			expect.soft(harness.supervisor.reclaimStoppedWorkerCronLock).toHaveBeenCalledOnce();
+			expect.soft(harness.descriptorFiles()).toEqual([]);
+		},
+	);
 
 	it("rolls back a published worker when shutdown admission and rollback persistence fail (pi-cieby)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "prime-supervisor-cancelled-launch-test-"));
