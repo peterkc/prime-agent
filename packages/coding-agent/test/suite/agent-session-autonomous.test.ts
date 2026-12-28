@@ -1537,7 +1537,11 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	});
 
 	/** A held turn whose gate waits, while a turn that was admitted before the gate is still running. */
-	async function runningGateFixture(options: HarnessOptions, answers: Parameters<Harness["setResponses"]>[0]) {
+	async function runningGateFixture(
+		options: HarnessOptions,
+		answers: Parameters<Harness["setResponses"]>[0],
+		beforeGate?: (parent: Harness) => void,
+	) {
 		const parent = await createHarness(options);
 		const child = await createHarness({ rlmDepth: 1 });
 		harnesses.push(parent, child);
@@ -1567,6 +1571,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		await parent.session.promptAndWait("Check progress.");
 		const turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
 		await answering.promise;
+		beforeGate?.(parent);
 		await childTurn.finish();
 		parent.session.resumeQueuedWork();
 		await deciding.promise;
@@ -1981,6 +1986,89 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		} finally {
 			publish.resolve();
 			await recovering;
+		}
+	});
+
+	it("peterkc/prime-agent#698 decides again when a queued command resets the budget during the gate", async () => {
+		const command = `"${process.execPath}" -e "process.exit(1)"`;
+		const repaired = createDeferred();
+		let reset: Promise<unknown> | undefined;
+		const f = await runningGateFixture(
+			{ autonomous: { enabled: true, maxContinuations: 1, gates: { commands: [command], maxRetries: 1 } } },
+			[
+				fauxAssistantMessage("Done."),
+				() => {
+					repaired.resolve();
+					return fauxAssistantMessage("Repaired.");
+				},
+			],
+			(parent) => {
+				(parent.session as any)._autonomousState.gateAttempts = { [command]: 1 };
+				reset = parent.session.prompt("/autonomous on", { streamingBehavior: "followUp" });
+			},
+		);
+		try {
+			f.answer();
+			await f.turn;
+			await reset;
+			await f.parent.session.waitForIdle();
+			await f.decide();
+			// No wait is running that would retry the hold.
+			await repaired.promise;
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent)).toEqual(["Waiting for the child.", "Done.", "Repaired."]);
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 a wait returns after a compaction replaced the end of a failed turn", async () => {
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "compacted",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+			fauxAssistantMessage("Unwanted."),
+		]);
+		await childTurn.started;
+		await parent.session.promptAndWait("Check progress.");
+		const compacted = createDeferred();
+		parent.session.subscribe((event) => {
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			if (event.message.stopReason === "error") void parent.session.compact().finally(compacted.resolve);
+		});
+		await parent.session.promptAndWait("Check again.").catch(() => undefined);
+		await compacted.promise;
+		parent.session.resumeQueuedWork();
+		const pause = parent.session.acquireSessionInputPause();
+		try {
+			await childTurn.finish();
+			let returned = false;
+			const wait = parent.session.waitForRlmQuiescence().then(() => {
+				returned = true;
+			});
+			for (let turn = 0; turn < 20; turn++) await setImmediate();
+			expect(returned).toBe(true);
+			await wait;
+		} finally {
+			pause.release();
 		}
 	});
 

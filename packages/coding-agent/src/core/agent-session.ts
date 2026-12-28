@@ -3488,6 +3488,11 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
+			// The budget was reset during the gate, so the hold gets a new decision.
+			if (this._autonomousState.gateAttempts !== gateAttempts) {
+				this._continuationHoldEpoch++;
+				return;
+			}
 			// A turn that was already running can have decided this hold, or failed. The end of a failed turn, which
 			// follows its recovery, tries a hold that is still there again. A decision to stop still ends the hold.
 			if (!this._owesAutonomousContinuation()) {
@@ -14688,11 +14693,12 @@ export class AgentSession {
 	}
 
 	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
-	private _owesAutonomousContinuation(): boolean {
+	private _owesAutonomousContinuation(
+		// The transcript has a finished turn before its publication updates _lastAssistantMessage.
+		last = this._findLastAssistantInMessages(this.agent.state.messages),
+	): boolean {
 		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
 		if (this._overflowRecovery !== "idle") return false;
-		// The transcript has a finished turn before its publication updates _lastAssistantMessage.
-		const last = this._findLastAssistantInMessages(this.agent.state.messages);
 		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
 	}
 
@@ -14707,8 +14713,8 @@ export class AgentSession {
 			observedHolds !== null &&
 			(this._owesGoalContinuation() ||
 				this._owesAutonomousContinuation() ||
-				// The end of the last turn is not published yet; it can still start a recovery.
-				(this._autonomousContinuationAwaitsRlmWork && this._lastAssistantMessage !== undefined)) &&
+				// A failure that is not published yet can still start a recovery.
+				this._owesAutonomousContinuation(this._lastAssistantMessage)) &&
 			!this._refusesHeldContinuations() &&
 			observedHolds.get(this) !== this._continuationHoldEpoch
 		);
