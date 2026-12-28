@@ -1,1 +1,1 @@
-- Fixed a goal in a subagent session so it stops at its turn cap and its token cap.
+- Fixed a goal in a subagent session so it stops at its turn cap and its token cap ([#696](https://github.com/peterkc/prime-agent/issues/696)).
