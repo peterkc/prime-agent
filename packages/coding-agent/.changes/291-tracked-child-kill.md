@@ -1,0 +1,1 @@
+- Fixed a shutdown, timeout or cancelled command being able to kill an unrelated process that had reused the process number of an already finished command ([#291](https://github.com/peterkc/prime-agent/issues/291)).

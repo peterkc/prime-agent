@@ -34,7 +34,7 @@ import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
 import { StreamFailureError } from "@earendil-works/pi-ai";
 import { writeFileAtomicSync } from "../../../utils/atomic-file.js";
 import { processGroupExists, spawnHidden } from "../../../utils/child-process.js";
-import { killProcessTree, trackDetachedChildPid, untrackDetachedChildPid } from "../../../utils/shell.js";
+import { killDetachedChild, trackDetachedChild, untrackDetachedChild } from "../../../utils/shell.js";
 import { comparePackageVersions } from "../../../utils/version-check.js";
 
 export function claudeChildEnv(maxTokens?: number, configDir?: string) {
@@ -163,13 +163,13 @@ function probe(
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		if (child.pid) trackDetachedChildPid(child.pid);
+		trackDetachedChild(child);
 		let settled = false;
 		function complete(result: ProbeResult) {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
-			if (child.pid) untrackDetachedChildPid(child.pid);
+			untrackDetachedChild(child);
 			resolve(result);
 		}
 		const onAbort = () => stop(failed("aborted"));
@@ -193,15 +193,7 @@ function probe(
 				if (groupPid && processGroupExists(groupPid)) check = setTimeout(onExit, 20);
 				else finish(false);
 			}
-			if (!exited()) {
-				if (child.pid) killProcessTree(child.pid);
-			} else if (groupPid) {
-				try {
-					process.kill(-groupPid, "SIGKILL");
-				} catch {
-					// The group may already be gone. Never fall back to the former leader's PID.
-				}
-			}
+			killDetachedChild(child);
 			const bound = setTimeout(() => finish(groupPid ? processGroupExists(groupPid) : !exited()), 2_000);
 			child.stdout?.destroy();
 			child.stderr?.destroy();

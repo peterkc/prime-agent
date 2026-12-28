@@ -1,8 +1,9 @@
+import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, win32 } from "node:path";
 import { getBinDir } from "../config.js";
 import { recordOrphanProcessState } from "../core/orphan-process-journal.js";
-import { spawnHidden, spawnSyncHidden } from "./child-process.js";
+import { processGroupExists, spawnHidden, spawnSyncHidden } from "./child-process.js";
 
 export interface ShellConfig {
 	shell: string;
@@ -223,29 +224,36 @@ export function sanitizeBinaryOutput(str: string): string {
  * Detached child processes must be tracked so they can be killed on parent
  * shutdown signals (SIGHUP/SIGTERM).
  */
-const trackedDetachedChildPids = new Set<number>();
+const trackedDetachedChildren = new Set<ChildProcess>();
 
-export function trackDetachedChildPid(pid: number): void {
-	trackedDetachedChildPids.add(pid);
+export function trackDetachedChild(child: ChildProcess): void {
+	const { pid } = child;
+	if (!pid) return;
+	trackedDetachedChildren.add(child);
 	recordOrphanProcessState(pid, true);
+	child.once("exit", () => {
+		// Only a remaining group member keeps the number of an exited leader from being reused.
+		if (!processGroupExists(pid)) untrackDetachedChild(child);
+	});
 }
 
-export function untrackDetachedChildPid(pid: number): void {
-	trackedDetachedChildPids.delete(pid);
-	recordOrphanProcessState(pid, false);
+export function untrackDetachedChild(child: ChildProcess): void {
+	if (trackedDetachedChildren.delete(child)) recordOrphanProcessState(child.pid!, false);
+}
+
+/** Kills the child and its group while it is tracked. Later its number may belong to another process. */
+export function killDetachedChild(child: ChildProcess): void {
+	if (trackedDetachedChildren.has(child)) killProcessTree(child.pid!);
 }
 
 export function killTrackedDetachedChildren(): void {
-	for (const pid of trackedDetachedChildPids) {
-		killProcessTree(pid);
-		recordOrphanProcessState(pid, false);
+	for (const child of trackedDetachedChildren) {
+		killProcessTree(child.pid!);
+		untrackDetachedChild(child);
 	}
-	trackedDetachedChildPids.clear();
 }
 
-/**
- * Kill a process and all its children (cross-platform)
- */
+/** Kills a detached process and all its children (cross-platform). Its number must still be its own. */
 export function killProcessTree(pid: number): void {
 	if (process.platform === "win32") {
 		// Use taskkill on Windows to kill process tree
@@ -262,12 +270,7 @@ export function killProcessTree(pid: number): void {
 		try {
 			process.kill(-pid, "SIGKILL");
 		} catch {
-			// Fallback to killing just the child if process group kill fails
-			try {
-				process.kill(pid, "SIGKILL");
-			} catch {
-				// Process already dead
-			}
+			// A detached child leads its own group, so the child is gone too. Its number may already be reused.
 		}
 	}
 }

@@ -277,8 +277,8 @@ async function withProbe(run: (child: ChildProcess & { stdout: PassThrough; pid:
 	try {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		vi.spyOn(processes, "spawnHidden").mockReturnValue(child);
-		vi.spyOn(shell, "trackDetachedChildPid").mockImplementation(() => {});
-		vi.spyOn(shell, "untrackDetachedChildPid").mockImplementation(() => {});
+		vi.spyOn(shell, "trackDetachedChild").mockImplementation(() => {});
+		vi.spyOn(shell, "untrackDetachedChild").mockImplementation(() => {});
 		await run(child);
 	} finally {
 		child.stdout.destroy();
@@ -289,7 +289,7 @@ async function withProbe(run: (child: ChildProcess & { stdout: PassThrough; pid:
 
 it("AC-50 does not spawn an already-aborted version probe", async () => {
 	await withProbe(async (child) => {
-		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {
+		vi.spyOn(shell, "killDetachedChild").mockImplementation(() => {
 			queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
 		});
 		vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
@@ -321,21 +321,21 @@ it("AC-50 does not cache a successful probe aborted before it returns", async ()
 
 it.each(["close", "error", "timeout"])("AC-50 tracks the probe until %s and untracks once", async (end) => {
 	await withProbe(async (child) => {
-		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		vi.spyOn(shell, "killDetachedChild").mockImplementation(() => {});
 		vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
 		const probe = readClaudeVersion("/fake-claude");
-		expect(shell.trackDetachedChildPid).toHaveBeenCalledExactlyOnceWith(child.pid);
-		expect(shell.untrackDetachedChildPid).not.toHaveBeenCalled();
+		expect(shell.trackDetachedChild).toHaveBeenCalledExactlyOnceWith(child);
+		expect(shell.untrackDetachedChild).not.toHaveBeenCalled();
 		if (end === "timeout") {
 			vi.advanceTimersByTime(60_000);
-			expect(shell.untrackDetachedChildPid).not.toHaveBeenCalled();
+			expect(shell.untrackDetachedChild).not.toHaveBeenCalled();
 			child.emit("exit", null, "SIGKILL");
 		} else if (end === "error") child.emit("error", Error("spawn failed"));
 		else child.emit("close", 0);
 		await probe;
-		expect(shell.untrackDetachedChildPid).toHaveBeenCalledExactlyOnceWith(child.pid);
+		expect(shell.untrackDetachedChild).toHaveBeenCalledExactlyOnceWith(child);
 		child.emit("close", 1);
-		expect(shell.untrackDetachedChildPid).toHaveBeenCalledTimes(1);
+		expect(shell.untrackDetachedChild).toHaveBeenCalledTimes(1);
 	});
 });
 
@@ -345,7 +345,7 @@ it.each([
 ] as const)("AC-50 bounds %s %s without an exit event", async (platform, reason) => {
 	await withProbe(async (child) => {
 		vi.spyOn(process, "platform", "get").mockReturnValue(platform);
-		vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		vi.spyOn(shell, "killDetachedChild").mockImplementation(() => {});
 		const group = vi.spyOn(processes, "processGroupExists").mockReturnValue(true);
 		const probe = readClaudeVersion("/fake-claude");
 		if (reason === "timeout") vi.advanceTimersByTime(60_000);
@@ -364,25 +364,34 @@ it.each([
 	});
 });
 
-it("AC-50 signals only the group after the probe leader exits", async () => {
+it.each([
+	["signals only the group while a member survives", true],
+	["sends no signal once the group is gone", false],
+])("AC-50 %s after the probe leader exits", async (_name, survivor) => {
 	await withProbe(async (child) => {
+		vi.mocked(shell.trackDetachedChild).mockRestore();
+		vi.mocked(shell.untrackDetachedChild).mockRestore();
 		vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-		const kill = vi.spyOn(process, "kill").mockImplementation(() => {
-			throw Object.assign(Error("no such process"), { code: "ESRCH" });
+		let alive = survivor;
+		const kill = vi.spyOn(process, "kill").mockImplementation((_pid, signal) => {
+			if (!alive) throw Object.assign(Error("no such process"), { code: "ESRCH" });
+			alive = signal === 0;
+			return true;
 		});
 		const probe = readClaudeVersion("/fake-claude");
 		Object.defineProperty(child, "exitCode", { value: 0, configurable: true });
 		child.emit("exit", 0);
 		vi.advanceTimersByTime(60_000);
 		expect(await probe).toEqual({ error: "claude --version timed out after 60 seconds." });
-		expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([[-child.pid, "SIGKILL"]]);
+		expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual(survivor ? [[-child.pid, "SIGKILL"]] : []);
 	});
 });
 
 it("AC-50 reports a possible survivor when a Windows probe leader exited before the stop", async () => {
 	await withProbe(async (child) => {
 		vi.spyOn(process, "platform", "get").mockReturnValue("win32");
-		const tree = vi.spyOn(shell, "killProcessTree").mockImplementation(() => {});
+		vi.mocked(shell.trackDetachedChild).mockRestore();
+		vi.mocked(shell.untrackDetachedChild).mockRestore();
 		const probe = readClaudeVersion("/fake-claude");
 		Object.defineProperty(child, "exitCode", { value: 0, configurable: true });
 		child.emit("exit", 0);
@@ -390,7 +399,8 @@ it("AC-50 reports a possible survivor when a Windows probe leader exited before 
 		expect(await probe).toEqual({
 			error: "claude --version timed out after 60 seconds. Some Claude Code processes may still be running.",
 		});
-		expect(tree).not.toHaveBeenCalled();
+		// Only the probe itself was started, no taskkill for the exited leader.
+		expect(processes.spawnHidden).toHaveBeenCalledTimes(1);
 	});
 });
 
