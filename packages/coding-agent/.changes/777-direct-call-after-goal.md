@@ -1,0 +1,1 @@
+- Fixed a direct SDK call of `runNestedToolCall` being refused after a goal reached its turn or token cap, until the next model turn started ([#777](https://github.com/peterkc/prime-agent/issues/777)).
