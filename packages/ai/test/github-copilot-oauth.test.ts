@@ -1,4 +1,5 @@
-import { Server } from "node:net";
+import { get } from "node:http";
+import { type AddressInfo, Server } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loginAnthropic, refreshAnthropicToken } from "../src/utils/oauth/anthropic.js";
 import { loginGitHubCopilot } from "../src/utils/oauth/github-copilot.js";
@@ -271,6 +272,23 @@ function failListen(code: string): void {
 	});
 }
 
+/** Another process can hold the registered port 53692, so the callback server binds a free port instead. */
+function bindFreePort() {
+	type Listen = (port: number, host: string, onListening: () => void) => Server;
+	const listen = Server.prototype.listen as Listen;
+	const servers: Server[] = [];
+	const listenSpy = vi.spyOn(Server.prototype as { listen: Listen }, "listen").mockImplementation(function (
+		this: Server,
+		_port,
+		host,
+		onListening,
+	) {
+		servers.push(this);
+		return listen.call(this, 0, host, onListening);
+	});
+	return { listenSpy, servers };
+}
+
 /** Runs a login where the user pastes a redirect URL built from the shown authorization URL. */
 async function loginByPaste(paste: (shownState: string) => Promise<string> | string) {
 	let authUrl = "";
@@ -307,17 +325,7 @@ describe.sequential("Anthropic OAuth", () => {
 	});
 
 	it("keeps the localhost redirect_uri for manual callback login", async () => {
-		// Another process can hold the registered port 53692, so bind a free port instead.
-		type Listen = (port: number, host: string, onListening: () => void) => Server;
-		const listen = Server.prototype.listen as Listen;
-		const listenSpy = vi.spyOn(Server.prototype as { listen: Listen }, "listen").mockImplementation(function (
-			this: Server,
-			_port,
-			host,
-			onListening,
-		) {
-			return listen.call(this, 0, host, onListening);
-		});
+		const { listenSpy } = bindFreePort();
 		let authUrl = "";
 		const requests: Record<string, string>[] = [];
 		vi.stubGlobal(
@@ -351,10 +359,35 @@ describe.sequential("Anthropic OAuth", () => {
 			code: "manual-code",
 			redirect_uri: "http://localhost:53692/callback",
 		});
-		expect(requests[0].state).toBe(requests[0].code_verifier);
-		expect(new URL(authUrl).searchParams.get("state")).toBe(requests[0].code_verifier);
+		expect(requests[0].state).toBe(new URL(authUrl).searchParams.get("state"));
+		expect(authUrl).not.toContain(requests[0].code_verifier);
 		expect(credentials.access).toBe("access-token");
 		expect(credentials.refresh).toBe("refresh-token");
+	});
+
+	it("completes a login from the browser redirect without exposing the verifier (#460)", async () => {
+		const { servers } = bindFreePort();
+		const visit = (state: string) =>
+			new Promise<number | undefined>((resolve, reject) => {
+				const { address, port } = servers[0].address() as AddressInfo;
+				get({ host: address, port, path: `/callback?code=browser-code&state=${state}` }, (response) => {
+					response.resume().once("end", () => resolve(response.statusCode));
+				}).once("error", reject);
+			});
+		const pages: Promise<number | undefined>[] = [];
+
+		const { credentials, requests, authUrl } = await loginByPaste(async (shownState) => {
+			pages.push(visit("other-state"));
+			await pages[0];
+			pages.push(visit(shownState));
+			await pages[1];
+			return "";
+		});
+
+		expect(await Promise.all(pages)).toEqual([400, 200]);
+		expect(credentials).toMatchObject({ access: "access-token" });
+		expect(requests).toMatchObject([{ code: "browser-code", state: new URL(authUrl).searchParams.get("state") }]);
+		expect(authUrl).not.toContain(requests[0].code_verifier);
 	});
 
 	it("completes a pasted login when the port is taken, without exposing the verifier (#404)", async () => {
