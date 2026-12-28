@@ -633,7 +633,7 @@ const UPDATE_SESSION_LOSS_COPY: DaemonSessionLossCopy = {
 		return `Prime Agent has ${count} busy ${noun}. After the update installs, it will stop ${pronoun}, restart its background service, and resume interrupted work.`;
 	},
 	unlistableDetail:
-		"Running agents could not be listed. After the update installs, Prime Agent will stop resident agents, restart its background service, and resume interrupted work where possible.",
+		"Agents may be running. After the update installs, Prime Agent will stop resident agents, restart its background service, and resume interrupted work where possible.",
 	question: "Continue?",
 	nonTtyHint: "Re-run with --force to proceed.",
 };
@@ -2221,15 +2221,15 @@ export async function handlePackageCommand(args: string[]): Promise<boolean> {
 					}
 					// Confirm before the install, since upgrading the daemon afterward stops and resumes busy work.
 					const daemonSocketPath = resolveUpdateDaemonSocketPath(options.daemonSocketPath);
-					const daemonProbe = await probeRunningDaemonSessions(daemonSocketPath).catch(
-						(error): RunningDaemonProbe => {
-							if (error instanceof DaemonSocketDirectoryError) {
-								console.error(chalk.yellow(error.message));
-								return { reachable: true };
-							}
-							throw error;
-						},
-					);
+					const daemonProbe = await probeRunningDaemonSessions(daemonSocketPath, {
+						checkUnlistedWork: !options.force,
+					}).catch((error): RunningDaemonProbe => {
+						if (error instanceof DaemonSocketDirectoryError) {
+							console.error(chalk.yellow(error.message));
+							return { reachable: true };
+						}
+						throw error;
+					});
 					if (!(await confirmDaemonSessionLossBeforeUpdate(daemonProbe, options.force))) {
 						if (process.stdin.isTTY) {
 							console.log(chalk.dim("Update cancelled."));

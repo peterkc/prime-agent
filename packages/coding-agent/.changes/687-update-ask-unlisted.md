@@ -1,0 +1,1 @@
+- Fixed `prime-agent update` so it asks before it interrupts a run that has just started and is not in the session list yet. Without a terminal, it stops and names `--force` ([#687](https://github.com/peterkc/prime-agent/issues/687)).
