@@ -56,7 +56,7 @@ describe("SessionManager flat storage", () => {
 				for (const session of [created, forked, inMemory]) {
 					expect(session.getSessionFile()).toBe(file(session));
 					// Artifacts stay beside the folder as it was written.
-					expect(session.getSessionArtifactDir()).toBe(
+					expect(resolve(session.getSessionArtifactDir()!)).toBe(
 						resolve(getSessionArtifactPath(name, session.getSessionId())),
 					);
 				}
