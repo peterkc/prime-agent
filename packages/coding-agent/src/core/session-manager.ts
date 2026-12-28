@@ -20,7 +20,7 @@ import {
 	writeSync,
 } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { v7 as uuidv7 } from "uuid";
 import { getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.js";
 import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file.js";
@@ -400,6 +400,11 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 		if (written <= 0) throw new Error(`Short write persisting ${path}`);
 		offset += written;
 	}
+}
+
+/** Not resolve(): it drops a final "." or "..", and artifacts live beside the folder as written. */
+function absoluteSessionDir(sessionDir: string): string {
+	return !sessionDir || isAbsolute(sessionDir) ? sessionDir : `${process.cwd()}/${sessionDir}`;
 }
 
 export function getSessionArtifactsRoot(sessionDir: string): string {
@@ -2119,7 +2124,8 @@ export class SessionManager {
 	) {
 		if (persist && sessionDir) requireActiveSessionPath(sessionDir);
 		this.cwd = cwd;
-		this.sessionDir = sessionDir;
+		// Subagents record paths made from this folder, and their readers can run in another directory.
+		this.sessionDir = absoluteSessionDir(sessionDir);
 		this.persist = persist;
 		if (persist && sessionDir && !existsSync(sessionDir)) {
 			mkdirSync(sessionDir, { recursive: true });
@@ -2358,7 +2364,7 @@ export class SessionManager {
 		if (this.sessionFile) {
 			return this.sessionFile;
 		}
-		const dir = sessionDir ?? (this.sessionDir || getDefaultSessionDir(this.cwd));
+		const dir = absoluteSessionDir(sessionDir ?? (this.sessionDir || getDefaultSessionDir(this.cwd)));
 		requireActiveSessionPath(dir);
 		if (!existsSync(dir)) {
 			mkdirSync(dir, { recursive: true });
@@ -4006,7 +4012,7 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: targetCwd,
-			parentSession: forkRotation?.parentSession ?? sourcePath,
+			parentSession: forkRotation?.parentSession ?? resolve(sourcePath),
 			rlmDepth: resolveSessionRlmDepth(sourceHeader, sourcePath),
 			git: captureGitContext(targetCwd) ?? undefined,
 			...(forkRotation ? { rotation: forkRotation.rotation } : {}),
