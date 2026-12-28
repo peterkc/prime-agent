@@ -4092,29 +4092,24 @@ export class DaemonSupervisor {
 		// Includes client-owned launches, which have no worker entry yet; the reason names no session.
 		if (this.openingWorkers.size > 0) unknown.push("session launch in progress");
 		if (this.sessionMoveCount > 0) unknown.push("session move in progress");
-		const [workerSessions, passive] = await Promise.all([
+		const [workerSessions, passive, privateSessionIds] = await Promise.all([
 			Promise.all(
 				workers
 					.filter((worker) => this.isVisibleWorker(worker))
 					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore, includeBlockers)),
 			),
 			this.scanPassiveScheduledJobs(true).catch(() => undefined),
+			this.clientOwnedSessionIds(workers).catch(() => undefined),
 		]);
 		// A worker also reports the jobs of a session that it has left. A client can own that session now.
-		const privateSessionIds = new Set(
-			workers
-				.filter((worker) => !this.isVisibleWorker(worker))
-				.flatMap((worker) => [
-					worker.descriptor.rootSessionId,
-					...this.workerRosterEntries(worker).map(({ summary }) => summary.sessionId),
-				]),
-		);
 		const isPrivateRow = (row: RestartReadinessSession) =>
-			row.activeSessionId === undefined && privateSessionIds.has(row.sessionId);
+			row.activeSessionId === undefined && (privateSessionIds === undefined || privateSessionIds.has(row.sessionId));
 		const rows = workerSessions.flat();
 		// Report the work without naming the session.
 		const privateRows = rows.filter(isPrivateRow);
-		const privateJobs = "scheduled job of a client-owned session due or in progress";
+		const privateJobs = privateSessionIds
+			? "scheduled job of a client-owned session due or in progress"
+			: "scheduled job of a possibly client-owned session due or in progress";
 		if (privateRows.length > 0) unknown.push(privateJobs);
 		const sessions = new Map(rows.filter((row) => !isPrivateRow(row)).map((row) => [row.sessionId, row]));
 		if (passive) {
@@ -4146,6 +4141,43 @@ export class DaemonSupervisor {
 			blockerIds: blockers.map(({ id }) => id),
 			sessions: report.sessions.map(({ dialogBlockerIds: _, ...row }) => row),
 		};
+	}
+
+	/** Sessions of client-owned workers, with the subagents that the spawn ledger lists for them. */
+	private async clientOwnedSessionIds(workers: readonly ResidentWorker[]): Promise<Set<string>> {
+		const owned = workers.filter((worker) => !this.isVisibleWorker(worker));
+		const ledgers = new Set(owned.map(({ descriptor }) => this.rlmSpawnLedgerFor(descriptor.sessionDir)));
+		const families = await Promise.all(
+			[...ledgers].map((ledger) => ledger.family(SESSION_SCHEDULED_JOBS_FILENAME, true)),
+		);
+		const ids = new Set<string>();
+		const roots = new Set<string>();
+		for (const worker of owned) {
+			const { rootSessionId, sessionFile, createCommand } = worker.descriptor;
+			if (rootSessionId) ids.add(rootSessionId);
+			for (const { summary } of this.workerRosterEntries(worker)) ids.add(summary.sessionId);
+			const root = sessionFile ?? createCommand.sessionPath;
+			if (root !== undefined) roots.add(canonicalSessionPath(root));
+		}
+		// Another worker, or none, can hold the roster row of a finished subagent, so follow the parent links.
+		for (const infos of families) {
+			const parents = new Map(
+				infos.map(({ path, parentSessionPath: parent }) => [
+					canonicalSessionPath(path),
+					parent && canonicalSessionPath(parent),
+				]),
+			);
+			for (const info of infos) {
+				const visited = new Set<string>();
+				let path: string | undefined = canonicalSessionPath(info.path);
+				while (path && !visited.has(path)) {
+					if (roots.has(path)) ids.add(info.id);
+					visited.add(path);
+					path = parents.get(path);
+				}
+			}
+		}
+		return ids;
 	}
 
 	private async readWorkerRestartReadiness(

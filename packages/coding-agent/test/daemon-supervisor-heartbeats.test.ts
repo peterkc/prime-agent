@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
@@ -22,6 +22,7 @@ import {
 	emptyRestartReadinessSession,
 	sessionRestartBlockers,
 } from "../src/modes/daemon/restart-readiness.js";
+import type { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 interface PassiveScheduledJobRow {
@@ -46,7 +47,7 @@ interface SupervisorHarness {
 	handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse | undefined>;
 	handleWorkerFrame(worker: unknown, frame: unknown): void;
 	roster(): { write(entry: unknown, workerId: string): void };
-	rlmSpawnLedger(): { family: (filename?: string) => Promise<SessionInfo[]> };
+	rlmSpawnLedger(): Pick<RlmSpawnLedger, "family" | "appendSpawn">;
 	scheduleScheduledSessionWakeRecompute(): void;
 	onWorkerResidencyGained(worker: object): void;
 }
@@ -1266,26 +1267,46 @@ describe("pi-hpdal supervisor restart readiness", () => {
 
 	it.each([
 		["a due job of the session", "root", []],
-		["a due job of a finished subagent of the session", "child", []],
 		["a running job of the session", "root", ["scheduled job in progress"]],
-	])("peterkc/prime-agent#755 does not name a private session through %s", async (_case, owned, busyReasons) => {
-		const supervisor = createSupervisorHarness();
-		const artifactDir = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
-		tempDirs.push(artifactDir);
+		["a finished subagent that the public worker still lists", "worker-1", []],
+		["a nested finished subagent that no worker lists", undefined, []],
+		["a job when the parent links cannot be read", "unreadable", []],
+	])("peterkc/prime-agent#755 does not name a private session through %s", async (_case, owner, busyReasons) => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+		tempDirs.push(directory);
+		const supervisor = createSupervisorHarness(directory);
+		const sessionsDir = join(directory, "sessions");
+		mkdirSync(sessionsDir);
+		const fileOf = (id: string) => join(sessionsDir, `${id}.jsonl`);
+		for (const id of ["public-root", "left-child", "private-root", "private-child", "private-session"]) {
+			writeFileSync(fileOf(id), `${JSON.stringify({ type: "session", id })}\n`);
+		}
+		const ledger = supervisor.rlmSpawnLedger();
+		const spawnEdge = (parent: string, child: string, depth: number) =>
+			ledger.appendSpawn({ childId: child, parent: fileOf(parent), child: fileOf(child), depth, name: child });
+		await spawnEdge("public-root", "left-child", 1);
+		if (owner === "worker-1") await spawnEdge("private-root", "private-session", 1);
+		if (owner === undefined) {
+			await spawnEdge("private-root", "private-child", 1);
+			await spawnEdge("private-child", "private-session", 2);
+		}
+		const unreadable = owner === "unreadable";
+		if (unreadable) vi.spyOn(ledger, "family").mockRejectedValue(new Error("ledger read failed"));
+
 		// The public worker has left "private-session" and still knows its jobs file.
 		const store = AgentCronJobStore.forSessionArtifacts();
-		for (const sessionId of ["private-session", "left-session"]) {
-			store.registerSessionArtifact(sessionId, join(artifactDir, sessionId));
+		for (const sessionId of ["private-session", "left-child"]) {
+			store.registerSessionArtifact(sessionId, join(directory, "artifacts", sessionId));
 			await store.create({
 				activeSessionId: "old",
 				sessionId,
-				sessionFile: join(artifactDir, `${sessionId}.jsonl`),
-				cwd: artifactDir,
+				sessionFile: fileOf(sessionId),
+				cwd: directory,
 				prompt: "Check",
 				scheduleText: "every 1m",
 			});
 		}
-		const row = { ...emptyRestartReadinessSession("stored-1"), activeSessionId: "active-1" };
+		const row = { ...emptyRestartReadinessSession("public-root"), activeSessionId: "active-1" };
 		const requestWorker = vi.fn(async ({ dueBefore }: { dueBefore: number }) => {
 			const sessions = new Map([[row.sessionId, row]]);
 			for (const job of store.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
@@ -1298,28 +1319,41 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			};
 		});
 		supervisor.workers.set("worker-1", {
-			descriptor: { lifecycle: "ready", workerId: "worker-1" },
+			descriptor: {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootSessionId: "public-root",
+				sessionFile: fileOf("public-root"),
+				createCommand: { type: "create" },
+			},
 			client: { requestWorker },
 			restartReadinessCapable: true,
 			restartPolicyCapable: true,
 		});
+		const privateRoot = owner === "root" ? "private-session" : "private-root";
 		supervisor.workers.set("hidden-2", {
 			descriptor: {
 				lifecycle: "ready",
 				workerId: "hidden-2",
 				ownerClientId: "private",
-				rootSessionId: owned === "root" ? "private-session" : "private-parent",
+				rootSessionId: privateRoot,
+				sessionFile: fileOf(privateRoot),
+				createCommand: { type: "create" },
 			},
 			client: { requestWorker: vi.fn() },
 		});
-		if (owned === "child") {
-			supervisor
-				.roster()
-				.write(
-					{ agentId: "private-session", summary: { id: "private-session", sessionId: "private-session" } },
-					"hidden-2",
-				);
+		if (owner === "worker-1") {
+			supervisor.roster().write(
+				{
+					agentId: "private-session",
+					summary: { id: "private-session", sessionId: "private-session", sessionFile: fileOf("private-session") },
+				},
+				owner,
+			);
 		}
+
+		const reason = `scheduled job of a ${unreadable ? "possibly " : ""}client-owned session due or in progress`;
+		let blockerIds: string[] = [];
 		for (const includeBlockers of [false, true]) {
 			const response = await supervisor.handleCommand({} as DaemonSocketClient, {
 				type: "restart_readiness",
@@ -1329,21 +1363,18 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			expect(response).toMatchObject({
 				success: true,
 				data: {
-					sessions: [row, { sessionId: "left-session", dueJobs: [{ kind: "cron" }] }],
+					// A finished subagent of a public session is still named.
+					sessions: [row, ...(unreadable ? [] : [{ sessionId: "left-child", dueJobs: [{ kind: "cron" }] }])],
 					unknown: [
 						"client-owned sessions not inspected",
-						"scheduled job of a client-owned session due or in progress",
+						reason,
+						...(unreadable ? ["passive schedules unavailable"] : []),
 					],
 				},
 			});
+			({ blockerIds = [] } = response?.data as { blockerIds?: string[] });
 		}
 
-		const report = await supervisor.handleCommand({} as DaemonSocketClient, {
-			type: "restart_readiness",
-			horizonMinutes: 15,
-			includeBlockers: true,
-		});
-		const { blockerIds } = report?.data as { blockerIds: string[] };
 		// The worker checks its own rows against the confirmed report before the restart.
 		const workerRows = (await requestWorker({ dueBefore: Date.now() + 15 * 60_000 })).data;
 		const workerBlockers = workerRows.flatMap(sessionRestartBlockers);
@@ -1354,7 +1385,7 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			type: "prepare_update_restart",
 			restartPolicy: { horizonMinutes: 15, confirmed: [] },
 		});
-		await expect(unconfirmed).rejects.toThrow("scheduled job of a client-owned session due or in progress");
+		await expect(unconfirmed).rejects.toThrow(reason);
 		await expect(unconfirmed).rejects.not.toThrow("private-session");
 	});
 });
