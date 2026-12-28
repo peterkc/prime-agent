@@ -1,0 +1,1 @@
+- Fixed two startup messages about a background service that does not respond or stop: both now name `shutdown --force` with the warning that it stops every background service and interrupts their work ([#763](https://github.com/peterkc/prime-agent/issues/763)).

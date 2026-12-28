@@ -35,8 +35,8 @@ interface FakeDaemonOptions {
 	failList?: boolean;
 	/** Data returned for a `restart_readiness` command. Null makes the command fail. */
 	readiness?: Record<string, unknown> | null;
-	/** When false, the server ignores `shutdown` and stays up. */
-	respondToShutdown?: boolean;
+	/** When true, the server accepts `shutdown` but stays up. */
+	ignoreShutdown?: boolean;
 	protocolVersion?: number;
 	appVersion?: string;
 	schemaId?: string;
@@ -123,10 +123,10 @@ async function startFakeDaemon(options: FakeDaemonOptions = {}): Promise<FakeDae
 							: { success: false, error: "failed" }),
 					});
 				} else if (command.type === "shutdown") {
-					if (options.respondToShutdown === false) {
+					send(socket, { type: "response", command: "shutdown", id: wire.id, success: true });
+					if (options.ignoreShutdown) {
 						continue;
 					}
-					send(socket, { type: "response", command: "shutdown", id: wire.id, success: true });
 					server.close();
 					socket.end();
 				}
@@ -580,7 +580,9 @@ describe("ensureInteractiveDaemonRunning", () => {
 		const daemon = await readinessDaemon(readiness, (type) => commands.push(type));
 		cleanups.push(daemon.close);
 
-		await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow("incompatible");
+		await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow(
+			/^(?!.*shutdown --force).*incompatible.*shutdown --socket/s,
+		);
 		// Startup asks again before it offers to stop the daemon.
 		expect(await probeRunningDaemonSessions(daemon.socketPath, { checkUnlistedWork: true })).toEqual({
 			reachable: true,
@@ -608,6 +610,30 @@ describe("ensureInteractiveDaemonRunning", () => {
 			expect(commands).toContain("shutdown");
 		} finally {
 			spawn.mockRestore();
+		}
+	});
+
+	it("peterkc/prime-agent#763: names both stop commands when an idle stale daemon does not stop", async () => {
+		const commands: string[] = [];
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const daemon = await startFakeDaemon({
+			appVersion: VERSION,
+			schemaId: "stale-schema",
+			ignoreShutdown: true,
+			onCommand: (command) => commands.push(command.type),
+			// The first connection after the stop request belongs to the wait for the daemon to go away.
+			onConnection: () => {
+				if (commands.includes("shutdown")) vi.setSystemTime(Date.now() + 5000);
+			},
+		});
+		cleanups.push(daemon.close);
+		try {
+			await expect(ensureInteractiveDaemonRunning(daemon.socketPath)).rejects.toThrow(
+				/incompatible.*did not stop.*shutdown --socket.*stops only that daemon.*interrupts any active work.*every background service.*does not ask first and interrupts any active work in all of them:\n.*shutdown --force\n/s,
+			);
+			expect(commands).toContain("shutdown");
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 
@@ -682,7 +708,9 @@ describe("ensureInteractiveDaemonRunning", () => {
 
 		try {
 			const ensuring = ensureInteractiveDaemonRunning(daemon.socketPath);
-			const rejected = expect(ensuring).rejects.toThrow(/accepted connections but did not finish startup/);
+			const rejected = expect(ensuring).rejects.toThrow(
+				/accepted connections but did not finish startup.*every background service.*does not ask first and interrupts any active work in all of them:\n.*shutdown --force\n/s,
+			);
 			await connected[0];
 			await vi.advanceTimersByTimeAsync(2000);
 			await connected[1];
