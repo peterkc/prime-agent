@@ -3436,18 +3436,8 @@ export class AgentSession {
 		try {
 			// agent_end clears the live field, so fall back to the transcript;
 			// either way the session's last assistant turn decides the gate run.
-			const readLastAssistantMessage = () =>
+			const lastAssistantMessage =
 				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
-			const lastAssistantMessage = readLastAssistantMessage();
-			if (isFailedTurn(lastAssistantMessage)) {
-				// Its publication decides whether it recovers. Then the attempt starts again with all its checks.
-				await this.agent.waitForIdle();
-				await this._agentEventQueue;
-				if (!isFailedTurn(readLastAssistantMessage())) {
-					this._continuationHoldEpoch++;
-					return;
-				}
-			}
 			if (!lastAssistantMessage) {
 				if (autonomousLimitReason(this._autonomousState)) {
 					// The run is over; no continuation is owed anymore.

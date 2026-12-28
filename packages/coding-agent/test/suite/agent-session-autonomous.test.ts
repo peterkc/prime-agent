@@ -2300,72 +2300,6 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#703 keeps a hold when the child settles before a recoverable failure has ended", async () => {
-		const parent = await createHarness({
-			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
-			autonomous: { enabled: true, maxContinuations: 1 },
-			extensionFactories: [
-				(pi) =>
-					void pi.on("session_before_compact", ({ preparation }) => ({
-						compaction: {
-							summary: "compacted",
-							firstKeptEntryId: preparation.firstKeptEntryId,
-							tokensBefore: preparation.tokensBefore,
-						},
-					})),
-			],
-		});
-		const child = await createHarness({ rlmDepth: 1 });
-		harnesses.push(parent, child);
-		parent.session.registerRlmChildSession("worker", child.session);
-		const childTurn = startRetainedTurn(child);
-		const answering = createDeferred();
-		const answer = createDeferred();
-		parent.setResponses([
-			fauxAssistantMessage("Waiting for the child."),
-			async () => {
-				answering.resolve();
-				await answer.promise;
-				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
-			},
-			() => {
-				void parent.session.prompt("/autonomous status", { streamingBehavior: "followUp" });
-				return fauxAssistantMessage("Recovered.");
-			},
-			fauxAssistantMessage("Continued."),
-		]);
-		const session = parent.session as unknown as { _maybeResumeAutonomousContinuationAfterRlmWork?: () => void };
-		let turn: Promise<unknown> | undefined;
-		let fired = 0;
-		const off = parent.session.agent.subscribe((event) => {
-			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error")
-				return;
-			fired++;
-			delete session._maybeResumeAutonomousContinuationAfterRlmWork;
-			session._maybeResumeAutonomousContinuationAfterRlmWork!();
-		});
-		try {
-			await childTurn.started;
-			await parent.session.promptAndWait("Check progress.");
-			turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
-			await answering.promise;
-			session._maybeResumeAutonomousContinuationAfterRlmWork = () => {};
-			await childTurn.finish();
-			answer.resolve();
-			await turn;
-			await parent.session.waitForHeadlessIdle();
-			await parent.session.waitForRlmQuiescence();
-			expect(fired).toBe(1);
-			expect(getAssistantTexts(parent)).toContain("Recovered.");
-			expect(getAssistantTexts(parent)).toContain("Continued.");
-		} finally {
-			off();
-			answer.resolve();
-			await childTurn.finish();
-			await turn;
-		}
-	});
-
 	it("peterkc/prime-agent#703 a manual compaction after a cancelled recovery does not start the held turn", async () => {
 		let cancel = true;
 		const parent = await createHarness({
@@ -2427,6 +2361,193 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			expect(getAssistantTexts(f.parent)).not.toContain("Unwanted.");
 		} finally {
 			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 a newer run does not revive a hold that an older failure ended", async () => {
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				return fauxAssistantMessage("Newer turn succeeded.");
+			},
+			fauxAssistantMessage("Follow-up answered."),
+			fauxAssistantMessage("Unwanted held turn."),
+		]);
+		let turn: Promise<unknown> | undefined;
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			await parent.session.promptAndWait("Failing prompt.").catch(() => undefined);
+			await parent.session.waitForIdle();
+			turn = parent.session
+				.promptAndWait("Newer prompt.", { suppressAutonomousContinuation: true })
+				.catch(() => undefined);
+			await answering.promise;
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await setImmediate();
+			await parent.session.prompt("User follow-up.", {
+				streamingBehavior: "followUp",
+				suppressAutonomousContinuation: true,
+			});
+			answer.resolve();
+			await turn;
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			expect(getAssistantTexts(parent)).toContain("Follow-up answered.");
+			expect(getAssistantTexts(parent)).not.toContain("Unwanted held turn.");
+		} finally {
+			answer.resolve();
+			await childTurn.finish();
+			await turn;
+		}
+	});
+
+	// The child settles while either a later run or an overflow publication is in flight.
+	// The spy only signals that the real resume has started.
+	it.each([
+		"newer model request",
+		"newer agent_start",
+		"raw overflow message_end",
+		"extension overflow message_end",
+	] as const)("peterkc/prime-agent#703 a user follow-up supersedes the old hold during %s", async (phase) => {
+		const enteredBoundary = createDeferred();
+		const exitBoundary = createDeferred();
+		const enteredResume = createDeferred();
+		const overflow = phase === "raw overflow message_end" || phase === "extension overflow message_end";
+		const failureText = overflow ? "prompt is too long" : "bad request";
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: overflow, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: overflow
+				? [
+						(pi) => {
+							pi.on("session_before_compact", ({ preparation }) => ({
+								compaction: {
+									summary: "compacted",
+									firstKeptEntryId: preparation.firstKeptEntryId,
+									tokensBefore: preparation.tokensBefore,
+								},
+							}));
+							if (phase === "extension overflow message_end") {
+								pi.on("message_end", async ({ message }) => {
+									if (message.role === "assistant" && message.stopReason === "error") {
+										enteredBoundary.resolve();
+										await exitBoundary.promise;
+									}
+								});
+							}
+						},
+					]
+				: undefined,
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const agent = parent.session.agent;
+		let newerRun = false;
+		const off = agent.subscribe((event) => {
+			if (
+				(phase === "newer agent_start" && newerRun && event.type === "agent_start") ||
+				(phase === "raw overflow message_end" &&
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "error")
+			) {
+				enteredBoundary.resolve();
+				return exitBoundary.promise;
+			}
+		});
+		const session = parent.session as unknown as { _resumeOwedAutonomousContinuation: () => Promise<void> };
+		const resume = session._resumeOwedAutonomousContinuation.bind(session);
+		const spy = vi.spyOn(session, "_resumeOwedAutonomousContinuation").mockImplementation(() => {
+			enteredResume.resolve();
+			return resume();
+		});
+		let ongoing: Promise<unknown> | undefined;
+		let followup: Promise<unknown> | undefined;
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for child."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: failureText }),
+			...(!overflow
+				? [
+						async () => {
+							if (phase === "newer model request") {
+								enteredBoundary.resolve();
+								await exitBoundary.promise;
+							}
+							return fauxAssistantMessage("Unrelated request answered.");
+						},
+					]
+				: []),
+			fauxAssistantMessage("Human follow-up answered."),
+			fauxAssistantMessage("Stale hold ran."),
+		]);
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Start work.");
+			ongoing = parent.session.promptAndWait("Check while child works.").catch(() => undefined);
+			if (!overflow) {
+				await ongoing;
+				await parent.session.waitForIdle();
+				newerRun = true;
+				ongoing = parent.session.promptAndWait("Unrelated single-turn request.", {
+					suppressAutonomousContinuation: true,
+				});
+			}
+			await enteredBoundary.promise;
+			if (phase === "extension overflow message_end") {
+				// All core events, including agent_end, are queued behind the extension handler.
+				await agent.waitForIdle();
+			}
+			expect(agent.state.messages.at(-1)).toMatchObject(
+				phase === "newer model request"
+					? { role: "user" }
+					: { role: "assistant", stopReason: "error", errorMessage: failureText },
+			);
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await enteredResume.promise;
+			const accepted = createDeferred();
+			followup = parent.session.prompt("New explicit user request.", {
+				streamingBehavior: "followUp",
+				queueIfBusy: true,
+				suppressAutonomousContinuation: true,
+				preflightResult: () => accepted.resolve(),
+			});
+			await accepted.promise;
+			exitBoundary.resolve();
+			await ongoing;
+			await followup;
+			await parent.session.waitForHeadlessIdle();
+			await parent.session.waitForRlmQuiescence();
+			if (overflow) {
+				expect(parent.eventsOfType("compaction_end")).toMatchObject([{ reason: "overflow", willRetry: true }]);
+			}
+			const replies = getAssistantTexts(parent);
+			expect(replies).toContain("Human follow-up answered.");
+			expect(replies).not.toContain("Stale hold ran.");
+		} finally {
+			spy.mockRestore();
+			off();
+			exitBoundary.resolve();
+			await childTurn.finish();
+			await ongoing;
+			await followup;
 		}
 	});
 
@@ -2710,10 +2831,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		expect(getUserTexts(parent)).toEqual([...(gated ? ["Check progress."] : []), "Check again."]);
 	});
 
-	it.each([
-		["a recoverable failure", "error"],
-		["the reply of a recovery", "stop"],
-	])("peterkc/prime-agent#703 keeps a hold that settles while %s is published", async (_case, stopReason) => {
+	it("peterkc/prime-agent#703 keeps a hold that settles while the reply of a recovery is published", async () => {
 		const publishing = createDeferred();
 		const publish = createDeferred();
 		let checking = false;
@@ -2730,7 +2848,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 						},
 					}));
 					pi.on("message_end", async ({ message }) => {
-						if (!checking || message.role !== "assistant" || message.stopReason !== stopReason) return;
+						if (!checking || message.role !== "assistant" || message.stopReason !== "stop") return;
 						publishing.resolve();
 						await publish.promise;
 					});
