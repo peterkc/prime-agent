@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { describe, expect, it, vi } from "vitest";
 import { repositoryRootForSocket } from "../src/cli/repository-daemon.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import {
 	acquireDaemonSocketPathLease,
@@ -636,6 +637,51 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 				await lease?.release();
 			}
 		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["a missing folder", "ENOENT", 0o700, 0o600, "missing/daemon.sock"],
+		["a file as the folder", "ENOTDIR", 0o700, 0o600, "file/daemon.sock"],
+		["an executable file as the folder", "ENOTDIR", 0o700, 0o700, "file/daemon.sock"],
+		["a folder that is not writable", "EACCES", 0o500, 0o600, "daemon.sock"],
+	])("peterkc/prime-agent#271 reports %s without waiting", async (_title, code, rootMode, fileMode, name) => {
+		const root = mkdtempSync("/tmp/pa271-");
+		try {
+			fs.writeFileSync(join(root, "file"), "");
+			chmodSync(join(root, "file"), fileMode);
+			chmodSync(root, rootMode);
+			const wait = vi.spyOn(globalThis, "setTimeout");
+			await expect(acquireDaemonSocketPathLease(join(root, name))).rejects.toMatchObject({ code });
+			expect(wait).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+			chmodSync(root, 0o700);
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("peterkc/prime-agent#271 still waits for a held lock and takes it after its release", async () => {
+		const root = mkdtempSync("/tmp/pa271-");
+		const socketPath = join(root, "daemon.sock");
+		const holder = await acquireDaemonSocketPathLease(socketPath);
+		const waiting = createDeferred<void>();
+		const timer = globalThis.setTimeout;
+		const delays: unknown[] = [];
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+			delays.push(ms);
+			waiting.resolve();
+			return timer(run, ms);
+		}) as typeof setTimeout);
+		try {
+			const next = acquireDaemonSocketPathLease(socketPath);
+			await Promise.race([waiting.promise, next]);
+			expect(delays).toEqual([25]);
+			await holder?.release();
+			await (await next)?.release();
+		} finally {
+			vi.restoreAllMocks();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});

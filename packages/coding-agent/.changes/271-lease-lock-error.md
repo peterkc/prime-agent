@@ -1,0 +1,1 @@
+- Fixed a daemon start taking about 15 seconds to report that its socket folder is missing, is not writable or is not a folder. It now fails at once ([#271](https://github.com/peterkc/prime-agent/issues/271)).
