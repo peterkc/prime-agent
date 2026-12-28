@@ -512,7 +512,7 @@ function hasOwnerTranscript(sessionFile: string): boolean {
 		const header = readSessionHeader(file);
 		// A relative path depends on the folder in which Prime was started, so it does not show that the parent is gone.
 		if (!header?.parentSession || header.rlmDepth === 0 || !isAbsolute(header.parentSession)) return true;
-		file = header.parentSession;
+		file = resolve(header.parentSession);
 		if (!existsSync(file)) return false;
 	}
 	return true;

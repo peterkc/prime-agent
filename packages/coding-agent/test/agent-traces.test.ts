@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -563,6 +563,9 @@ describe("agent trace upload", () => {
 		const damaged = join(sessionDir, "damaged.jsonl");
 		mkdirSync(sessionDir, { recursive: true });
 		writeFileSync(damaged, "{damaged\n");
+		const damagedChild = join(artifacts, "gone", "sub-1", "damaged-child.jsonl");
+		mkdirSync(dirname(damagedChild), { recursive: true });
+		writeFileSync(damagedChild, "{damaged\n");
 		const loop = join(artifacts, "loop", "loop.jsonl");
 		const kept = [
 			fork,
@@ -573,6 +576,7 @@ describe("agent trace upload", () => {
 			innerFork,
 			...subagents(inner, innerFork),
 			...subagents(artifacts, damaged),
+			...subagents(artifacts, damagedChild),
 			write(join(artifacts, "gone", "no-parent.jsonl")),
 			write(loop, { parentSession: loop, rlmDepth: 1 }),
 		];
@@ -593,15 +597,21 @@ describe("agent trace upload", () => {
 	});
 
 	it("keeps the subagents of a session that was started with a relative session folder (#715)", async () => {
-		const sessionDir = join(tempDir, "sessions");
-		const parent = sessionFileOf(writeSession(tempDir, relative(process.cwd(), sessionDir), "relative"));
-		expect(isAbsolute(parent)).toBe(false);
-		const childDir = join(tempDir, "session-artifacts", "relative", "sub-1");
-		const child = sessionFileOf(writeSession(tempDir, childDir, "child", parent));
-		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, resolve(parent)].sort());
-		// Known limit: a relative path cannot show that the session was deleted.
-		rmSync(parent);
-		expect(await findAgentTraceFiles(sessionDir)).toEqual([child]);
+		const cwd = process.cwd();
+		try {
+			process.chdir(tempDir);
+			const sessionDir = resolve("sessions");
+			const parent = sessionFileOf(writeSession(tempDir, "sessions", "relative"));
+			expect(isAbsolute(parent)).toBe(false);
+			const childDir = resolve("session-artifacts", "relative", "sub-1");
+			const child = sessionFileOf(writeSession(tempDir, childDir, "child", parent));
+			expect(await findAgentTraceFiles(sessionDir)).toEqual([child, resolve(parent)].sort());
+			// Known limit: a relative path cannot show that the session was deleted.
+			rmSync(parent);
+			expect(await findAgentTraceFiles(sessionDir)).toEqual([child]);
+		} finally {
+			process.chdir(cwd);
+		}
 	});
 
 	it("discovers and uploads saved parent and subagent traces", async () => {
