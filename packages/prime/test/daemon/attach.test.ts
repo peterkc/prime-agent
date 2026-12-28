@@ -3121,6 +3121,50 @@ it("finishes the original parent turn and real hosted child after the window det
 	await reopened.rendered("answer-second window prompt");
 });
 
+it.for(["rename", "child"] as const)("AC-55: a marked launch survives window loss after %s", async (use, ctx) => {
+	const f = await fixture(ctx, { ...(use === "child" && { hostedChild: true }), seedHistory: false });
+	const window = await f.connect();
+	window.send(
+		"launch",
+		{ type: "launch", cwd: f.dir, target: { type: "create" }, window: true, model: "local/echo" },
+		["launch"],
+		f.locations,
+	);
+	const binding = await nextWireWindow(window);
+	const { sessions } = (await f.send({ type: "list" })) as { sessions: (Descriptor & { workerPid: number })[] };
+	const root = sessions.find(({ activeSessionId }) => activeSessionId === binding.activeSessionId)!;
+	const worker = f.workers.get(root.workerPid)!;
+	if (use === "rename") {
+		wireType(window, binding.bindingId, "/name kept-draft");
+		await wirePaint(window, "Session name set: kept-draft");
+	} else {
+		// Typing the prompt also keeps this draft, independently of its child.
+		wireType(window, binding.bindingId, "spawn a held child");
+		await whileWorkersLive(Promise.all([f.childTurn, f.parentTurn]), "both provider turns held", worker);
+	}
+	await window.end();
+	const reattached = await f.connect();
+	await attachWireWindow(reattached, binding.activeSessionId, f.locations);
+	await reattached.end();
+	if (use === "rename") {
+		expect(SessionManager.open(root.sessionPath).getSessionName()).toBe("kept-draft");
+		return;
+	}
+	f.releaseStream.resolve();
+	await whileWorkersLive(
+		f.send({ type: "wait_for_idle", activeSessionId: binding.activeSessionId }),
+		"marked parent settles detached",
+		worker,
+	);
+	expect(readFileSync(root.sessionPath, "utf8")).toContain("parent kept running");
+	expect(await f.send({ type: "list" })).toMatchObject({
+		sessions: expect.arrayContaining([
+			expect.objectContaining({ activeSessionId: binding.activeSessionId, sessionPath: root.sessionPath }),
+			expect.objectContaining({ runtimeKind: "subagent", name: "detach-test-child" }),
+		]),
+	});
+});
+
 it.for(["/quit", "Ctrl+D"] as const)("restores the real PTY after %s without stopping the worker", async (end, ctx) => {
 	const f = await fixture(ctx);
 	const window = terminal(f, f.path);

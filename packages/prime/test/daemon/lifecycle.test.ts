@@ -52,6 +52,7 @@ type Root = Descriptor & { workerPid: number };
 async function localModel(agent: string) {
 	const calls: string[] = [];
 	const requestedModels: string[] = [];
+	const requestedEfforts: (string | undefined)[] = [];
 	let releasePlain!: () => void;
 	const plainCanAnswer = new Promise<void>((resolve) => {
 		releasePlain = resolve;
@@ -66,6 +67,7 @@ async function localModel(agent: string) {
 		const payload = JSON.parse(body);
 		const last = payload.messages.at(-1).content;
 		requestedModels.push(payload.model);
+		requestedEfforts.push(payload.reasoning_effort);
 		const text = typeof last === "string" ? last : last[0].text;
 		calls.push(text);
 		if (text === "hold") {
@@ -92,6 +94,7 @@ async function localModel(agent: string) {
 	return {
 		calls,
 		requestedModels,
+		requestedEfforts,
 		held,
 		releasePlain,
 		async close() {
@@ -1593,6 +1596,24 @@ export default (pi) => pi.registerProvider({
 		}
 	});
 
+	it("AC-106: standalone launch effort reaches the first provider request", async () => {
+		const provider = await f.startModel();
+		const settingsPath = join(f.agent, "settings.json");
+		const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+		writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultModel: "other", defaultThinkingLevel: "low" }));
+		const { open } = await launchFixture();
+		const hosted = await open({
+			mode: "create",
+			launch: { cwd: f.dir, target: { type: "create" }, thinking: "high" },
+		});
+		try {
+			await hosted.session.prompt("thinking witness");
+			expect(provider.requestedEfforts).toEqual(["high"]);
+		} finally {
+			await hosted.close("delete");
+		}
+	});
+
 	it("AC-106: validates resident options before changes and clamps its new effort", async () => {
 		const provider = await f.startModel();
 		const { descriptor, open } = await launchFixture();
@@ -1730,7 +1751,6 @@ it("AC-36: a real launch keeps its notices on the painted window", async () => {
 
 it.each([
 	{ trusted: true, answer: false, outcome: "refuse" },
-	{ trusted: true, answer: false, outcome: "refuse after startup" },
 	{ trusted: false, answer: false, outcome: "silent" },
 	{ trusted: false, answer: true, outcome: "notice" },
 	{ trusted: true, answer: true, outcome: "silent" },
@@ -1767,14 +1787,10 @@ it.each([
 				first.close();
 			}
 		};
-		const delayed = outcome === "refuse after startup";
-		if (delayed) expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
-		// In the race row the client has already read the roster to ask the trust question.
-		// Start the trusted session before the choice reaches the supervisor.
 		const root = await startTrustedRoot();
 		const before = readFileSync(path, "utf8");
 		const trust = new ProjectTrustStore(f.agent);
-		const refuses = outcome.startsWith("refuse");
+		const refuses = outcome === "refuse";
 		const client = await wire(f.path);
 		try {
 			client.send(

@@ -452,8 +452,8 @@ function sendLaunch(client: Awaited<ReturnType<typeof wire>>, target: object, op
 	);
 }
 
-async function openDiscardFixture(options = {}, receive?: Receive) {
-	let retire: { child: ChildProcess; id: string } | undefined;
+async function openDiscardFixture(options = {}, receive?: Receive, source?: "saved" | "imported") {
+	let retire: { child: ChildProcess; id: string; moved?: boolean } | undefined;
 	let size = 0;
 	const launch = vi.fn(() =>
 		sessionChild((child, frame) => {
@@ -466,17 +466,25 @@ async function openDiscardFixture(options = {}, receive?: Receive) {
 				});
 				size = lstatSync(sessionPath).size;
 			}
-			if ((frame.command as { type: string }).type === "retire_if_unused") {
-				retire = { child, id: frame.id };
+			const command = frame.command as { type: string; moved?: boolean };
+			if (command.type === "retire_if_unused") {
+				retire = { child, id: frame.id, moved: command.moved };
 				return true;
 			}
 		}),
 	);
 	await start(launch);
+	let existing: Pick<Descriptor, "sessionPath" | "activeSessionId"> | undefined;
+	if (source === "saved") existing = (await request({ type: "create", cwd: dir })) as Descriptor;
+	else if (source === "imported") existing = { sessionPath: transcript(source), activeSessionId: source };
+	const target = existing
+		? { type: "open", path: existing.sessionPath, sessionId: existing.activeSessionId }
+		: { type: "create" };
 	const window = await wire(socketPath());
-	sendLaunch(window, { type: "create" }, options);
+	sendLaunch(window, target, options);
 	const binding = await nextWireWindow(window);
 	const child = launch.mock.results[0].value;
+	const lastWorker = () => launch.mock.results.at(-1)!.value;
 	const retireReply = (data: unknown) => {
 		const held = retire;
 		retire = undefined;
@@ -487,18 +495,61 @@ async function openDiscardFixture(options = {}, receive?: Receive) {
 		binding,
 		child,
 		size,
+		lastWorker,
 		retireReply,
 		get retiring() {
 			return !!retire;
 		},
+		get retiringAfterMove() {
+			return retire?.moved;
+		},
 	};
 }
 
-it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft decision (%s)", async (state) => {
+it("AC-58: a second attach cannot displace a marked draft's answering window", async () => {
+	const fixture = await openDiscardFixture();
+	const { window, child, binding } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [{ sessionPath }] = JSON.parse(beforeRoster);
+		const before = readFileSync(sessionPath, "utf8");
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "session_already_active" });
+		expect(await moveFrom(child, binding.bindingId, "bound", { type: "switch", targetId: "absent" })).toMatchObject({
+			success: false,
+			error: expect.stringContaining("absent"),
+		});
+		expect(fixture.retiring).toBe(false);
+		expect(readFileSync(sessionPath, "utf8")).toBe(before);
+		expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
+		expect(fixture.retiring).toBe(true);
+	} finally {
+		fixture.retireReply(false);
+		contender.close();
+		window.close();
+	}
+});
+
+it.each([
+	["AC-133", "used"],
+	["AC-132", "unused"],
+	["AC-133", "exited"],
+])("%s: an attach waits for the draft decision (%s)", async (_id, state) => {
 	const fixture = await openDiscardFixture();
 	const { window, binding, child, retireReply } = fixture;
 	const contender = await wire(socketPath());
 	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [{ sessionPath }] = JSON.parse(beforeRoster);
+		const before = readFileSync(sessionPath, "utf8");
 		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
 		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
 		expect(fixture.retiring).toBe(true);
@@ -522,6 +573,11 @@ it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft deci
 				child.emit("message", { type: "terminal_closed", bindingId: next.bindingId });
 				expect(await contender.read()).toMatchObject({ type: "terminal_closed", bindingId: next.bindingId });
 				expect(fixture.retiring).toBe(false);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId: binding.activeSessionId, sessionPath }],
+				});
+				expect(readFileSync(sessionPath, "utf8")).toBe(before);
+				expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
 			}
 		}
 	} finally {
@@ -574,6 +630,37 @@ it.each([{ name: "kept" }, { input: { files: [], messages: ["initial text"] } }]
 		}
 	},
 );
+
+it("AC-55: restarting a marked worker keeps its transcript after the replacement window detaches", async () => {
+	const fixture = await openDiscardFixture();
+	const { window, child, binding, lastWorker } = fixture;
+	const replacement = await wire(socketPath());
+	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [owner] = JSON.parse(beforeRoster);
+		const before = readFileSync(owner.sessionPath, "utf8");
+		await request({ type: "restart", activeSessionId: binding.activeSessionId });
+		expect(await window.read()).toMatchObject({
+			type: "terminal_closed",
+			reason: expect.stringContaining("restarted"),
+		});
+		expect(lastWorker()).not.toBe(child);
+		const attached = await attachWireWindow(
+			replacement,
+			binding.activeSessionId,
+			workerLocationFrame(resolveLocations()),
+		);
+		lastWorker().emit("message", { type: "terminal_closed", bindingId: attached.bindingId });
+		expect(await replacement.read()).toMatchObject({ type: "terminal_closed" });
+		expect(fixture.retiring).toBe(false);
+		expect(readFileSync(owner.sessionPath, "utf8")).toBe(before);
+		expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+	} finally {
+		fixture.retireReply(false);
+		window.close();
+		replacement.close();
+	}
+});
 
 async function discardWorker(openSource: string) {
 	const agent = join(dir, "extensions");
@@ -760,6 +847,49 @@ it.each([false, true])("AC-54: a moved draft differs from late source text (%s)"
 	}
 });
 
+it.each(["marked", "saved", "imported"] as const)("AC-109: a failed open keeps the %s source bound", async (source) => {
+	const target = transcript("failed-target");
+	const targetBefore = readFileSync(target, "utf8");
+	const fixture = await openDiscardFixture(
+		{},
+		(child, { id, command }) => {
+			if (command.type !== "open" || command.descriptor.sessionPath !== target) return;
+			child.emit("message", failure(id, new Error("fixture refused to open the target")));
+			return true;
+		},
+		source === "marked" ? undefined : source,
+	);
+	const { window, binding, child } = fixture;
+	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [owner] = JSON.parse(beforeRoster);
+		const before = readFileSync(owner.sessionPath, "utf8");
+		const move = moveFrom(child, binding.bindingId, "failed-open", { type: "import", path: target });
+		expect(await window.read()).toMatchObject({ type: "terminal_reserved", id: "failed-open" });
+		expect(await window.read()).toMatchObject({ id: "failed-open", success: false });
+		expect(await move).toMatchObject({ success: false, error: expect.stringContaining("fixture refused") });
+		// The same binding can still ask its original worker to perform a session operation.
+		expect(await moveFrom(child, binding.bindingId, "probe", { type: "switch", targetId: "absent" })).toMatchObject({
+			success: false,
+			error: expect.stringContaining("absent"),
+		});
+		expect(fixture.retiring).toBe(false);
+		expect(readFileSync(owner.sessionPath, "utf8")).toBe(before);
+		expect(readFileSync(target, "utf8")).toBe(targetBefore);
+		expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+		if (source !== "marked") {
+			child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+			expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+			expect(fixture.retiring).toBe(false);
+			expect(readFileSync(owner.sessionPath, "utf8")).toBe(before);
+			expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+		}
+	} finally {
+		fixture.retireReply(false);
+		window.close();
+	}
+});
+
 it.each([false, true])("AC-131: a failed move never discards an unused source (window closes: %s)", async (closes) => {
 	const parked = Promise.withResolvers<void>();
 	const fixture = await openDiscardFixture({}, (child, { id, command }) => {
@@ -776,6 +906,8 @@ it.each([false, true])("AC-131: a failed move never discards an unused source (w
 	});
 	const { window, binding, child, retireReply } = fixture;
 	try {
+		const [owner] = JSON.parse(readFileSync(roster(), "utf8"));
+		const before = readFileSync(owner.sessionPath, "utf8");
 		if (closes) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 		const move = moveFrom(child, binding.bindingId, "move", { type: "new" });
 		if (closes) {
@@ -800,6 +932,8 @@ it.each([false, true])("AC-131: a failed move never discards an unused source (w
 				...(closes ? [expect.any(Object)] : []),
 			],
 		});
+		expect(JSON.parse(readFileSync(roster(), "utf8"))[0]).toEqual(owner);
+		expect(readFileSync(owner.sessionPath, "utf8")).toBe(before);
 	} finally {
 		retireReply(false);
 		window.close();
@@ -893,7 +1027,7 @@ it("AC-54: losing an unused native launch removes its file and saved roster row"
 	}
 });
 
-it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft cleanup: %s", async (state) => {
+it.each(["closed", "moved", "partial proof", "deprovision failed"])("AC-54: Cotal draft cleanup: %s", async (state) => {
 	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
 		kind: "cotal",
 		meshRoot: dir,
@@ -921,6 +1055,7 @@ it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft 
 	const log = vi.spyOn(console, "error").mockImplementation(() => {});
 	const fixture = await openDiscardFixture();
 	const { window, child, binding, retireReply } = fixture;
+	const targetPath = state === "moved" ? transcript("move-target") : undefined;
 	try {
 		const {
 			sessions: [{ sessionPath }],
@@ -950,14 +1085,25 @@ it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft 
 					homeSocket: socketPath(),
 				}),
 			);
-		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
-		expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		const targetBefore = targetPath && readFileSync(targetPath, "utf8");
+		if (targetPath) {
+			const target = (await request({ type: "create", cwd: dir, sessionPath: targetPath })) as Descriptor;
+			const moved = moveFrom(child, binding.bindingId, "move", {
+				type: "switch",
+				targetId: target.activeSessionId,
+			});
+			await finishWireMove(window, "move", "move-target");
+			await moved;
+		} else {
+			child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+			expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		}
 		if (state === "partial proof") {
 			expect(fixture.retiring).toBe(false);
 			expect(existsSync(sessionPath)).toBe(true);
 			expect(existsSync(record)).toBe(true);
 		} else {
-			expect(fixture.retiring).toBe(true);
+			expect(fixture.retiringAfterMove).toBe(state === "moved");
 			retireReply({ size: fixture.size });
 			await cleaned.promise;
 			expect(existsSync(sessionPath)).toBe(false);
@@ -968,6 +1114,10 @@ it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft 
 				).rejects.toThrow("Session is not available");
 				expect(readFileSync(roster(), "utf8")).toContain(binding.activeSessionId);
 				expect(log).toHaveBeenCalledWith(expect.stringContaining("broker deprovision"));
+			} else if (targetPath) {
+				expect(await request({ type: "list" })).toMatchObject({ sessions: [{ sessionPath: targetPath }] });
+				expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ sessionPath: targetPath }]);
+				expect(readFileSync(targetPath, "utf8")).toBe(targetBefore);
 			} else expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
 		}
 	} finally {

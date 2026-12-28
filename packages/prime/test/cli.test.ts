@@ -40,6 +40,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { run } from "../src/cli.ts";
 import { launchWindow, waitForLaunchDaemon } from "../src/daemon/attach.ts";
 import { readEnrollment } from "../src/daemon/cotal-names.ts";
@@ -816,6 +817,8 @@ export default () => writeFileSync(${JSON.stringify(sentinel)}, "loaded");`,
 // Only stop a hung test or launch. The assertions use process results, never elapsed time.
 const LAUNCH_HANG_GUARD_MS = 90_000;
 const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
+const LAUNCH_TERMINAL_ROWS = 24;
+const LAUNCH_TERMINAL_COLUMNS = 120;
 // A clean npm ci runs before build:offline and does not link bins whose targets do not exist yet.
 const primeManifest = new URL("../package.json", import.meta.url);
 const primePackage = JSON.parse(readFileSync(primeManifest, "utf8"));
@@ -989,12 +992,21 @@ function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: 
 	return launchInteractiveSteps(args, selectWhen ? [[selectWhen, keys]] : [], { PI_STARTUP_BENCHMARK: "1", ...extra });
 }
 
+async function finalViewport(output: string): Promise<string[]> {
+	// Stop before terminal cleanup, which may scroll or restore a different screen.
+	const stop = output.lastIndexOf("\x1b[?2004l");
+	expect(stop).toBeGreaterThan(-1);
+	const terminal = new VirtualTerminal(LAUNCH_TERMINAL_COLUMNS, LAUNCH_TERMINAL_ROWS);
+	terminal.write(output.slice(0, stop));
+	return terminal.flushAndGetViewport();
+}
+
 function launchInteractiveSteps(
 	args: string[],
 	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
-	pipe?: "stdin" | "stdout",
+	pipe?: "stdin" | "stdout" | "stderr",
 ) {
 	const { python, argv, options } = interactiveInvocation(args, steps, extra, entry, pipe);
 	return spawnSync(python, argv, options);
@@ -1005,25 +1017,26 @@ function interactiveInvocation(
 	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
-	pipe?: "stdin" | "stdout",
+	pipe?: "stdin" | "stdout" | "stderr",
 ) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, json, os, pty, struct, sys, termios, fcntl
 steps = [(prompt.encode().split(b"|"), keys.encode(), *remove) for prompt, keys, *remove in json.loads(sys.argv[1])]
 pipe = sys.argv[2]
-piped_stdout = os.dup(1) if pipe == "stdout" else None
+output_fd = {"stdout": 1, "stderr": 2}.get(pipe)
+piped_output = os.dup(output_fd) if output_fd is not None else None
 pid, fd = pty.fork()
 if pid == 0:
     if pipe == "stdin":
         with open(os.devnull, "rb") as empty_input:
             os.dup2(empty_input.fileno(), 0)
-    if piped_stdout is not None:
-        os.dup2(piped_stdout, 1)
+    if piped_output is not None:
+        os.dup2(piped_output, output_fd)
     os.execv(sys.argv[3], sys.argv[3:])
-if piped_stdout is not None:
-    os.close(piped_stdout)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+if piped_output is not None:
+    os.close(piped_output)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ${LAUNCH_TERMINAL_ROWS}, ${LAUNCH_TERMINAL_COLUMNS}, 0, 0))
 rendered = b""
 try:
     while True:
@@ -1031,6 +1044,7 @@ try:
         if not data:
             break
         sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()  # A timed-out driver is killed; keep its output for diagnosis.
         if steps:
             rendered += data
             if any(prompt in rendered for prompt in steps[0][0]):
@@ -1419,19 +1433,18 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 			[`Session name set: ${name}`, "/quit\r"],
 		] as const;
 
-	it("AC-36: a bare packaged launch starts its daemon and the next window joins it", () => {
+	it("AC-36: a bare packaged launch starts its daemon and --mode text joins it", () => {
 		// The supervisor acknowledges shutdown before Node flushes its compile cache at process exit.
 		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
 		cleanups.push(async () => {
 			if (existsSync(env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], env);
 		});
-		const launchWindow = (name: string) => launchInteractiveSteps([], nameAndClose(name), env);
-		const first = launchWindow("first-window");
+		const first = launchInteractiveSteps([], nameAndClose("first-window"), env);
 		expect(first.error, first.stdout).toBeUndefined();
 		expect(first.status, first.stdout).toBe(0);
 		const daemon = JSON.parse(successful(["daemon", "list"], env));
 		expect(daemon.sessions).toMatchObject([{ name: "first-window", state: "running" }]);
-		const next = launchWindow("second-window");
+		const next = launchInteractiveSteps(["--mode", "text"], nameAndClose("second-window"), env);
 		expect(next.status, next.error?.message ?? next.stdout).toBe(0);
 		const joined = JSON.parse(successful(["daemon", "list"], env));
 		expect(joined.pid).toBe(daemon.pid);
@@ -1439,6 +1452,88 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 			{ name: "first-window", state: "running" },
 			{ name: "second-window", state: "running" },
 		]);
+	});
+
+	it.each([
+		{ id: "AC-71", transport: "default" },
+		{ id: "AC-72", transport: "native" },
+		{ id: "AC-72", transport: "opted out" },
+		{ id: "AC-73", transport: "broken link" },
+	] as const)("$id: packaged launch with a linked mesh ($transport)", async ({ transport }) => {
+		const mesh = join(dir, "mesh");
+		const executable = join(dir, "bin", "cotal");
+		const registration = join(dir, "registration");
+		const preload = join(dir, "observe-mesh.mjs");
+		const base = writerEnv(join(dir, "sessions"));
+		if (transport !== "native") put(join(base.PI_AGENT_CODING_AGENT_DIR, "settings.json"), "{}");
+		put(executable, "#!/bin/sh\nexit 91\n");
+		chmodSync(executable, 0o700);
+		put(
+			preload,
+			`
+import { appendFileSync } from "node:fs";
+if (process.argv[1].endsWith("/daemon/worker.js")) {
+	const send = process.send;
+	process.send = function (frame, ...args) {
+		if (frame.type === "mesh_register") appendFileSync(${JSON.stringify(registration)}, "register\\n");
+		return send.call(this, frame, ...args);
+	};
+}
+`,
+		);
+		const env = {
+			...base,
+			PATH: `${dirname(executable)}${delimiter}${process.env.PATH}`,
+			PI_AGENT_MESH_DIR: mesh,
+			NODE_DISABLE_COMPILE_CACHE: "1",
+			NODE_OPTIONS: `--import=${preload}`,
+		};
+		const auth = await createSpaceAuth("launch-fixture");
+		const port = await reserveLoopback();
+		const server = `nats://127.0.0.1:${port}`;
+		mkdirSync(mesh);
+		writeMeshConfig(mesh, auth, server);
+		if (transport === "broken link") rmSync(join(mesh, "signer.json"));
+		else {
+			await startBroker(dir, auth, port, cleanups);
+			await bootstrapBroker(server, auth);
+		}
+		cleanups.push(async () => {
+			if (existsSync(env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], env);
+		});
+		const before = snapshot(mesh);
+		const notice = "Mesh signer is missing or invalid for the configured space";
+		const result = launchInteractiveSteps(
+			transport === "opted out" ? ["--no-session"] : [],
+			transport === "default" || transport === "native"
+				? nameAndClose("linked-window")
+				: [["Press ctrl+o to show full startup help", "/quit\r"]],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		if (transport === "broken link") expect(result.stdout).toContain(notice);
+		if (transport === "opted out") expect(existsSync(env.PI_AGENT_DAEMON_SOCKET)).toBe(false);
+		if (transport === "native")
+			expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toMatchObject([
+				{ name: "linked-window", state: "running" },
+			]);
+		if (transport !== "default") {
+			// With a broken link the worker still asks to register; the daemon has no mesh and must store nothing.
+			if (transport !== "broken link") expect(existsSync(registration)).toBe(false);
+			expect(snapshot(mesh)).toEqual(before);
+			return;
+		}
+		const {
+			sessions: [session],
+		} = JSON.parse(successful(["daemon", "list"], env));
+		const enrollment = readEnrollment(mesh, session.activeSessionId);
+		const directoryRow = join(mesh, "directory", `${session.activeSessionId}.json`);
+		expect(readFileSync(registration, "utf8")).toBe("register\n");
+		expect(enrollment?.sessionFile).toBe(session.sessionPath);
+		expect(JSON.parse(readFileSync(directoryRow, "utf8"))).toMatchObject({
+			sessionId: session.activeSessionId,
+			principal: `local.${enrollment?.identity.id}`,
+		});
 	});
 
 	it("automatic daemon start keeps the default name and no socket in its worker shell", () => {
@@ -1503,6 +1598,16 @@ export default () => writeFileSync(${JSON.stringify(output)}, JSON.stringify([pr
 			expect(result.stdout).toContain("Error: --name requires a non-empty value");
 			await daemon.expectUnused();
 		} else expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+	});
+
+	it("AC-38: packaged --continue creates a hosted session without a prior transcript", () => {
+		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+		startDaemon(env);
+		const result = launchInteractiveSteps(["--continue"], nameAndClose("continued-fresh"), env);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toMatchObject([
+			{ name: "continued-fresh", state: "running", sessionPath: expect.any(String) },
+		]);
 	});
 
 	it("AC-38–42: packaged hosted continue, resume, explicit path, exact ID and fork keep native identity", () => {
@@ -1942,6 +2047,46 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 				reasoning: "low",
 			})),
 		);
+	});
+
+	it("AC-106: standalone --thinking reaches the first hosted model request", () => {
+		const fixture = launchInputFixture();
+		put(
+			join(fixture.env.PI_AGENT_CODING_AGENT_DIR, "settings.json"),
+			JSON.stringify({
+				agentMessageTransport: "native",
+				defaultProvider: "launch",
+				defaultModel: "original",
+				defaultThinkingLevel: "low",
+			}),
+		);
+		startDaemon(fixture.env);
+		const result = launchInteractiveSteps(
+			["--thinking", "high", "thinking witness"],
+			[["launch answer 1", "/quit\r"]],
+			fixture.env,
+		);
+		const requests = fixture.events();
+		try {
+			expect(result.status).toBe(0);
+			expect(JSON.parse(successful(["daemon", "list"], fixture.env)).sessions).toHaveLength(1);
+			expect(requests).toEqual([
+				{ kind: "request", text: "thinking witness", images: [], model: "original", reasoning: "high" },
+			]);
+		} catch (error) {
+			const daemon = launch(["daemon", "list"], fixture.env);
+			throw new Error(
+				JSON.stringify({
+					launchError: result.error?.message,
+					window: result.stdout,
+					stderr: result.stderr,
+					daemon: daemon.stdout,
+					daemonError: daemon.error?.message ?? daemon.stderr,
+					requests,
+				}),
+				{ cause: error },
+			);
+		}
 	});
 
 	it.each(["fork", "fork by ID", "cancel", "plain"] as const)(
@@ -2395,12 +2540,34 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 			PI_OFFLINE: "1",
 			...(mode === "PI_STARTUP_BENCHMARK" && { PI_STARTUP_BENCHMARK: "1" }),
 		};
+		const plainSettings = join(dir, "plain-settings.json");
+		if (mode === "--no-session") put(plainSettings, '{"quietStartup":"header"}');
 		const args = ["--model", "fixture-model", "--no-mcp", ...(mode === "--no-session" ? [mode] : [])];
 		const steps = mode === "--no-session" ? [["Press ctrl+o to show full startup help", "/quit\r"] as const] : [];
-		const result = launchInteractiveSteps(args, steps, env);
+		const runEnv = mode === "--no-session" ? { ...env, PI_AGENT_SETTINGS_FILE: plainSettings } : env;
+		const result = launchInteractiveSteps(
+			args,
+			steps,
+			runEnv,
+			binEntry,
+			mode === "--no-session" ? "stderr" : undefined,
+		);
 		await daemon.expectUnused();
 		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
 		expect(result.stdout).toContain("Press ctrl+o to show full startup help");
+		if (mode === "--no-session") {
+			const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+			// Hide the unrelated Prime-only inline Python extension listing in both terminal runs.
+			const plain = launchInteractiveSteps(args, steps, runEnv, entry, "stderr");
+			expect(plain.status, plain.error?.message ?? plain.stderr).toBe(0);
+			const [actualScreen, plainScreen] = await Promise.all([
+				finalViewport(result.stdout),
+				finalViewport(plain.stdout),
+			]);
+			expect(plainScreen).toContainEqual(expect.stringContaining("Press ctrl+o to show full startup help"));
+			expect(actualScreen).toEqual(plainScreen);
+			expect(result.stderr).toBe(plain.stderr);
+		}
 		expect(result.stdout).not.toContain("Starting a plain session because of");
 		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
 	});
