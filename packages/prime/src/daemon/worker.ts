@@ -492,12 +492,11 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		let scopeWarning: string | undefined;
 		if (!parent) {
 			try {
-				scope = resolveStartupModelScope(
-					services.settingsManager.getEnabledModels(),
-					modelRuntime.getAvailableSnapshot(),
-					modelRuntime,
-					services.settingsManager,
-				);
+				const patterns = services.settingsManager.getEnabledModels();
+				const available = patterns?.length
+					? await modelRuntime.getAvailable(undefined, { signal: AbortSignal.timeout(15_000) })
+					: [];
+				scope = resolveStartupModelScope(patterns, available, modelRuntime, services.settingsManager);
 				if (!preferred.model && !descriptor.model && !context?.messages.length && !context?.model && scope.first) {
 					preferred.model = scope.first.model;
 					preferred.thinkingLevel ??= scope.first.thinkingLevel;

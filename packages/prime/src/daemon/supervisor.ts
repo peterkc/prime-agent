@@ -1210,9 +1210,7 @@ export async function supervise(
 				transport.kind === "refused"
 					? transport.reason
 					: mesh?.registrationFailure(binding.root.endpoint!.sessionId);
-			const notices = [trustNotice, warning, meshFailure].flatMap((message) =>
-				message ? [message.slice(0, 256)] : [],
-			);
+			const notices = [trustNotice, warning, meshFailure].filter((message): message is string => !!message);
 			commitNativeWindow(binding, id, undefined, input, notices);
 		} catch (error) {
 			const binding = window.reservation;

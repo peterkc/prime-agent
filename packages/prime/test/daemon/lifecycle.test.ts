@@ -23,11 +23,14 @@ import {
 	DefaultPackageManager,
 	ENV_AGENT_DIR,
 	ENV_PREFIX,
+	getCapabilities,
+	InteractiveMode,
 	ModelRuntime,
 	ProjectTrustStore,
 	parseSessionEntries,
 	resolveLocations,
 	SessionManager,
+	setCapabilities,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
@@ -36,6 +39,7 @@ import { CotalMesh } from "../../src/daemon/cotal.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
+import { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
 import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 import { BASH_ACTIVITY_DISPLAY_MIME, isRecord } from "../../src/kernel/shared.ts";
@@ -874,8 +878,12 @@ describe("native launch worker", () => {
 		};
 		return {
 			descriptor,
+			modelRuntime,
 			open: (
-				options: Pick<Parameters<typeof openHostedSession>[0], "launch" | "mesh" | "parent" | "selection"> & {
+				options: Pick<
+					Parameters<typeof openHostedSession>[0],
+					"launch" | "mesh" | "parent" | "selection" | "recovering"
+				> & {
 					mode: "create" | "import" | "reopen";
 				},
 			) =>
@@ -1025,12 +1033,193 @@ describe("native launch worker", () => {
 		}
 	});
 
+	function writeSavedModel({ cwd, sessionPath }: Descriptor) {
+		const timestamp = new Date(0).toISOString();
+		writeFileSync(
+			sessionPath,
+			[
+				{ type: "session", version: 3, id: "previous", cwd, timestamp },
+				{ type: "model_change", id: "model", parentId: null, provider: "local", modelId: "echo", timestamp },
+			]
+				.map((row) => `${JSON.stringify(row)}\n`)
+				.join(""),
+		);
+	}
+
+	it.each(["create", "reopen"] as const)("refreshes a stale native extension model scope on %s", async (mode) => {
+		await f.startModel();
+		const { descriptor, modelRuntime, open } = await launchFixture();
+		const providerId = "scope-fixture";
+		const model = fauxProvider({ provider: providerId }).getModel();
+		const env = "PRIME_TEST_SCOPE_KEY";
+		vi.stubEnv(env, "faux-key");
+		const extensions = join(f.agent, "extensions");
+		mkdirSync(extensions);
+		writeFileSync(
+			join(extensions, "scope.js"),
+			`
+export default (pi) => pi.registerProvider({
+	id: ${JSON.stringify(providerId)}, name: "Scope fixture",
+	getModels: () => [${JSON.stringify(model)}],
+	auth: { apiKey: {
+		name: "Fixture environment key",
+		check: async ({ ctx }) => await ctx.env(${JSON.stringify(env)}) ? { type: "api_key", source: "fixture env" } : undefined,
+		resolve: async ({ ctx }) => ({ auth: { apiKey: await ctx.env(${JSON.stringify(env)}) } }),
+	} },
+	stream() { throw new Error("Scope test must not request a model response"); },
+	streamSimple() { throw new Error("Scope test must not request a model response"); },
+});`,
+		);
+		writeFileSync(
+			join(f.agent, "settings.json"),
+			JSON.stringify({ enabledModels: [`${providerId}/${model.id}`, "local/other"] }),
+		);
+		if (mode === "reopen") writeSavedModel(descriptor);
+
+		// Force the extension's background refresh to supersede the awaited services refresh.
+		// Leave the newer auth pass pending until after open; a scope availability pass gets a fresh signal.
+		const firstStarted = Promise.withResolvers<void>();
+		const secondStarted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let first: AbortSignal | undefined;
+		let second: AbortSignal | undefined;
+		let registering: string | undefined;
+		const pending: Promise<unknown>[] = [];
+		const refresh = modelRuntime.refresh.bind(modelRuntime);
+		vi.spyOn(modelRuntime, "refresh").mockImplementation((options) => {
+			if (!registering) return refresh(options);
+			const pass = (registering === providerId ? firstStarted.promise : release.promise).then(() =>
+				refresh(options),
+			);
+			pending.push(pass);
+			return pass;
+		});
+		const register = modelRuntime.registerNativeProvider.bind(modelRuntime);
+		vi.spyOn(modelRuntime, "registerNativeProvider").mockImplementation((provider) => {
+			registering = provider.id;
+			try {
+				if (provider.id !== providerId) return register(provider);
+				const apiKey = provider.auth.apiKey!;
+				register({
+					...provider,
+					auth: {
+						apiKey: {
+							...apiKey,
+							async check(input) {
+								if (!first) {
+									first = input.signal;
+									firstStarted.resolve();
+								} else if (input.signal !== first && !second) {
+									second = input.signal;
+									secondStarted.resolve();
+								}
+								if (input.signal === first) await secondStarted.promise;
+								if (input.signal === second) await release.promise;
+								return apiKey.check!(input);
+							},
+						},
+					},
+				});
+			} finally {
+				registering = undefined;
+			}
+		});
+		try {
+			const hosted = await open({
+				mode,
+				launch: {
+					cwd: f.dir,
+					target:
+						mode === "create"
+							? { type: "create" }
+							: {
+									type: "open",
+									path: descriptor.sessionPath,
+									sessionId: "previous",
+								},
+				},
+			});
+			try {
+				expect(hosted.session.model).toMatchObject(
+					mode === "create" ? { provider: providerId, id: model.id } : { provider: "local", id: "echo" },
+				);
+				expect(hosted.session.scopedModels.map(({ model }) => `${model.provider}/${model.id}`)).toEqual([
+					`${providerId}/${model.id}`,
+					"local/other",
+				]);
+				if (mode === "create")
+					expect(await hosted.session.cycleModel()).toMatchObject({ model: { id: "other" }, isScoped: true });
+			} finally {
+				await hosted.close("delete");
+			}
+		} finally {
+			firstStarted.resolve();
+			secondStarted.resolve();
+			release.resolve();
+			await Promise.all(pending);
+		}
+	});
+
+	it.each([
+		["no patterns", undefined, undefined],
+		["unmatched pattern", ["scope-fixture/nonexistent-witness"], "No models match pattern"],
+		["invalid pattern", [1], "Could not resolve model scope"],
+		[
+			"availability fails during recovery",
+			["local/other"],
+			"Could not resolve model scope: Error: fixture auth failed",
+		],
+	] as const)("preserves the default model when %s", async (scenario, enabledModels, warning) => {
+		await f.startModel();
+		const { descriptor, modelRuntime, open } = await launchFixture();
+		writeFileSync(
+			join(f.agent, "settings.json"),
+			JSON.stringify({ enabledModels, defaultProvider: "local", defaultModel: "echo" }),
+		);
+		const available = vi.spyOn(modelRuntime, "getAvailable");
+		const recovering = scenario === "availability fails during recovery";
+		if (recovering) {
+			writeSavedModel(descriptor);
+			available.mockRejectedValueOnce(new Error("fixture auth failed"));
+		}
+		const hosted = await open(recovering ? { mode: "reopen", recovering: true } : { mode: "create" });
+		const caps = getCapabilities();
+		const terminal = new WorkerTerminalRelay(async () => {});
+		const showWarning = vi.spyOn(InteractiveMode.prototype, "showWarning");
+		try {
+			expect(hosted.session.model).toMatchObject({ provider: "local", id: "echo" });
+			expect(hosted.session.scopedModels).toEqual([]);
+			if (!enabledModels) expect(available).not.toHaveBeenCalled();
+			if (recovering)
+				expect(available).toHaveBeenCalledExactlyOnceWith(undefined, { signal: expect.any(AbortSignal) });
+			if (warning) {
+				terminal.claim("test");
+				terminal.receive({
+					type: "terminal_capabilities",
+					bindingId: "test",
+					columns: 120,
+					rows: 40,
+					images: null,
+					trueColor: false,
+					hyperlinks: false,
+					kittyProtocolActive: false,
+				});
+				expect(await hosted.showWindow(terminal)).toBe(true);
+				expect(showWarning).toHaveBeenCalledWith(expect.stringContaining(warning));
+			}
+		} finally {
+			showWarning.mockRestore();
+			terminal.retire();
+			setCapabilities(caps);
+			await hosted.close("delete");
+		}
+	});
+
 	it.each([
 		["first in list", ["local/other:high", "local/echo"], undefined, undefined, "other", ["other", "echo"]],
 		["saved default in list", ["local/other", "local/echo"], "echo", undefined, "echo", ["other", "echo"]],
 		["explicit outside list", ["local/other"], undefined, "local/echo", "echo", ["other"]],
 		["reopen saved empty", ["local/other"], undefined, undefined, "echo", ["other"]],
-		["unavailable scope", ["fixture-provider/no-match-witness-37"], "echo", undefined, "echo", []],
 	] as const)(
 		"root model scope at open (%s)",
 		async (scenario, enabledModels, defaultModel, model, expected, scope) => {
@@ -1041,18 +1230,7 @@ describe("native launch worker", () => {
 				JSON.stringify({ enabledModels, defaultProvider: "local", defaultModel }),
 			);
 			const previous = scenario === "reopen saved empty";
-			if (previous) {
-				const timestamp = new Date(0).toISOString();
-				writeFileSync(
-					descriptor.sessionPath,
-					[
-						{ type: "session", version: 3, id: "previous", cwd: f.dir, timestamp },
-						{ type: "model_change", id: "model", parentId: null, provider: "local", modelId: "echo", timestamp },
-					]
-						.map((row) => `${JSON.stringify(row)}\n`)
-						.join(""),
-				);
-			}
+			if (previous) writeSavedModel(descriptor);
 			const hosted = await open({
 				mode: previous ? "reopen" : "create",
 				launch: {
@@ -1082,6 +1260,7 @@ describe("native launch worker", () => {
 		});
 		try {
 			const next = await launchFixture();
+			const available = vi.spyOn(next.modelRuntime, "getAvailable");
 			next.descriptor.sessionPath = join(f.dir, "child.jsonl");
 			const child = await next.open({
 				mode: "create",
@@ -1092,6 +1271,7 @@ describe("native launch worker", () => {
 				expect(root.session.scopedModels.map(({ model }) => model.id)).toEqual(["other"]);
 				expect(child.session.model?.id).toBe("echo");
 				expect(child.session.scopedModels).toEqual([]);
+				expect(available).not.toHaveBeenCalled();
 			} finally {
 				await child.close("delete");
 			}
@@ -1241,12 +1421,10 @@ describe("native launch worker", () => {
 	});
 });
 
-it("AC-36/c1: a real launch keeps its notices on the painted window", async () => {
+it("AC-36: a real launch keeps its notices on the painted window", async () => {
 	await f.startModel();
-	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
-		kind: "refused",
-		reason: "Mesh fixture warning",
-	});
+	const meshReason = `Mesh fixture warning: ${"context of the mesh refusal ".repeat(10)}end of the mesh reason.`;
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({ kind: "refused", reason: meshReason });
 	try {
 		await f.start();
 	} finally {
@@ -1297,14 +1475,20 @@ it("AC-36/c1: a real launch keeps its notices on the painted window", async () =
 				["launch"],
 				workerLocationFrame(resolveLocations()),
 			);
-			expect(await nextWireWindow(resume)).toMatchObject({
-				activeSessionId: window.activeSessionId,
-				sessionId: "picked",
-			});
+			await nextWireWindow(
+				resume,
+				{ id: "resume", activeSessionId: window.activeSessionId, sessionId: "picked" },
+				{
+					columns: 400,
+					rows: 24,
+					kittyProtocolActive: false,
+					trueColor: true,
+				},
+			);
 			const paint = await wirePaint(resume, /\x1b\[\?2026l/);
 			expect(paint).toContain("The running session stays untrusted.");
 			expect(paint).toContain("Using custom model id");
-			expect(paint).toContain("Mesh fixture warning");
+			expect(paint).toContain(meshReason);
 			await resume.end();
 		} finally {
 			resume.close();
