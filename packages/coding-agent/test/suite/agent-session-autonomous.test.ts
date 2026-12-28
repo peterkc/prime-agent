@@ -29,6 +29,9 @@ import { createDeferred } from "./scheduling.js";
 
 const CONTINUATION = `[autonomous-continuation]\n\n${DEFAULT_AUTONOMOUS_CONTINUATION_PROMPT}`;
 
+// Polls stay on real time while a test controls the timers.
+const realSetTimeout = globalThis.setTimeout;
+
 function isProcessRunning(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -41,7 +44,7 @@ function isProcessRunning(pid: number): boolean {
 async function waitForProcessExit(pid: number, timeoutMs = 2000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (isProcessRunning(pid) && Date.now() < deadline) {
-		await new Promise<void>((resolve) => setTimeout(resolve, 25));
+		await new Promise<void>((resolve) => realSetTimeout(resolve, 25));
 	}
 	return !isProcessRunning(pid);
 }
@@ -49,7 +52,7 @@ async function waitForProcessExit(pid: number, timeoutMs = 2000): Promise<boolea
 async function waitForPidFile(path: string, timeoutMs = 2000): Promise<number> {
 	const deadline = Date.now() + timeoutMs;
 	while (!existsSync(path) && Date.now() < deadline) {
-		await new Promise<void>((resolve) => setTimeout(resolve, 25));
+		await new Promise<void>((resolve) => realSetTimeout(resolve, 25));
 	}
 	if (!existsSync(path)) {
 		throw new Error(`Timed out waiting for process ID file: ${path}`);
@@ -685,31 +688,46 @@ describe("AgentSession autonomous mode", () => {
 	it("terminates the autonomous gate process tree when the timeout expires", async () => {
 		const tempDir = scratchRepo("process-tree");
 		const pidFile = join(tempDir, "descendant.pid");
-		const script = join(tempDir, "gate.cjs");
 		writeFileSync(
-			script,
-			`const { spawn } = require("node:child_process");\n` +
-				`const { writeFileSync } = require("node:fs");\n` +
-				`const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "inherit" });\n` +
-				`writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));\n` +
+			join(tempDir, "descendant.cjs"),
+			`const { renameSync, writeFileSync } = require("node:fs");\n` +
+				`writeFileSync("descendant.tmp", String(process.pid));\n` +
+				`renameSync("descendant.tmp", ${JSON.stringify(pidFile)});\n` +
+				`setTimeout(() => {}, 60000);\n`,
+		);
+		writeFileSync(
+			join(tempDir, "gate.cjs"),
+			`require("node:child_process").spawn(process.execPath, ["descendant.cjs"], { stdio: "inherit" });\n` +
 				`setTimeout(() => {}, 60000);\n`,
 		);
 		let descendantPid: number | undefined;
+		let continuation: Promise<unknown> | undefined;
 		try {
 			const state = createAutonomousRuntimeState({
 				enabled: true,
 				maxContinuations: 1,
 				gates: { commands: [`${process.execPath} gate.cjs`], maxRetries: 1, timeoutMs: 250 },
 			});
-			const startedAt = Date.now();
 
-			await nextAutonomousContinuation(state, fauxAssistantMessage("Done."), { cwd: tempDir });
-			descendantPid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+			// The timeout expires only after the descendant has reported itself.
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			continuation = nextAutonomousContinuation(state, fauxAssistantMessage("Done."), { cwd: tempDir });
+			try {
+				descendantPid = await waitForPidFile(pidFile, 20_000);
+			} finally {
+				// Also without a report, the timeout must end the gate process.
+				vi.advanceTimersByTime(250);
+				vi.useRealTimers();
+			}
+			const expiredAt = Date.now();
+			await continuation;
 
-			expect(Date.now() - startedAt).toBeLessThan(3000);
+			expect(Date.now() - expiredAt).toBeLessThan(3000);
 			expect(state.lastGateFailure?.exitText).toBe("timed out");
 			expect(await waitForProcessExit(descendantPid)).toBe(true);
 		} finally {
+			vi.useRealTimers();
+			await continuation;
 			if (descendantPid && isProcessRunning(descendantPid)) {
 				process.kill(descendantPid, "SIGKILL");
 			}
