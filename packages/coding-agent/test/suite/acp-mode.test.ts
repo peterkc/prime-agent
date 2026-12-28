@@ -7,6 +7,7 @@ import { PRIME_AGENT_META_NAMESPACE } from "../../src/modes/acp/acp-meta.js";
 import { runAcpModeWithConnection } from "../../src/modes/acp/index.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { createHarness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 /** Minimal AgentSessionRuntime host over a real faux-backed AgentSession. */
 function runtimeHostFor(session: unknown): AgentSessionRuntime {
@@ -366,6 +367,13 @@ describe("ACP mode end to end", () => {
 		]);
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
 		const injected = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
+		// The agent queues the next prompt once it waits for this turn's terminal state.
+		const settling = createDeferred();
+		const waitForCompletion = connection.waitForHeadlessCompletion.bind(connection);
+		connection.waitForHeadlessCompletion = (options) => {
+			if (options?.waitForRlmQuiescence) settling.resolve();
+			return waitForCompletion(options);
+		};
 		const { client, updates } = connectAcpClient(connection);
 		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
 		const session = await client.request("session/new", { cwd: harness.tempDir, mcpServers: [] });
@@ -379,7 +387,8 @@ describe("ACP mode end to end", () => {
 			.finally(() => {
 				firstSettled = true;
 			});
-		await vi.waitFor(() => expect(injected()).toBe(true));
+		await settling.promise;
+		expect(injected()).toBe(true);
 		expect(firstSettled).toBe(false);
 		expect(harness.session.isStreaming).toBe(true);
 
