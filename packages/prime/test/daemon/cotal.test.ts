@@ -83,6 +83,9 @@ import {
 } from "./fixtures.ts";
 import { attachWireWindow, nextWireWindow, whileWorkersLive, wire, wirePaint, wireType } from "./wire.ts";
 
+// test-policy: allow explicit-test-timeout -- Bounds hung real-process tests and hooks; readiness and exit are awaited as events.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 let root: string;
 let meshRoot: string;
 let bin: string;
@@ -1892,7 +1895,7 @@ process.disconnect();`,
 			}
 			signal.throwIfAborted();
 			bodyAt = performance.now();
-		}, 30_000);
+		});
 
 		it(earlyCleanup, async () => {
 			const lock = `${target.sessionPath}.lock`;
@@ -2952,6 +2955,7 @@ export default function (pi) {
 		expect(existsSync(join(meshRoot, "enrollments", "stopped.json"))).toBe(false);
 		expect(existsSync(join(meshRoot, "directory", "stopped.json"))).toBe(false);
 		expect(workers).toHaveLength(2);
+		// The refusal arrives only after the worker is gone. lifecycle.test.ts checks a clean exit after a refused open, with its own worker.
 		expect(workers[1].exitCode ?? workers[1].signalCode).not.toBeNull();
 		expect(await request({ type: "list" })).toEqual(listed);
 		expect(readFileSync(rosterPath, "utf8")).toBe(persisted);

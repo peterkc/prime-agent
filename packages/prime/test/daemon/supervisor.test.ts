@@ -3435,6 +3435,78 @@ function unresponsiveChild(receive?: Receive) {
 	};
 	return { child, closing: closing.promise, signals };
 }
+it.each([
+	{ outcome: "exits before TERM", signals: [] },
+	{ outcome: "exits after TERM", signals: ["SIGTERM"] },
+	{ outcome: "exits after KILL", signals: ["SIGTERM", "SIGKILL"] },
+	{ outcome: "survives KILL", signals: ["SIGTERM", "SIGKILL"] },
+	{ outcome: "reports a refused open and exits after KILL", signals: ["SIGTERM", "SIGKILL"] },
+] as const)("#682: stops an answered worker that $outcome", async ({ outcome, signals }) => {
+	const refusesOpen = outcome === "reports a refused open and exits after KILL";
+	const openError = { code: "unknown_model", message: "Fixture refused open" };
+	const child = childFor((worker, r) => {
+		if (!refusesOpen || r.command.type !== "open") return;
+		worker.emit("message", { id: r.id, success: false, code: openError.code, error: openError.message });
+		return true;
+	});
+	const disconnected = Promise.withResolvers<void>();
+	child.disconnect = () => {
+		Object.assign(child, { connected: false });
+		disconnected.resolve();
+	};
+	const kill = vi.spyOn(child, "kill").mockReturnValue(true);
+	function exit(signal: NodeJS.Signals | null = null) {
+		if (child.exitCode !== null || child.signalCode !== null) return;
+		const code = signal === null ? 0 : null;
+		Object.assign(child, { connected: false, exitCode: code, signalCode: signal });
+		child.emit("exit", code, signal);
+	}
+	await start(() => child);
+	const existing = refusesOpen ? undefined : await create();
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	const result = (existing ? request({ type: "kill", activeSessionId: existing.activeSessionId }) : create()).catch(
+		(error: unknown) => error,
+	);
+	let replied = false;
+	void result.then(() => {
+		replied = true;
+	});
+	try {
+		await Promise.race([
+			disconnected.promise,
+			result.then(() => {
+				throw new Error("Supervisor replied without disconnecting the answered worker");
+			}),
+		]);
+		for (let step = 0; step < 2; step++) {
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(kill.mock.calls).toEqual(signals.slice(0, step).map((signal) => [signal]));
+			if (step === signals.length) break;
+			await vi.advanceTimersByTimeAsync(1);
+			expect(kill.mock.calls).toEqual(signals.slice(0, step + 1).map((signal) => [signal]));
+		}
+		// The supervisor answers only after the worker is gone or the last deadline has passed.
+		// A second round trip lets an early answer arrive first.
+		await request({ type: "list" });
+		expect(replied).toBe(false);
+		if (outcome === "survives KILL") {
+			await vi.advanceTimersByTimeAsync(4_999);
+			await request({ type: "list" });
+			expect(replied).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await result).toMatchObject({ code: "worker_timeout", message: "Worker survived SIGKILL" });
+		} else {
+			exit(signals.at(-1));
+			await vi.advanceTimersByTimeAsync(15_000);
+			if (refusesOpen) expect(await result).toMatchObject(openError);
+			else expect(await result).toEqual({ closed: true });
+		}
+		expect(kill.mock.calls).toEqual(signals.map((signal) => [signal]));
+	} finally {
+		exit();
+		vi.useRealTimers();
+	}
+});
 const timedOut = (id: string) => ({
 	code: "worker_timeout",
 	message: `Session ${id} did not close in time and was terminated; unsaved Python variables may be lost`,
