@@ -19,6 +19,7 @@ import {
 	shouldDeferHeartbeatCronJob,
 	waitForCronJobsStateLocks,
 } from "../src/core/cron-jobs.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import * as atomicFile from "../src/utils/atomic-file.js";
@@ -923,6 +924,7 @@ describe("AgentCronScheduler", () => {
 
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.restoreAllMocks();
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -1540,6 +1542,183 @@ describe("AgentCronScheduler", () => {
 		clock = new Date("2026-01-01T12:36:00.000Z");
 		expect(await scheduler.runDue()).toBe(1);
 		expect(store.list()[0]).toMatchObject({ runCount: 2 });
+	});
+
+	describe("peterkc/prime-agent#716: results that cannot be saved", () => {
+		const setup = async (schedules: Record<string, string>) => {
+			// File access stays real, so `advance` lets it finish after each step.
+			vi.useFakeTimers({ now: start, toFake: ["Date", "setTimeout", "clearTimeout"] });
+			const root = makeTempDir(tempDirs);
+			const store = AgentCronJobStore.forSessionArtifacts();
+			for (const [id, scheduleText] of Object.entries(schedules)) {
+				store.registerSessionArtifact(id, join(root, id));
+				await store.create({
+					activeSessionId: id,
+					sessionId: id,
+					sessionFile: join(root, `${id}.jsonl`),
+					cwd: root,
+					scheduleText,
+					prompt: id,
+					now: start,
+				});
+			}
+			const write = atomicFile.writeFileAtomicSync;
+			const broken = new Set<string>();
+			vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, ...rest) => {
+				if ([...broken].some((id) => path.startsWith(join(root, id)))) throw new Error("disk full");
+				write(path, ...rest);
+			});
+			const ran: string[] = [];
+			const onRunDueError = vi.fn();
+			const runJob = vi.fn(async (job: AgentCronJob): Promise<undefined> => {
+				ran.push(job.prompt);
+			});
+			const scheduler = new AgentCronScheduler(store, { runJob, onRunDueError });
+			const advance = async (seconds: number) => {
+				for (let elapsed = 0; elapsed < seconds; elapsed += 10) {
+					await vi.advanceTimersByTimeAsync(10_000);
+					await waitForCronJobsStateLocks();
+				}
+			};
+			const jobState = (id: string) => {
+				const job = store.list().find(({ prompt }) => prompt === id);
+				return [job?.status, job?.runCount];
+			};
+			return { store, scheduler, broken, ran, runJob, onRunDueError, advance, jobState };
+		};
+
+		it("runs the due jobs of other sessions while one result cannot be saved", async () => {
+			const { scheduler, broken, ran, runJob, onRunDueError, advance, jobState } = await setup({
+				a: "in 1m",
+				b: "in 3m",
+				c: "in 4m",
+			});
+			runJob.mockImplementationOnce(async (job) => {
+				ran.push(job.prompt);
+				broken.add("a");
+			});
+			scheduler.start();
+			await advance(60);
+			expect(ran).toEqual(["a"]);
+			await advance(180);
+			expect(ran).toEqual(["a", "b", "c"]);
+			expect([jobState("a"), jobState("b"), jobState("c")]).toEqual([
+				["active", 0],
+				["completed", 1],
+				["completed", 1],
+			]);
+			// The first failure, then one report for each 30 seconds.
+			expect(onRunDueError.mock.calls.map(([error]) => (error as Error).message)).toEqual(
+				Array(7).fill("disk full"),
+			);
+			broken.clear();
+			await advance(30);
+			expect(jobState("a")).toEqual(["completed", 1]);
+			expect(onRunDueError).toHaveBeenCalledTimes(7);
+			expect(ran).toEqual(["a", "b", "c"]);
+			scheduler.stop();
+		});
+
+		it("saves the result 30 seconds later when a check that was already running ends after the failure", async () => {
+			const { store, scheduler, advance, jobState } = await setup({ a: "in 1m" });
+			const saving = createDeferred<void>();
+			const checking = createDeferred<void>();
+			vi.spyOn(store, "recordDispatchResult").mockImplementationOnce(async () => {
+				await saving.promise;
+				throw new Error("disk full");
+			});
+			scheduler.start();
+			await advance(60);
+			const claimDue = store.claimDue.bind(store);
+			vi.spyOn(store, "claimDue").mockImplementationOnce(async (...args) => {
+				await checking.promise;
+				return claimDue(...args);
+			});
+			scheduler.wake();
+			await vi.advanceTimersByTimeAsync(0);
+			saving.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			checking.resolve();
+			await waitForCronJobsStateLocks();
+			expect(jobState("a")).toEqual(["active", 0]);
+			await advance(30);
+			expect(jobState("a")).toEqual(["completed", 1]);
+			scheduler.stop();
+		});
+
+		it("saves the result after the scheduler was stopped during the run and started again", async () => {
+			const { store, scheduler, runJob, advance, jobState } = await setup({ a: "in 1m" });
+			const running = createDeferred<undefined>();
+			runJob.mockImplementationOnce(() => running.promise);
+			vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(new Error("disk full"));
+			scheduler.start();
+			await advance(60);
+			scheduler.stop();
+			running.resolve(undefined);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(vi.getTimerCount()).toBe(0);
+			expect(jobState("a")).toEqual(["active", 0]);
+			scheduler.start();
+			await advance(30);
+			expect(jobState("a")).toEqual(["completed", 1]);
+			scheduler.stop();
+		});
+
+		it("keeps a repeating job due while its last result cannot be saved, without checking in a loop", async () => {
+			const { store, scheduler, ran, advance } = await setup({ a: "every 1m", b: "in 2m" });
+			const claims = vi.spyOn(store, "claimDue");
+			const save = store.recordDispatchResult.bind(store);
+			let locked = true;
+			let firstRun: string | undefined;
+			// Only the first run's result fails; its file can still be written, as after a lock conflict.
+			vi.spyOn(store, "recordDispatchResult").mockImplementation(async (id, result) => {
+				firstRun ??= id;
+				if (locked && id === firstRun) throw new Error("locked");
+				return save(id, result);
+			});
+			scheduler.start();
+			await advance(60);
+			expect(ran).toEqual(["a"]);
+			await advance(120);
+			expect(ran).toEqual(["a", "b"]);
+			// At 0, 60, 90, 120, 150 and 180 seconds.
+			expect(claims).toHaveBeenCalledTimes(6);
+			locked = false;
+			await advance(30);
+			expect(ran).toEqual(["a", "b", "a"]);
+			const job = store.list().find(({ prompt }) => prompt === "a");
+			expect(job?.runCount).toBe(2);
+			expect(job).not.toHaveProperty("lastSkippedAt");
+			scheduler.stop();
+		});
+
+		it.each([
+			["retries within 30 seconds", "in 1h", 30, ["a", "b"], ["completed", 1]],
+			["keeps the next job on time", "in 2m", 10, ["a", "b", "c"], ["active", 0]],
+		] as const)("%s when a second run of the same batch cannot be saved", async (_title, next, wait, runs, state) => {
+			const { scheduler, broken, ran, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m", c: next });
+			const slow = createDeferred<void>();
+			runJob.mockImplementation(async (job) => {
+				ran.push(job.prompt);
+				if (job.prompt === "b") await slow.promise;
+				if (job.prompt !== "c") broken.add(job.prompt);
+			});
+			scheduler.start();
+			await advance(60);
+			expect(jobState("a")).toEqual(["active", 0]);
+			broken.clear();
+			await advance(50);
+			expect(jobState("a")).toEqual(["completed", 1]);
+			slow.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			await waitForCronJobsStateLocks();
+			expect(jobState("b")).toEqual(["active", 0]);
+			if (next === "in 1h") broken.clear();
+			await advance(wait);
+			expect(ran).toEqual(runs);
+			expect(jobState("b")).toEqual(state);
+			scheduler.stop();
+		});
 	});
 });
 
