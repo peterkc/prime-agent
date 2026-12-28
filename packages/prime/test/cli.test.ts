@@ -130,12 +130,18 @@ afterEach(async () => {
 	}
 });
 
+/** Linux resets the connection when a client exits with unread bytes. Any other error still fails the run. */
+function allowReset(error: NodeJS.ErrnoException) {
+	if (error.code !== "ECONNRESET") throw error;
+}
+
 it("refuses an oversized launch frame before writing a command", async () => {
 	const path = join(dir, "launch-limit.sock");
 	const sockets = new Set<Socket>();
 	const incoming: string[] = [];
 	const server = net.createServer((socket) => {
 		sockets.add(socket);
+		socket.on("error", allowReset);
 		socket.once("close", () => sockets.delete(socket));
 		socket.setEncoding("utf8");
 		socket.on("data", (data: string) => incoming.push(data));
@@ -164,7 +170,7 @@ it("refuses an oversized launch frame before writing a command", async () => {
 			message: "Launch command exceeds the window wire limit",
 		});
 		expect(start).not.toHaveBeenCalled();
-		await Promise.all([...sockets].map((socket) => once(socket, "close")));
+		await Promise.all([...sockets].map((socket) => new Promise((done) => socket.once("close", done))));
 		expect(incoming).toEqual([]);
 	} finally {
 		for (const socket of sockets) socket.destroy();
@@ -1840,6 +1846,8 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 					`${JSON.stringify(scenario === "old" ? { ...hello, capabilities: hello.capabilities.filter((value) => value !== "launch") } : hello)}\n`,
 				);
 				const lines = createInterface({ input: socket });
+				// readline takes the socket's errors and emits them on the interface.
+				lines.on("error", allowReset);
 				lines.on("line", (line) => {
 					const frame = JSON.parse(line);
 					if (frame.type === "command") {
