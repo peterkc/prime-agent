@@ -2300,6 +2300,136 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	it("peterkc/prime-agent#703 keeps a hold when the child settles before a recoverable failure has ended", async () => {
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) =>
+					void pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "compacted",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					})),
+			],
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+			},
+			() => {
+				void parent.session.prompt("/autonomous status", { streamingBehavior: "followUp" });
+				return fauxAssistantMessage("Recovered.");
+			},
+			fauxAssistantMessage("Continued."),
+		]);
+		const session = parent.session as unknown as { _maybeResumeAutonomousContinuationAfterRlmWork?: () => void };
+		let turn: Promise<unknown> | undefined;
+		let fired = 0;
+		const off = parent.session.agent.subscribe((event) => {
+			if (event.type !== "message_end" || event.message.role !== "assistant" || event.message.stopReason !== "error")
+				return;
+			fired++;
+			delete session._maybeResumeAutonomousContinuationAfterRlmWork;
+			session._maybeResumeAutonomousContinuationAfterRlmWork!();
+		});
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await answering.promise;
+			session._maybeResumeAutonomousContinuationAfterRlmWork = () => {};
+			await childTurn.finish();
+			answer.resolve();
+			await turn;
+			await parent.session.waitForHeadlessIdle();
+			await parent.session.waitForRlmQuiescence();
+			expect(fired).toBe(1);
+			expect(getAssistantTexts(parent)).toContain("Recovered.");
+			expect(getAssistantTexts(parent)).toContain("Continued.");
+		} finally {
+			off();
+			answer.resolve();
+			await childTurn.finish();
+			await turn;
+		}
+	});
+
+	it("peterkc/prime-agent#703 a manual compaction after a cancelled recovery does not start the held turn", async () => {
+		let cancel = true;
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) =>
+					void pi.on("session_before_compact", ({ preparation }) =>
+						cancel
+							? { cancel: true }
+							: {
+									compaction: {
+										summary: "manual",
+										firstKeptEntryId: preparation.firstKeptEntryId,
+										tokensBefore: preparation.tokensBefore,
+									},
+								},
+					),
+			],
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			fauxAssistantMessage("Unwanted."),
+		]);
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			await parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await parent.session.waitForIdle();
+			cancel = false;
+			await parent.session.compact();
+			expect(parent.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			expect(getAssistantTexts(parent)).not.toContain("Unwanted.");
+		} finally {
+			await childTurn.finish();
+		}
+	});
+
+	it("peterkc/prime-agent#757 an aborted running turn stops a queued held turn", async () => {
+		const f = await runningGateFixture(
+			{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+			[fauxAssistantMessage("", { stopReason: "aborted" }), fauxAssistantMessage("Unwanted.")],
+		);
+		try {
+			await f.decide();
+			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(1);
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent)).not.toContain("Unwanted.");
+		} finally {
+			f.cleanup();
+		}
+	});
+
 	it.each([
 		["when that recovery is cancelled", false],
 		["after a queued command reset the budget", true],

@@ -3441,6 +3441,7 @@ export class AgentSession {
 			const lastAssistantMessage = readLastAssistantMessage();
 			if (isFailedTurn(lastAssistantMessage)) {
 				// Its publication decides whether it recovers. Then the attempt starts again with all its checks.
+				await this.agent.waitForIdle();
 				await this._agentEventQueue;
 				if (!isFailedTurn(readLastAssistantMessage())) {
 					this._continuationHoldEpoch++;
