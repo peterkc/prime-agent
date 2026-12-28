@@ -2097,6 +2097,112 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	it("peterkc/prime-agent#703 checking a held turn keeps the order of the session branch", async () => {
+		const parent = await createHarness({
+			settings: { retry: { enabled: false }, compaction: { enabled: false } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" });
+			},
+			fauxAssistantMessage("Continuation."),
+		]);
+		let turn: Promise<unknown> | undefined;
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await answering.promise;
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await Reflect.get(parent.session, "_autonomousContinuationResumeTask");
+			expect(parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(1);
+			answer.resolve();
+			await turn;
+			await parent.session.waitForIdle();
+			const branch = parent.sessionManager.getBranch();
+			expect(branch[0]?.parentId).toBeNull();
+			expect(branch.at(-1)?.id).toBe(parent.sessionManager.getLeafId());
+			expect(branch.slice(1).map((entry) => entry.parentId)).toEqual(branch.slice(0, -1).map((entry) => entry.id));
+		} finally {
+			answer.resolve();
+			await childTurn.finish();
+			await turn;
+		}
+	});
+
+	it("peterkc/prime-agent#757 a threshold compaction after an ordinary failure does not start the held turn", async () => {
+		const parent = await createHarness({
+			settings: {
+				retry: { enabled: false },
+				compaction: { enabled: false, reserveTokens: 8_000, keepRecentTokens: 1 },
+			},
+			models: [{ id: "faux-1", contextWindow: 10_000 }],
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) =>
+					void pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "Threshold summary (not a recovery).",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					})),
+			],
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		parent.setResponses([
+			(() => {
+				const message = fauxAssistantMessage("Waiting for the child.");
+				return { ...message, usage: { ...message.usage, input: 3_000, totalTokens: 3_000 } };
+			})(),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" });
+			},
+			fauxAssistantMessage("Continuation."),
+		]);
+		let turn: Promise<unknown> | undefined;
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await answering.promise;
+			parent.settingsManager.setCompactionEnabled(true);
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await Reflect.get(parent.session, "_autonomousContinuationResumeTask");
+			expect(parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(1);
+			answer.resolve();
+			await turn;
+			await parent.session.waitForIdle();
+			expect(parent.eventsOfType("compaction_end")).toMatchObject([
+				{ reason: "threshold", willRetry: false, result: { summary: "Threshold summary (not a recovery)." } },
+			]);
+			expect(getAssistantTexts(parent)).not.toContain("Continuation.");
+		} finally {
+			answer.resolve();
+			await childTurn.finish();
+			await turn;
+		}
+	});
+
 	it.each([
 		["when that recovery is cancelled", false],
 		["after a queued command reset the budget", true],

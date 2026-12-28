@@ -3528,8 +3528,13 @@ export class AgentSession {
 
 	/** Whether the last saved turn failed for good. A scheduled recovery covers only failures before its compaction. */
 	private _lastSavedTurnFailed(): boolean {
-		for (const entry of this.sessionManager.getBranch().reverse()) {
-			if (entry.type === "compaction" && this._postCompactionContinuationScheduled) return false;
+		const branch = this.sessionManager.getBranch();
+		const retryScheduled =
+			this._postCompactionContinuationScheduled &&
+			this._postCompactionContinuationSettlement?.continueAfterSessionInput === true;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "compaction" && retryScheduled) return false;
 			if (entry.type === "message" && entry.message.role === "assistant") return isFailedTurn(entry.message);
 		}
 		return false;
