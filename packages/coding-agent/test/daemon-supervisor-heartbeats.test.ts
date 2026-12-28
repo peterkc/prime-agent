@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { lock } from "proper-lockfile";
@@ -16,6 +16,13 @@ import {
 	WORKER_HEARTBEAT_SNAPSHOT_MAX_AGE_MS,
 } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
+import {
+	addDueRestartJob,
+	assertRestartPolicy,
+	emptyRestartReadinessSession,
+	sessionRestartBlockers,
+} from "../src/modes/daemon/restart-readiness.js";
+import type { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 interface PassiveScheduledJobRow {
@@ -39,7 +46,8 @@ interface SupervisorHarness {
 	forwardToWorker(worker: unknown, command: DaemonCommand, timeoutMs?: number): Promise<DaemonResponse>;
 	handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse | undefined>;
 	handleWorkerFrame(worker: unknown, frame: unknown): void;
-	rlmSpawnLedger(): { family: (filename?: string) => Promise<SessionInfo[]> };
+	roster(): { write(entry: unknown, workerId: string): void };
+	rlmSpawnLedger(): Pick<RlmSpawnLedger, "family" | "appendSpawn">;
 	scheduleScheduledSessionWakeRecompute(): void;
 	onWorkerResidencyGained(worker: object): void;
 }
@@ -1255,6 +1263,130 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			success: true,
 			data: { unknown: ["passive schedules unavailable"] },
 		});
+	});
+
+	it.each([
+		["a due job of the session", "root", []],
+		["a running job of the session", "root", ["scheduled job in progress"]],
+		["a finished subagent that the public worker still lists", "worker-1", []],
+		["a nested finished subagent that no worker lists", undefined, []],
+		["a job when the parent links cannot be read", "unreadable", []],
+	])("peterkc/prime-agent#755 does not name a private session through %s", async (_case, owner, busyReasons) => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+		tempDirs.push(directory);
+		const supervisor = createSupervisorHarness(directory);
+		const sessionsDir = join(directory, "sessions");
+		mkdirSync(sessionsDir);
+		const fileOf = (id: string) => join(sessionsDir, `${id}.jsonl`);
+		for (const id of ["public-root", "left-child", "private-root", "private-child", "private-session"]) {
+			writeFileSync(fileOf(id), `${JSON.stringify({ type: "session", id })}\n`);
+		}
+		const ledger = supervisor.rlmSpawnLedger();
+		const spawnEdge = (parent: string, child: string, depth: number) =>
+			ledger.appendSpawn({ childId: child, parent: fileOf(parent), child: fileOf(child), depth, name: child });
+		await spawnEdge("public-root", "left-child", 1);
+		if (owner === "worker-1") await spawnEdge("private-root", "private-session", 1);
+		if (owner === undefined) {
+			await spawnEdge("private-root", "private-child", 1);
+			await spawnEdge("private-child", "private-session", 2);
+		}
+		const unreadable = owner === "unreadable";
+		if (unreadable) vi.spyOn(ledger, "family").mockRejectedValue(new Error("ledger read failed"));
+
+		// The public worker has left "private-session" and still knows its jobs file.
+		const store = AgentCronJobStore.forSessionArtifacts();
+		for (const sessionId of ["private-session", "left-child"]) {
+			store.registerSessionArtifact(sessionId, join(directory, "artifacts", sessionId));
+			await store.create({
+				activeSessionId: "old",
+				sessionId,
+				sessionFile: fileOf(sessionId),
+				cwd: directory,
+				prompt: "Check",
+				scheduleText: "every 1m",
+			});
+		}
+		const row = { ...emptyRestartReadinessSession("public-root"), activeSessionId: "active-1" };
+		const requestWorker = vi.fn(async ({ dueBefore }: { dueBefore: number }) => {
+			const sessions = new Map([[row.sessionId, row]]);
+			for (const job of store.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			sessions.get("private-session")?.busyReasons.push(...busyReasons);
+			return {
+				type: "response",
+				command: "worker_restart_readiness",
+				success: true,
+				data: [...sessions.values()],
+			};
+		});
+		supervisor.workers.set("worker-1", {
+			descriptor: {
+				lifecycle: "ready",
+				workerId: "worker-1",
+				rootSessionId: "public-root",
+				sessionFile: fileOf("public-root"),
+				createCommand: { type: "create" },
+			},
+			client: { requestWorker },
+			restartReadinessCapable: true,
+			restartPolicyCapable: true,
+		});
+		const privateRoot = owner === "root" ? "private-session" : "private-root";
+		supervisor.workers.set("hidden-2", {
+			descriptor: {
+				lifecycle: "ready",
+				workerId: "hidden-2",
+				ownerClientId: "private",
+				rootSessionId: privateRoot,
+				sessionFile: fileOf(privateRoot),
+				createCommand: { type: "create" },
+			},
+			client: { requestWorker: vi.fn() },
+		});
+		if (owner === "worker-1") {
+			supervisor.roster().write(
+				{
+					agentId: "private-session",
+					summary: { id: "private-session", sessionId: "private-session", sessionFile: fileOf("private-session") },
+				},
+				owner,
+			);
+		}
+
+		const reason = `scheduled job of a ${unreadable ? "possibly " : ""}client-owned session due or in progress`;
+		let blockerIds: string[] = [];
+		for (const includeBlockers of [false, true]) {
+			const response = await supervisor.handleCommand({} as DaemonSocketClient, {
+				type: "restart_readiness",
+				horizonMinutes: 15,
+				...(includeBlockers ? { includeBlockers } : {}),
+			});
+			expect(response).toMatchObject({
+				success: true,
+				data: {
+					// A finished subagent of a public session is still named.
+					sessions: [row, ...(unreadable ? [] : [{ sessionId: "left-child", dueJobs: [{ kind: "cron" }] }])],
+					unknown: [
+						"client-owned sessions not inspected",
+						reason,
+						...(unreadable ? ["passive schedules unavailable"] : []),
+					],
+				},
+			});
+			({ blockerIds = [] } = response?.data as { blockerIds?: string[] });
+		}
+
+		// The worker checks its own rows against the confirmed report before the restart.
+		const workerRows = (await requestWorker({ dueBefore: Date.now() + 15 * 60_000 })).data;
+		const workerBlockers = workerRows.flatMap(sessionRestartBlockers);
+		expect(workerBlockers.length).toBeGreaterThan(1);
+		assertRestartPolicy({ horizonMinutes: 15, confirmed: blockerIds }, workerBlockers);
+
+		const unconfirmed = supervisor.handleCommand({} as DaemonSocketClient, {
+			type: "prepare_update_restart",
+			restartPolicy: { horizonMinutes: 15, confirmed: [] },
+		});
+		await expect(unconfirmed).rejects.toThrow(reason);
+		await expect(unconfirmed).rejects.not.toThrow("private-session");
 	});
 });
 

@@ -4092,15 +4092,26 @@ export class DaemonSupervisor {
 		// Includes client-owned launches, which have no worker entry yet; the reason names no session.
 		if (this.openingWorkers.size > 0) unknown.push("session launch in progress");
 		if (this.sessionMoveCount > 0) unknown.push("session move in progress");
-		const [workerSessions, passive] = await Promise.all([
+		const [workerSessions, passive, privateSessionIds] = await Promise.all([
 			Promise.all(
 				workers
 					.filter((worker) => this.isVisibleWorker(worker))
 					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore, includeBlockers)),
 			),
 			this.scanPassiveScheduledJobs(true).catch(() => undefined),
+			this.clientOwnedSessionIds(workers).catch(() => undefined),
 		]);
-		const sessions = new Map(workerSessions.flat().map((row) => [row.sessionId, row]));
+		// A worker also reports the jobs of a session that it has left. A client can own that session now.
+		const isPrivateRow = (row: RestartReadinessSession) =>
+			row.activeSessionId === undefined && (privateSessionIds === undefined || privateSessionIds.has(row.sessionId));
+		const rows = workerSessions.flat();
+		// Report the work without naming the session.
+		const privateRows = rows.filter(isPrivateRow);
+		const privateJobs = privateSessionIds
+			? "scheduled job of a client-owned session due or in progress"
+			: "scheduled job of a possibly client-owned session due or in progress";
+		if (privateRows.length > 0) unknown.push(privateJobs);
+		const sessions = new Map(rows.filter((row) => !isPrivateRow(row)).map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
 		} else {
@@ -4119,6 +4130,9 @@ export class DaemonSupervisor {
 				for (const worker of workers.filter((worker) => !this.isVisibleWorker(worker))) {
 					blockers.push(restartBlocker(reason, "private-worker", worker.descriptor.workerId));
 				}
+			} else if (reason === privateJobs) {
+				// The worker checks its own rows again before the restart, so the user must confirm their IDs.
+				blockers.push(...privateRows.flatMap(sessionRestartBlockers).map(({ id }) => ({ id, label: reason })));
 			} else blockers.push(restartBlocker(reason, "supervisor", reason));
 		}
 		if (policy) assertRestartPolicy(policy, blockers);
@@ -4127,6 +4141,43 @@ export class DaemonSupervisor {
 			blockerIds: blockers.map(({ id }) => id),
 			sessions: report.sessions.map(({ dialogBlockerIds: _, ...row }) => row),
 		};
+	}
+
+	/** Sessions of client-owned workers, with the subagents that the spawn ledger lists for them. */
+	private async clientOwnedSessionIds(workers: readonly ResidentWorker[]): Promise<Set<string>> {
+		const owned = workers.filter((worker) => !this.isVisibleWorker(worker));
+		const ledgers = new Set(owned.map(({ descriptor }) => this.rlmSpawnLedgerFor(descriptor.sessionDir)));
+		const families = await Promise.all(
+			[...ledgers].map((ledger) => ledger.family(SESSION_SCHEDULED_JOBS_FILENAME, true)),
+		);
+		const ids = new Set<string>();
+		const roots = new Set<string>();
+		for (const worker of owned) {
+			const { rootSessionId, sessionFile, createCommand } = worker.descriptor;
+			if (rootSessionId) ids.add(rootSessionId);
+			for (const { summary } of this.workerRosterEntries(worker)) ids.add(summary.sessionId);
+			const root = sessionFile ?? createCommand.sessionPath;
+			if (root !== undefined) roots.add(canonicalSessionPath(root));
+		}
+		// Another worker, or none, can hold the roster row of a finished subagent, so follow the parent links.
+		for (const infos of families) {
+			const parents = new Map(
+				infos.map(({ path, parentSessionPath: parent }) => [
+					canonicalSessionPath(path),
+					parent && canonicalSessionPath(parent),
+				]),
+			);
+			for (const info of infos) {
+				const visited = new Set<string>();
+				let path: string | undefined = canonicalSessionPath(info.path);
+				while (path && !visited.has(path)) {
+					if (roots.has(path)) ids.add(info.id);
+					visited.add(path);
+					path = parents.get(path);
+				}
+			}
+		}
+		return ids;
 	}
 
 	private async readWorkerRestartReadiness(

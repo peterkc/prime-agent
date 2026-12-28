@@ -1,0 +1,1 @@
+- Fixed `prime-agent restart --check` naming a client-owned session through one of its due jobs when a public worker had it open earlier ([#755](https://github.com/peterkc/prime-agent/issues/755)).
