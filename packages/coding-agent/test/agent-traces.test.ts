@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -590,6 +590,15 @@ describe("agent trace upload", () => {
 		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, parent].sort());
 		rmSync(parent);
 		expect(await findAgentTraceFiles(sessionDir)).toEqual([]);
+	});
+
+	it("keeps the subagents of a session that was started with a relative session folder (#715)", async () => {
+		const sessionDir = join(tempDir, "sessions");
+		const parent = sessionFileOf(writeSession(tempDir, relative(process.cwd(), sessionDir), "relative"));
+		expect(isAbsolute(parent)).toBe(false);
+		const childDir = join(tempDir, "session-artifacts", "relative", "sub-1");
+		const child = sessionFileOf(writeSession(tempDir, childDir, "child", parent));
+		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, resolve(parent)].sort());
 	});
 
 	it("discovers and uploads saved parent and subagent traces", async () => {
