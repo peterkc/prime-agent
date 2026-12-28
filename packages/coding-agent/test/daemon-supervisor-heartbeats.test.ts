@@ -16,6 +16,7 @@ import {
 	WORKER_HEARTBEAT_SNAPSHOT_MAX_AGE_MS,
 } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
+import { addDueRestartJob, emptyRestartReadinessSession } from "../src/modes/daemon/restart-readiness.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 interface PassiveScheduledJobRow {
@@ -39,6 +40,7 @@ interface SupervisorHarness {
 	forwardToWorker(worker: unknown, command: DaemonCommand, timeoutMs?: number): Promise<DaemonResponse>;
 	handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse | undefined>;
 	handleWorkerFrame(worker: unknown, frame: unknown): void;
+	roster(): { write(entry: unknown, workerId: string): void };
 	rlmSpawnLedger(): { family: (filename?: string) => Promise<SessionInfo[]> };
 	scheduleScheduledSessionWakeRecompute(): void;
 	onWorkerResidencyGained(worker: object): void;
@@ -1255,6 +1257,76 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			success: true,
 			data: { unknown: ["passive schedules unavailable"] },
 		});
+	});
+
+	it.each([
+		["the session itself", "root"],
+		["a finished subagent of the session", "child"],
+	])("peterkc/prime-agent#755 does not name a private session through a due job of %s", async (_case, owned) => {
+		const supervisor = createSupervisorHarness();
+		const artifactDir = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
+		tempDirs.push(artifactDir);
+		// The public worker has left "private-session" and still knows its jobs file.
+		const store = AgentCronJobStore.forSessionArtifacts();
+		for (const sessionId of ["private-session", "left-session"]) {
+			store.registerSessionArtifact(sessionId, join(artifactDir, sessionId));
+			await store.create({
+				activeSessionId: "old",
+				sessionId,
+				sessionFile: join(artifactDir, `${sessionId}.jsonl`),
+				cwd: artifactDir,
+				prompt: "Check",
+				scheduleText: "every 1m",
+			});
+		}
+		const row = { ...emptyRestartReadinessSession("stored-1"), activeSessionId: "active-1" };
+		const requestWorker = vi.fn(async ({ dueBefore }: { dueBefore: number }) => {
+			const sessions = new Map([[row.sessionId, row]]);
+			for (const job of store.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			return {
+				type: "response",
+				command: "worker_restart_readiness",
+				success: true,
+				data: [...sessions.values()],
+			};
+		});
+		supervisor.workers.set("worker-1", {
+			descriptor: { lifecycle: "ready", workerId: "worker-1" },
+			client: { requestWorker },
+			restartReadinessCapable: true,
+			restartPolicyCapable: true,
+		});
+		supervisor.workers.set("hidden-2", {
+			descriptor: {
+				lifecycle: "ready",
+				workerId: "hidden-2",
+				ownerClientId: "private",
+				rootSessionId: owned === "root" ? "private-session" : "private-parent",
+			},
+			client: { requestWorker: vi.fn() },
+		});
+		if (owned === "child") {
+			supervisor
+				.roster()
+				.write(
+					{ agentId: "private-session", summary: { id: "private-session", sessionId: "private-session" } },
+					"hidden-2",
+				);
+		}
+		for (const includeBlockers of [false, true]) {
+			const response = await supervisor.handleCommand({} as DaemonSocketClient, {
+				type: "restart_readiness",
+				horizonMinutes: 15,
+				...(includeBlockers ? { includeBlockers } : {}),
+			});
+			expect(response).toMatchObject({
+				success: true,
+				data: {
+					sessions: [row, { sessionId: "left-session", dueJobs: [{ kind: "cron" }] }],
+					unknown: ["client-owned sessions not inspected"],
+				},
+			});
+		}
 	});
 });
 

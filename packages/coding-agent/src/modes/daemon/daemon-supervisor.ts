@@ -4100,7 +4100,21 @@ export class DaemonSupervisor {
 			),
 			this.scanPassiveScheduledJobs(true).catch(() => undefined),
 		]);
-		const sessions = new Map(workerSessions.flat().map((row) => [row.sessionId, row]));
+		// A worker also reports the jobs of a session that it has left. A client can own that session now.
+		const privateSessionIds = new Set(
+			workers
+				.filter((worker) => !this.isVisibleWorker(worker))
+				.flatMap((worker) => [
+					worker.descriptor.rootSessionId,
+					...this.workerRosterEntries(worker).map(({ summary }) => summary.sessionId),
+				]),
+		);
+		const sessions = new Map(
+			workerSessions
+				.flat()
+				.filter((row) => row.activeSessionId !== undefined || !privateSessionIds.has(row.sessionId))
+				.map((row) => [row.sessionId, row]),
+		);
 		if (passive) {
 			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
 		} else {
