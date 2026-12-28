@@ -1302,6 +1302,11 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await parent.session.waitForIdle();
 			await childTurn.finish();
 
+			expect(parent.eventsOfType(retried ? "auto_retry_end" : "compaction_end")).toMatchObject([
+				retried
+					? { success: false, finalError: "Retry cancelled" }
+					: { reason: "overflow", aborted: true, willRetry: false },
+			]);
 			const hostContinuation = vi.spyOn(parent.session, "recordHostAutonomousContinuation");
 			const status = await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
 
