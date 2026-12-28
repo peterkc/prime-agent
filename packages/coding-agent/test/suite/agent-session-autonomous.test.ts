@@ -1302,9 +1302,11 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await parent.session.waitForIdle();
 			await childTurn.finish();
 
+			const hostContinuation = vi.spyOn(parent.session, "recordHostAutonomousContinuation");
 			const status = await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
 
-			// The first gate fails, one turn repairs it, and the second gate passes.
+			// The first gate fails, the headless run prompts one repair turn, and the second gate passes.
+			expect(hostContinuation).toHaveBeenCalledOnce();
 			expect(readFileSync(join(parent.tempDir, "gate-runs"), "utf8")).toBe("xx");
 			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child.", "Fixed after the gate failure."]);
 			expect(status.lastGateFailure).toBeUndefined();
