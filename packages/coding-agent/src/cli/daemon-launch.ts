@@ -155,12 +155,23 @@ export function formatStopDaemonCommand(socketPath: string): string {
 	return formatCurrentCliCommand(["shutdown", "--socket", socketPath]);
 }
 
+/** Completes a sentence whose subject is the command that stops every daemon. */
+function formatStopEveryDaemon(): string {
+	return (
+		"stops every background service, not only this one. " +
+		`It does not ask first and interrupts any active work in all of them:\n${formatCurrentCliCommand(["shutdown", "--force"])}`
+	);
+}
+
+function formatLastResort(): string {
+	return `If it still does not stop, use the last resort below. It ${formatStopEveryDaemon()}`;
+}
+
 /** Shown when a daemon did not stop. It names the command that stops every daemon as the last resort. */
 export function formatDaemonNotStoppedMessage(socketPath: string): string {
 	return (
 		`Could not stop the background service on ${socketPath}. To try again, run:\n${formatStopDaemonCommand(socketPath)}\n\n` +
-		"If it still does not stop, use the last resort below. It stops every background service, not only this one. " +
-		`It does not ask first and interrupts any active work in all of them:\n${formatCurrentCliCommand(["shutdown", "--force"])}\n\nThen retry.`
+		`${formatLastResort()}\n\nThen retry.`
 	);
 }
 
@@ -169,6 +180,7 @@ export class StaleDaemonError extends Error {
 	constructor(
 		readonly socketPath: string,
 		hello?: DaemonHello,
+		stopFailed = false,
 	) {
 		const daemonIdentity = hello
 			? `Daemon: v${hello.appVersion ?? "unknown"}, protocol ${hello.protocol.version}, schema ${hello.schemaId ?? "legacy"}, ` +
@@ -179,9 +191,10 @@ export class StaleDaemonError extends Error {
 		super(
 			`An incompatible Prime Agent daemon is running.\n\n${daemonIdentity}\n` +
 				`Client: v${VERSION}, protocol ${DAEMON_PROTOCOL_VERSION}, schema ${DAEMON_SCHEMA_ID}, build ${client.buildId}, ` +
-				`executable ${client.launcherPath ?? client.entrypointPath ?? client.executablePath}\n\nRun:\n` +
+				`executable ${client.launcherPath ?? client.entrypointPath ?? client.executablePath}\n\n${stopFailed ? "It did not stop. To try again, run" : "Run"}:\n` +
 				`${formatStopDaemonCommand(socketPath)}\n\n` +
-				"This stops only that daemon. It does not ask first and interrupts any active work. Then retry the original command.",
+				"This stops only that daemon. It does not ask first and interrupts any active work." +
+				`${stopFailed ? `\n\n${formatLastResort()}\n\n` : " "}Then retry the original command.`,
 		);
 		this.name = "StaleDaemonError";
 	}
@@ -352,7 +365,7 @@ export async function probeRunningDaemonSessions(
 
 // Idle-but-loaded sessions reload from disk on the fresh daemon, so only a busy
 // session blocks replacing a stale daemon.
-type StaleDaemonDisposition = "current" | "stopped" | "busy";
+type StaleDaemonDisposition = "current" | "stopped" | "busy" | "not-stopped";
 
 async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDaemonDisposition> {
 	const client = new DaemonClient(socketPath);
@@ -384,7 +397,7 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	logDaemonLaunch(
 		`replacing stale daemon on ${socketPath} (idle): ${loadedSessionCount} loaded session(s) will reload`,
 	);
-	return (await shutdownConnectedDaemonAndWait(client, socketPath, 5000, hello)) ? "stopped" : "busy";
+	return (await shutdownConnectedDaemonAndWait(client, socketPath, 5000, hello)) ? "stopped" : "not-stopped";
 }
 
 interface DaemonLaunchOptions {
@@ -408,8 +421,7 @@ async function ensureDaemonRunning(socketPath: string, options: DaemonLaunchOpti
 			`Prime Agent daemon on ${socketPath} accepted connections but did not finish startup within ${DAEMON_STARTUP_TIMEOUT_MS / 1000} seconds. ` +
 				`It was left running to avoid interrupting active work.
 
-Run:
-${formatCurrentCliCommand(["shutdown", "--force"])}
+The command below ${formatStopEveryDaemon()}
 
 Then retry the original command.`,
 		);
@@ -417,7 +429,9 @@ Then retry the original command.`,
 	if (probe.status === "stale") {
 		const disposition = await shutdownStaleDaemonIfNotBusy(socketPath);
 		if (disposition === "current") return;
-		if (disposition === "busy") throw new StaleDaemonError(socketPath, probe.hello);
+		if (disposition !== "stopped") {
+			throw new StaleDaemonError(socketPath, probe.hello, disposition === "not-stopped");
+		}
 	}
 
 	const entrypoint = process.argv[1];
