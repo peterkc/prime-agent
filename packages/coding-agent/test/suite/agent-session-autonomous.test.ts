@@ -2124,9 +2124,9 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		},
 	);
 
-	it("peterkc/prime-agent#751 does not resume a held continuation after a cancelled retry", async () => {
+	it("peterkc/prime-agent#703 an ordinary failure still ends the hold before a later navigation", async () => {
 		const parent = await createHarness({
-			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000 } },
+			settings: { retry: { enabled: false } },
 			autonomous: { enabled: true, maxContinuations: 1 },
 		});
 		const child = await createHarness({ rlmDepth: 1 });
@@ -2135,26 +2135,70 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		const childTurn = startRetainedTurn(child);
 		parent.setResponses([
 			fauxAssistantMessage("Waiting for the child."),
-			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
 			fauxAssistantMessage("Continued."),
 		]);
 		await childTurn.started;
 		await parent.session.promptAndWait("Check progress.");
-		const retrying = createDeferred();
-		parent.session.subscribe((event) => {
-			if (event.type === "auto_retry_start") retrying.resolve();
-		});
-		const turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
-		await retrying.promise;
-		await setImmediate();
-		parent.session.abortRetry();
-		await turn;
+		const reply = parent.sessionManager.getLeafId()!;
+		await parent.session.promptAndWait("Check again.").catch(() => undefined);
 		await childTurn.finish();
 		parent.session.resumeQueuedWork();
 		await parent.session.waitForRlmQuiescence();
+		await parent.session.navigateTree(reply);
+		parent.session.resumeQueuedWork();
+		await parent.session.waitForRlmQuiescence();
 		await parent.session.waitForIdle();
-		expect(getUserTexts(parent)).toEqual(["Check progress.", "Check again."]);
+		expect(getAssistantTexts(parent)).toEqual(["Waiting for the child."]);
 	});
+
+	it.each([
+		["with a failing gate", true],
+		["without an older reply", false],
+	])(
+		"peterkc/prime-agent#751 does not resume a held continuation after a cancelled retry %s",
+		async (_case, gated) => {
+			const command = `"${process.execPath}" -e "require('node:fs').writeFileSync('gate-ran', ''); process.exit(1)"`;
+			const parent = await createHarness({
+				settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000 } },
+				autonomous: {
+					enabled: true,
+					maxContinuations: 3,
+					gates: { commands: gated ? [command] : [], maxRetries: 1 },
+				},
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("worker", child.session);
+			const childTurn = startRetainedTurn(child);
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+				fauxAssistantMessage("Continued."),
+			]);
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			if (!gated) {
+				const [firstPrompt] = parent.session.getUserMessagesForForking();
+				await parent.session.navigateTree(firstPrompt!.entryId);
+			}
+			const retrying = createDeferred();
+			parent.session.subscribe((event) => {
+				if (event.type === "auto_retry_start") retrying.resolve();
+			});
+			const turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await retrying.promise;
+			await setImmediate();
+			parent.session.abortRetry();
+			await turn;
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			expect(getUserTexts(parent)).toEqual([...(gated ? ["Check progress."] : []), "Check again."]);
+			expect(existsSync(join(parent.tempDir, "gate-ran"))).toBe(false);
+		},
+	);
 
 	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
 		const { parent, child } = await nestedHoldFixture();

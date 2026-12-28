@@ -3360,8 +3360,7 @@ export class AgentSession {
 			// Keep an earlier hold: its keep-alive still watches the running subagents.
 			return false;
 		}
-		// A successful turn ends a recovery. Its publication, which also records this, can come later.
-		this._overflowRecovery = "idle";
+		// The publication of this turn, which also records this, can come later.
 		this._lastTurnFailed = false;
 		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
 		if (
@@ -3416,11 +3415,6 @@ export class AgentSession {
 		// Keep the deferral while admission is paused or the pump is suspended
 		// (post-abort); the pause release and resumeQueuedWork retry.
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
-		// Recovery removes the failed turn from the transcript, so an earlier success would look like the last turn.
-		if (this._overflowRecovery !== "idle") {
-			this._autonomousResumeAtTurnEnd = true;
-			return;
-		}
 		if (this._autonomousContinuationResumeTask) return;
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
@@ -3449,6 +3443,11 @@ export class AgentSession {
 			// either way the session's last assistant turn decides the gate run.
 			const lastAssistantMessage =
 				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
+			// A recovery or a retry took the failed turn out of the transcript. An older reply must not decide.
+			if (this._lastTurnFailed && !isFailedTurn(lastAssistantMessage)) {
+				this._autonomousResumeAtTurnEnd = true;
+				return;
+			}
 			if (!lastAssistantMessage) {
 				if (autonomousLimitReason(this._autonomousState)) {
 					// The run is over; no continuation is owed anymore.
@@ -17304,7 +17303,6 @@ export class AgentSession {
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
 			// The branch can end at another turn now.
-			this._overflowRecovery = "idle";
 			this._lastTurnFailed = isFailedTurn(
 				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages),
 			);
