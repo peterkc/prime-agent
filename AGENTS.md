@@ -25,7 +25,7 @@
 - After code changes (not documentation changes): `npm run check` (get full output, no tail). Fix all errors, warnings, and infos before committing.
 - Note: `npm run check` does not run workspace package tests (only root script checks).
 - NEVER run: `npm run dev`, `npm run build`, `npm test`
-- Run targeted tests for changed modules: `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts` (or, from `packages/tui`, `node --test --import tsx test/specific.test.ts`).
+- Run targeted tests for changed modules: `npx tsx ../../node_modules/vitest/dist/cli.js --run test/specific.test.ts` (or, from `packages/tui`, `node --test --import tsx test/specific.test.ts`). After editing a test, run `node scripts/check-test-policy.mjs` from the repo root before you start the test.
 - Run tests from the package root, not the repo root.
 - If you create or modify a test file, you MUST run that test file and iterate until it passes.
 - When writing tests, run them, identify issues in either the test or implementation, and iterate until fixed.

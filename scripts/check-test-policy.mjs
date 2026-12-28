@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
+import { parseAst } from "vitest/node";
 
 const root = resolve(import.meta.dirname, "..");
 const testFilePattern =
@@ -325,6 +326,26 @@ function skipBalancedParens(masked, openIndex) {
 	return -1;
 }
 
+function childNodes(node) {
+	return Object.values(node)
+		.flat()
+		.filter((value) => typeof value?.type === "string");
+}
+
+function awaitsInside(node) {
+	if (node.type === "AwaitExpression" || (node.type === "ForOfStatement" && node.await)) return true;
+	if (node.type === "VariableDeclaration" && node.kind === "await using") return true;
+	return childNodes(node).some((child) => !/Function/.test(child.type) && awaitsInside(child));
+}
+
+// `while`, `do` and condition-less `for` loops with an `await` inside. If the awaited work settles without
+// a timer or I/O, such a loop blocks the worker and with it Vitest's own test timeout.
+function awaitLoops(node) {
+	const unbounded = /^(?:Do)?WhileStatement$/.test(node.type) || (node.type === "ForStatement" && !node.test);
+	const nested = childNodes(node).flatMap(awaitLoops);
+	return unbounded && awaitsInside(node) ? [node, ...nested] : nested;
+}
+
 function trackerIdTitleLines(content, masked) {
 	const found = [];
 	for (const match of masked.matchAll(testCalleePattern)) {
@@ -357,6 +378,7 @@ function scan(content, path = "") {
 	const maskedLines = maskedContent.split("\n");
 	const violations = [];
 	const isVitestConfig = /(?:^|\/)vitest\.config\.[cm]?[jt]s$/.test(path);
+	const awaitLoopLines = new Set();
 	let title = "<module>";
 	const add = (category, line, detail, explicitTitle = title, identity = `${category}\0${explicitTitle}\0${detail}`) => {
 		const previous = lines[line - 2]?.trim() ?? "";
@@ -364,6 +386,20 @@ function scan(content, path = "") {
 		if (suppression?.[1] === category && suppression[2].trim().length >= 12) return;
 		violations.push({ category, detail, identity, line, title: explicitTitle });
 	};
+
+	const lineAt = (offset) => content.slice(0, offset).split("\n").length;
+	const extension = path.match(/\.[cm]?([jt]sx?)$/)?.[1];
+	if (extension) {
+		try {
+			const lang = extension.startsWith("ts") ? extension : "jsx";
+			// Node runs a .cjs file as a function body, so it may return at the top level.
+			const program = parseAst(content, path.endsWith(".cjs") ? { lang, sourceType: "commonjs" } : { lang }, path);
+			for (const loop of awaitLoops(program)) awaitLoopLines.add(lineAt(loop.start));
+		} catch (error) {
+			if (error.code !== "PARSE_ERROR") throw error;
+			add("unparsable-file", lineAt(error.pos), error.message.split("\n", 2).join(" "));
+		}
+	}
 
 	if (!path.endsWith(".py") && !isVitestConfig) {
 		for (const { text, offset, line } of trackerIdTitleLines(content, maskedContent)) {
@@ -522,6 +558,7 @@ function scan(content, path = "") {
 		if (matchOutsideSyntax(/\b(?:expect\.poll|vi\.waitFor|waitForTimeout)\s*\(/)) {
 			add("wall-clock-poll", index + 1, line.match(/(?:expect\.poll|vi\.waitFor|waitForTimeout)/)?.[0] ?? "poll");
 		}
+		if (awaitLoopLines.has(index + 1)) add("await-loop", index + 1, "while, do or for (;;) loop with an await inside");
 		const sleepCall = matchOutsideSyntax(/\b(?:sleep|delay)\s*\(/);
 		if (
 			sleepCall &&
@@ -646,6 +683,11 @@ if (failures.length > 0) {
 	const hasTrackerId = failures.some((failure) => failure.category === "private-tracker-id");
 	if (hasOther) {
 		console.error("\nUse a deterministic signal, deferred promise, fake timer, or unconditional local fixture instead.");
+		if (failures.some((failure) => failure.category === "await-loop")) {
+			console.error(
+				"The await-loop rule matches a code pattern. If the loop must end, put this above it: // test-policy: allow await-loop -- <reason>",
+			);
+		}
 	}
 	if (hasTrackerId) {
 		console.error("\nRemove private tracker IDs from test titles (describe the behavior or link a public GitHub issue instead).");

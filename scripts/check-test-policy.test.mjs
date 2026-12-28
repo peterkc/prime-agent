@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const script = new URL("./check-test-policy.mjs", import.meta.url);
 const testFile = "packages/example/test/policy.test.ts";
@@ -51,6 +52,7 @@ async function fixture(t) {
 	await mkdir(join(root, "packages/example/test"), { recursive: true });
 	await mkdir(join(root, "prime-agent-runtime/test"), { recursive: true });
 	await copyFile(script, join(root, "scripts/check-test-policy.mjs"));
+	await symlink(fileURLToPath(new URL("../node_modules", import.meta.url)), join(root, "node_modules"), "junction");
 	await writeFile(join(root, testFile), 'it("existing test", () => {});\n');
 	git(root, "init", "--initial-branch=main");
 	git(root, "add", "scripts/check-test-policy.mjs", testFile);
@@ -265,4 +267,85 @@ test("redacts private tracker IDs in other test-policy violation details", async
 	assert.equal(result.status, 1);
 	assert.match(result.stderr, new RegExp(`${pyFile}:1 \\[test-retry\\]`));
 	assert.doesNotMatch(result.stderr, /pi-0a1b/i);
+});
+
+const refusedLoops = {
+	"do/while that repeats a reply": 'do {\n\treply = await ask();\n} while (reply === "busy");',
+	"while on a length that nothing changes": "while (queue.length) await tick();",
+	"await in the condition": "while (!(await ready())) count += 1;",
+	"for without a condition": "for (;;) {\n\tawait tick();\n}",
+	"no semicolon": "while (queue.length) await tick()",
+	"if block as the body": "while (busy()) if (ready) { count += 1; await tick(); }",
+	"do without braces": "do await tick(); while (busy());",
+	"for-await inside": "while (busy()) for await (const y of ys) use(y);",
+	"await using inside": "while (busy()) {\n\tawait using lock = take();\n}",
+	"loop inside an allowed loop":
+		"// test-policy: allow await-loop -- the outer loop ends after three\nwhile (busy()) {\n\twhile (queue.length) await tick();\n}",
+};
+
+const allowedLoops = {
+	"allow comment": "// test-policy: allow await-loop -- reads the stream until it ends\nwhile (!(await reader.read()).done);",
+	"allow comment on do with await in its condition":
+		"// test-policy: allow await-loop -- the fixture ends after three\ndo {\n\tcount += 1;\n} while (await busy());",
+	"counted loop": "for (let i = 0; i < 3; i += 1) await tick();",
+	"for-of and const inside, no await": "while (busy()) {\n\tfor (const x of xs) use(x);\n\tconst y = take();\n}",
+	"for-of loops": "for (const x of xs) await x;\nfor await (const y of ys) use(y);",
+	"await after the loop, no semicolon": "while (queue.length) queue.pop()\nawait tick()",
+	"regex with a brace": "while (queue.length) /[{(]/.test(queue.pop())\nawait tick()",
+	"async work only started": "while (queue.length) jobs.push(async () => { await run(); });",
+	"await as a property": "while (queue.length) queue.pop().await();",
+	"loop in a string": 'const source = "while (busy()) await tick();";',
+};
+
+function loopTests(loops) {
+	return Object.entries(loops)
+		.map(([title, loop]) => `it("${title}", async () => {\n${loop}\n});\n`)
+		.join("");
+}
+
+test("refuses new unbounded loops that await", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), loopTests(refusedLoops));
+	const result = check(root);
+	assert.equal(result.status, 1);
+	const refused = [...result.stderr.matchAll(/\[await-loop\] (.*?): /g)].map((match) => match[1]);
+	assert.deepEqual(refused, Object.keys(refusedLoops));
+	assert.match(result.stderr, /test-policy: allow await-loop --/);
+});
+
+test("allows bounded loops, loops that do not await, and allowed loops", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), loopTests(allowedLoops));
+	const result = check(root);
+	assert.equal(result.status, 0, result.stderr);
+});
+
+test("allows an await loop that the base already has", async (t) => {
+	const { root } = await fixture(t);
+	const loop = 'it("waits", async () => {\n\twhile (busy()) await tick();\n});\n';
+	await commitTestFile(root, loop, "Old loop");
+	git(root, "commit", "--allow-empty", "-m", "Branch work");
+	await writeFile(join(root, testFile), `const moved = 1;\n${loop}`);
+	const result = check(root);
+	assert.equal(result.status, 0, result.stderr);
+});
+
+test("refuses a new test file that does not parse and names the line", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), 'it("existing test", () => {});\nconst broken = ;\n');
+	const result = check(root);
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /policy\.test\.ts:2 \[unparsable-file\]/);
+});
+
+test("reads loops only in JavaScript and TypeScript files", async (t) => {
+	const root = await setupForkBase(t);
+	const extensions = ["cjs", "cts", "js", "jsx", "md", "mjs", "mts", "tsx"];
+	for (const extension of extensions) {
+		const path = join(root, `packages/example/test/loop.${extension}`);
+		const end = extension === "cjs" ? "return;\n" : "";
+		await writeFile(path, `async function wait() {\n\twhile (busy()) await tick();\n}\n${end}`);
+	}
+	const refused = [...check(root).stderr.matchAll(/loop\.(\w+):2 \[await-loop\]/g)].map((match) => match[1]);
+	assert.deepEqual(refused, extensions.filter((extension) => extension !== "md"));
 });
