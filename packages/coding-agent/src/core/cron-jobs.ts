@@ -1180,7 +1180,8 @@ export class AgentCronScheduler {
 				this.recovered = true;
 				if (this.stopped) return 0;
 			}
-			for (const [dispatchId, result] of this.unrecordedResults) {
+			// A copy, so that a result whose save fails during this loop waits for the next check.
+			for (const [dispatchId, result] of [...this.unrecordedResults]) {
 				// A job file that cannot be saved must not hold back the jobs of other sessions.
 				try {
 					await this.store.recordDispatchResult(dispatchId, result);

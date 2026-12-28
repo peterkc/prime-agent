@@ -1648,10 +1648,14 @@ describe("AgentCronScheduler", () => {
 		});
 
 		it.each([
-			["ends the retries when one fails after a stop", true, 1],
-			["saves the other results when a retry succeeds after a stop", false, 3],
-		] as const)("%s", async (_title, fails, attempts) => {
-			const { store, scheduler, broken, runJob, advance } = await setup({ a: "in 1m", b: "in 1m", c: "in 1m" });
+			["ends the retries when one fails after a stop", true, 1, ["active", 0]],
+			["saves the other results when a retry succeeds after a stop", false, 3, ["completed", 1]],
+		] as const)("%s", async (_title, fails, attempts, state) => {
+			const { store, scheduler, broken, runJob, advance, jobState } = await setup({
+				a: "in 1m",
+				b: "in 1m",
+				c: "in 1m",
+			});
 			runJob.mockImplementation(async (job) => {
 				broken.add(job.prompt);
 			});
@@ -1666,7 +1670,77 @@ describe("AgentCronScheduler", () => {
 			});
 			await advance(30);
 			expect(record).toHaveBeenCalledTimes(attempts);
+			expect(["a", "b", "c"].map(jobState)).toEqual([state, state, state]);
 			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it("saves another result while an earlier one still cannot be saved", async () => {
+			const { scheduler, broken, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m" });
+			runJob.mockImplementation(async (job) => {
+				broken.add(job.prompt);
+			});
+			scheduler.start();
+			await advance(60);
+			expect([jobState("a"), jobState("b")]).toEqual([
+				["active", 0],
+				["active", 0],
+			]);
+			broken.delete("b");
+			await advance(30);
+			expect([jobState("a"), jobState("b")]).toEqual([
+				["active", 0],
+				["completed", 1],
+			]);
+			scheduler.stop();
+		});
+
+		it("does not retry a result in the check during which its save failed", async () => {
+			const { store, scheduler, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m" });
+			const slow = createDeferred<void>();
+			const retry = createDeferred<void>();
+			runJob.mockImplementation(async (job) => {
+				if (job.prompt === "b") await slow.promise;
+			});
+			const save = store.recordDispatchResult.bind(store);
+			const record = vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(new Error("locked"));
+			scheduler.start();
+			await advance(60);
+			record.mockImplementationOnce(async () => {
+				await retry.promise;
+				throw new Error("locked");
+			});
+			await advance(30);
+			expect(record).toHaveBeenCalledTimes(2);
+			record.mockRejectedValueOnce(new Error("locked"));
+			slow.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(record).toHaveBeenCalledTimes(3);
+			record.mockImplementation(save);
+			retry.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			await waitForCronJobsStateLocks();
+			expect(record).toHaveBeenCalledTimes(3);
+			await advance(30);
+			expect([jobState("a"), jobState("b")]).toEqual([
+				["completed", 1],
+				["completed", 1],
+			]);
+			scheduler.stop();
+		});
+
+		it("runs a job on time that is due less than 30 seconds after a failed retry", async () => {
+			const { scheduler, broken, ran, runJob, advance } = await setup({ a: "every 40s", b: "in 2m" });
+			runJob.mockImplementation(async (job) => {
+				ran.push(job.prompt);
+				if (job.prompt === "a") broken.add("a");
+			});
+			scheduler.start();
+			// The save fails at 40 seconds, and its retries at 70 and 100 seconds.
+			await advance(110);
+			expect(ran).toEqual(["a"]);
+			await advance(10);
+			expect(ran).toEqual(["a", "b"]);
+			scheduler.stop();
 		});
 
 		it("saves the result after the scheduler was stopped during the run and started again", async () => {
@@ -1778,34 +1852,6 @@ describe("AgentCronScheduler", () => {
 			const job = store.list().find(({ prompt }) => prompt === "a");
 			expect(job?.runCount).toBe(2);
 			expect(job).not.toHaveProperty("lastSkippedAt");
-			scheduler.stop();
-		});
-
-		it.each([
-			["retries within 30 seconds", "in 1h", 30, ["a", "b"], ["completed", 1]],
-			["keeps the next job on time", "in 2m", 10, ["a", "b", "c"], ["active", 0]],
-		] as const)("%s when a second run of the same batch cannot be saved", async (_title, next, wait, runs, state) => {
-			const { scheduler, broken, ran, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m", c: next });
-			const slow = createDeferred<void>();
-			runJob.mockImplementation(async (job) => {
-				ran.push(job.prompt);
-				if (job.prompt === "b") await slow.promise;
-				if (job.prompt !== "c") broken.add(job.prompt);
-			});
-			scheduler.start();
-			await advance(60);
-			expect(jobState("a")).toEqual(["active", 0]);
-			broken.clear();
-			await advance(50);
-			expect(jobState("a")).toEqual(["completed", 1]);
-			slow.resolve();
-			await vi.advanceTimersByTimeAsync(0);
-			await waitForCronJobsStateLocks();
-			expect(jobState("b")).toEqual(["active", 0]);
-			if (next === "in 1h") broken.clear();
-			await advance(wait);
-			expect(ran).toEqual(runs);
-			expect(jobState("b")).toEqual(state);
 			scheduler.stop();
 		});
 	});
