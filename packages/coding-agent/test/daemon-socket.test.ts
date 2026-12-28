@@ -665,23 +665,25 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 	it("peterkc/prime-agent#271 still waits for a held lock and takes it after its release", async () => {
 		const root = mkdtempSync("/tmp/pa271-");
 		const socketPath = join(root, "daemon.sock");
-		const holder = await acquireDaemonSocketPathLease(socketPath);
-		const waiting = createDeferred<void>();
+		const retry = createDeferred<string>();
 		const timer = globalThis.setTimeout;
-		const delays: unknown[] = [];
-		vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
-			delays.push(ms);
-			waiting.resolve();
-			return timer(run, ms);
-		}) as typeof setTimeout);
+		let holder: DaemonSocketPathLease | undefined;
+		let next: Promise<DaemonSocketPathLease | undefined> | undefined;
 		try {
-			const next = acquireDaemonSocketPathLease(socketPath);
-			await Promise.race([waiting.promise, next]);
-			expect(delays).toEqual([25]);
+			holder = await acquireDaemonSocketPathLease(socketPath);
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+				// The holder also renews its lock with a 1000 ms timer.
+				if (ms === 25) retry.resolve("waits");
+				return timer(run, ms);
+			}) as typeof setTimeout);
+			next = acquireDaemonSocketPathLease(socketPath);
+			expect(await Promise.race([retry.promise, next])).toBe("waits");
 			await holder?.release();
-			await (await next)?.release();
+			expect(await next).toBeInstanceOf(DaemonSocketPathLease);
 		} finally {
 			vi.restoreAllMocks();
+			await holder?.release();
+			await (await next?.catch(() => undefined))?.release();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
