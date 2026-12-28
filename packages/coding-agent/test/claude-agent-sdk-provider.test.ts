@@ -463,10 +463,10 @@ function stalledVersionProbe() {
 	vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
 	vi.mocked(claudeOps.readClaudeVersion).mockRestore();
 	const spawn = vi.spyOn(processes, "spawnHidden").mockReturnValueOnce(child);
-	vi.spyOn(shell, "trackDetachedChildPid").mockImplementation(() => {});
-	vi.spyOn(shell, "untrackDetachedChildPid").mockImplementation(() => {});
+	vi.spyOn(shell, "trackDetachedChild").mockImplementation(() => {});
+	vi.spyOn(shell, "untrackDetachedChild").mockImplementation(() => {});
 	vi.spyOn(processes, "processGroupExists").mockReturnValue(false);
-	const stop = vi.spyOn(shell, "killProcessTree").mockImplementation(() => {
+	const stop = vi.spyOn(shell, "killDetachedChild").mockImplementation(() => {
 		queueMicrotask(() => child.emit("exit", null, "SIGKILL"));
 	});
 	function close() {
@@ -502,7 +502,7 @@ it("AC-50 aborts a stuck turn version probe without holding a query slot", async
 		await expectFreeSlot(claudeOps.claudeQueryLimit);
 		controller.abort();
 		await vi.advanceTimersByTimeAsync(0);
-		expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child.pid);
+		expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child);
 		expect(await Promise.race([turn, "pending"])).toMatchObject({
 			stopReason: "aborted",
 			errorMessage: controller.signal.reason.message,
@@ -2507,7 +2507,7 @@ it.each(["expiry", "cancellation"])(
 				deadline.abort();
 			} else controller.abort();
 			await vi.advanceTimersByTimeAsync(0);
-			expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child.pid);
+			expect(probe.stop).toHaveBeenCalledExactlyOnceWith(probe.child);
 			expect(await Promise.race([beat, "pending"])).toBeUndefined();
 			expect(query).not.toHaveBeenCalled();
 		} finally {

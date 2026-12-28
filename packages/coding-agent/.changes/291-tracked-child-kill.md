@@ -1,0 +1,1 @@
+- Fixed a shutdown, timeout or cancelled command signaling the process number of a finished command after its process group was found gone at its exit, and removed the fallback to the bare process number when the group cannot be signaled. The number may belong to another process by then ([#291](https://github.com/peterkc/prime-agent/issues/291)).

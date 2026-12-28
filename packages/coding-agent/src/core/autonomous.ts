@@ -4,7 +4,7 @@ import { lstat, readlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { AssistantMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import { spawnHidden, waitForChildProcess } from "../utils/child-process.js";
-import { killProcessTree, trackDetachedChildPid, untrackDetachedChildPid } from "../utils/shell.js";
+import { killDetachedChild, trackDetachedChild, untrackDetachedChild } from "../utils/shell.js";
 
 export interface AgentAutonomousConfig {
 	enabled?: boolean;
@@ -666,9 +666,7 @@ function runChildProcess(
 			shell: options.shell === true,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
-		if (child.pid) {
-			trackDetachedChildPid(child.pid);
-		}
+		trackDetachedChild(child);
 		let stdout = "";
 		let stderr = "";
 		let error: Error | undefined;
@@ -685,16 +683,14 @@ function runChildProcess(
 				clearTimeout(timer);
 			}
 			options.signal?.removeEventListener("abort", abort);
-			if (child.pid) {
-				untrackDetachedChildPid(child.pid);
-			}
+			untrackDetachedChild(child);
 			resolve({ ...result, stdout, stderr, error, timedOut, outputTruncated });
 		};
 		const timer = options.timeoutMs
 			? setTimeout(() => {
 					timedOut = true;
 					if (child.pid) {
-						killProcessTree(child.pid);
+						killDetachedChild(child);
 					} else {
 						child.kill("SIGKILL");
 					}
@@ -702,7 +698,7 @@ function runChildProcess(
 			: undefined;
 		const abort = () => {
 			if (child.pid) {
-				killProcessTree(child.pid);
+				killDetachedChild(child);
 			} else {
 				child.kill("SIGKILL");
 			}
