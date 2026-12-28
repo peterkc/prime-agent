@@ -4320,6 +4320,11 @@ export class AgentDaemon {
 		}
 		try {
 			for (const job of this.cronStore.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			for (const { sessionId } of this.cronStore.listClaimed()) {
+				const session = sessions.get(sessionId) ?? emptyRestartReadinessSession(sessionId);
+				if (session.busyReasons.length === 0) session.busyReasons.push("scheduled job in progress");
+				sessions.set(sessionId, session);
+			}
 		} catch {
 			if (sessions.size === 0) throw new Error("Worker schedules unavailable");
 			for (const session of sessions.values()) session.unknown = "worker schedules unavailable";

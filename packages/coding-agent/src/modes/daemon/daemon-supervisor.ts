@@ -4089,7 +4089,8 @@ export class DaemonSupervisor {
 		const unknown: string[] = [];
 		const workers = [...this.workers.values()];
 		if (workers.some((worker) => !this.isVisibleWorker(worker))) unknown.push("client-owned sessions not inspected");
-		if (this.catalogOpeningWorkers.size > 0) unknown.push("session launch in progress");
+		// Includes client-owned launches, which have no worker entry yet; the reason names no session.
+		if (this.openingWorkers.size > 0) unknown.push("session launch in progress");
 		if (this.sessionMoveCount > 0) unknown.push("session move in progress");
 		const [workerSessions, passive] = await Promise.all([
 			Promise.all(

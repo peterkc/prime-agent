@@ -3820,6 +3820,8 @@ describe("pi-hpdal worker restart readiness", () => {
 			openingSessions: Map<string, Promise<ActiveSessionState>>;
 			reservingSessionOpens: Map<string, Promise<void>>;
 			sampleRestartReadiness(dueBefore: number, includeBlockers?: boolean): unknown;
+			runCronJob(job: AgentCronJob): Promise<"skipped" | undefined>;
+			cronStore: AgentCronJobStore;
 			handleWorkerCommand(client: DaemonSocketClient, command: DaemonWorkerCommand): Promise<void>;
 			write(client: DaemonSocketClient, outbound: DaemonOutbound): void;
 			cronScheduler: AgentCronScheduler;
@@ -3913,6 +3915,67 @@ describe("pi-hpdal worker restart readiness", () => {
 				worker.sessions.clear();
 				expect(sample).toThrow("Session open in progress");
 			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["open", "not open yet"] as const)(
+		"#684 reports a claimed scheduled job as busy while its session is %s",
+		async (condition) => {
+			const { root, state, session, worker, sample } = fixture();
+			const running = createDeferred();
+			const started = createDeferred();
+			vi.spyOn(worker, "runCronJob").mockImplementation(async () => {
+				started.resolve();
+				await running.promise;
+				return undefined;
+			});
+			try {
+				const sessionId = condition === "open" ? session.sessionId : "stored-later";
+				await worker.cronStore.create({
+					activeSessionId: state.activeSessionId,
+					sessionId,
+					sessionFile: join(root, "session.jsonl"),
+					cwd: root,
+					scheduleText: "in 1m",
+					prompt: "private prompt",
+				});
+				const run = worker.cronScheduler.runDue(new Date(Date.now() + 120_000));
+				await started.promise;
+				const during = sample();
+				running.resolve();
+				await run;
+				expect(during).toContainEqual(
+					expect.objectContaining({ sessionId, busyReasons: ["scheduled job in progress"], dueJobs: [] }),
+				);
+				expect(JSON.stringify(during)).not.toContain("private prompt");
+				expect(sample()).toMatchObject([{ sessionId: session.sessionId, busyReasons: [], dueJobs: [] }]);
+			} finally {
+				running.resolve();
+				rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
+
+	// The other store stands for an earlier process that left its claim, or for another worker that runs the job now.
+	it("#684 does not report a claim of another process on the same jobs file", async () => {
+		const { root, session, worker, sample } = fixture();
+		try {
+			const { filePath } = worker.cronStore as unknown as { filePath: string };
+			const other = new AgentCronJobStore(filePath);
+			await other.create({
+				activeSessionId: "private",
+				sessionId: "private-session",
+				sessionFile: join(root, "private.jsonl"),
+				cwd: root,
+				scheduleText: "in 1m",
+				prompt: "private prompt",
+			});
+			expect(await other.claimDue(new Date(Date.now() + 120_000))).toHaveLength(1);
+
+			expect(worker.cronStore.list()).toMatchObject([{ sessionId: "private-session" }]);
+			expect(sample()).toMatchObject([{ sessionId: session.sessionId, busyReasons: [], dueJobs: [] }]);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

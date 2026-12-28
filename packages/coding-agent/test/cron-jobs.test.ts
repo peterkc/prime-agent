@@ -2031,6 +2031,37 @@ describe("peterkc/prime-agent#533: scheduled jobs of a deleted session", () => {
 		expect(claims.map(({ job }) => store.getClaimedJob(job.id))).toEqual([undefined, undefined]);
 	});
 
+	it("lists its own claim from the save until the result is saved (#684)", async () => {
+		const { store, deleted: source } = fixture();
+		const job = await store.createHeartbeat(source.heartbeat);
+		const due = new Date(start.getTime() + 300_000);
+		const internals = store as unknown as {
+			writeState(path: string, state: unknown): boolean;
+			ownDispatchIds: Set<string>;
+		};
+		const write = internals.writeState.bind(store);
+		const save = vi.spyOn(internals, "writeState");
+		save.mockImplementationOnce(() => {
+			throw new Error("disk full");
+		});
+		await expect(store.claimDue(due)).rejects.toThrow("disk full");
+		expect(internals.ownDispatchIds.size).toBe(0);
+
+		const afterSave: string[][] = [];
+		save.mockImplementationOnce((path, state) => {
+			// The first moment at which other code, such as the restart check, can run after the save.
+			queueMicrotask(() => afterSave.push(store.listClaimed().map(({ id }) => id)));
+			return write(path, state);
+		});
+		const [dispatch] = await store.claimDue(due);
+		expect(afterSave).toEqual([[job.id]]);
+		expect(store.listClaimed()).toMatchObject([{ id: job.id }]);
+
+		await store.recordDispatchResult(dispatch!.id, { outcome: "ran" });
+		expect(store.listClaimed()).toEqual([]);
+		expect(internals.ownDispatchIds.size).toBe(0);
+	});
+
 	it("leaves a new run alone when recovery looks again for a moved one (#706)", async () => {
 		const { store, deleted: source, kept: target } = fixture();
 		const old = await store.createHeartbeat(source.heartbeat);
