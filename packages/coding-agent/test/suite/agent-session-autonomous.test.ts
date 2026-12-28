@@ -1601,9 +1601,13 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	});
 
 	/** The first turn uses up one continuation. The second one is held, and the caller decides how its gate ends. */
-	async function heldSecondTurnFixture(commands: string[], rest: Parameters<Harness["setResponses"]>[0]) {
+	async function heldSecondTurnFixture(
+		commands: string[],
+		rest: Parameters<Harness["setResponses"]>[0],
+		{ maxContinuations = 2, maxRetries = 1 } = {},
+	) {
 		const parent = await createHarness({
-			autonomous: { enabled: true, maxContinuations: 2, gates: { maxRetries: 1, commands } },
+			autonomous: { enabled: true, maxContinuations, gates: { maxRetries, commands } },
 		});
 		harnesses.push(parent);
 		const child = await createHarness({ rlmDepth: 1 });
@@ -1670,6 +1674,46 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			expect(getAssistantTexts(parent)).toEqual(["First try.", "Waiting for the child.", "Answered.", "Continued."]);
 		} finally {
 			answer.resolve();
+			returnDecision.resolve();
+			gate.mockRestore();
+		}
+	});
+
+	it("peterkc/prime-agent#698 a held gate counts on top of a failure that a headless recovery recorded meanwhile", async () => {
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return decide(...args);
+		});
+		try {
+			const { parent, childTurn } = await heldSecondTurnFixture(
+				[`"${process.execPath}" -e "process.exit(1)"`],
+				[
+					fauxAssistantMessage("Recovered."),
+					fauxAssistantMessage("Unwanted turn."),
+					fauxAssistantMessage("Unwanted turn."),
+				],
+				{ maxContinuations: 4, maxRetries: 2 },
+			);
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+			const refresh = parent.session.refreshAutonomousGates.bind(parent.session);
+			vi.spyOn(parent.session, "refreshAutonomousGates").mockImplementationOnce(async () => {
+				await refresh();
+				returnDecision.resolve();
+				await gate.mock.results[0]!.value;
+				await setImmediate();
+			});
+			const status = await waitForHeadlessCompletion(parent.session);
+			// Failures: the first try, the recovery and the held gate. Two retries allow no further turn.
+			expect(Object.values(status.gateAttempts)).toEqual([3]);
+			expect(getAssistantTexts(parent)).toEqual(["First try.", "Waiting for the child.", "Recovered."]);
+			expect(status.continuationsUsed).toBe(2);
+		} finally {
 			returnDecision.resolve();
 			gate.mockRestore();
 		}
@@ -1829,6 +1873,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			passGate.resolve();
 			await gate.mock.results[0]!.value;
 			await setImmediate();
+			await parent.session.waitForRlmQuiescence();
 			await parent.session.waitForIdle();
 			expect(gate).toHaveBeenCalledTimes(1);
 			expect(getAssistantTexts(parent)).toEqual(["Waiting for the first child.", "Started the goal."]);
@@ -1845,7 +1890,10 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				maxContinuations: 1,
 				gates: {
 					maxRetries: 1,
-					commands: [`"${process.execPath}" -e "process.exit(0)"`, `"${process.execPath}" -e "process.exit(1)"`],
+					commands: [
+						`"${process.execPath}" -e "require('fs').writeFileSync('started','')"`,
+						`"${process.execPath}" -e "process.exit(1)"`,
+					],
 				},
 			},
 		});
@@ -1896,7 +1944,8 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await setImmediate();
 			await parent.session.waitForIdle();
 			expect(getUserTexts(parent)).toEqual(["Check the first child.", "Check the second child."]);
-			// Neither the command that passed nor the one that failed counts.
+			// The outdated gate starts no command and counts nothing.
+			expect(existsSync(join(parent.tempDir, "started"))).toBe(false);
 			expect(parent.session.getAutonomousStatus().lastGateFailure).toBeUndefined();
 			expect(Object.keys(parent.session.getAutonomousStatus().gateAttempts)).toEqual([]);
 

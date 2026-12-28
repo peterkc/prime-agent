@@ -3460,13 +3460,11 @@ export class AgentSession {
 			}
 			// Configured quality gates decide whether the run is already done.
 			// The decision runs before the continuation is counted, so a stale
-			// drop never spends one or clobbers a user reset. The gate writes
-			// its retry state to an overlay, so an outdated result is not saved.
-			const gateState: AutonomousRuntimeState = Object.create(this._autonomousState);
-			gateState.gateAttempts = { ...this._autonomousState.gateAttempts };
-			const decision = await shouldAutonomouslyContinue(gateState, lastAssistantMessage, {
+			// drop never spends one or clobbers a user reset.
+			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
+				isCurrent: () => this._autonomousHold === hold,
 			});
 			if (
 				this._disposed ||
@@ -3479,9 +3477,6 @@ export class AgentSession {
 			}
 			// This decision is outdated. The newer hold gets its own.
 			if (this._autonomousHold !== hold) return;
-			this._autonomousState.gateAttempts = gateState.gateAttempts;
-			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
-			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
 			// Re-validate after the gate await: an abort or any user-driven
 			// admission (finished or queued) must not be bypassed by a stale
 			// continuation. Sibling terminal notices are the exception: this

@@ -136,6 +136,8 @@ interface GitWorktreeSnapshot {
 interface AutonomousOperationOptions {
 	cwd?: string;
 	signal?: AbortSignal;
+	/** Once this returns false, the gates stop and save nothing more. */
+	isCurrent?: () => boolean;
 }
 
 type GateFailure = AgentAutonomousGateFailure;
@@ -441,13 +443,14 @@ export async function refreshAutonomousQualityGates(
 	if (!state.enabled || state.gates.commands.length === 0) {
 		return undefined;
 	}
-	return await runAutonomousQualityGates(state, options.cwd, options.signal);
+	return await runAutonomousQualityGates(state, options.cwd, options.signal, options.isCurrent);
 }
 
 async function runAutonomousQualityGates(
 	state: AutonomousRuntimeState,
 	cwd: string | undefined,
 	signal: AbortSignal | undefined,
+	isCurrent: () => boolean = () => true,
 ): Promise<AutonomousGateResult> {
 	signal?.throwIfAborted();
 	if (!cwd) {
@@ -456,6 +459,7 @@ async function runAutonomousQualityGates(
 	for (const command of state.gates.commands) {
 		const currentSnapshot = await captureGitWorktreeSnapshot(cwd, signal);
 		signal?.throwIfAborted();
+		if (!isCurrent()) return "failed";
 		if (
 			state.lastGateFailure?.command === command &&
 			state.lastGateFailureSnapshot &&
@@ -482,6 +486,7 @@ async function runAutonomousQualityGates(
 		signal?.throwIfAborted();
 		const postRunSnapshot = await captureGitWorktreeSnapshot(cwd, signal);
 		signal?.throwIfAborted();
+		if (!isCurrent()) return "failed";
 		if (result.status === 0 && !result.error && !result.timedOut) {
 			state.gateAttempts[command] = 0;
 			if (state.lastGateFailure?.command === command) {
