@@ -514,7 +514,10 @@ export class AgentCronJobStore {
 			});
 			return { jobs: next, result: updated };
 		});
-		return updated;
+		if (!updated) return undefined;
+		// The new label or prompt of a job that cannot run must not hide why.
+		const dispatches = this.readStates().flatMap((state) => state.dispatches);
+		return withScheduleErrors({ jobs: [updated], dispatches })[0];
 	}
 
 	async deleteRlmHeartbeat(activeSessionId: string, id: string, now = new Date()): Promise<AgentCronJob | undefined> {
@@ -856,9 +859,8 @@ export class AgentCronJobStore {
 				const unsaved = unsavedJobIds(state, unsavedDispatches);
 				return state.jobs.filter((job) => !unsaved.has(job.id));
 			})
-			.filter((job) => job.status === "active" && job.nextRunAt !== undefined)
+			.filter((job) => job.status === "active" && hasNextRunAt(job))
 			.map((job) => new Date(job.nextRunAt!))
-			.filter((date) => Number.isFinite(date.getTime()))
 			.sort((a, b) => a.getTime() - b.getTime());
 		return times[0];
 	}
@@ -926,7 +928,7 @@ export class AgentCronJobStore {
 	}
 
 	private readJobs(): AgentCronJob[] {
-		return this.readStates().flatMap((state) => state.jobs);
+		return this.readStates().flatMap(withScheduleErrors);
 	}
 
 	private readStates(): CronJobsState[] {
@@ -1624,20 +1626,30 @@ export function shouldDeferHeartbeatCronJob(job: AgentCronJob, activity: Heartbe
 	return activity.isStreaming;
 }
 
+/** Long enough for every leap day: 2096 is followed by 2104. */
+const CRON_SEARCH_YEARS = 9;
+
 function nextCronRunAfter(expression: string, after: Date): Date {
 	const fields = parseCronExpression(expression);
-	const candidate = new Date(after.getTime());
-	candidate.setSeconds(0, 0);
-	candidate.setMinutes(candidate.getMinutes() + 1);
-
-	const deadline = candidate.getTime() + 366 * 24 * 60 * ONE_MINUTE_MS;
-	while (candidate.getTime() <= deadline) {
-		if (matchesCronFields(candidate, fields)) {
+	const deadline = new Date(after);
+	deadline.setFullYear(deadline.getFullYear() + CRON_SEARCH_YEARS);
+	// Steps in absolute time, so that a repeated local hour is visited twice.
+	let candidate = new Date((Math.floor(after.getTime() / ONE_MINUTE_MS) + 1) * ONE_MINUTE_MS);
+	// A job for every hour runs in a repeated hour too and makes up no run. Other jobs run once.
+	const everyHour = fields.hour.size === 24;
+	while (candidate <= deadline) {
+		const wall = localWallTime(candidate);
+		if (!everyHour && matchesSkippedTime(candidate, wall, fields)) return candidate;
+		if (!matchesCronDay(wall, fields)) {
+			candidate = new Date(candidate.getFullYear(), candidate.getMonth(), candidate.getDate() + 1);
+			continue;
+		}
+		if (matchesCronTime(wall, fields) && (everyHour || !isRepeatedLocalTime(candidate))) {
 			return candidate;
 		}
-		candidate.setMinutes(candidate.getMinutes() + 1);
+		candidate = new Date(candidate.getTime() + ONE_MINUTE_MS);
 	}
-	throw new Error(`Cron schedule did not match within one year: ${expression}`);
+	throw new Error(`Cron schedule did not match within ${CRON_SEARCH_YEARS} years: ${expression}`);
 }
 
 function parseCronExpression(expression: string): CronFields {
@@ -1653,6 +1665,7 @@ function parseCronExpression(expression: string): CronFields {
 		dayOfMonth: parseCronField(parts[2]!, 1, 31),
 		month: parseCronField(parts[3]!, 1, 12),
 		dayOfWeek: parseCronField(parts[4]!, 0, 7),
+		eitherDay: !parts[2]!.startsWith("*") && !parts[4]!.startsWith("*"),
 	};
 }
 
@@ -1662,6 +1675,8 @@ interface CronFields {
 	dayOfMonth: Set<number>;
 	month: Set<number>;
 	dayOfWeek: Set<number>;
+	/** Both day fields are restricted, so a match of either one is enough. */
+	eitherDay: boolean;
 }
 
 function parseCronField(field: string, min: number, max: number): Set<number> {
@@ -1670,7 +1685,10 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
 		if (!part) {
 			throw new Error(`Invalid cron field: ${field}`);
 		}
-		const [rangeText, stepText] = part.split("/");
+		const [rangeText, stepText, ...extraSteps] = part.split("/");
+		if (extraSteps.length > 0 || (stepText !== undefined && rangeText !== "*" && !rangeText?.includes("-"))) {
+			throw new Error(`Invalid cron step: ${part}`);
+		}
 		const step = stepText === undefined ? 1 : parseCronNumber(stepText, 1, max);
 		let start: number;
 		let end: number;
@@ -1678,7 +1696,10 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
 			start = min;
 			end = max;
 		} else if (rangeText?.includes("-")) {
-			const [startText, endText] = rangeText.split("-");
+			const [startText, endText, ...extraEnds] = rangeText.split("-");
+			if (extraEnds.length > 0) {
+				throw new Error(`Invalid cron range: ${rangeText}`);
+			}
 			start = parseCronNumber(startText, min, max);
 			end = parseCronNumber(endText, min, max);
 			if (start > end) {
@@ -1706,16 +1727,39 @@ function parseCronNumber(value: string | undefined, min: number, max: number): n
 	return parsed;
 }
 
-function matchesCronFields(date: Date, fields: CronFields): boolean {
-	const day = date.getDay();
-	const dayMatches = fields.dayOfWeek.has(day) || (day === 0 && fields.dayOfWeek.has(7));
+/** The local time of a moment, readable with the UTC getters, so that a skipped local time keeps its own date. */
+function localWallTime(date: Date): Date {
+	return new Date(date.getTime() - date.getTimezoneOffset() * ONE_MINUTE_MS);
+}
+
+function matchesCronDay(wall: Date, fields: CronFields): boolean {
+	const day = wall.getUTCDay();
+	const weekdayMatches = fields.dayOfWeek.has(day) || (day === 0 && fields.dayOfWeek.has(7));
+	const monthDayMatches = fields.dayOfMonth.has(wall.getUTCDate());
 	return (
-		fields.minute.has(date.getMinutes()) &&
-		fields.hour.has(date.getHours()) &&
-		fields.dayOfMonth.has(date.getDate()) &&
-		fields.month.has(date.getMonth() + 1) &&
-		dayMatches
+		fields.month.has(wall.getUTCMonth() + 1) &&
+		(fields.eitherDay ? weekdayMatches || monthDayMatches : weekdayMatches && monthDayMatches)
 	);
+}
+
+function matchesCronTime(wall: Date, fields: CronFields): boolean {
+	return fields.hour.has(wall.getUTCHours()) && fields.minute.has(wall.getUTCMinutes());
+}
+
+/** True right after a skipped hour in which the job had a run. */
+function matchesSkippedTime(date: Date, wall: Date, fields: CronFields): boolean {
+	const skippedMinutes = new Date(date.getTime() - ONE_MINUTE_MS).getTimezoneOffset() - date.getTimezoneOffset();
+	for (let minute = skippedMinutes; minute > 0; minute--) {
+		const skipped = new Date(wall.getTime() - minute * ONE_MINUTE_MS);
+		if (matchesCronDay(skipped, fields) && matchesCronTime(skipped, fields)) return true;
+	}
+	return false;
+}
+
+function isRepeatedLocalTime(date: Date): boolean {
+	// The Date constructor takes the first of two equal local times.
+	const first = new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes());
+	return first.getTime() < date.getTime();
 }
 
 function normalizeCronAlias(text: string): string {
@@ -1744,7 +1788,12 @@ function stripMatchingQuotes(value: string): string {
 }
 
 function isDueJob(job: AgentCronJob, now: Date): boolean {
-	return job.status === "active" && job.nextRunAt !== undefined && Date.parse(job.nextRunAt) <= now.getTime();
+	return job.status === "active" && hasNextRunAt(job) && Date.parse(job.nextRunAt!) <= now.getTime();
+}
+
+/** A saved file can hold a missing or damaged next time. */
+function hasNextRunAt(job: AgentCronJob): boolean {
+	return typeof job.nextRunAt === "string" && Number.isFinite(Date.parse(job.nextRunAt));
 }
 
 // A contended cross-process lock retries asynchronously so it never blocks the event loop.
@@ -1885,6 +1934,25 @@ function readJobsState(path: string): CronJobsState {
 	};
 }
 
+/**
+ * The jobs as readers see them. An active job without a usable next time never runs, so its error says why.
+ * This error is never saved, so it ends with its cause. A running job may have no next time.
+ */
+function withScheduleErrors(state: CronJobsState): AgentCronJob[] {
+	const running = new Set(state.dispatches.map(({ jobId }) => jobId));
+	return state.jobs.map((job) => {
+		if (job.status !== "active" || running.has(job.id) || hasNextRunAt(job)) return job;
+		let lastError = "Missing or invalid next run time";
+		try {
+			nextRunAtForSchedule(job.schedule, new Date());
+		} catch (error) {
+			lastError = errorMessage(error);
+		}
+		if (job.lastError && typeof job.lastError === "string") lastError += `. Earlier error: ${job.lastError}`;
+		return Object.freeze({ ...withoutNextRunAt(job), lastError });
+	});
+}
+
 function createJobsFolder(path: string): void {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 }
@@ -1934,14 +2002,15 @@ function recordDispatchResultInState(
 			return job;
 		}
 		if (result.outcome === "skipped" && result.error === undefined) {
-			const nextRunAt = nextRunAtForSchedule(job.schedule, now);
-			const skipped = {
-				...job,
-				status: job.schedule.kind === "once" ? ("completed" as const) : job.status,
-				nextRunAt: nextRunAt?.toISOString(),
-				lastSkippedAt: now.toISOString(),
-				updatedAt: now.toISOString(),
-			};
+			const skipped = advanceSchedule(
+				{
+					...job,
+					status: job.schedule.kind === "once" ? ("completed" as const) : job.status,
+					lastSkippedAt: now.toISOString(),
+					updatedAt: now.toISOString(),
+				},
+				now,
+			);
 			updated.push(skipped);
 			return skipped;
 		}
@@ -1966,6 +2035,17 @@ function unsavedJobIds(state: CronJobsState, unsaved?: UnsavedDispatches): Set<s
 	return new Set(state.dispatches.filter(({ id }) => unsaved?.has(id)).map(({ jobId }) => jobId));
 }
 
+/** Sets the next time of a job. A schedule without one stops only this job, not the claim of the others. */
+function advanceSchedule(job: AgentCronJob, after: Date): AgentCronJob {
+	try {
+		const nextRunAt = nextRunAtForSchedule(job.schedule, after)?.toISOString();
+		return nextRunAt ? { ...job, nextRunAt } : withoutNextRunAt(job);
+	} catch {
+		// withScheduleErrors shows the reason.
+		return withoutNextRunAt(job);
+	}
+}
+
 function claimDueInState(
 	state: CronJobsState,
 	dueAt: Date,
@@ -1980,10 +2060,7 @@ function claimDueInState(
 			return job;
 		}
 		const scheduledFor = job.nextRunAt!;
-		const nextRunAt = nextRunAtForSchedule(job.schedule, claimedAt)?.toISOString();
-		const advanced = nextRunAt
-			? { ...job, nextRunAt, updatedAt: claimedAt.toISOString() }
-			: withoutNextRunAt({ ...job, updatedAt: claimedAt.toISOString() });
+		const advanced = advanceSchedule({ ...job, updatedAt: claimedAt.toISOString() }, claimedAt);
 		if (claimedJobIds.has(job.id)) {
 			return { ...advanced, lastSkippedAt: claimedAt.toISOString() };
 		}
