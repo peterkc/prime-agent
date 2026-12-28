@@ -1261,6 +1261,63 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		},
 	);
 
+	it.each(["recovery", "retry"])(
+		"peterkc/prime-agent#767 a headless run uses the gate of a held turn that was dropped after a cancelled %s",
+		async (cancelled) => {
+			const retried = cancelled === "retry";
+			const script =
+				"const fs = require('fs'); fs.appendFileSync('gate-runs', 'x'); process.exit(fs.existsSync('fixed') ? 0 : 1)";
+			const parent = await createHarness({
+				settings: {
+					retry: { enabled: retried, maxRetries: 3, baseDelayMs: 60_000 },
+					compaction: { enabled: true, keepRecentTokens: 1 },
+				},
+				autonomous: {
+					enabled: true,
+					maxContinuations: 4,
+					gates: { maxRetries: 2, commands: [`"${process.execPath}" -e "${script}"`] },
+				},
+				extensionFactories: [(pi) => void pi.on("session_before_compact", () => ({ cancel: true }))],
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("worker", child.session);
+			const childTurn = startRetainedTurn(child);
+			const errorMessage = retried ? "overloaded_error" : "prompt is too long";
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+				() => {
+					writeFileSync(join(parent.tempDir, "fixed"), "");
+					return fauxAssistantMessage("Fixed after the gate failure.");
+				},
+				fauxAssistantMessage("Unwanted turn."),
+			]);
+			parent.session.subscribe((event) => {
+				if (event.type === "auto_retry_start") queueMicrotask(() => parent.session.abortRetry());
+			});
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			await parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await parent.session.waitForIdle();
+			await childTurn.finish();
+
+			expect(parent.eventsOfType(retried ? "auto_retry_end" : "compaction_end")).toMatchObject([
+				retried
+					? { success: false, finalError: "Retry cancelled" }
+					: { reason: "overflow", aborted: true, willRetry: false },
+			]);
+			const hostContinuation = vi.spyOn(parent.session, "recordHostAutonomousContinuation");
+			const status = await waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true, oneShot: {} });
+
+			// The first gate fails, the headless run prompts one repair turn, and the second gate passes.
+			expect(hostContinuation).toHaveBeenCalledOnce();
+			expect(readFileSync(join(parent.tempDir, "gate-runs"), "utf8")).toBe("xx");
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child.", "Fixed after the gate failure."]);
+			expect(status.lastGateFailure).toBeUndefined();
+		},
+	);
+
 	it("peterkc/prime-agent#703 continues a held run after the overflow recovery succeeded", async () => {
 		const parent = await createHarness({
 			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
