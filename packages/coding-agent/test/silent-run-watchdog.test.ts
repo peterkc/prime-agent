@@ -52,6 +52,7 @@ describe("silent run watchdog", () => {
 			});
 			pids = readFileSync(pidFile, "utf8").split(" ").map(Number);
 			expect(run.output).toContain("Files still running:\n  stuck.fixture.ts");
+			expect(run.output).not.toContain("Could not kill");
 			expect(run.code).toBe(1);
 			expect(pids.filter(isAlive)).toEqual([]);
 		} finally {
