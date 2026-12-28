@@ -1336,7 +1336,10 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
   - `packages/coding-agent/test/args.test.ts`
+  - `packages/coding-agent/test/interactive-mode-paste.test.ts`
   - `packages/coding-agent/test/model-runtime-credential-sync.test.ts`
+  - `packages/prime/test/cli.test.ts`
+  - `packages/prime/test/daemon/{attach,hosted-extensions,lifecycle,supervisor}.test.ts`
 - **Reason:** The Prime entry can use Pi’s parsed interactive launch, selected
   session, project trust and trusted session location before Pi opens a
   transcript. Selecting writes nothing. Pi identifies plain-only

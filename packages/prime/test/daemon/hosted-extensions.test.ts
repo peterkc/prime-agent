@@ -307,6 +307,30 @@ describe("AC-9: hosted worker extensions and project trust", () => {
 		expect(JSON.parse(text ?? "{}")).toEqual({ tag, trusted: true });
 	});
 
+	it("AC-98: a remembered headless trust hook still approves after the hook is removed", async () => {
+		const marker = join(root, "remembered-project.txt");
+		writeProjectResources(join(projectDir, CONFIG_DIR_NAME), marker, "remembered");
+		const hook = join(agentDir, "extensions", "remember-trust.js");
+		mkdirSync(join(agentDir, "extensions"));
+		writeFileSync(
+			hook,
+			`export default (pi) => {
+			pi.on("project_trust", (_event, ctx) => !ctx.hasUI && ctx.mode === "rpc"
+				? { trusted: "yes", remember: true }
+				: undefined);
+		};`,
+		);
+
+		const first = await openWorker();
+		expect(first.session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "low" });
+		expect(new ProjectTrustStore(agentDir).get(projectDir)).toBe(true);
+		await first.close();
+		rmSync(hook);
+
+		const reopened = await openWorker();
+		expect(reopened.session.settingsManager.getProjectSettings()).toEqual({ defaultThinkingLevel: "low" });
+	});
+
 	it.each([
 		["default .prime/agent with no saved decision", "default", "none"],
 		["PI_AGENT_PROJECT_DIR with no saved decision", "override", "none"],
