@@ -473,10 +473,14 @@ async function openDiscardFixture(options = {}, receive?: Receive, source?: "sav
 		}),
 	);
 	await start(launch);
-	const sourcePath = source && transcript(source);
-	if (source === "saved") await request({ type: "create", cwd: dir, sessionPath: sourcePath });
+	let existing: Pick<Descriptor, "sessionPath" | "activeSessionId"> | undefined;
+	if (source === "saved") existing = (await request({ type: "create", cwd: dir })) as Descriptor;
+	else if (source === "imported") existing = { sessionPath: transcript(source), activeSessionId: source };
+	const target = existing
+		? { type: "open", path: existing.sessionPath, sessionId: existing.activeSessionId }
+		: { type: "create" };
 	const window = await wire(socketPath());
-	sendLaunch(window, sourcePath ? { type: "open", path: sourcePath, sessionId: source } : { type: "create" }, options);
+	sendLaunch(window, target, options);
 	const binding = await nextWireWindow(window);
 	const child = launch.mock.results[0].value;
 	const lastWorker = () => launch.mock.results.at(-1)!.value;
@@ -520,6 +524,9 @@ it("AC-58: a second attach cannot displace a marked draft's answering window", a
 		expect(fixture.retiring).toBe(false);
 		expect(readFileSync(sessionPath, "utf8")).toBe(before);
 		expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
+		expect(fixture.retiring).toBe(true);
 	} finally {
 		fixture.retireReply(false);
 		contender.close();

@@ -40,6 +40,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { run } from "../src/cli.ts";
 import { launchWindow, waitForLaunchDaemon } from "../src/daemon/attach.ts";
 import { readEnrollment } from "../src/daemon/cotal-names.ts";
@@ -816,6 +817,8 @@ export default () => writeFileSync(${JSON.stringify(sentinel)}, "loaded");`,
 // Only stop a hung test or launch. The assertions use process results, never elapsed time.
 const LAUNCH_HANG_GUARD_MS = 90_000;
 const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
+const LAUNCH_TERMINAL_ROWS = 24;
+const LAUNCH_TERMINAL_COLUMNS = 120;
 // A clean npm ci runs before build:offline and does not link bins whose targets do not exist yet.
 const primeManifest = new URL("../package.json", import.meta.url);
 const primePackage = JSON.parse(readFileSync(primeManifest, "utf8"));
@@ -989,12 +992,21 @@ function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: 
 	return launchInteractiveSteps(args, selectWhen ? [[selectWhen, keys]] : [], { PI_STARTUP_BENCHMARK: "1", ...extra });
 }
 
+async function finalViewport(output: string): Promise<string[]> {
+	// Stop before terminal cleanup, which may scroll or restore a different screen.
+	const stop = output.lastIndexOf("\x1b[?2004l");
+	expect(stop).toBeGreaterThan(-1);
+	const terminal = new VirtualTerminal(LAUNCH_TERMINAL_COLUMNS, LAUNCH_TERMINAL_ROWS);
+	terminal.write(output.slice(0, stop));
+	return terminal.flushAndGetViewport();
+}
+
 function launchInteractiveSteps(
 	args: string[],
 	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
-	pipe?: "stdin" | "stdout",
+	pipe?: "stdin" | "stdout" | "stderr",
 ) {
 	const { python, argv, options } = interactiveInvocation(args, steps, extra, entry, pipe);
 	return spawnSync(python, argv, options);
@@ -1005,25 +1017,26 @@ function interactiveInvocation(
 	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
-	pipe?: "stdin" | "stdout",
+	pipe?: "stdin" | "stdout" | "stderr",
 ) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, json, os, pty, struct, sys, termios, fcntl
 steps = [(prompt.encode().split(b"|"), keys.encode(), *remove) for prompt, keys, *remove in json.loads(sys.argv[1])]
 pipe = sys.argv[2]
-piped_stdout = os.dup(1) if pipe == "stdout" else None
+output_fd = {"stdout": 1, "stderr": 2}.get(pipe)
+piped_output = os.dup(output_fd) if output_fd is not None else None
 pid, fd = pty.fork()
 if pid == 0:
     if pipe == "stdin":
         with open(os.devnull, "rb") as empty_input:
             os.dup2(empty_input.fileno(), 0)
-    if piped_stdout is not None:
-        os.dup2(piped_stdout, 1)
+    if piped_output is not None:
+        os.dup2(piped_output, output_fd)
     os.execv(sys.argv[3], sys.argv[3:])
-if piped_stdout is not None:
-    os.close(piped_stdout)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+if piped_output is not None:
+    os.close(piped_output)
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ${LAUNCH_TERMINAL_ROWS}, ${LAUNCH_TERMINAL_COLUMNS}, 0, 0))
 rendered = b""
 try:
     while True:
@@ -1031,6 +1044,7 @@ try:
         if not data:
             break
         sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()  # A timed-out driver is killed; keep its output for diagnosis.
         if steps:
             rendered += data
             if any(prompt in rendered for prompt in steps[0][0]):
@@ -2034,6 +2048,45 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		);
 	});
 
+	it("AC-106: standalone --thinking reaches the first hosted model request", () => {
+		const fixture = launchInputFixture();
+		put(
+			join(fixture.env.PI_AGENT_CODING_AGENT_DIR, "settings.json"),
+			JSON.stringify({
+				agentMessageTransport: "native",
+				defaultProvider: "launch",
+				defaultModel: "original",
+				defaultThinkingLevel: "low",
+			}),
+		);
+		startDaemon(fixture.env);
+		const result = launchInteractiveSteps(
+			["--thinking", "high", "thinking witness"],
+			[["launch answer 1", "/quit\r"]],
+			fixture.env,
+		);
+		const requests = fixture.events();
+		try {
+			expect(result.status).toBe(0);
+			expect(requests).toEqual([
+				{ kind: "request", text: "thinking witness", images: [], model: "original", reasoning: "high" },
+			]);
+		} catch (error) {
+			const daemon = launch(["daemon", "list"], fixture.env);
+			throw new Error(
+				JSON.stringify({
+					launchError: result.error?.message,
+					window: result.stdout,
+					stderr: result.stderr,
+					daemon: daemon.stdout,
+					daemonError: daemon.error?.message ?? daemon.stderr,
+					requests,
+				}),
+				{ cause: error },
+			);
+		}
+	});
+
 	it.each(["fork", "fork by ID", "cancel", "plain"] as const)(
 		"AC-44/107: packaged missing project: %s",
 		async (choice) => {
@@ -2490,19 +2543,28 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		const args = ["--model", "fixture-model", "--no-mcp", ...(mode === "--no-session" ? [mode] : [])];
 		const steps = mode === "--no-session" ? [["Press ctrl+o to show full startup help", "/quit\r"] as const] : [];
 		const runEnv = mode === "--no-session" ? { ...env, PI_AGENT_SETTINGS_FILE: plainSettings } : env;
-		const result = launchInteractiveSteps(args, steps, runEnv);
+		const result = launchInteractiveSteps(
+			args,
+			steps,
+			runEnv,
+			binEntry,
+			mode === "--no-session" ? "stderr" : undefined,
+		);
 		await daemon.expectUnused();
 		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
 		expect(result.stdout).toContain("Press ctrl+o to show full startup help");
 		if (mode === "--no-session") {
 			const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
 			// Hide the unrelated Prime-only inline Python extension listing in both terminal runs.
-			const plain = launchInteractiveSteps(args, steps, runEnv, entry);
-			expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
-				status: plain.status,
-				stdout: plain.stdout,
-				stderr: plain.stderr,
-			});
+			const plain = launchInteractiveSteps(args, steps, runEnv, entry, "stderr");
+			expect(plain.status, plain.error?.message ?? plain.stderr).toBe(0);
+			const [actualScreen, plainScreen] = await Promise.all([
+				finalViewport(result.stdout),
+				finalViewport(plain.stdout),
+			]);
+			expect(plainScreen).toContainEqual(expect.stringContaining("Press ctrl+o to show full startup help"));
+			expect(actualScreen).toEqual(plainScreen);
+			expect(result.stderr).toBe(plain.stderr);
 		}
 		expect(result.stdout).not.toContain("Starting a plain session because of");
 		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);

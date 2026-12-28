@@ -3138,6 +3138,7 @@ it.for(["rename", "child"] as const)("AC-55: a marked launch survives window los
 		wireType(window, binding.bindingId, "/name kept-draft");
 		await wirePaint(window, "Session name set: kept-draft");
 	} else {
+		// Typing the prompt also keeps this draft, independently of its child.
 		wireType(window, binding.bindingId, "spawn a held child");
 		await whileWorkersLive(Promise.all([f.childTurn, f.parentTurn]), "both provider turns held", worker);
 	}
