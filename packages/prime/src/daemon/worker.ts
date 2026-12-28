@@ -546,8 +546,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			}
 			if (requestedModel.thinkingLevel !== undefined) {
 				const saved = branch.findLast((entry) => entry.type === "thinking_level_change");
-				if (saved?.thinkingLevel !== session.thinkingLevel)
-					sessionManager.appendThinkingLevelChange(session.thinkingLevel);
+				if (saved?.thinkingLevel !== requestedModel.thinkingLevel)
+					sessionManager.appendThinkingLevelChange(requestedModel.thinkingLevel);
 			}
 		}
 		if ((mode !== "reopen" || launch) && name && session.sessionName !== name) {

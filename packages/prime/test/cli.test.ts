@@ -985,7 +985,7 @@ function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: 
 
 function launchInteractiveSteps(
 	args: string[],
-	steps: readonly (readonly [string, string])[],
+	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
 	pipe?: "stdin" | "stdout",
@@ -996,7 +996,7 @@ function launchInteractiveSteps(
 
 function interactiveInvocation(
 	args: string[],
-	steps: readonly (readonly [string, string])[],
+	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
 	pipe?: "stdin" | "stdout",
@@ -1004,7 +1004,7 @@ function interactiveInvocation(
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, json, os, pty, struct, sys, termios, fcntl
-steps = [(prompt.encode().split(b"|"), keys.encode()) for prompt, keys in json.loads(sys.argv[1])]
+steps = [(prompt.encode().split(b"|"), keys.encode(), *remove) for prompt, keys, *remove in json.loads(sys.argv[1])]
 pipe = sys.argv[2]
 piped_stdout = os.dup(1) if pipe == "stdout" else None
 pid, fd = pty.fork()
@@ -1028,7 +1028,9 @@ try:
         if steps:
             rendered += data
             if any(prompt in rendered for prompt in steps[0][0]):
-                _, keys = steps.pop(0)
+                _, keys, *remove = steps.pop(0)
+                for path in remove:
+                    os.remove(path)
                 if not keys:
                     break
                 os.write(fd, keys)
@@ -1649,6 +1651,35 @@ export default pi => { pi.on('session_start', () => writeFileSync(${JSON.stringi
 		expect(readFileSync(path, "utf8")).toBe(initialBytes);
 		expect(existsSync(trustFile) ? readFileSync(trustFile, "utf8") : undefined).toBe(previous);
 		expect(fixture.events()).toEqual([]);
+	});
+
+	it("keeps a startup trust denial when the project's trust resource disappears in the session picker", () => {
+		const cwd = join(dir, "project");
+		const fixture = launchInputFixture();
+		const { PI_AGENT_CODING_AGENT_SESSION_DIR: _sessions, ...env } = fixture.env;
+		const settings = join(cwd, ".prime", "agent", "settings.json");
+		startDaemon(env);
+		const done = ["Press ctrl+o to show full startup help", "/quit\r"] as const;
+		const initial = launchInteractiveSteps(
+			["--approve", "--name", "Picker row", "--model", "launch/original", "first message"],
+			[["launch answer 1", "/quit\r"]],
+			env,
+		);
+		expect(initial.status, initial.error?.message ?? initial.stdout).toBe(0);
+		const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+		const before = readFileSync(sessions[0].sessionPath, "utf8");
+		const events = fixture.events();
+		put(settings, '{"sessionDir":"project-sessions"}');
+		const result = launchInteractiveSteps(
+			["--resume", "Denied launch input"],
+			[["Do not trust (this session only)", "jjjj\r"], ["Picker row", "\r", settings], done],
+			env,
+		);
+		expect(existsSync(settings)).toBe(false);
+		expect(result.stdout).toContain("trust_mismatch");
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(readFileSync(sessions[0].sessionPath, "utf8")).toBe(before);
+		expect(fixture.events()).toEqual(events);
 	});
 
 	it("AC-51: two packaged launchers share a supervisor that first holds the lock without a published socket", async () => {

@@ -1166,6 +1166,38 @@ describe("native launch worker", () => {
 		},
 	);
 
+	it("saves the requested effort when the saved model has no credentials", async () => {
+		await f.startModel();
+		const modelPath = join(f.agent, "models.json");
+		const models = JSON.parse(readFileSync(modelPath, "utf8"));
+		const { apiKey, ...gone } = models.providers.local;
+		models.providers.gone = gone;
+		writeFileSync(modelPath, JSON.stringify(models));
+		const first = await launchFixture();
+		const path = first.descriptor.sessionPath;
+		writeSavedModel(first.descriptor);
+		const saved = SessionManager.open(path);
+		saved.appendModelChange("gone", "other");
+		saved.appendThinkingLevelChange("low");
+		const target = { type: "open", path, sessionId: "previous" } as const;
+		const fallback = await first.open({ mode: "reopen", launch: { cwd: f.dir, target, thinking: "high" } });
+		try {
+			expect(fallback.session.model).toMatchObject({ provider: "local", id: "echo" });
+			expect(fallback.session.thinkingLevel).toBe("off");
+		} finally {
+			await fallback.close("restart");
+		}
+		models.providers.gone.apiKey = apiKey;
+		writeFileSync(modelPath, JSON.stringify(models));
+		const restored = await (await launchFixture()).open({ mode: "reopen", launch: { cwd: f.dir, target } });
+		try {
+			expect(restored.session.model).toMatchObject({ provider: "gone", id: "other" });
+			expect(restored.session.thinkingLevel).toBe("high");
+		} finally {
+			await restored.close("restart");
+		}
+	});
+
 	it.each(["stopped", "fork"] as const)(
 		"keeps the %s model and effort on restart before any turn",
 		async (scenario) => {

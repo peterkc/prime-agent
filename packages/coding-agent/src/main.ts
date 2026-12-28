@@ -1027,7 +1027,7 @@ async function runMain(
 			async resolveTrust(resident) {
 				if (parsed.projectTrustOverride !== undefined)
 					return { kind: "explicit", trusted: parsed.projectTrustOverride };
-				if (!hasTrustRequiringProjectResources(selected.cwd)) return;
+				if (reuseStartupTrust?.trusted !== false && !hasTrustRequiringProjectResources(selected.cwd)) return;
 				if (reuseStartupTrust) {
 					remember = startupTrustUpdates;
 					return { kind: "choice", trusted: reuseStartupTrust.trusted };
