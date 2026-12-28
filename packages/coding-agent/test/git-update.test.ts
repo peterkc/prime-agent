@@ -55,6 +55,10 @@ describe("DefaultPackageManager git update", () => {
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `git-update-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
+		// Git starts maintenance in the background after a commit or fetch. It must end before teardown removes the repository.
+		const gitConfig = join(tempDir, "gitconfig");
+		writeFileSync(gitConfig, "[gc]\n\tautoDetach = false\n[maintenance]\n\tautoDetach = false\n");
+		vi.stubEnv("GIT_CONFIG_GLOBAL", gitConfig);
 		remoteDir = join(tempDir, "remote");
 		agentDir = join(tempDir, "agent");
 
@@ -72,6 +76,7 @@ describe("DefaultPackageManager git update", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
