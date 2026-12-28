@@ -12,7 +12,7 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { SessionInputController } from "./input-controller.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
-import { findInitialModel } from "./model-resolver.ts";
+import { findInitialModel, hasUsableAuth } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import { resolveProjectTrusted } from "./project-trust.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -266,7 +266,7 @@ async function createSession(options: CreateAgentSessionOptions, cwd: string, lo
 
 	if (!model && (hasExistingSession || restoreEmptySession) && sessionModel) {
 		const restoredModel = modelRuntime.getModel(sessionModel.provider, sessionModel.modelId);
-		if (restoredModel && modelRuntime.hasConfiguredAuth(restoredModel.provider)) {
+		if (restoredModel && (await hasUsableAuth(modelRuntime, restoredModel.provider))) {
 			model = restoredModel;
 		}
 		if (!model) {

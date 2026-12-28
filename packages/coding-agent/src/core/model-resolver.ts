@@ -552,6 +552,22 @@ export interface InitialModelResult {
 }
 
 /**
+ * Whether startup may use the model a setting or session names. Ask the provider when the snapshot lacks it:
+ * a newer background refresh can leave the snapshot without a provider an extension just registered.
+ * A failed check counts as no auth, as it does in the snapshot.
+ */
+export async function hasUsableAuth(
+	modelRuntime: Pick<ModelRuntime, "checkAuth" | "hasConfiguredAuth">,
+	providerId: string,
+): Promise<boolean> {
+	if (modelRuntime.hasConfiguredAuth(providerId)) return true;
+	return modelRuntime.checkAuth(providerId).then(
+		(auth) => auth !== undefined,
+		() => false,
+	);
+}
+
+/**
  * Find the initial model to use based on priority:
  * 1. First model from scoped models (if not continuing/resuming)
  * 2. Saved default from settings
@@ -593,7 +609,7 @@ export async function findInitialModel(options: {
 	// 2. Try saved default from settings if auth is configured.
 	if (defaultProvider && defaultModelId) {
 		const found = modelRuntime.getModel(defaultProvider, defaultModelId);
-		if (found && modelRuntime.hasConfiguredAuth(found.provider)) {
+		if (found && (await hasUsableAuth(modelRuntime, found.provider))) {
 			model = found;
 			const perModel = modelThinkingLevels?.[`${defaultProvider}/${defaultModelId}`];
 			if (perModel) {

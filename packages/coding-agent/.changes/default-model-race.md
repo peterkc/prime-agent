@@ -1,0 +1,1 @@
+- Fixed startup sometimes opening another model instead of the saved default, or a saved session's model, when an extension provides that model.
