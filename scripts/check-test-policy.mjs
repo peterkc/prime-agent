@@ -316,13 +316,42 @@ function redactPrivateTrackerIds(text) {
 	);
 }
 
-function skipBalancedParens(masked, openIndex) {
+function skipBalanced(masked, openIndex, open = "(", close = ")") {
 	let depth = 0;
 	for (let cursor = openIndex; cursor < masked.length; cursor += 1) {
-		if (masked[cursor] === "(") depth += 1;
-		else if (masked[cursor] === ")" && --depth === 0) return cursor + 1;
+		if (masked[cursor] === open) depth += 1;
+		else if (masked[cursor] === close && --depth === 0) return cursor + 1;
 	}
 	return -1;
+}
+
+// Start lines of `while`, `do` and condition-less `for` loops with an `await` inside. If the awaited work
+// settles without a timer or I/O, such a loop blocks the worker and with it Vitest's own test timeout.
+function awaitLoopLines(masked) {
+	const lines = new Set();
+	const doTails = new Set();
+	const skipSpace = (index) => index + masked.slice(index).match(/^\s*/)[0].length;
+	const skipStatement = (index) => {
+		const start = skipSpace(index);
+		return masked[start] === "{" ? skipBalanced(masked, start, "{", "}") : masked.indexOf(";", start) + 1;
+	};
+	for (const match of masked.matchAll(/(?<![\w$.])(?:do\b(?=\s*\{)|(?:while|for)\s*(?=\())/g)) {
+		const start = match.index;
+		if (doTails.has(start)) continue;
+		let end = start + match[0].length;
+		if (match[0] === "do") {
+			end = skipSpace(skipStatement(end));
+			doTails.add(end);
+			end = skipBalanced(masked, masked.indexOf("(", end));
+		} else {
+			const header = end;
+			end = skipBalanced(masked, header);
+			if (match[0].startsWith("for") && !/^\([^;]*;\s*;/.test(masked.slice(header, end))) continue;
+			end = skipStatement(end);
+		}
+		if (/\bawait\b/.test(masked.slice(start, end))) lines.add(masked.slice(0, start).split("\n").length);
+	}
+	return lines;
 }
 
 function trackerIdTitleLines(content, masked) {
@@ -344,7 +373,7 @@ function trackerIdTitleLines(content, masked) {
 					}
 					break;
 				}
-				cursor = skipBalancedParens(masked, cursor);
+				cursor = skipBalanced(masked, cursor);
 			} else if (!modifier) break;
 		}
 	}
@@ -357,6 +386,7 @@ function scan(content, path = "") {
 	const maskedLines = maskedContent.split("\n");
 	const violations = [];
 	const isVitestConfig = /(?:^|\/)vitest\.config\.[cm]?[jt]s$/.test(path);
+	const awaitLoops = path.endsWith(".py") ? new Set() : awaitLoopLines(maskedContent);
 	let title = "<module>";
 	const add = (category, line, detail, explicitTitle = title, identity = `${category}\0${explicitTitle}\0${detail}`) => {
 		const previous = lines[line - 2]?.trim() ?? "";
@@ -522,6 +552,7 @@ function scan(content, path = "") {
 		if (matchOutsideSyntax(/\b(?:expect\.poll|vi\.waitFor|waitForTimeout)\s*\(/)) {
 			add("wall-clock-poll", index + 1, line.match(/(?:expect\.poll|vi\.waitFor|waitForTimeout)/)?.[0] ?? "poll");
 		}
+		if (awaitLoops.has(index + 1)) add("await-loop", index + 1, "while, do or for (;;) loop with an await inside");
 		const sleepCall = matchOutsideSyntax(/\b(?:sleep|delay)\s*\(/);
 		if (
 			sleepCall &&
@@ -646,6 +677,11 @@ if (failures.length > 0) {
 	const hasTrackerId = failures.some((failure) => failure.category === "private-tracker-id");
 	if (hasOther) {
 		console.error("\nUse a deterministic signal, deferred promise, fake timer, or unconditional local fixture instead.");
+		if (failures.some((failure) => failure.category === "await-loop")) {
+			console.error(
+				"The await-loop rule matches a code pattern. If the loop must end, put this above it: // test-policy: allow await-loop -- <reason>",
+			);
+		}
 	}
 	if (hasTrackerId) {
 		console.error("\nRemove private tracker IDs from test titles (describe the behavior or link a public GitHub issue instead).");

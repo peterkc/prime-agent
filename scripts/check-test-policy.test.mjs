@@ -266,3 +266,36 @@ test("redacts private tracker IDs in other test-policy violation details", async
 	assert.match(result.stderr, new RegExp(`${pyFile}:1 \\[test-retry\\]`));
 	assert.doesNotMatch(result.stderr, /pi-0a1b/i);
 });
+
+for (const [name, loop, status] of [
+	["a do/while loop that repeats a reply", ["do {", "\treply = await ask();", '} while (reply === "busy");'], 1],
+	["a while loop on a length that nothing changes", ["while (queue.length) await tick();"], 1],
+	["a loop that awaits in its condition", ["while (!(await ready())) count += 1;"], 1],
+	["a for (;;) loop", ["for (;;) {", "\tawait tick();", "}"], 1],
+	[
+		"a stream loop with an allow comment",
+		["// test-policy: allow await-loop -- reads the stream until it ends", "while (!(await reader.read()).done);"],
+		0,
+	],
+	["counted, for-of and for-await loops", ["for (let i = 0; i < 3; i += 1) await tick();", "for (const x of xs) await x;", "for await (const y of ys) use(y);"], 0],
+	["a while loop without await", ["while (queue.length) queue.pop();", "await tick();"], 0],
+]) {
+	test(`${status ? "refuses" : "allows"} ${name} in a new test`, async (t) => {
+		const { root } = await fixture(t);
+		git(root, "commit", "--allow-empty", "-m", "Branch work");
+		await writeFile(join(root, testFile), ['it("waits", async () => {', ...loop, "});", ""].join("\n"));
+		const result = check(root);
+		assert.equal(result.status, status, result.stderr);
+		if (status) assert.match(result.stderr, /:2 \[await-loop\] waits: .*\n[\s\S]*test-policy: allow await-loop --/);
+	});
+}
+
+test("allows an await loop that the base already has", async (t) => {
+	const { root } = await fixture(t);
+	const loop = 'it("waits", async () => {\n\twhile (busy()) await tick();\n});\n';
+	await commitTestFile(root, loop, "Old loop");
+	git(root, "commit", "--allow-empty", "-m", "Branch work");
+	await writeFile(join(root, testFile), `const moved = 1;\n${loop}`);
+	const result = check(root);
+	assert.equal(result.status, 0, result.stderr);
+});
