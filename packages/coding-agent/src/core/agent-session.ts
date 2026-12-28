@@ -1016,6 +1016,10 @@ function isGoalContextMessage(message: AgentMessage): boolean {
 	return message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
 
+function isFailedTurn(message: AssistantMessage | undefined): boolean {
+	return message?.stopReason === "error" || message?.stopReason === "aborted";
+}
+
 function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
 	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
@@ -1942,6 +1946,8 @@ export class AgentSession {
 	private _autonomousContinuationResumeEpoch = 0;
 	/** A failed turn or its recovery refused a resume; the end of a turn tries it again. */
 	private _autonomousResumeAtTurnEnd = false;
+	/** Recorded, because a recovery or a cancelled retry removes the failed turn from the transcript. */
+	private _lastTurnFailed = false;
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3356,6 +3362,7 @@ export class AgentSession {
 		}
 		// A successful turn ends a recovery. Its publication, which also records this, can come later.
 		this._overflowRecovery = "idle";
+		this._lastTurnFailed = false;
 		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
 		if (
 			autonomousLimitReason(this._autonomousState) ||
@@ -3495,12 +3502,12 @@ export class AgentSession {
 			}
 			// A turn that was already running can have decided this hold, or failed. The end of a failed turn, which
 			// follows its recovery, tries a hold that is still there again. A decision to stop still ends the hold.
-			if (!this._owesAutonomousContinuation()) {
-				if (!this._autonomousContinuationAwaitsRlmWork) return;
-				if (decision.shouldContinue) {
-					this._autonomousResumeAtTurnEnd = true;
-					return;
-				}
+			if (!this._autonomousContinuationAwaitsRlmWork) return;
+			// The transcript has a finished turn before its publication.
+			const last = this._findLastAssistantInMessages(this.agent.state.messages);
+			if (decision.shouldContinue && (this._lastTurnFailed || isFailedTurn(last))) {
+				this._autonomousResumeAtTurnEnd = true;
+				return;
 			}
 			beforeCounting = this._snapshotAutonomousRuntimeState();
 			this._autonomousState.gateAttempts = gateState.gateAttempts;
@@ -5438,6 +5445,7 @@ export class AgentSession {
 				this._lastAssistantMessage = event.message;
 
 				const assistantMsg = event.message as AssistantMessage;
+				this._lastTurnFailed = isFailedTurn(assistantMsg);
 				if (assistantMsg.stopReason !== "error") {
 					addAutonomousUsage(this._autonomousState, assistantMsg.usage);
 				}
@@ -14692,14 +14700,9 @@ export class AgentSession {
 		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
 	}
 
-	/** True while a wait may resume the held autonomous turn. A resume after a failed turn would only drop the hold. */
-	private _owesAutonomousContinuation(
-		// The transcript has a finished turn before its publication updates _lastAssistantMessage.
-		last = this._findLastAssistantInMessages(this.agent.state.messages),
-	): boolean {
-		if (!this._autonomousContinuationAwaitsRlmWork || this._goalOwnsContinuationWakeup()) return false;
-		if (this._overflowRecovery !== "idle") return false;
-		return last?.stopReason !== "error" && last?.stopReason !== "aborted";
+	/** True while a wait may resume the held autonomous turn. A failure counts once it is published: until then it can start a recovery. */
+	private _awaitsAutonomousContinuation(): boolean {
+		return this._autonomousContinuationAwaitsRlmWork && !this._goalOwnsContinuationWakeup() && !this._lastTurnFailed;
 	}
 
 	/** True when a wait must resume nothing in this session or below it. */
@@ -14711,10 +14714,7 @@ export class AgentSession {
 	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
 		return (
 			observedHolds !== null &&
-			(this._owesGoalContinuation() ||
-				this._owesAutonomousContinuation() ||
-				// A failure that is not published yet can still start a recovery.
-				this._owesAutonomousContinuation(this._lastAssistantMessage)) &&
+			(this._owesGoalContinuation() || this._awaitsAutonomousContinuation()) &&
 			!this._refusesHeldContinuations() &&
 			observedHolds.get(this) !== this._continuationHoldEpoch
 		);
@@ -17303,6 +17303,11 @@ export class AgentSession {
 
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
+			// The branch can end at another turn now.
+			this._overflowRecovery = "idle";
+			this._lastTurnFailed = isFailedTurn(
+				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages),
+			);
 			this._mergeUnpersistedOutcomes(this.agent.state.messages);
 			// Entries off the previous path may predate a registration.
 			this._maskToolResultMessagesInPlace(this.agent.state.messages);

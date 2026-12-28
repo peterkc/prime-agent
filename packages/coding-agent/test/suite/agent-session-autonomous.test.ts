@@ -2072,6 +2072,90 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	it.each([
+		["a failed turn", "bad request", true],
+		["a failed overflow recovery", "prompt is too long", true],
+		["a failed turn whose end a compaction skipped", "bad request", false],
+	])(
+		"peterkc/prime-agent#703 navigation back to the reply that made the hold after %s",
+		async (_turn, errorMessage, resumes) => {
+			const parent = await createHarness({
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: { enabled: true, maxContinuations: 1 },
+				extensionFactories: [(pi) => void pi.on("session_before_compact", () => ({ cancel: true }))],
+			});
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("worker", child.session);
+			const childTurn = startRetainedTurn(child);
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+				fauxAssistantMessage("Continued."),
+			]);
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			const reply = parent.sessionManager.getLeafId()!;
+			let compaction: Promise<unknown> | undefined;
+			parent.session.subscribe((event) => {
+				if (resumes || event.type !== "message_end" || event.message.role !== "assistant") return;
+				compaction = parent.session.compact().catch(() => undefined);
+			});
+			await parent.session.promptAndWait("Check again.").catch(() => undefined);
+			await compaction;
+			await parent.session.navigateTree(reply);
+			parent.session.resumeQueuedWork();
+			const pause = parent.session.acquireSessionInputPause();
+			let returned = false;
+			let wait: Promise<void> | undefined;
+			try {
+				await childTurn.finish();
+				wait = parent.session.waitForRlmQuiescence().then(() => {
+					returned = true;
+				});
+				for (let turn = 0; turn < 20; turn++) await setImmediate();
+				expect(returned).toBe(!resumes);
+			} finally {
+				pause.release();
+			}
+			await wait;
+			await parent.session.waitForIdle();
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child.", ...(resumes ? ["Continued."] : [])]);
+		},
+	);
+
+	it("peterkc/prime-agent#751 does not resume a held continuation after a cancelled retry", async () => {
+		const parent = await createHarness({
+			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			fauxAssistantMessage("Continued."),
+		]);
+		await childTurn.started;
+		await parent.session.promptAndWait("Check progress.");
+		const retrying = createDeferred();
+		parent.session.subscribe((event) => {
+			if (event.type === "auto_retry_start") retrying.resolve();
+		});
+		const turn = parent.session.promptAndWait("Check again.").catch(() => undefined);
+		await retrying.promise;
+		await setImmediate();
+		parent.session.abortRetry();
+		await turn;
+		await childTurn.finish();
+		parent.session.resumeQueuedWork();
+		await parent.session.waitForRlmQuiescence();
+		await parent.session.waitForIdle();
+		expect(getUserTexts(parent)).toEqual(["Check progress.", "Check again."]);
+	});
+
 	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
 		const { parent, child } = await nestedHoldFixture();
 		const pause = child.session.acquireSessionInputPause();
