@@ -1187,6 +1187,7 @@ export class AgentCronScheduler {
 					this.unrecordedResults.delete(dispatchId);
 				} catch (error) {
 					this.reportRunDueError(error);
+					if (this.stopped && this.hasStarted) return 0;
 				}
 			}
 			if (this.stopped && this.hasStarted) return 0;

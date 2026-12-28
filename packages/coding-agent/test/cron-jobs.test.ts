@@ -1640,10 +1640,33 @@ describe("AgentCronScheduler", () => {
 			await vi.advanceTimersByTimeAsync(0);
 			checking.resolve();
 			await waitForCronJobsStateLocks();
+			await advance(20);
 			expect(jobState("a")).toEqual(["active", 0]);
-			await advance(30);
+			await advance(10);
 			expect(jobState("a")).toEqual(["completed", 1]);
 			scheduler.stop();
+		});
+
+		it.each([
+			["ends the retries when one fails after a stop", true, 1],
+			["saves the other results when a retry succeeds after a stop", false, 3],
+		] as const)("%s", async (_title, fails, attempts) => {
+			const { store, scheduler, broken, runJob, advance } = await setup({ a: "in 1m", b: "in 1m", c: "in 1m" });
+			runJob.mockImplementation(async (job) => {
+				broken.add(job.prompt);
+			});
+			scheduler.start();
+			await advance(60);
+			broken.clear();
+			const save = store.recordDispatchResult.bind(store);
+			const record = vi.spyOn(store, "recordDispatchResult").mockImplementation(async (id, result) => {
+				scheduler.stop();
+				if (fails) throw new Error("locked");
+				return save(id, result);
+			});
+			await advance(30);
+			expect(record).toHaveBeenCalledTimes(attempts);
+			expect(vi.getTimerCount()).toBe(0);
 		});
 
 		it("saves the result after the scheduler was stopped during the run and started again", async () => {
