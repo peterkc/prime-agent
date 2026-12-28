@@ -183,13 +183,21 @@ describe.skipIf(process.platform === "win32")("#175 daemon socket resolution dur
 });
 
 test.each([
-	["finds unlisted work", { reachable: true }, false, 1, "may have active sessions"],
-	["finds unlisted work and the user agrees", { reachable: true }, true, 2, "incompatible"],
-	["cannot connect", { reachable: false }, false, 2, "incompatible"],
-	["finds the daemon idle", { reachable: true, activeSessions: [] }, false, 2, "incompatible"],
+	["finds unlisted work", { reachable: true }, false, true, 1, "may have active sessions"],
+	["finds unlisted work and the user agrees", { reachable: true }, true, true, 2, "incompatible"],
+	[
+		"finds unlisted work, the user agrees and the daemon does not stop (#686)",
+		{ reachable: true },
+		true,
+		false,
+		1,
+		/Could not stop.*--socket.*every background service.*interrupts any active work.*shutdown --force\n/s,
+	],
+	["cannot connect", { reachable: false }, false, true, 2, "incompatible"],
+	["finds the daemon idle", { reachable: true, activeSessions: [] }, false, true, 2, "incompatible"],
 ] as const)(
 	"peterkc/prime-agent#476: startup stops a stale daemon itself only with consent: its second check %s",
-	async (_name, probe, agrees, launches, message) => {
+	async (_name, probe, agrees, stops, launches, message) => {
 		const directory = mkdtempSync(join(tmpdir(), "pa476-main-"));
 		const cwd = process.cwd();
 		const isTTY = process.stdin.isTTY;
@@ -209,7 +217,7 @@ test.each([
 					: { reachable: true, activeSessions: [] },
 			);
 			if (agrees) vi.spyOn(daemonStopConfirm, "confirmDaemonSessionLoss").mockResolvedValue(true);
-			const shutdown = vi.spyOn(daemonLaunch, "shutdownDaemonAndWait").mockResolvedValue(true);
+			const shutdown = vi.spyOn(daemonLaunch, "shutdownDaemonAndWait").mockResolvedValue(stops);
 			const report = vi.spyOn(console, "error").mockImplementation(() => {});
 			vi.spyOn(process, "exit").mockImplementation((code) => {
 				throw new Error(`exit ${code}`);
@@ -219,8 +227,9 @@ test.each([
 			expect(shutdown).toHaveBeenCalledTimes(agrees ? 1 : 0);
 			expect(ensure).toHaveBeenCalledTimes(launches);
 			const output = report.mock.calls.flat().join("\n");
-			expect(output).toContain(message);
+			expect(output).toMatch(message);
 			expect(output).toContain(`shutdown --socket ${socket}\n`);
+			expect(output.includes("shutdown --force")).toBe(!stops);
 			expect(output).toContain("does not ask first and interrupts any active work");
 		} finally {
 			stopThemeWatcher();
