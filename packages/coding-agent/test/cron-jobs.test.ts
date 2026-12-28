@@ -1500,7 +1500,55 @@ describe("AgentCronScheduler", () => {
 		const lastError = `Invalid cron step: 10/15. Earlier error: ${runError}`;
 		expect(store.list().find((job) => job.id === bad.id)).toMatchObject({ lastError });
 		const saved = JSON.parse(readFileSync(storePath, "utf8")).jobs as AgentCronJob[];
-		expect(saved.find((job) => job.id === bad.id)).toMatchObject({ lastError });
+		// The schedule error is only shown, not saved.
+		expect(saved.find((job) => job.id === bad.id)).toMatchObject({ lastError: runError });
+	});
+
+	describe.each([
+		["missing", undefined, undefined],
+		["null", null, "An older failed run"],
+		["number", 7, undefined],
+	])("peterkc/prime-agent#281 a heartbeat with a %s stored next time", (_name, nextRunAt, runError) => {
+		const at = new Date("2026-01-01T12:40:00.000Z");
+		it.each<[string, (store: AgentCronJobStore, id: string) => Promise<AgentCronJob | undefined>]>([
+			["resume", (store) => store.resumeHeartbeat("active-1", at)],
+			["managed resume", (store, id) => store.manageHeartbeat("active-1", id, "resume", at)],
+			["pause", (store) => store.pauseHeartbeat("active-1", at)],
+			[
+				"schedule update",
+				(store, id) => store.updateRlmHeartbeat("active-1", id, { scheduleText: "every 1m", now: at }),
+			],
+		])("loses its schedule error on %s", async (action, change) => {
+			const storePath = makeStorePath(tempDirs);
+			const input = {
+				activeSessionId: "active-1",
+				sessionId: "session-1",
+				sessionFile: "/tmp/s.jsonl",
+				cwd: "/tmp",
+				scheduleText: "every 10s",
+				prompt: "check",
+				now: start,
+			};
+			const created = new AgentCronJobStore(storePath);
+			const { id } = await (action === "schedule update"
+				? created.createRlmHeartbeat(input)
+				: created.createHeartbeat(input));
+			const file = JSON.parse(readFileSync(storePath, "utf8"));
+			file.jobs = [{ ...file.jobs[0], nextRunAt, lastError: runError }];
+			writeFileSync(storePath, JSON.stringify(file));
+
+			const store = new AgentCronJobStore(storePath);
+			expect(store.list()[0]?.lastError).toMatch(/^Missing or invalid next run time/);
+			expect(store.nextActiveRunAt()).toBeUndefined();
+			expect(await store.claimDue(at)).toEqual([]);
+			// A write that does not change the job.
+			await store.create({ ...input, activeSessionId: "active-2", scheduleText: "@hourly" });
+
+			expect((await change(store, id))?.lastError).toBe(runError);
+			expect(store.list().find((job) => job.id === id)?.lastError).toBe(runError);
+			const saved = JSON.parse(readFileSync(storePath, "utf8")).jobs as AgentCronJob[];
+			expect(saved.find((job) => job.id === id)?.lastError).toBe(runError);
+		});
 	});
 
 	it("peterkc/prime-agent#281 a running one-time job shows no error", async () => {

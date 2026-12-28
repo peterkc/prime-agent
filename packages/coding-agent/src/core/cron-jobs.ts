@@ -856,9 +856,8 @@ export class AgentCronJobStore {
 				const unsaved = unsavedJobIds(state, unsavedDispatches);
 				return state.jobs.filter((job) => !unsaved.has(job.id));
 			})
-			.filter((job) => job.status === "active" && job.nextRunAt !== undefined)
+			.filter((job) => job.status === "active" && hasNextRunAt(job))
 			.map((job) => new Date(job.nextRunAt!))
-			.filter((date) => Number.isFinite(date.getTime()))
 			.sort((a, b) => a.getTime() - b.getTime());
 		return times[0];
 	}
@@ -918,10 +917,7 @@ export class AgentCronJobStore {
 		}
 		const identity = statJobsFileIdentity(path);
 		if (identity && written && isSameJobsFileIdentity(written, identity)) {
-			this.stateSnapshots.set(path, {
-				identity,
-				state: deepFreezeJobsState(withScheduleErrors(roundTripJobsState(state))),
-			});
+			this.stateSnapshots.set(path, { identity, state: deepFreezeJobsState(roundTripJobsState(state)) });
 		} else {
 			this.stateSnapshots.delete(path);
 		}
@@ -929,7 +925,7 @@ export class AgentCronJobStore {
 	}
 
 	private readJobs(): AgentCronJob[] {
-		return this.readStates().flatMap((state) => state.jobs);
+		return this.readStates().flatMap(withScheduleErrors);
 	}
 
 	private readStates(): CronJobsState[] {
@@ -1789,7 +1785,12 @@ function stripMatchingQuotes(value: string): string {
 }
 
 function isDueJob(job: AgentCronJob, now: Date): boolean {
-	return job.status === "active" && job.nextRunAt !== undefined && Date.parse(job.nextRunAt) <= now.getTime();
+	return job.status === "active" && hasNextRunAt(job) && Date.parse(job.nextRunAt!) <= now.getTime();
+}
+
+/** A saved file can hold a missing or damaged next time. */
+function hasNextRunAt(job: AgentCronJob): boolean {
+	return typeof job.nextRunAt === "string" && Number.isFinite(Date.parse(job.nextRunAt));
 }
 
 // A contended cross-process lock retries asynchronously so it never blocks the event loop.
@@ -1924,30 +1925,29 @@ function readJobsState(path: string): CronJobsState {
 		return { jobs: [], dispatches: [] };
 	}
 	const parsed = JSON.parse(readFileSync(path, "utf-8")) as CronJobsFile;
-	const dispatches = Array.isArray(parsed.dispatches) ? parsed.dispatches.filter(isAgentCronDispatchRecord) : [];
-	const jobs = Array.isArray(parsed.jobs) ? parsed.jobs.filter(isAgentCronJob) : [];
-	return withScheduleErrors({ jobs, dispatches });
+	return {
+		jobs: Array.isArray(parsed.jobs) ? parsed.jobs.filter(isAgentCronJob) : [],
+		dispatches: Array.isArray(parsed.dispatches) ? parsed.dispatches.filter(isAgentCronDispatchRecord) : [],
+	};
 }
 
-/** An active job without a usable next time never runs, so its error says why. A running job may have no next time. */
-function withScheduleErrors(state: CronJobsState): CronJobsState {
+/**
+ * The jobs as readers see them. An active job without a usable next time never runs, so its error says why.
+ * This error is never saved, so it ends with its cause. A running job may have no next time.
+ */
+function withScheduleErrors(state: CronJobsState): AgentCronJob[] {
 	const running = new Set(state.dispatches.map(({ jobId }) => jobId));
-	const jobs = state.jobs.map((job) => {
-		if (job.status !== "active" || running.has(job.id)) return job;
-		if (typeof job.nextRunAt === "string" && Number.isFinite(Date.parse(job.nextRunAt))) return job;
+	return state.jobs.map((job) => {
+		if (job.status !== "active" || running.has(job.id) || hasNextRunAt(job)) return job;
 		let lastError = "Missing or invalid next run time";
 		try {
 			nextRunAtForSchedule(job.schedule, new Date());
 		} catch (error) {
 			lastError = errorMessage(error);
 		}
-		// Keep the earlier error. A state that is read and written again already has both.
-		const earlier = typeof job.lastError === "string" ? job.lastError : "";
-		if (earlier.startsWith(lastError)) lastError = earlier;
-		else if (earlier) lastError += `. Earlier error: ${earlier}`;
+		if (job.lastError && typeof job.lastError === "string") lastError += `. Earlier error: ${job.lastError}`;
 		return { ...withoutNextRunAt(job), lastError };
 	});
-	return { ...state, jobs };
 }
 
 function createJobsFolder(path: string): void {
