@@ -1944,7 +1944,7 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
-	// The last autonomous hold. The hold epoch also counts goal holds and refusals, so it cannot tell a newer hold.
+	// The current autonomous hold. The hold epoch also counts goal holds and refusals, so it cannot tell a newer hold.
 	private _autonomousHold: object | undefined = undefined;
 	private _heldAutonomousTurns = new WeakSet<AgentMessage>();
 	// Monotonic count of admitted RLM child terminal notices; differencing
@@ -3458,9 +3458,11 @@ export class AgentSession {
 			}
 			// Configured quality gates decide whether the run is already done.
 			// The decision runs before the continuation is counted, so a stale
-			// drop never spends one or clobbers a user reset. The gate itself
-			// has already changed its retry count.
-			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
+			// drop never spends one or clobbers a user reset. The gate writes
+			// its retry state to an overlay and reads the limits live.
+			const gateState: AutonomousRuntimeState = Object.create(this._autonomousState);
+			gateState.gateAttempts = { ...this._autonomousState.gateAttempts };
+			const decision = await shouldAutonomouslyContinue(gateState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
 			});
@@ -3482,11 +3484,14 @@ export class AgentSession {
 			const admissions = this._sessionInputArrivalEpoch - beforeGates.arrivalEpoch;
 			const noticeAdmissions = this._rlmTerminalNoticeAdmissionCount - beforeGates.noticeAdmissions;
 			const userDrivenAdmissions = admissions > noticeAdmissions;
-			if (
-				!decision.shouldContinue ||
-				this._sessionInputAbortEpoch !== beforeGates.abortEpoch ||
-				userDrivenAdmissions
-			) {
+			if (this._sessionInputAbortEpoch !== beforeGates.abortEpoch || userDrivenAdmissions) {
+				this._clearAutonomousContinuationAwait();
+				return;
+			}
+			this._autonomousState.gateAttempts = gateState.gateAttempts;
+			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
+			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
+			if (!decision.shouldContinue) {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
@@ -3498,6 +3503,8 @@ export class AgentSession {
 			this._heldAutonomousTurns.add(message);
 			this._admitOwedAutonomousContinuation(message);
 		} catch (error) {
+			// Another turn can have counted since the snapshot.
+			if (this._autonomousHold !== hold) return;
 			// Admission can race a new pause; roll back so the retry re-counts.
 			this._restoreAutonomousRuntimeSnapshot(snapshot);
 			// The gate decided to continue. A new hold lets a wait try again after the pause.
@@ -3576,6 +3583,7 @@ export class AgentSession {
 
 	private _clearAutonomousContinuationAwait(): void {
 		this._autonomousContinuationAwaitsRlmWork = false;
+		this._autonomousHold = undefined;
 		this._disarmAutonomousSubagentKeepAlive();
 	}
 

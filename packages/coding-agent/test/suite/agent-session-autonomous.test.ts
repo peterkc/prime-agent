@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -1422,8 +1424,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				autonomous: {
 					enabled: true,
 					maxContinuations: 1,
-					// The outdated attempt counts too, so leave a retry for the newer hold.
-					gates: { maxRetries: 2, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
+					gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
 				},
 			});
 			const first = await createHarness({ rlmDepth: 1 });
@@ -1477,6 +1478,167 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 					"Continued.",
 				]);
 			} finally {
+				returnDecision.resolve();
+				gate.mockRestore();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#698 a newer hold runs its own gate after an outdated one failed in a Git workspace", async () => {
+		const gateRunning = createDeferred();
+		const oldGateEnded = createDeferred();
+		const sockets: Socket[] = [];
+		const server = createServer((socket) => {
+			sockets.push(socket);
+			socket.on("error", () => {});
+			socket.once("close", () => oldGateEnded.resolve());
+			gateRunning.resolve();
+		});
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const { port } = server.address() as AddressInfo;
+		// The old gate connects, waits until the socket ends and then fails.
+		const script =
+			`if(require('fs').existsSync('fixed'))process.exit(0);` +
+			`require('net').connect(${port},'127.0.0.1').on('end',()=>process.exit(1)).resume()`;
+		const parent = await createHarness({
+			autonomous: {
+				enabled: true,
+				maxContinuations: 2,
+				gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "${script}"`] },
+			},
+		});
+		const first = await createHarness({ rlmDepth: 1 });
+		const second = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, first, second);
+		initGitRepo(parent.tempDir, { commitFile: "src.rs" });
+		parent.session.registerRlmChildSession("first", first.session);
+		parent.session.registerRlmChildSession("second", second.session);
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the first child."),
+			fauxAssistantMessage("Waiting for the second child."),
+			fauxAssistantMessage("Unwanted turn."),
+		]);
+		try {
+			const firstTurn = startRetainedTurn(first);
+			await firstTurn.started;
+			await parent.session.promptAndWait("Check the first child.");
+			await firstTurn.finish();
+			parent.session.resumeQueuedWork();
+			await gateRunning.promise;
+			const secondTurn = startRetainedTurn(second);
+			await secondTurn.started;
+			await parent.session.promptAndWait("Check the second child.");
+			writeFileSync(join(parent.tempDir, "fixed"), "yes");
+			await secondTurn.finish();
+			for (const socket of sockets) socket.end();
+			await oldGateEnded.promise;
+			parent.session.resumeQueuedWork();
+			await parent.session.waitForRlmQuiescence();
+
+			expect(parent.session.getAutonomousStatus()).toMatchObject({
+				continuationsUsed: 0,
+				lastGateFailure: undefined,
+			});
+			expect(sockets).toHaveLength(1);
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the first child.", "Waiting for the second child."]);
+		} finally {
+			for (const socket of sockets) socket.destroy();
+			server.close();
+		}
+	});
+
+	it("peterkc/prime-agent#698 a gate that fails after /autonomous on leaves the reset retry count alone", async () => {
+		const parent = await createHarness({
+			autonomous: {
+				enabled: true,
+				gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
+			},
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("child", child.session);
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return decide(...args);
+		});
+		parent.setResponses([fauxAssistantMessage("Waiting for the child."), fauxAssistantMessage("Unwanted turn.")]);
+		try {
+			const childTurn = startRetainedTurn(child);
+			await childTurn.started;
+			await parent.session.promptAndWait("Check the child.");
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+			await parent.session.prompt("/autonomous on");
+			returnDecision.resolve();
+			await gate.mock.results[0]!.value;
+			await setImmediate();
+			await parent.session.waitForIdle();
+			expect(Object.keys(parent.session.getAutonomousStatus().gateAttempts)).toEqual([]);
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child."]);
+		} finally {
+			returnDecision.resolve();
+			gate.mockRestore();
+		}
+	});
+
+	it.each(["decides to continue", "is aborted"])(
+		"peterkc/prime-agent#698 an old gate that %s changes nothing after a later turn cleared its hold",
+		async (oldGate) => {
+			const parent = await createHarness({ autonomous: { enabled: true, maxContinuations: 1 } });
+			const child = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, child);
+			parent.session.registerRlmChildSession("child", child.session);
+			const answering = createDeferred();
+			const answer = createDeferred();
+			const deciding = createDeferred();
+			const returnDecision = createDeferred();
+			const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async () => {
+				deciding.resolve();
+				await returnDecision.promise;
+				if (oldGate === "is aborted") return Promise.reject(new DOMException("Aborted", "AbortError"));
+				return { shouldContinue: true, reason: "missing_terminal_evidence" };
+			});
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the child."),
+				async () => {
+					answering.resolve();
+					await answer.promise;
+					return fauxAssistantMessage("Nothing left to wait for.");
+				},
+				fauxAssistantMessage("Continued once."),
+				fauxAssistantMessage("Unwanted turn."),
+			]);
+			try {
+				const childTurn = startRetainedTurn(child);
+				await childTurn.started;
+				await parent.session.promptAndWait("Check the child.");
+				// This turn is admitted before the gate starts, so the gate sees no new input.
+				const later = parent.session.promptAndWait("Continue without the child.");
+				await answering.promise;
+				await childTurn.finish();
+				parent.session.resumeQueuedWork();
+				await deciding.promise;
+				answer.resolve();
+				await later;
+				returnDecision.resolve();
+				await Promise.allSettled([gate.mock.results[0]!.value]);
+				await setImmediate();
+				await parent.session.waitForIdle();
+
+				expect(getAssistantTexts(parent)).toEqual([
+					"Waiting for the child.",
+					"Nothing left to wait for.",
+					"Continued once.",
+				]);
+				expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(1);
+			} finally {
+				answer.resolve();
 				returnDecision.resolve();
 				gate.mockRestore();
 			}
@@ -1550,7 +1712,16 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	});
 
 	it("peterkc/prime-agent#698 does not run an old decision while the child of a newer hold works", async () => {
-		const parent = await createHarness({ autonomous: { enabled: true, maxContinuations: 1 } });
+		const parent = await createHarness({
+			autonomous: {
+				enabled: true,
+				maxContinuations: 1,
+				gates: {
+					maxRetries: 1,
+					commands: [`"${process.execPath}" -e "process.exit(0)"`, `"${process.execPath}" -e "process.exit(1)"`],
+				},
+			},
+		});
 		const first = await createHarness({ rlmDepth: 1 });
 		const second = await createHarness({ rlmDepth: 1 });
 		harnesses.push(parent, first, second);
@@ -1598,6 +1769,9 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await setImmediate();
 			await parent.session.waitForIdle();
 			expect(getUserTexts(parent)).toEqual(["Check the first child.", "Check the second child."]);
+			// Neither the command that passed nor the one that failed counts.
+			expect(parent.session.getAutonomousStatus().lastGateFailure).toBeUndefined();
+			expect(Object.keys(parent.session.getAutonomousStatus().gateAttempts)).toEqual([]);
 
 			await secondTurn.finish();
 			parent.session.resumeQueuedWork();

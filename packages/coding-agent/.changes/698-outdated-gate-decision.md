@@ -1,1 +1,1 @@
-- Fixed an outdated quality-gate decision dropping a newer held autonomous continuation, which could end a run before its last turn ([#698](https://github.com/peterkc/prime-agent/issues/698)).
+- Fixed an outdated quality gate affecting a newer held autonomous continuation, which could end a run before its last turn. The result of an outdated gate no longer counts ([#698](https://github.com/peterkc/prime-agent/issues/698)).
