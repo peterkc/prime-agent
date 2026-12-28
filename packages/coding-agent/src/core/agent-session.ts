@@ -3360,8 +3360,6 @@ export class AgentSession {
 			// Keep an earlier hold: its keep-alive still watches the running subagents.
 			return false;
 		}
-		// The publication of this turn, which also records this, can come later.
-		this._lastTurnFailed = false;
 		// The caller decides this turn now, so a hold from an earlier turn is no longer owed.
 		if (
 			autonomousLimitReason(this._autonomousState) ||
@@ -3398,7 +3396,7 @@ export class AgentSession {
 	}
 
 	/** Deliver the owed continuation once descendant work settles. */
-	private _maybeResumeAutonomousContinuationAfterRlmWork(): void {
+	private _maybeResumeAutonomousContinuationAfterRlmWork(turnEnded = false): void {
 		if (!this._autonomousContinuationAwaitsRlmWork) return;
 		if (
 			this._disposed ||
@@ -3417,7 +3415,7 @@ export class AgentSession {
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		if (this._autonomousContinuationResumeTask) return;
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
-		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
+		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation(turnEnded).finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
 			// A newer hold can settle, or a refusing pause can end, while this attempt is still running.
 			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch)
@@ -3431,7 +3429,7 @@ export class AgentSession {
 	 * at delivery like a goal continuation; a failed admission rolls the count
 	 * back and keeps the deferral for the pause-release retry.
 	 */
-	private async _resumeOwedAutonomousContinuation(): Promise<void> {
+	private async _resumeOwedAutonomousContinuation(turnEnded: boolean): Promise<void> {
 		let beforeCounting: AutonomousRuntimeSnapshot | undefined;
 		const beforeGates = {
 			abortEpoch: this._sessionInputAbortEpoch,
@@ -3443,9 +3441,9 @@ export class AgentSession {
 			// either way the session's last assistant turn decides the gate run.
 			const lastAssistantMessage =
 				this._lastAssistantMessage ?? this._findLastAssistantInMessages(this.agent.state.messages);
-			// A recovery or a retry took the failed turn out of the transcript. An older reply must not decide.
-			if (this._lastTurnFailed && !isFailedTurn(lastAssistantMessage)) {
-				this._autonomousResumeAtTurnEnd = true;
+			// A recovery or a retry takes the failed turn out of the transcript. An older reply must not decide.
+			if (this._lastTurnFailed || isFailedTurn(lastAssistantMessage)) {
+				this._settleHoldAfterFailedTurn(turnEnded);
 				return;
 			}
 			if (!lastAssistantMessage) {
@@ -3505,7 +3503,7 @@ export class AgentSession {
 			// The transcript has a finished turn before its publication.
 			const last = this._findLastAssistantInMessages(this.agent.state.messages);
 			if (decision.shouldContinue && (this._lastTurnFailed || isFailedTurn(last))) {
-				this._autonomousResumeAtTurnEnd = true;
+				this._settleHoldAfterFailedTurn(false);
 				return;
 			}
 			beforeCounting = this._snapshotAutonomousRuntimeState();
@@ -3528,6 +3526,12 @@ export class AgentSession {
 			// The gate decided to continue. A new hold lets a wait try again after the pause.
 			if (error instanceof SessionInputAdmissionPausedError) this._continuationHoldEpoch++;
 		}
+	}
+
+	/** A failure that can still recover keeps the hold until the turn ends. A final one ends it. */
+	private _settleHoldAfterFailedTurn(turnEnded: boolean): void {
+		if (!turnEnded && this._hasActiveTurnLifecycle) this._autonomousResumeAtTurnEnd = true;
+		else this._clearAutonomousContinuationAwait();
 	}
 
 	/** Admit an already-built owed continuation behind pending notices. */
@@ -4953,6 +4957,8 @@ export class AgentSession {
 		context: GetContinuationMessagesContext,
 		signal?: AbortSignal,
 	): Promise<AgentMessage[]> {
+		// A failed turn does not get here. The publication of this turn, which also records this, can come later.
+		this._lastTurnFailed = false;
 		if (this.queuedActionCount > 0 || this._goalBlocksTools()) return [];
 		const arrivalEpoch = this._sessionInputArrivalEpoch;
 		if (canContinueGoal(this._goalState) && this._meshFollowUpPending) {
@@ -5546,9 +5552,9 @@ export class AgentSession {
 					}
 				}
 			}
-			if (this._autonomousResumeAtTurnEnd) {
+			if (this._autonomousResumeAtTurnEnd && compaction !== "retry") {
 				this._autonomousResumeAtTurnEnd = false;
-				this._maybeResumeAutonomousContinuationAfterRlmWork();
+				this._maybeResumeAutonomousContinuationAfterRlmWork(true);
 			}
 		}
 	}
@@ -8740,6 +8746,10 @@ export class AgentSession {
 					// decision and may carry images the session model cannot serve.
 					this.agent.modelOverride = this._imageModelOverrideForTurns(turns, preparedMessages);
 					this._agentStartContinues = false;
+					// The retry or recovery that a refused resume waited for never ran, so the failure was final.
+					if (this._autonomousResumeAtTurnEnd && !this._postCompactionContinuationScheduled) {
+						this._clearAutonomousContinuationAwait();
+					}
 					return turns.some((action) => action.suppressAutonomousContinuation)
 						? this._runWithAutonomousContinuationSuppressed(() => this.agent.prompt(preparedMessages))
 						: this.agent.prompt(preparedMessages);
