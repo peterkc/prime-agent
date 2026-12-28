@@ -279,6 +279,8 @@ const refusedLoops = {
 	"do without braces": "do await tick(); while (busy());",
 	"for-await inside": "while (busy()) for await (const y of ys) use(y);",
 	"await using inside": "while (busy()) {\n\tawait using lock = take();\n}",
+	"loop inside an allowed loop":
+		"// test-policy: allow await-loop -- the outer loop ends after three\nwhile (busy()) {\n\twhile (queue.length) await tick();\n}",
 };
 
 const allowedLoops = {
@@ -286,6 +288,7 @@ const allowedLoops = {
 	"allow comment on do with await in its condition":
 		"// test-policy: allow await-loop -- the fixture ends after three\ndo {\n\tcount += 1;\n} while (await busy());",
 	"counted loop": "for (let i = 0; i < 3; i += 1) await tick();",
+	"for-of and const inside, no await": "while (busy()) {\n\tfor (const x of xs) use(x);\n\tconst y = take();\n}",
 	"for-of loops": "for (const x of xs) await x;\nfor await (const y of ys) use(y);",
 	"await after the loop, no semicolon": "while (queue.length) queue.pop()\nawait tick()",
 	"regex with a brace": "while (queue.length) /[{(]/.test(queue.pop())\nawait tick()",
