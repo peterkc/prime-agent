@@ -20,7 +20,6 @@ type FakeAssistantMessage = { role: "assistant"; stopReason: string };
 type FakeSession = {
 	_autonomousState: AutonomousRuntimeState;
 	_autonomousContinuationAwaitsRlmWork: boolean;
-	_continuationHoldEpoch: number;
 	_autonomousSubagentKeepAliveTimer: ReturnType<typeof setTimeout> | undefined;
 	_autonomousContinuationResumeTask: Promise<void> | undefined;
 	_heldAutonomousTurns: WeakSet<object>;
@@ -80,7 +79,6 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 	const session: FakeSession = {
 		_autonomousState: createAutonomousRuntimeState({ enabled: true, maxContinuations: 5 }),
 		_autonomousContinuationAwaitsRlmWork: false,
-		_continuationHoldEpoch: 0,
 		_autonomousSubagentKeepAliveTimer: undefined,
 		_autonomousContinuationResumeTask: undefined,
 		_heldAutonomousTurns: new WeakSet(),

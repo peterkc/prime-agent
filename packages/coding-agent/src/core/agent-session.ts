@@ -1944,6 +1944,8 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
+	// The last autonomous hold. The hold epoch also counts goal holds and refusals, so it cannot tell a newer hold.
+	private _autonomousHold: object | undefined = undefined;
 	private _heldAutonomousTurns = new WeakSet<AgentMessage>();
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
@@ -3373,6 +3375,7 @@ export class AgentSession {
 		}
 		this._autonomousContinuationAwaitsRlmWork = true;
 		this._continuationHoldEpoch++;
+		this._autonomousHold = {};
 		this._armAutonomousSubagentKeepAlive();
 		return true;
 	}
@@ -3412,10 +3415,11 @@ export class AgentSession {
 		if (this._sessionInputAdmissionPauses.size > 0 || this._sessionInputPumpSuspended) return;
 		if (this._autonomousContinuationResumeTask) return;
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
+		const hold = this._autonomousHold;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
 			// The work of a newer hold can settle while this attempt still runs.
-			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) {
+			if (this._autonomousHold !== hold) {
 				this._maybeResumeAutonomousContinuationAfterRlmWork();
 			}
 		});
@@ -3428,6 +3432,7 @@ export class AgentSession {
 	 * back and keeps the deferral for the pause-release retry.
 	 */
 	private async _resumeOwedAutonomousContinuation(): Promise<void> {
+		const hold = this._autonomousHold;
 		const snapshot = this._snapshotAutonomousRuntimeState();
 		const beforeGates = {
 			abortEpoch: this._sessionInputAbortEpoch,
@@ -3452,8 +3457,9 @@ export class AgentSession {
 				return;
 			}
 			// Configured quality gates decide whether the run is already done.
-			// The decision runs before any accounting is written so a stale
-			// drop never spends a continuation or clobbers a user reset.
+			// The decision runs before the continuation is counted, so a stale
+			// drop never spends one or clobbers a user reset. The gate itself
+			// has already changed its retry count.
 			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
@@ -3468,7 +3474,7 @@ export class AgentSession {
 				return;
 			}
 			// This decision is outdated. The newer hold gets its own.
-			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) return;
+			if (this._autonomousHold !== hold) return;
 			// Re-validate after the gate await: an abort or any user-driven
 			// admission (finished or queued) must not be bypassed by a stale
 			// continuation. Sibling terminal notices are the exception: this

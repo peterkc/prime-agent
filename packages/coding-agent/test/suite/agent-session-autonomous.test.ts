@@ -1483,6 +1483,72 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		},
 	);
 
+	it("peterkc/prime-agent#698 a goal hold does not replace the hold of a running gate", async () => {
+		const parent = await createHarness({
+			persistSession: true,
+			autonomous: { enabled: true, maxContinuations: 3 },
+		});
+		const first = await createHarness({ rlmDepth: 1 });
+		const second = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, first, second);
+		parent.session.registerRlmChildSession("first", first.session);
+		parent.session.registerRlmChildSession("second", second.session);
+		const deciding = createDeferred();
+		const passGate = createDeferred();
+		const goalSettled = createDeferred();
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async () => {
+			deciding.resolve();
+			await passGate.promise;
+			return { shouldContinue: false, reason: "not_needed" };
+		});
+		const contract = { criteria: [{ id: "file", kind: "artifact", path: "result" }], exclusions: [], stopAndAsk: [] };
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the first child."),
+			fauxAssistantMessage(JSON.stringify(contract)),
+			() => {
+				parent.session.setMeshFollowUpPending(true);
+				return fauxAssistantMessage("Started the goal.");
+			},
+			fauxAssistantMessage("Unwanted turn."),
+		]);
+		try {
+			const firstTurn = startRetainedTurn(first);
+			await firstTurn.started;
+			await parent.session.promptAndWait("Check the first child.");
+			await firstTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+
+			// The goal waits for a message, then for the second child, and is paused.
+			const secondTurn = startRetainedTurn(second);
+			await secondTurn.started;
+			await parent.session.promptFromGoalEditor("/goal Make the result", undefined, {
+				editor: async () =>
+					JSON.stringify({ objective: "Make the result", doneCondition: "result exists", maxTurns: 3 }),
+				confirm: async () => true,
+				notify: () => {},
+				settled: goalSettled.resolve,
+			});
+			await goalSettled.promise;
+			await parent.session.waitForIdle();
+			parent.session.setMeshFollowUpPending(false);
+			await parent.session.waitForIdle();
+			await setImmediate();
+			await parent.session.promptFromGoalEditor("/goal pause");
+			await secondTurn.finish();
+
+			passGate.resolve();
+			await gate.mock.results[0]!.value;
+			await setImmediate();
+			await parent.session.waitForIdle();
+			expect(gate).toHaveBeenCalledTimes(1);
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the first child.", "Started the goal."]);
+		} finally {
+			passGate.resolve();
+			gate.mockRestore();
+		}
+	});
+
 	it("peterkc/prime-agent#698 does not run an old decision while the child of a newer hold works", async () => {
 		const parent = await createHarness({ autonomous: { enabled: true, maxContinuations: 1 } });
 		const first = await createHarness({ rlmDepth: 1 });
