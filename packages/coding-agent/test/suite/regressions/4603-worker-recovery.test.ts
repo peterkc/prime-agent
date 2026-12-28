@@ -912,7 +912,7 @@ describe("ENG-4603 worker recovery convergence", () => {
 	it("rejects stale commands at worker receipt and before public journal insertion", async () => {
 		if (process.platform === "win32") return;
 		const workerPaths = await createPaths();
-		const workerSocketPath = join(workerPaths.agentDir, "worker-command.sock");
+		const workerSocketPath = join(workerPaths.socketTmpDir, "worker-command.sock");
 		const token = "eng-4603-token";
 		const psCountPath = join(workerPaths.agentDir, "ps-count");
 		const workerEnvironment: NodeJS.ProcessEnv = {};
