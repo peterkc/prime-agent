@@ -1166,7 +1166,10 @@ describe("native launch worker", () => {
 		},
 	);
 
-	it("saves the requested effort when the saved model has no credentials", async () => {
+	it.each([
+		{ join: "no effort", thinking: undefined, expected: "high" },
+		{ join: "the clamped effort", thinking: "off", expected: "off" },
+	] as const)("saves the requested effort without model credentials, then a join with $join", async (row) => {
 		await f.startModel();
 		const modelPath = join(f.agent, "models.json");
 		const models = JSON.parse(readFileSync(modelPath, "utf8"));
@@ -1184,6 +1187,8 @@ describe("native launch worker", () => {
 		try {
 			expect(fallback.session.model).toMatchObject({ provider: "local", id: "echo" });
 			expect(fallback.session.thinkingLevel).toBe("off");
+			await fallback.applyLaunchOptions({ cwd: f.dir, target, thinking: row.thinking });
+			expect(fallback.session.thinkingLevel).toBe("off");
 		} finally {
 			await fallback.close("restart");
 		}
@@ -1192,7 +1197,7 @@ describe("native launch worker", () => {
 		const restored = await (await launchFixture()).open({ mode: "reopen", launch: { cwd: f.dir, target } });
 		try {
 			expect(restored.session.model).toMatchObject({ provider: "gone", id: "other" });
-			expect(restored.session.thinkingLevel).toBe("high");
+			expect(restored.session.thinkingLevel).toBe(row.expected);
 		} finally {
 			await restored.close("restart");
 		}

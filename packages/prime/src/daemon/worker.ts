@@ -264,6 +264,12 @@ function launchModel({ provider, model, thinking }: LaunchOptions, modelRuntime:
 	return { ...resolved, thinkingLevel: thinking ?? resolved.thinkingLevel };
 }
 
+/** Save an explicit choice even if the current model clamps it, so a later model can use it. */
+function saveRequestedEffort(sessionManager: SessionManager, level: string) {
+	const saved = sessionManager.getBranch().findLast((entry) => entry.type === "thinking_level_change");
+	if (saved?.thinkingLevel !== level) sessionManager.appendThinkingLevelChange(level);
+}
+
 export async function openHostedSession(options: HostedSessionOptions & HostedOpenMode) {
 	const {
 		descriptor,
@@ -538,17 +544,14 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		);
 		runtime = hostedRuntime;
 		if (restoreEmptySession && requestedModel) {
-			const branch = sessionManager.getBranch();
 			if (requestedModel.model) {
 				const { provider, id } = requestedModel.model;
+				const branch = sessionManager.getBranch();
 				const saved = getBranchSelection(branch, (provider, id) => modelRuntime.getModel(provider, id));
 				if (saved?.provider !== provider || saved.modelId !== id) sessionManager.appendModelChange(provider, id);
 			}
-			if (requestedModel.thinkingLevel !== undefined) {
-				const saved = branch.findLast((entry) => entry.type === "thinking_level_change");
-				if (saved?.thinkingLevel !== requestedModel.thinkingLevel)
-					sessionManager.appendThinkingLevelChange(requestedModel.thinkingLevel);
-			}
+			if (requestedModel.thinkingLevel !== undefined)
+				saveRequestedEffort(sessionManager, requestedModel.thinkingLevel);
 		}
 		if ((mode !== "reopen" || launch) && name && session.sessionName !== name) {
 			session.setSessionName(name);
@@ -720,7 +723,10 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				return;
 			}
 			if (model) await session.setModel(model);
-			if (thinkingLevel !== undefined) session.setThinkingLevel(thinkingLevel);
+			if (thinkingLevel !== undefined) {
+				session.setThinkingLevel(thinkingLevel);
+				saveRequestedEffort(sessionManager, thinkingLevel);
+			}
 			if (name && name !== session.sessionName) await rename(name);
 			return { trusted, ...(warning && { warning }) };
 		}
