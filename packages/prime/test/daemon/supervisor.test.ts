@@ -28,7 +28,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import * as cotal from "../../src/daemon/cotal.ts";
 import { readSessionHeader } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
@@ -51,6 +51,7 @@ import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts"
 import { supervise } from "../../src/daemon/supervisor.ts";
 import type { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
 import { serveWorker, serveWorkerIpc } from "../../src/daemon/worker.ts";
+import * as processIdentity from "../../src/orphan-process-journal.ts";
 import { attachWireWindow, nextWireWindow, whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
@@ -3442,6 +3443,10 @@ it.each([
 	{ outcome: "survives KILL", signals: ["SIGTERM", "SIGKILL"] },
 	{ outcome: "reports a refused open and exits after KILL", signals: ["SIGTERM", "SIGKILL"] },
 ] as const)("#682: stops an answered worker that $outcome", async ({ outcome, signals }) => {
+	const startId = vi.spyOn(processIdentity, "getProcessStartId").mockReturnValue("ps:fixture");
+	onTestFinished(() => {
+		startId.mockRestore();
+	});
 	const refusesOpen = outcome === "reports a refused open and exits after KILL";
 	const openError = { code: "unknown_model", message: "Fixture refused open" };
 	const child = childFor((worker, r) => {
