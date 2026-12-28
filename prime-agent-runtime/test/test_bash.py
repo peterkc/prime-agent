@@ -196,7 +196,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 handle = bash('echo "$NO_COLOR $TERM"')
                 result = await handle
                 # The inactive record lands slightly after finalize, once the group exits.
-                records = await _poll_journal(journal, count=2)
+                records = await _poll_journal(journal, handle.pid, count=2)
             self.assertEqual(result.exit_code, 0)
             lines = result.output.splitlines()
             self.assertEqual(lines[0], "prefixed")
@@ -225,11 +225,21 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("fg", result.output)
                 # The shell stays alive as group leader, anchoring its background job.
                 os.killpg(handle.pid, 0)
-                records = await _poll_journal(journal, count=1)
+                records = await _poll_journal(journal, handle.pid, count=1)
                 self.assertTrue(records[-1]["active"])
                 handle.kill(signal.SIGKILL)
-                records = await _poll_journal(journal, count=2)
+                records = await _poll_journal(journal, handle.pid, count=2)
             self.assertFalse(records[-1]["active"])
+
+    async def test_journal_wait_ignores_records_of_other_shells(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = os.path.join(tmp, "journal.jsonl")
+            with open(journal, "w") as f:
+                for record in ({"pid": 1, "active": False}, {"pid": 2, "active": True}):
+                    f.write(json.dumps(record) + "\n")
+            # Shell 2 is still active: the wait must not count shell 1 as its end.
+            records = await _poll_journal(journal, 2, count=2, timeout=0.1)
+            self.assertEqual(records, [{"pid": 2, "active": True}])
 
     async def test_early_shell_exit_returns_and_kills_group(self):
         handle = bash("sleep 30 & exit 7")
@@ -255,7 +265,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(0.05)
                 handle.kill(signal.SIGTERM)
-                records = await _poll_journal(journal, count=2, timeout=10)
+                records = await _poll_journal(journal, handle.pid, count=2, timeout=10)
             self.assertFalse(records[-1]["active"])
             await _poll_group_dead(handle.pid)
 
@@ -722,7 +732,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                                         if handle._reaped:
                                             break
                                         await asyncio.sleep(0.05)
-            active = [r for r in await _poll_journal(journal, count=1) if r["active"]]
+            active = [r for r in await _poll_journal(journal, handle.pid, count=1) if r["active"]]
             self.assertEqual(len(active), 1)
             self.assertIn("processStartId", active[0])
 
@@ -1214,12 +1224,12 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             ):
                 handle = bash("sleep 30")
                 try:
-                    records = await _poll_journal(journal, count=1)
+                    records = await _poll_journal(journal, handle.pid, count=1)
                     self.assertTrue(records[-1]["active"])
                     with mock.patch.object(bash_module, "_signal_group", return_value=False):
                         bash_module._kill_live_handles()
                     await asyncio.sleep(0.2)  # give any (wrong) inactive write time to land
-                    records = await _poll_journal(journal, count=1)
+                    records = await _poll_journal(journal, handle.pid, count=1)
                     self.assertEqual(len(records), 1)
                     self.assertTrue(records[-1]["active"])
                 finally:
@@ -1353,12 +1363,13 @@ async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
     raise AssertionError(f"process group {pgid} still alive after {timeout}s")
 
 
-async def _poll_journal(path: str, count: int, timeout: float = 2.0) -> list[dict]:
+async def _poll_journal(path: str, pid: int, count: int, timeout: float = 2.0) -> list[dict]:
+    # A shell from an earlier test can still write its inactive record here, so count only this pid.
     deadline = asyncio.get_running_loop().time() + timeout
     records: list[dict] = []
     while asyncio.get_running_loop().time() < deadline:
         with open(path) as f:
-            records = [json.loads(line) for line in f if line.strip()]
+            records = [r for r in map(json.loads, filter(str.strip, f)) if r["pid"] == pid]
         if len(records) >= count:
             return records
         await asyncio.sleep(0.05)
