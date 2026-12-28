@@ -5064,7 +5064,7 @@ export class AgentSession {
 		const retry = this._turnRetry;
 		this._turnRetry = undefined;
 		this._goalTurn = retry ?? undefined;
-		if (retry !== undefined || this._rlmDepth !== 0 || !this._includeGoals) return;
+		if (retry !== undefined || !this._includeGoals) return;
 		const admission = startGoalTurn(this._goalWithAccountedWallClock(), this._goalBranchVersion);
 		if (!admission) return;
 		try {
@@ -14644,7 +14644,7 @@ export class AgentSession {
 
 	/** True while a wait may resume the held goal. The flag can stay set after the goal reached its limit. */
 	private _owesGoalContinuation(): boolean {
-		// Goal turns of subagents are not counted (peterkc/prime-agent#696), so a wait must not start them.
+		// Shared waits, such as a parent waiting for a subagent, must not start more turns of a subagent's goal.
 		return this._goalContinuationAwaitsRlmWork && this._rlmDepth === 0 && canContinueGoal(this._goalState);
 	}
 
