@@ -1,8 +1,11 @@
 import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fauxProvider } from "@earendil-works/pi-ai";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -49,6 +52,69 @@ describe("createAgentSession session manager defaults", () => {
 		expect(sessionFile?.startsWith(`${expectedSessionDir}/`)).toBe(true);
 
 		session.dispose();
+	});
+
+	describe.each(["default", "saved session"] as const)("the %s names an extension model", (source) => {
+		it.each([
+			["is signed in", "named"],
+			["is not signed in", "other"],
+			["fails its check", "other"],
+		] as const)("a provider that %s opens the %s model while a refresh is pending", async (auth, expected) => {
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const pending: Promise<unknown>[] = [];
+			const modelRuntime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory({ anthropic: { type: "api_key", key: "test-key" } }),
+				modelsPath: null,
+				allowModelNetwork: false,
+			});
+			const { provider } = fauxProvider({ provider: "extension" });
+			const named = provider.getModels()[0]!;
+			let checks = 0;
+			provider.auth.apiKey!.check = async () => {
+				if (checks++ === 0) {
+					started.resolve();
+					await release.promise;
+				}
+				if (auth === "fails its check") throw new Error("fixture auth failed");
+				return auth === "is signed in" ? { type: "api_key", source: "fixture" } : undefined;
+			};
+			const refresh = modelRuntime.refresh.bind(modelRuntime);
+			vi.spyOn(modelRuntime, "refresh").mockImplementation((options) => {
+				const pass = refresh(options);
+				pending.push(pass);
+				return pass;
+			});
+			modelRuntime.registerNativeProvider(provider);
+			await started.promise;
+			expect(modelRuntime.hasConfiguredAuth("extension")).toBe(false);
+			const sessionManager = SessionManager.inMemory(cwd);
+			if (source === "saved session") {
+				sessionManager.appendModelChange("extension", named.id);
+				sessionManager.appendMessage({ role: "user", content: "earlier prompt", timestamp: 0 });
+			}
+			const settings = source === "default" ? { defaultProvider: "extension", defaultModel: named.id } : {};
+			try {
+				const { session, modelFallbackMessage } = await createAgentSession({
+					cwd,
+					agentDir,
+					modelRuntime,
+					sessionManager,
+					settingsManager: SettingsManager.inMemory(settings),
+				});
+				try {
+					expect(session.model?.provider).toBe(expected === "named" ? "extension" : "anthropic");
+					if (source === "saved session" && expected === "other")
+						expect(modelFallbackMessage).toContain(`Could not restore model extension/${named.id}`);
+					else expect(modelFallbackMessage).toBeUndefined();
+				} finally {
+					session.dispose();
+				}
+			} finally {
+				release.resolve();
+				await Promise.allSettled(pending);
+			}
+		});
 	});
 
 	it("honors a flat session directory override without moving the agent folder", async () => {

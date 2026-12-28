@@ -1358,3 +1358,20 @@ still needed, including wiring covered by another entry.
   (`resolveStartupModelScope`), per-call availability results under overlap
   (`ModelRuntime.getAvailable()`), or global-only settings reads
   (`SettingsManager.readGlobalSettings`).
+
+## Startup keeps a signed-in extension provider's model
+
+- **Files:**
+  - `packages/coding-agent/src/core/model-resolver.ts`
+  - `packages/coding-agent/src/core/sdk.ts`
+  - `packages/coding-agent/test/model-resolver.test.ts`
+  - `packages/coding-agent/test/sdk-session-manager.test.ts`
+- **Reason:** Registering an extension provider starts a background refresh. It
+  can supersede the refresh that startup awaits and leave the availability
+  snapshot without that provider. Startup then silently opened another model
+  instead of the saved default or the saved session's model. When the snapshot
+  lacks the provider, startup now asks it directly, as prompt admission already
+  does, and never waits for the background refresh.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when pi keeps the named model of a signed-in
+  extension provider while a newer refresh is pending.
