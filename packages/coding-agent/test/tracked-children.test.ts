@@ -1,7 +1,12 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { spawnHidden } from "../src/utils/child-process.js";
+import { createAutonomousRuntimeState, refreshAutonomousQualityGates } from "../src/core/autonomous.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
+import { createLocalBashOperations } from "../src/core/tools/bash.js";
+import * as processes from "../src/utils/child-process.js";
 import {
 	killDetachedChild,
 	killTrackedDetachedChildren,
@@ -25,7 +30,19 @@ function fakeChild(): ChildProcess {
 	return Object.assign(new ChildProcess(), { pid: PID });
 }
 
+/** Real callers. Each limits its command to 10 ms, so a test can also let it time out. */
+const callers = {
+	"bash tool": (signal: AbortSignal) =>
+		createLocalBashOperations().exec("held", tmpdir(), { onData: () => {}, signal, timeout: 0.01 }),
+	"quality gate": (signal: AbortSignal) =>
+		refreshAutonomousQualityGates(
+			createAutonomousRuntimeState({ enabled: true, gates: { commands: ["held"], timeoutMs: 10 } }),
+			{ cwd: tmpdir(), signal },
+		),
+};
+
 afterEach(() => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	killTrackedDetachedChildren();
 });
@@ -69,12 +86,51 @@ describe("tracked detached children", () => {
 		expect(sent).toEqual([-PID]);
 	});
 
+	it.each([
+		["bash tool", "abort"],
+		["bash tool", "timeout"],
+		["quality gate", "abort"],
+		["quality gate", "timeout"],
+	] as const)(
+		"peterkc/prime-agent#291 %s sends no signal on %s once its command's group is gone",
+		async (caller, stop) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const groups = new Set<number>();
+			const sent: number[] = [];
+			fakeKill(groups, sent);
+			const started = createDeferred<ChildProcess>();
+			vi.spyOn(processes, "spawnHidden").mockImplementation((command) => {
+				const child = Object.assign(fakeChild(), { stdout: new PassThrough(), stderr: new PassThrough() });
+				const endOutput = () => [child.stdout, child.stderr].map((stream) => stream.end());
+				const git = command === "git";
+				// The gate first asks git for the state of the folder. That fails here.
+				queueMicrotask(() => (git ? [endOutput(), child.emit("exit", 1)] : started.resolve(child)));
+				return child;
+			});
+			const controller = new AbortController();
+			const run = Promise.allSettled([callers[caller](controller.signal)]);
+
+			// The command exits, a process outside its group holds the output, and another group gets the number.
+			const child = await started.promise;
+			child.emit("exit", 0);
+			groups.add(PID);
+			const stops = { abort: () => controller.abort(), timeout: () => vi.advanceTimersByTime(10) };
+			stops[stop]();
+			expect(sent).toEqual([]);
+
+			groups.clear();
+			child.stdout!.emit("end");
+			child.stderr!.emit("end");
+			await run;
+		},
+	);
+
 	// test-policy: allow conditional-or-disabled-test -- Windows has no process groups.
 	it.skipIf(process.platform === "win32")(
 		"peterkc/prime-agent#291 a shutdown still kills a group member after its leader exited",
 		async () => {
-			// The background sleep holds the output pipe, so "close" comes only after its end.
-			const child = spawnHidden("/bin/sh", ["-c", "sleep 600 & exit 0"], {
+			// The background sleep holds the output pipe, so "close" comes only after its end. It outlasts the test timeout.
+			const child = processes.spawnHidden("/bin/sh", ["-c", "sleep 40 & exit 0"], {
 				detached: true,
 				stdio: ["ignore", "pipe", "ignore"],
 			});
@@ -82,9 +138,9 @@ describe("tracked detached children", () => {
 			trackDetachedChild(child);
 			await once(child, "exit");
 
+			expect(processes.processGroupHasLiveMember(child.pid!)).toBe(true);
 			killTrackedDetachedChildren();
-			await closed;
-			expect(() => process.kill(-child.pid!, 0)).toThrow("ESRCH");
+			expect(await closed).toEqual([0, null]);
 		},
 	);
 });

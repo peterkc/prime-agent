@@ -1,1 +1,1 @@
-- Fixed a shutdown, timeout or cancelled command being able to kill an unrelated process that had reused the process number of an already finished command ([#291](https://github.com/peterkc/prime-agent/issues/291)).
+- A shutdown, timeout or cancelled command no longer signals the process number of a finished command once its process group was found gone at its exit, and no longer falls back to the bare process number when the group cannot be signaled. The number may belong to another process by then ([#291](https://github.com/peterkc/prime-agent/issues/291)).

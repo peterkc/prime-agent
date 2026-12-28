@@ -270,7 +270,7 @@ export function killProcessTree(pid: number): void {
 		try {
 			process.kill(-pid, "SIGKILL");
 		} catch {
-			// A detached child leads its own group, so the child is gone too. Its number may already be reused.
+			// The group is gone, or the system refuses the signal. Never fall back to the bare number: it may be reused.
 		}
 	}
 }
