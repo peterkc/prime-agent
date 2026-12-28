@@ -155,6 +155,15 @@ export function formatStopDaemonCommand(socketPath: string): string {
 	return formatCurrentCliCommand(["shutdown", "--socket", socketPath]);
 }
 
+/** Shown when a daemon did not stop. It names the command that stops every daemon as the last resort. */
+export function formatDaemonNotStoppedMessage(socketPath: string): string {
+	return (
+		`Could not stop the background service on ${socketPath}. To try again, run:\n${formatStopDaemonCommand(socketPath)}\n\n` +
+		"If it still does not stop, use the last resort below. It stops every background service, not only this one. " +
+		`It does not ask first and interrupts any active work in all of them:\n${formatCurrentCliCommand(["shutdown", "--force"])}\n\nThen retry.`
+	);
+}
+
 /** Thrown when a stale-version daemon can't be replaced. The message is user-facing. */
 export class StaleDaemonError extends Error {
 	constructor(

@@ -15,6 +15,7 @@ import { type Args, type Mode, parseArgs } from "./cli/args.js";
 import { formatTopLevelHelp } from "./cli/command-registry.js";
 import {
 	ensureInteractiveDaemonRunning,
+	formatDaemonNotStoppedMessage,
 	formatStopDaemonCommand,
 	isDaemonSessionSummary,
 	listActiveDaemonSessionSummaries,
@@ -387,11 +388,7 @@ async function takeOverStaleDaemonOrExit(socketPath: string): Promise<DaemonRead
 			process.exit(1);
 		}
 		if (!(await shutdownDaemonAndWait(socketPath))) {
-			console.error(
-				chalk.red(
-					`Could not stop the background service on ${socketPath}. To try again, run:\n${formatStopDaemonCommand(socketPath)}\nThen retry.`,
-				),
-			);
+			console.error(chalk.red(formatDaemonNotStoppedMessage(socketPath)));
 			process.exit(1);
 		}
 	}
