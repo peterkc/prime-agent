@@ -1451,13 +1451,47 @@ describe("AgentCronScheduler", () => {
 			const dueAt = new Date("2026-01-01T12:40:00.000Z");
 			expect((await store.claimDue(dueAt)).map(({ job }) => job.id)).toEqual([good.id]);
 			const listed = store.list().find((job) => job.id === bad.id);
-			expect(listed).toMatchObject({ status: "active", lastError: "Missing or invalid next run time" });
+			expect(listed).toMatchObject({
+				status: "active",
+				lastError: "Missing or invalid next run time. Last run: An older failed run",
+			});
 			expect(listed?.nextRunAt).toBeUndefined();
 
 			await store.resumeHeartbeat("active-1", dueAt);
 			expect(store.list().find((job) => job.id === bad.id)?.nextRunAt).toBe("2026-01-01T12:40:10.000Z");
 		},
 	);
+
+	it.each([
+		["failed", "REAL FAILURE"],
+		["interrupted", "Interrupted before scheduled operation completion"],
+	])("peterkc/prime-agent#281 a job that stops keeps the error of its %s last run", async (outcome, runError) => {
+		const storePath = makeStorePath(tempDirs);
+		const input = {
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/s.jsonl",
+			cwd: "/tmp",
+			now: start,
+		};
+		const bad = await new AgentCronJobStore(storePath).create({ ...input, scheduleText: "* * * * *", prompt: "bad" });
+		writeFileSync(storePath, readFileSync(storePath, "utf8").replace('"* * * * *"', '"10/15 * * * *"'));
+
+		const store = new AgentCronJobStore(storePath);
+		const dueAt = new Date("2026-01-01T12:35:00.000Z");
+		const [dispatch] = await store.claimDue(dueAt);
+		await (outcome === "failed"
+			? store.recordDispatchResult(dispatch!.id, { now: dueAt, outcome: "ran", error: new Error(runError) })
+			: store.recoverInterruptedDispatches(dueAt));
+		// Later writes of the same file.
+		await store.create({ ...input, scheduleText: "@hourly", prompt: "one" });
+		await new AgentCronJobStore(storePath).create({ ...input, scheduleText: "@hourly", prompt: "two" });
+
+		const lastError = `Invalid cron step: 10/15. Last run: ${runError}`;
+		expect(store.list().find((job) => job.id === bad.id)).toMatchObject({ lastError });
+		const saved = JSON.parse(readFileSync(storePath, "utf8")).jobs as AgentCronJob[];
+		expect(saved.find((job) => job.id === bad.id)).toMatchObject({ lastError });
+	});
 
 	it("peterkc/prime-agent#281 a running one-time job shows no error", async () => {
 		const storePath = makeStorePath(tempDirs);

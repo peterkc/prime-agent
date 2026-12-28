@@ -552,7 +552,7 @@ Schedules run prompts later or repeatedly. A schedule can be a supported one-tim
 
 - When both the day of the month and the weekday are set, the job runs on either one. A field that starts with `*`, such as `*/2`, does not count as set.
 - When the clock goes back, a job for every hour also runs in the repeated hour. Other jobs run once.
-- When the clock goes forward, a job for every hour has no extra run. Other jobs with one or more runs in the skipped hour run once right after it.
+- When the clock goes forward, a job for every hour has no extra run. Other jobs with one or more runs in the skipped hour run once right after it, unless the skipped hour ends at midnight.
 - A job whose next run cannot be computed still makes the run that was already due, then stops and shows its error. Other jobs continue.
 
 ### Package and Update Commands
