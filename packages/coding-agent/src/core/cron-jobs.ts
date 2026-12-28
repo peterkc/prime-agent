@@ -73,7 +73,7 @@ export interface AgentCronSchedulerHooks {
 	beginDispatch?: (dispatch: AgentCronDispatch) => (() => void) | undefined;
 	now?: () => Date;
 	onError?: (job: AgentCronJob, error: unknown) => void;
-	/** A timer-started run failed before dispatch; the scheduler retries after RUN_DUE_RETRY_MS. */
+	/** A timer-started check failed, or a result could not be saved again; a scheduler that is not stopped checks again. */
 	onRunDueError?: (error: unknown) => void;
 }
 
@@ -756,10 +756,18 @@ export class AgentCronJobStore {
 		return this.readJobs().filter((job) => isDueJob(job, now));
 	}
 
-	/** `mayClaim` is read under the state lock: false claims nothing, so due jobs stay due. */
-	async claimDue(dueAt = new Date(), claimedAt = dueAt, mayClaim = () => true): Promise<AgentCronDispatch[]> {
+	/**
+	 * `mayClaim` is read under the state lock: false claims nothing, so due jobs stay due.
+	 * A job of `unsavedDispatches` stays due too: its run has ended, so it is not a run to skip.
+	 */
+	async claimDue(
+		dueAt = new Date(),
+		claimedAt = dueAt,
+		mayClaim = () => true,
+		unsavedDispatches?: UnsavedDispatches,
+	): Promise<AgentCronDispatch[]> {
 		const { dispatches } = await this.mutateStates((state) => ({
-			dispatches: mayClaim() ? claimDueInState(state, dueAt, claimedAt) : [],
+			dispatches: mayClaim() ? claimDueInState(state, dueAt, claimedAt, unsavedDispatches) : [],
 			results: [] as AgentCronDispatch[],
 		}));
 		return dispatches;
@@ -841,8 +849,13 @@ export class AgentCronJobStore {
 		return this.readJobs().find((job) => job.id === id && isDueJob(job, now));
 	}
 
-	nextActiveRunAt(): Date | undefined {
-		const times = this.readJobs()
+	/** Leaves out the jobs of `unsavedDispatches`, which `claimDue` does not claim either. */
+	nextActiveRunAt(unsavedDispatches?: UnsavedDispatches): Date | undefined {
+		const times = this.readStates()
+			.flatMap((state) => {
+				const unsaved = unsavedJobIds(state, unsavedDispatches);
+				return state.jobs.filter((job) => !unsaved.has(job.id));
+			})
 			.filter((job) => job.status === "active" && job.nextRunAt !== undefined)
 			.map((job) => new Date(job.nextRunAt!))
 			.filter((date) => Number.isFinite(date.getTime()))
@@ -1116,6 +1129,8 @@ export function migrateLegacyCronJobsToSessionArtifacts(
 
 export class AgentCronScheduler {
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	/** When the current timer is due, in milliseconds since the epoch. */
+	private nextCheckAt: number | undefined;
 	private running = false;
 	private stopped = true;
 	private hasStarted = false;
@@ -1165,12 +1180,24 @@ export class AgentCronScheduler {
 				this.recovered = true;
 				if (this.stopped) return 0;
 			}
-			for (const [dispatchId, result] of this.unrecordedResults) {
-				await this.store.recordDispatchResult(dispatchId, result);
-				this.unrecordedResults.delete(dispatchId);
+			// A copy, so that a result whose save fails during this loop waits for the next check.
+			for (const [dispatchId, result] of [...this.unrecordedResults]) {
+				// A job file that cannot be saved must not hold back the jobs of other sessions.
+				try {
+					await this.store.recordDispatchResult(dispatchId, result);
+					this.unrecordedResults.delete(dispatchId);
+				} catch (error) {
+					this.reportRunDueError(error);
+					if (this.stopped && this.hasStarted) return 0;
+				}
 			}
 			if (this.stopped && this.hasStarted) return 0;
-			claimedDispatches = await this.store.claimDue(now, this.now(), () => !(this.stopped && this.hasStarted));
+			claimedDispatches = await this.store.claimDue(
+				now,
+				this.now(),
+				() => !(this.stopped && this.hasStarted),
+				this.unrecordedResults,
+			);
 			for (const dispatch of claimedDispatches) {
 				dispatches.push({ dispatch, endDispatch: this.hooks.beginDispatch?.(dispatch) });
 			}
@@ -1249,7 +1276,21 @@ export class AgentCronScheduler {
 			await this.store.recordDispatchResult(dispatchId, result);
 		} catch (error) {
 			this.unrecordedResults.set(dispatchId, result);
+			// runDue rejects only for the first failure of a batch, so a later one needs its own retry.
+			// An earlier check stays; it also covers the next due job, so no job file is read here.
+			if (!this.stopped) {
+				const checkIn = (this.nextCheckAt ?? Number.POSITIVE_INFINITY) - this.now().getTime();
+				this.scheduleNext(Math.max(0, Math.min(checkIn, RUN_DUE_RETRY_MS)));
+			}
 			throw error;
+		}
+	}
+
+	private reportRunDueError(error: unknown): void {
+		try {
+			this.hooks.onRunDueError?.(error);
+		} catch {
+			// A throwing report hook must not end the worker or stop other sessions' jobs.
 		}
 	}
 
@@ -1258,33 +1299,29 @@ export class AgentCronScheduler {
 			clearTimeout(this.timer);
 			this.timer = undefined;
 		}
-		const now = this.now();
-		const nextDelay =
-			delayMs ??
-			(() => {
-				const next = this.store.nextActiveRunAt();
-				if (!next) {
-					return undefined;
-				}
-				return Math.max(0, next.getTime() - now.getTime());
-			})();
+		this.nextCheckAt = undefined;
+		const nextDelay = delayMs ?? this.nextCheckDelay();
 		if (nextDelay === undefined) {
 			return;
 		}
+		this.nextCheckAt = this.now().getTime() + nextDelay;
 		this.timer = setTimeout(
 			() => {
 				// A store error must not become an unhandled rejection, which ends a daemon worker.
 				this.runDue().catch((error: unknown) => {
 					if (!this.stopped) this.scheduleNext(RUN_DUE_RETRY_MS);
-					try {
-						this.hooks.onRunDueError?.(error);
-					} catch {
-						// A throwing report hook must not end the worker either; the retry is already set.
-					}
+					this.reportRunDueError(error);
 				});
 			},
 			Math.min(nextDelay, MAX_TIMEOUT_MS),
 		);
+	}
+
+	private nextCheckDelay(): number | undefined {
+		const next = this.store.nextActiveRunAt(this.unrecordedResults);
+		const dueIn = next && Math.max(0, next.getTime() - this.now().getTime());
+		// An unsaved result needs a retry even when no job is due.
+		return this.unrecordedResults.size > 0 ? Math.min(dueIn ?? RUN_DUE_RETRY_MS, RUN_DUE_RETRY_MS) : dueIn;
 	}
 
 	private now(): Date {
@@ -1922,11 +1959,24 @@ function recordDispatchResultInState(
 	return updated;
 }
 
-function claimDueInState(state: CronJobsState, dueAt: Date, claimedAt: Date): AgentCronDispatch[] {
+/** Dispatches whose run ended but whose result is not saved yet. */
+type UnsavedDispatches = Pick<ReadonlyMap<string, unknown>, "has">;
+
+function unsavedJobIds(state: CronJobsState, unsaved?: UnsavedDispatches): Set<string> {
+	return new Set(state.dispatches.filter(({ id }) => unsaved?.has(id)).map(({ jobId }) => jobId));
+}
+
+function claimDueInState(
+	state: CronJobsState,
+	dueAt: Date,
+	claimedAt: Date,
+	unsavedDispatches?: UnsavedDispatches,
+): AgentCronDispatch[] {
 	const dispatches: AgentCronDispatch[] = [];
 	const claimedJobIds = new Set(state.dispatches.map((dispatch) => dispatch.jobId));
+	const unsaved = unsavedJobIds(state, unsavedDispatches);
 	state.jobs = state.jobs.map((job) => {
-		if (!isDueJob(job, dueAt)) {
+		if (!isDueJob(job, dueAt) || unsaved.has(job.id)) {
 			return job;
 		}
 		const scheduledFor = job.nextRunAt!;

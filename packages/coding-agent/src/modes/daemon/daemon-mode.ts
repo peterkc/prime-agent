@@ -96,7 +96,6 @@ import {
 	isHeartbeatCronJob,
 	normalizeHeartbeatDeliveryMode,
 	normalizeHeartbeatSchedule,
-	RUN_DUE_RETRY_MS,
 	resolveHeartbeatStreamingBehavior,
 	shouldDeferHeartbeatCronJob,
 	waitForCronJobsStateLocks,
@@ -738,9 +737,7 @@ export class AgentDaemon {
 				this.log(`Cron job ${job.id} failed: ${error instanceof Error ? error.message : String(error)}`);
 			},
 			onRunDueError: (error) => {
-				this.log(
-					`Scheduled job check failed; retrying in ${RUN_DUE_RETRY_MS / 1000}s: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.log(`Scheduled job error: ${error instanceof Error ? error.message : String(error)}`);
 			},
 		});
 		this.cronStore.onHeartbeatChange(() => {
