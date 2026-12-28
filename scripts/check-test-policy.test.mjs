@@ -269,41 +269,52 @@ test("redacts private tracker IDs in other test-policy violation details", async
 	assert.doesNotMatch(result.stderr, /pi-0a1b/i);
 });
 
-for (const [name, loop, status] of [
-	["a do/while loop that repeats a reply", ["do {", "\treply = await ask();", '} while (reply === "busy");'], 1],
-	["a while loop on a length that nothing changes", ["while (queue.length) await tick();"], 1],
-	["a loop that awaits in its condition", ["while (!(await ready())) count += 1;"], 1],
-	["a for (;;) loop", ["for (;;) {", "\tawait tick();", "}"], 1],
-	["a loop without semicolon", ["while (queue.length) await tick()"], 1],
-	["a loop whose body is an if block", ["while (busy()) if (ready) { count += 1; await tick(); }"], 1],
-	["a do loop without braces", ["do await tick(); while (busy());"], 1],
-	["a loop around a for-await loop", ["while (busy()) for await (const y of ys) use(y);"], 1],
-	[
-		"a stream loop with an allow comment",
-		["// test-policy: allow await-loop -- reads the stream until it ends", "while (!(await reader.read()).done);"],
-		0,
-	],
-	["counted, for-of and for-await loops", ["for (let i = 0; i < 3; i += 1) await tick();", "for (const x of xs) await x;", "for await (const y of ys) use(y);"], 0],
-	[
-		"an allowed do loop that awaits in its condition",
-		["// test-policy: allow await-loop -- the fixture ends after three", "do {", "\tcount += 1;", "} while (await busy());"],
-		0,
-	],
-	["a while loop without await or semicolon", ["while (queue.length) queue.pop()", "await tick()"], 0],
-	["a loop beside a regex with a brace", ["while (queue.length) /[{(]/.test(queue.pop())", "await tick()"], 0],
-	["a loop that only starts async work", ["while (queue.length) jobs.push(async () => { await run(); });"], 0],
-	["a loop with an await property", ["while (queue.length) queue.pop().await();"], 0],
-	["a loop in a string", ['const source = "while (busy()) await tick();";'], 0],
-]) {
-	test(`${status ? "refuses" : "allows"} ${name} in a new test`, async (t) => {
-		const { root } = await fixture(t);
-		git(root, "commit", "--allow-empty", "-m", "Branch work");
-		await writeFile(join(root, testFile), ['it("waits", async () => {', ...loop, "});", ""].join("\n"));
-		const result = check(root);
-		assert.equal(result.status, status, result.stderr);
-		if (status) assert.match(result.stderr, /:2 \[await-loop\] waits: .*\n[\s\S]*test-policy: allow await-loop --/);
-	});
+const refusedLoops = {
+	"do/while that repeats a reply": 'do {\n\treply = await ask();\n} while (reply === "busy");',
+	"while on a length that nothing changes": "while (queue.length) await tick();",
+	"await in the condition": "while (!(await ready())) count += 1;",
+	"for without a condition": "for (;;) {\n\tawait tick();\n}",
+	"no semicolon": "while (queue.length) await tick()",
+	"if block as the body": "while (busy()) if (ready) { count += 1; await tick(); }",
+	"do without braces": "do await tick(); while (busy());",
+	"for-await inside": "while (busy()) for await (const y of ys) use(y);",
+};
+
+const allowedLoops = {
+	"allow comment": "// test-policy: allow await-loop -- reads the stream until it ends\nwhile (!(await reader.read()).done);",
+	"allow comment on do with await in its condition":
+		"// test-policy: allow await-loop -- the fixture ends after three\ndo {\n\tcount += 1;\n} while (await busy());",
+	"counted loop": "for (let i = 0; i < 3; i += 1) await tick();",
+	"for-of loops": "for (const x of xs) await x;\nfor await (const y of ys) use(y);",
+	"await after the loop, no semicolon": "while (queue.length) queue.pop()\nawait tick()",
+	"regex with a brace": "while (queue.length) /[{(]/.test(queue.pop())\nawait tick()",
+	"async work only started": "while (queue.length) jobs.push(async () => { await run(); });",
+	"await as a property": "while (queue.length) queue.pop().await();",
+	"loop in a string": 'const source = "while (busy()) await tick();";',
+};
+
+function loopTests(loops) {
+	return Object.entries(loops)
+		.map(([title, loop]) => `it("${title}", async () => {\n${loop}\n});\n`)
+		.join("");
 }
+
+test("refuses new unbounded loops that await", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), loopTests(refusedLoops));
+	const result = check(root);
+	assert.equal(result.status, 1);
+	const refused = [...result.stderr.matchAll(/\[await-loop\] (.*?): /g)].map((match) => match[1]);
+	assert.deepEqual(refused, Object.keys(refusedLoops));
+	assert.match(result.stderr, /test-policy: allow await-loop --/);
+});
+
+test("allows bounded loops, loops that do not await, and allowed loops", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), loopTests(allowedLoops));
+	const result = check(root);
+	assert.equal(result.status, 0, result.stderr);
+});
 
 test("allows an await loop that the base already has", async (t) => {
 	const { root } = await fixture(t);
@@ -325,13 +336,11 @@ test("refuses a new test file that does not parse and names the line", async (t)
 
 test("reads loops only in JavaScript and TypeScript files", async (t) => {
 	const root = await setupForkBase(t);
-	await writeFile(join(root, "packages/example/test/notes.md"), "while (busy()) await tick(); do {\n");
-	const result = check(root);
-	assert.equal(result.status, 0, result.stderr);
-	for (const extension of ["js", "mjs", "cjs", "jsx", "mts", "cts", "tsx"]) {
+	const extensions = ["cjs", "cts", "js", "jsx", "md", "mjs", "mts", "tsx"];
+	for (const extension of extensions) {
 		const path = join(root, `packages/example/test/loop.${extension}`);
 		await writeFile(path, "async function wait() {\n\twhile (busy()) await tick();\n}\n");
-		assert.match(check(root).stderr, new RegExp(`loop\\.${extension}:2 \\[await-loop\\]`));
-		await rm(path);
 	}
+	const refused = [...check(root).stderr.matchAll(/loop\.(\w+):2 \[await-loop\]/g)].map((match) => match[1]);
+	assert.deepEqual(refused, extensions.filter((extension) => extension !== "md"));
 });
