@@ -15,6 +15,7 @@ import {
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { finished } from "node:stream/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { APP_NAME, ENV_AGENT_DIR } from "../../../src/config.js";
 import { getProcessStartId } from "../../../src/core/session-lease.js";
@@ -595,6 +596,9 @@ async function waitForWorkerSocket(worker: ProcessHandle, path: string, timeoutM
 	while (!existsSync(path)) {
 		const { exitCode, signalCode } = worker.child;
 		if (exitCode !== null || signalCode !== null) {
+			// Node can report the exit before the last error output was read. A leftover child can keep the stream open.
+			const { stderr } = worker.child;
+			if (stderr) await finished(stderr, { signal: AbortSignal.timeout(1000) }).catch(() => {});
 			throw new Error(`Worker exited before it opened ${path} (${signalCode ?? exitCode})\n${worker.stderr}`);
 		}
 		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}\n${worker.stderr}`);
