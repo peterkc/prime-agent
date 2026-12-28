@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { type Dirent, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { appendRotatingLog, getAgentDir, getAgentTracesLogPath, getSessionsDir, VERSION } from "../config.js";
 import type { AuthStorage } from "./auth-storage.js";
 import {
@@ -500,11 +500,28 @@ async function findSessionFilesUnder(root: string, files: Set<string>): Promise<
 	}
 }
 
+/**
+ * False when the transcript of a session above this subagent is gone. A delete removes the session's own transcript
+ * first and can stop before its folder. The parent of a main session is its fork source, which may be gone.
+ */
+function hasOwnerTranscript(sessionFile: string): boolean {
+	const visited = new Set<string>();
+	let file = sessionFile;
+	while (dirname(file).split(sep).includes("session-artifacts") && !visited.has(file)) {
+		visited.add(file);
+		const header = readSessionHeader(file);
+		if (!header?.parentSession || header.rlmDepth === 0) return true;
+		file = resolveParentSessionPath(file, header.parentSession);
+		if (!existsSync(file)) return false;
+	}
+	return true;
+}
+
 export async function findAgentTraceFiles(sessionDir: string = getSessionsDir()): Promise<string[]> {
 	const files = new Set<string>();
 	const roots = new Set([resolve(sessionDir), resolve(getSessionArtifactsRoot(sessionDir))]);
 	await Promise.all([...roots].map((root) => findSessionFilesUnder(root, files)));
-	return [...files].sort();
+	return [...files].filter(hasOwnerTranscript).sort();
 }
 
 function createTraceUploadAllRequestGate(

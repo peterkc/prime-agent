@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -536,6 +536,60 @@ describe("agent trace upload", () => {
 		);
 
 		expect(await findAgentTraceFiles(sessionDir)).toEqual([sessionFileOf(kept)]);
+	});
+
+	it("skips subagent transcripts below a session whose own transcript is gone (#715)", async () => {
+		const sessionDir = join(tempDir, "sessions");
+		const artifacts = join(tempDir, "session-artifacts");
+		const write = (path: string, header: { parentSession?: string; rlmDepth?: number } = {}) => {
+			mkdirSync(dirname(path), { recursive: true });
+			const base = { type: "session", version: 3, id: basename(path, ".jsonl"), cwd: tempDir };
+			writeFileSync(path, `${JSON.stringify({ ...base, timestamp: "2026-12-28T00:00:00.000Z", ...header })}\n`);
+			return path;
+		};
+		const subagents = (root: string, parentSession: string) => {
+			const id = basename(parentSession, ".jsonl");
+			const child = write(join(root, id, "sub-1", `${id}-child.jsonl`), { parentSession, rlmDepth: 1 });
+			const folder = join(root, id, "sub-1", "session-artifacts", `${id}-child`, "sub-2");
+			return [child, write(join(folder, `${id}-grandchild.jsonl`), { parentSession: child, rlmDepth: 2 })];
+		};
+		const gone = join(sessionDir, "gone.jsonl");
+		const fork = write(join(sessionDir, "fork.jsonl"), { parentSession: gone, rlmDepth: 0 });
+		const oldFork = write(join(sessionDir, "old-fork.jsonl"), { parentSession: gone });
+		const elsewhere = write(join(tempDir, "elsewhere", "elsewhere.jsonl"));
+		// A session folder below the scanned one has its own session-artifacts folder.
+		const inner = join(sessionDir, "session-artifacts");
+		const innerFork = write(join(inner, "store", "inner-fork.jsonl"), { parentSession: gone, rlmDepth: 0 });
+		const damaged = join(sessionDir, "damaged.jsonl");
+		mkdirSync(sessionDir, { recursive: true });
+		writeFileSync(damaged, "{damaged\n");
+		const loop = join(artifacts, "loop", "loop.jsonl");
+		const kept = [
+			fork,
+			...subagents(artifacts, fork),
+			oldFork,
+			...subagents(artifacts, oldFork),
+			...subagents(artifacts, elsewhere),
+			innerFork,
+			...subagents(inner, innerFork),
+			...subagents(artifacts, damaged),
+			write(join(artifacts, "gone", "no-parent.jsonl")),
+			write(loop, { parentSession: loop, rlmDepth: 1 }),
+		];
+		subagents(artifacts, gone);
+		subagents(inner, join(sessionDir, "inner-gone.jsonl"));
+
+		expect(await findAgentTraceFiles(sessionDir)).toEqual(kept.sort());
+	});
+
+	it("finds subagent transcripts until the transcript of their session is removed (#715)", async () => {
+		const sessionDir = join(tempDir, "sessions");
+		const parent = sessionFileOf(writeSession(tempDir, sessionDir, "removed"));
+		const childDir = join(tempDir, "session-artifacts", "removed", "sub-1");
+		const child = sessionFileOf(writeSession(tempDir, childDir, "child", parent));
+		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, parent].sort());
+		rmSync(parent);
+		expect(await findAgentTraceFiles(sessionDir)).toEqual([]);
 	});
 
 	it("discovers and uploads saved parent and subagent traces", async () => {
