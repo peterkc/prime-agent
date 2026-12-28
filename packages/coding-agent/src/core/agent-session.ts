@@ -3165,8 +3165,6 @@ export class AgentSession {
 			// keep the old one pending.
 			this._disarmAutonomousSubagentKeepAlive();
 			if (this._autonomousContinuationAwaitsRlmWork) {
-				// A gate that still runs belongs to the budget before the reset.
-				this._autonomousHold = {};
 				this._armAutonomousSubagentKeepAlive();
 			}
 		} else if (command.kind === "off") {

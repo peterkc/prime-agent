@@ -1553,9 +1553,10 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	});
 
 	it.each([
-		["status", "keeps the failure of the running gate", ["Waiting for the child."], 1],
-		["on", "gives the held run a new gate", ["Waiting for the child.", "Continued."], 2],
-	])("peterkc/prime-agent#698 /autonomous %s %s", async (command, _effect, texts, attempts) => {
+		["status", "keeps the failure of the running gate", ["status"], [1], "exited 7"],
+		["on", "leaves the running gate as the only one", ["on"], [1], "exited 7"],
+		["off, then on", "saves no result of the running gate", ["off", "on"], [], undefined],
+	])("peterkc/prime-agent#698 /autonomous %s %s", async (_name, _effect, commands, attempts, failure) => {
 		const failing = `"${process.execPath}" -e "process.exit(7)"`;
 		const parent = await createHarness({
 			autonomous: { enabled: true, maxContinuations: 1, gates: { maxRetries: 1, commands: [failing] } },
@@ -1584,16 +1585,16 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await childTurn.finish();
 			parent.session.resumeQueuedWork();
 			await deciding.promise;
-			await parent.session.prompt(`/autonomous ${command}`);
+			for (const command of commands) await parent.session.prompt(`/autonomous ${command}`);
 			returnDecision.resolve();
 			await gate.mock.results[0]!.value;
 			await parent.session.waitForRlmQuiescence();
 			await parent.session.waitForIdle();
-			expect(getAssistantTexts(parent)).toEqual(texts);
-			expect(parent.session.getAutonomousStatus()).toMatchObject({
-				gateAttempts: { [failing]: attempts },
-				lastGateFailure: { exitText: "exited 7" },
-			});
+			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child."]);
+			const status = parent.session.getAutonomousStatus();
+			expect(status.enabled).toBe(true);
+			expect(Object.values(status.gateAttempts)).toEqual(attempts);
+			expect(status.lastGateFailure?.exitText).toBe(failure);
 		} finally {
 			returnDecision.resolve();
 			gate.mockRestore();
@@ -1713,45 +1714,6 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			expect(Object.values(status.gateAttempts)).toEqual([3]);
 			expect(getAssistantTexts(parent)).toEqual(["First try.", "Waiting for the child.", "Recovered."]);
 			expect(status.continuationsUsed).toBe(2);
-		} finally {
-			returnDecision.resolve();
-			gate.mockRestore();
-		}
-	});
-
-	it("peterkc/prime-agent#698 an aborted gate does not undo the reset by /autonomous on", async () => {
-		const deciding = createDeferred();
-		const returnDecision = createDeferred();
-		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async () => {
-			deciding.resolve();
-			await returnDecision.promise;
-			return Promise.reject(new DOMException("Aborted", "AbortError"));
-		});
-		try {
-			const { parent, childTurn } = await heldSecondTurnFixture(
-				[],
-				[
-					fauxAssistantMessage("Continued."),
-					fauxAssistantMessage("Continued again."),
-					fauxAssistantMessage("Unwanted turn."),
-				],
-			);
-			await childTurn.finish();
-			parent.session.resumeQueuedWork();
-			await deciding.promise;
-			await parent.session.prompt("/autonomous on");
-			returnDecision.resolve();
-			await Promise.allSettled([gate.mock.results[0]!.value]);
-			await parent.session.waitForRlmQuiescence();
-			await parent.session.waitForIdle();
-			// The reset allows two new continuations.
-			expect(getAssistantTexts(parent)).toEqual([
-				"First try.",
-				"Waiting for the child.",
-				"Continued.",
-				"Continued again.",
-			]);
-			expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(2);
 		} finally {
 			returnDecision.resolve();
 			gate.mockRestore();
@@ -1925,8 +1887,9 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				return fauxAssistantMessage("Continued.");
 			},
 		]);
+		const firstTurn = startRetainedTurn(first);
+		let secondTurn: ReturnType<typeof startRetainedTurn> | undefined;
 		try {
-			const firstTurn = startRetainedTurn(first);
 			await firstTurn.started;
 			await parent.session.promptAndWait("Check the first child.");
 			// This turn is admitted before the gate starts, so the gate sees no new input.
@@ -1935,7 +1898,7 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await firstTurn.finish();
 			parent.session.resumeQueuedWork();
 			await deciding.promise;
-			const secondTurn = startRetainedTurn(second);
+			secondTurn = startRetainedTurn(second);
 			await secondTurn.started;
 			answer.resolve();
 			await secondPrompt;
@@ -1958,6 +1921,8 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			answer.resolve();
 			returnDecision.resolve();
 			gate.mockRestore();
+			await firstTurn.finish();
+			await secondTurn?.finish();
 		}
 	});
 
