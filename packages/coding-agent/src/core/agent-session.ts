@@ -3489,10 +3489,13 @@ export class AgentSession {
 				return;
 			}
 			// A turn that was already running can have decided this hold, or failed. The end of a failed turn, which
-			// follows its recovery, tries a hold that is still there again.
+			// follows its recovery, tries a hold that is still there again. A decision to stop still ends the hold.
 			if (!this._owesAutonomousContinuation()) {
-				this._autonomousResumeAtTurnEnd = true;
-				return;
+				if (!this._autonomousContinuationAwaitsRlmWork) return;
+				if (decision.shouldContinue) {
+					this._autonomousResumeAtTurnEnd = true;
+					return;
+				}
 			}
 			beforeCounting = this._snapshotAutonomousRuntimeState();
 			this._autonomousState.gateAttempts = gateState.gateAttempts;
@@ -14702,7 +14705,10 @@ export class AgentSession {
 	private _owesContinuation(observedHolds: ReadonlyMap<AgentSession, number> | null): boolean {
 		return (
 			observedHolds !== null &&
-			(this._owesGoalContinuation() || this._owesAutonomousContinuation()) &&
+			(this._owesGoalContinuation() ||
+				this._owesAutonomousContinuation() ||
+				// The end of the last turn is not published yet; it can still start a recovery.
+				(this._autonomousContinuationAwaitsRlmWork && this._lastAssistantMessage !== undefined)) &&
 			!this._refusesHeldContinuations() &&
 			observedHolds.get(this) !== this._continuationHoldEpoch
 		);

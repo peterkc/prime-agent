@@ -1863,6 +1863,127 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	it("peterkc/prime-agent#698 keeps the gate result of a running turn that has decided the hold", async () => {
+		const command = `"${process.execPath}" -e "process.exit(require('node:fs').existsSync('fixed') ? 0 : 1)"`;
+		const f = await runningGateFixture(
+			{ autonomous: { enabled: true, maxContinuations: 3, gates: { commands: [command], maxRetries: 0 } } },
+			[fauxAssistantMessage("Not fixed yet.")],
+		);
+		try {
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			const decided = f.parent.session.getAutonomousStatus();
+			expect(decided.gateAttempts).toEqual({ [command]: 1 });
+			writeFileSync(join(f.parent.tempDir, "fixed"), "");
+			await f.decide();
+			expect(f.parent.session.getAutonomousStatus()).toEqual(decided);
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 a passing gate ends the hold although a running turn has failed", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const command = `"${process.execPath}" -e "process.exit(0)"`;
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: {
+					enabled: true,
+					maxContinuations: 3,
+					subagentKeepAliveMs: 60_000,
+					gates: { commands: [command] },
+				},
+				extensionFactories: [(pi) => void pi.on("session_before_compact", () => ({ cancel: true }))],
+			},
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("Unwanted."),
+			],
+		);
+		const busy = await createHarness({ rlmDepth: 1 });
+		harnesses.push(busy);
+		f.parent.session.registerRlmChildSession("busy", busy.session);
+		const busyTurn = startRetainedTurn(busy);
+		try {
+			await busyTurn.started;
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			await f.decide();
+			// The result of the passing gate replaces an older one.
+			expect(f.parent.session.getAutonomousStatus().gateAttempts).toEqual({ [command]: 0 });
+			await vi.advanceTimersByTimeAsync(60_000);
+			await f.parent.session.waitForIdle();
+			expect(getUserTexts(f.parent)).toEqual(["Check progress.", "Check again."]);
+		} finally {
+			vi.useRealTimers();
+			await busyTurn.finish();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 a parent waits while a second overflow of its child is not published yet", async () => {
+		const publishing = createDeferred();
+		const publish = createDeferred();
+		let errors = 0;
+		const root = await createHarness();
+		const child = await createHarness({
+			rlmDepth: 1,
+			settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "compacted",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+					pi.on("message_end", async ({ message }) => {
+						if (message.role !== "assistant" || message.stopReason !== "error" || ++errors !== 2) return;
+						publishing.resolve();
+						await publish.promise;
+					});
+				},
+			],
+		});
+		const leaf = await createHarness({ rlmDepth: 2 });
+		harnesses.push(root, child, leaf);
+		root.session.registerRlmChildSession("worker", child.session);
+		child.session.registerRlmChildSession("leaf", leaf.session);
+		const leafTurn = startRetainedTurn(leaf);
+		child.setResponses([
+			fauxAssistantMessage("Waiting for the leaf."),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+			fauxAssistantMessage(fauxToolCall("missing_tool", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+		]);
+		let recovering: Promise<unknown> | undefined;
+		try {
+			await leafTurn.started;
+			await child.session.promptAndWait("Check progress.");
+			recovering = child.session.promptAndWait("Check again.");
+			await publishing.promise;
+			for (let turn = 0; turn < 5; turn++) await setImmediate();
+			await leafTurn.finish();
+			let returned = false;
+			const wait = root.session.waitForRlmQuiescence().then(() => {
+				returned = true;
+			});
+			for (let turn = 0; turn < 20; turn++) await setImmediate();
+			expect(returned).toBe(false);
+			publish.resolve();
+			await recovering;
+			await wait;
+		} finally {
+			publish.resolve();
+			await recovering;
+		}
+	});
+
 	it("peterkc/prime-agent#473 a user stop ends a wait for paused input", async () => {
 		const { parent, child } = await nestedHoldFixture();
 		const pause = child.session.acquireSessionInputPause();
