@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const script = new URL("./check-test-policy.mjs", import.meta.url);
 const testFile = "packages/example/test/policy.test.ts";
@@ -51,6 +52,7 @@ async function fixture(t) {
 	await mkdir(join(root, "packages/example/test"), { recursive: true });
 	await mkdir(join(root, "prime-agent-runtime/test"), { recursive: true });
 	await copyFile(script, join(root, "scripts/check-test-policy.mjs"));
+	await symlink(fileURLToPath(new URL("../node_modules", import.meta.url)), join(root, "node_modules"), "junction");
 	await writeFile(join(root, testFile), 'it("existing test", () => {});\n');
 	git(root, "init", "--initial-branch=main");
 	git(root, "add", "scripts/check-test-policy.mjs", testFile);
@@ -272,13 +274,26 @@ for (const [name, loop, status] of [
 	["a while loop on a length that nothing changes", ["while (queue.length) await tick();"], 1],
 	["a loop that awaits in its condition", ["while (!(await ready())) count += 1;"], 1],
 	["a for (;;) loop", ["for (;;) {", "\tawait tick();", "}"], 1],
+	["a loop without semicolon", ["while (queue.length) await tick()"], 1],
+	["a loop whose body is an if block", ["while (busy()) if (ready) { count += 1; await tick(); }"], 1],
+	["a do loop without braces", ["do await tick(); while (busy());"], 1],
+	["a loop around a for-await loop", ["while (busy()) for await (const y of ys) use(y);"], 1],
 	[
 		"a stream loop with an allow comment",
 		["// test-policy: allow await-loop -- reads the stream until it ends", "while (!(await reader.read()).done);"],
 		0,
 	],
 	["counted, for-of and for-await loops", ["for (let i = 0; i < 3; i += 1) await tick();", "for (const x of xs) await x;", "for await (const y of ys) use(y);"], 0],
-	["a while loop without await", ["while (queue.length) queue.pop();", "await tick();"], 0],
+	[
+		"an allowed do loop that awaits in its condition",
+		["// test-policy: allow await-loop -- the fixture ends after three", "do {", "\tcount += 1;", "} while (await busy());"],
+		0,
+	],
+	["a while loop without await or semicolon", ["while (queue.length) queue.pop()", "await tick()"], 0],
+	["a loop beside a regex with a brace", ["while (queue.length) /[{(]/.test(queue.pop())", "await tick()"], 0],
+	["a loop that only starts async work", ["while (queue.length) jobs.push(async () => { await run(); });"], 0],
+	["a loop with an await property", ["while (queue.length) queue.pop().await();"], 0],
+	["a loop in a string", ['const source = "while (busy()) await tick();";'], 0],
 ]) {
 	test(`${status ? "refuses" : "allows"} ${name} in a new test`, async (t) => {
 		const { root } = await fixture(t);
@@ -298,4 +313,25 @@ test("allows an await loop that the base already has", async (t) => {
 	await writeFile(join(root, testFile), `const moved = 1;\n${loop}`);
 	const result = check(root);
 	assert.equal(result.status, 0, result.stderr);
+});
+
+test("refuses a new test file that does not parse and names the line", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, testFile), 'it("existing test", () => {});\nconst broken = ;\n');
+	const result = check(root);
+	assert.equal(result.status, 1);
+	assert.match(result.stderr, /policy\.test\.ts:2 \[unparsable-file\]/);
+});
+
+test("reads loops only in JavaScript and TypeScript files", async (t) => {
+	const root = await setupForkBase(t);
+	await writeFile(join(root, "packages/example/test/notes.md"), "while (busy()) await tick(); do {\n");
+	const result = check(root);
+	assert.equal(result.status, 0, result.stderr);
+	for (const extension of ["js", "mjs", "cjs", "jsx", "mts", "cts", "tsx"]) {
+		const path = join(root, `packages/example/test/loop.${extension}`);
+		await writeFile(path, "async function wait() {\n\twhile (busy()) await tick();\n}\n");
+		assert.match(check(root).stderr, new RegExp(`loop\\.${extension}:2 \\[await-loop\\]`));
+		await rm(path);
+	}
 });
