@@ -44,7 +44,7 @@ function isProcessRunning(pid: number): boolean {
 async function waitForProcessExit(pid: number, timeoutMs = 2000): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	while (isProcessRunning(pid) && Date.now() < deadline) {
-		await new Promise<void>((resolve) => setTimeout(resolve, 25));
+		await new Promise<void>((resolve) => realSetTimeout(resolve, 25));
 	}
 	return !isProcessRunning(pid);
 }
@@ -701,6 +701,7 @@ describe("AgentSession autonomous mode", () => {
 				`setTimeout(() => {}, 60000);\n`,
 		);
 		let descendantPid: number | undefined;
+		let continuation: Promise<unknown> | undefined;
 		try {
 			const state = createAutonomousRuntimeState({
 				enabled: true,
@@ -710,10 +711,14 @@ describe("AgentSession autonomous mode", () => {
 
 			// The timeout expires only after the descendant has reported itself.
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-			const continuation = nextAutonomousContinuation(state, fauxAssistantMessage("Done."), { cwd: tempDir });
-			descendantPid = await waitForPidFile(pidFile, 20_000);
-			vi.advanceTimersByTime(250);
-			vi.useRealTimers();
+			continuation = nextAutonomousContinuation(state, fauxAssistantMessage("Done."), { cwd: tempDir });
+			try {
+				descendantPid = await waitForPidFile(pidFile, 20_000);
+			} finally {
+				// Also without a report, the timeout must end the gate process.
+				vi.advanceTimersByTime(250);
+				vi.useRealTimers();
+			}
 			const expiredAt = Date.now();
 			await continuation;
 
@@ -722,6 +727,7 @@ describe("AgentSession autonomous mode", () => {
 			expect(await waitForProcessExit(descendantPid)).toBe(true);
 		} finally {
 			vi.useRealTimers();
+			await continuation;
 			if (descendantPid && isProcessRunning(descendantPid)) {
 				process.kill(descendantPid, "SIGKILL");
 			}
