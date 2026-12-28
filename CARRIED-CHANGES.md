@@ -1335,6 +1335,8 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/index.ts`
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/test/args.test.ts`
+  - `packages/coding-agent/test/model-runtime-credential-sync.test.ts`
 - **Reason:** The Prime entry can use Pi’s parsed interactive launch, selected
   session, project trust and trusted session location before Pi opens a
   transcript. Selecting writes nothing. Pi identifies plain-only
@@ -1351,4 +1353,8 @@ still needed, including wiring covered by another entry.
   Daemon start reads only global settings for `httpProxy`, without a project.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when Pi exposes the same pre-transcript launch
-  decision, post-commit input handling, and fork-only hosted recovery.
+  decision, post-commit input handling, and fork-only hosted recovery. Remove
+  each shared hook when Pi provides the same scope and first-choice rule
+  (`resolveStartupModelScope`), per-call availability results under overlap
+  (`ModelRuntime.getAvailable()`), or global-only settings reads
+  (`SettingsManager.readGlobalSettings`).

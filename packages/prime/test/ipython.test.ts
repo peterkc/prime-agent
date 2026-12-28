@@ -1732,6 +1732,7 @@ await task`);
 				extensionFactories: [ipython],
 				agentDirFlag: undefined,
 				useCliLocationFallback: true,
+				interactiveLaunch: { open: expect.any(Function), onPlainOptOut: expect.any(Function) },
 			});
 			expect(process.title).toBe(APP_NAME);
 			expect(warned).not.toHaveBeenCalled();

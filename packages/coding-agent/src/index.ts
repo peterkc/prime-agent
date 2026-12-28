@@ -453,6 +453,7 @@ export {
 	type ProjectTrustUpdate,
 } from "./core/trust-manager.ts";
 export {
+	getBranchSelection,
 	type ModelRoute,
 	type ModelRouteReason,
 	type ModelRouteRequest,

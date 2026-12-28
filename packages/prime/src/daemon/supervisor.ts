@@ -1198,7 +1198,7 @@ export async function supervise(
 						"Worker did not apply launch options",
 					)) as { trusted: boolean; warning?: string };
 					warning = applied.warning;
-					if (launch.trust?.kind === "choice")
+					if (launch.trust?.kind === "choice" && launch.trust.trusted !== applied.trusted)
 						trustNotice = `The running session stays ${applied.trusted ? "trusted" : "untrusted"}.`;
 				} else await open(root, "reopen", undefined, { launch }, window);
 			}

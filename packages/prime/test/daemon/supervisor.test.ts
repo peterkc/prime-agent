@@ -531,6 +531,35 @@ it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft deci
 	}
 });
 
+it("an unused launch with a model still discards its draft", async () => {
+	const fixture = await openDiscardFixture({ model: "fixture/other" });
+	const { window, child, binding, retireReply } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		const { sessions } = (await request({ type: "list" })) as { sessions: { sessionPath: string }[] };
+		const path = sessions[0]!.sessionPath;
+		expect(existsSync(path)).toBe(true);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		expect(fixture.retiring).toBe(true);
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		retireReply({ size: fixture.size });
+		expect(await contender.read()).toMatchObject({ id: "attach", code: "command_not_dispatched" });
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		retireReply(false);
+		window.close();
+		contender.close();
+	}
+});
+
 it.each([{ name: "kept" }, { input: { files: [], messages: ["initial text"] } }])(
 	"AC-55: a named launch or one with input is not marked (%j)",
 	async (options) => {

@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import {
 	AgentSessionRuntime,
+	APP_NAME,
 	assertValidSessionId,
 	buildSessionContext,
 	builtInExtensions,
@@ -13,6 +14,7 @@ import {
 	createAgentSession,
 	createAgentSessionServices,
 	deleteSessionFile,
+	getBranchSelection,
 	type HostedWindowOperation,
 	hasTrustRequiringProjectResources,
 	InteractiveMode,
@@ -462,7 +464,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				throw error;
 			}
 		}
-		if (names && claimant && launchHeader && !name) {
+		if (mode === "import" && names && claimant && launchHeader && !name) {
 			const storedName = storage
 				.read(lease.sessionPath)
 				?.findLast((entry) => entry.type === "session_info")
@@ -471,7 +473,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		}
 		const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
 		if (mode !== "create") {
-			const initialName = (mode === "import" || launch ? name : undefined) ?? sessionManager.getSessionName();
+			const initialName = (mode === "import" ? name : undefined) ?? sessionManager.getSessionName();
 			await syncRootName?.(initialName);
 			if (!launch && mode === "import" && names && initialName)
 				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), initialName);
@@ -535,7 +537,23 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			],
 		);
 		runtime = hostedRuntime;
-		if ((mode !== "reopen" || launch) && name && session.sessionName !== name) session.setSessionName(name);
+		if (restoreEmptySession && requestedModel) {
+			const branch = sessionManager.getBranch();
+			if (requestedModel.model) {
+				const { provider, id } = requestedModel.model;
+				const saved = getBranchSelection(branch, (provider, id) => modelRuntime.getModel(provider, id));
+				if (saved?.provider !== provider || saved.modelId !== id) sessionManager.appendModelChange(provider, id);
+			}
+			if (requestedModel.thinkingLevel !== undefined) {
+				const saved = branch.findLast((entry) => entry.type === "thinking_level_change");
+				if (saved?.thinkingLevel !== session.thinkingLevel)
+					sessionManager.appendThinkingLevelChange(session.thinkingLevel);
+			}
+		}
+		if ((mode !== "reopen" || launch) && name && session.sessionName !== name) {
+			session.setSessionName(name);
+			if (mode === "reopen") await syncRootName?.(session.sessionName);
+		}
 		const rlm = new RlmHost(
 			session,
 			lease,
@@ -686,6 +704,11 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				throw new DaemonError(
 					"trust_mismatch",
 					"Project trust differs from the running session. Reopen it to change trust.",
+				);
+			if (launch.trust?.kind === "choice" && !launch.trust.trusted && trusted)
+				throw new DaemonError(
+					"trust_mismatch",
+					`The session is running trusted. This launch did not change saved project trust. To join it anyway, use ${APP_NAME} daemon attach ${descriptor.activeSessionId}.`,
 				);
 			const { name } = launch;
 			const { model, thinkingLevel, warning } = launchModel(launch, session.modelRuntime);

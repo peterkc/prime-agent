@@ -867,7 +867,7 @@ async function runMain(
 	const startupTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	function decideTrust(
 		cwd: string,
-		extensionsResult: LoadExtensionsResult | undefined,
+		extensionsResult: LoadExtensionsResult,
 		context: ProjectTrustContext,
 		diagnostics: AgentSessionRuntimeDiagnostic[],
 		onRemember?: (updates: ProjectTrustUpdate[]) => void,

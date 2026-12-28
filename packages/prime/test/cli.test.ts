@@ -1607,6 +1607,50 @@ export default pi => { pi.on('session_start', () => writeFileSync(${JSON.stringi
 		expect(contradiction.stdout).toContain("trust_mismatch");
 	});
 
+	it.each([
+		{ choice: "Do not trust", keys: "jjj\r" },
+		{ choice: "Do not trust (this session only)", keys: "jjjj\r" },
+		{ choice: "already saved as Do not trust", keys: undefined },
+	])("refuses $choice at startup without sending input or changing saved project trust", ({ keys }) => {
+		const cwd = join(dir, "project");
+		const fixture = launchInputFixture();
+		const { PI_AGENT_CODING_AGENT_SESSION_DIR: _sessions, ...env } = fixture.env;
+		const project = join(cwd, ".prime", "agent");
+		const path = join(cwd, "trusted.jsonl");
+		const input = join(cwd, "input.txt");
+		const trustFile = join(env.PI_AGENT_CODING_AGENT_DIR, "trust.json");
+		put(input, "Private launch file");
+		startDaemon(env);
+		const done = ["Press ctrl+o to show full startup help", "/quit\r"] as const;
+		const initial = launchInteractiveSteps(
+			["--session", path, "--approve", "--name", "Original", "--model", "launch/original"],
+			[done],
+			env,
+		);
+		expect(initial.status, initial.error?.message ?? initial.stdout).toBe(0);
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+		const initialBytes = readFileSync(path, "utf8");
+		const trust = new ProjectTrustStore(env.PI_AGENT_CODING_AGENT_DIR);
+		if (keys === undefined) trust.set(cwd, false);
+		const previous = existsSync(trustFile) ? readFileSync(trustFile, "utf8") : undefined;
+		const result = launchInteractiveSteps(
+			["--session", path, `@${input}`, "Denied launch input", "--name", "Unwanted"],
+			[
+				...(keys ? [["Do not trust (this session only)", keys] as const] : []),
+				["Press ctrl+o to show full startup help", "/quit\r"],
+			],
+			env,
+		);
+		expect(result.stdout).toContain("trust_mismatch");
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain(`daemon attach ${sessions[0].activeSessionId}`);
+		expect(result.stdout).toContain("This launch did not change saved project trust.");
+		expect(readFileSync(path, "utf8")).toBe(initialBytes);
+		expect(existsSync(trustFile) ? readFileSync(trustFile, "utf8") : undefined).toBe(previous);
+		expect(fixture.events()).toEqual([]);
+	});
+
 	it("AC-51: two packaged launchers share a supervisor that first holds the lock without a published socket", async () => {
 		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
 		const held = Promise.withResolvers<Socket>();
