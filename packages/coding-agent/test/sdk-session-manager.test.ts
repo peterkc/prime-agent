@@ -72,7 +72,8 @@ describe("createAgentSession session manager defaults", () => {
 			const named = provider.getModels()[0]!;
 			let checks = 0;
 			provider.auth.apiKey!.check = async () => {
-				if (checks++ === 0) {
+				// One refresh checks the provider twice: for its models and for its auth. Hold both.
+				if (checks++ < 2) {
 					started.resolve();
 					await release.promise;
 				}
@@ -103,6 +104,7 @@ describe("createAgentSession session manager defaults", () => {
 					settingsManager: SettingsManager.inMemory(settings),
 				});
 				try {
+					expect(await Promise.race([pending[0], "pending"])).toBe("pending");
 					expect(session.model?.provider).toBe(expected === "named" ? "extension" : "anthropic");
 					if (source === "saved session" && expected === "other")
 						expect(modelFallbackMessage).toContain(`Could not restore model extension/${named.id}`);

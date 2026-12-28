@@ -1368,10 +1368,11 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/test/sdk-session-manager.test.ts`
 - **Reason:** Registering an extension provider starts a background refresh. It
   can supersede the refresh that startup awaits and leave the availability
-  snapshot without that provider. Startup then silently opened another model
-  instead of the saved default or the saved session's model. When the snapshot
-  lacks the provider, startup now asks it directly, as prompt admission already
-  does, and never waits for the background refresh.
+  snapshot without that provider. Startup then opened another model instead of
+  the saved default, without a message, or instead of the saved session's model,
+  with a "Could not restore model" warning. When the snapshot lacks the provider,
+  startup now asks it directly, as prompt admission already does, and never waits
+  for the background refresh.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when pi keeps the named model of a signed-in
   extension provider while a newer refresh is pending.
