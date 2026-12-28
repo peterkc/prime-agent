@@ -1,10 +1,13 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createAutonomousRuntimeState, refreshAutonomousQualityGates } from "../src/core/autonomous.js";
 import { createDeferred } from "../src/core/kernel/shared.js";
+import { ORPHAN_PROCESS_JOURNAL_ENV, readActiveOrphanProcesses } from "../src/core/orphan-process-journal.js";
 import { createLocalBashOperations } from "../src/core/tools/bash.js";
 import * as processes from "../src/utils/child-process.js";
 import {
@@ -42,9 +45,11 @@ const callers = {
 };
 
 afterEach(() => {
-	vi.useRealTimers();
-	vi.restoreAllMocks();
+	// While process.kill is still faked, or a failed test would signal the made-up number.
 	killTrackedDetachedChildren();
+	vi.useRealTimers();
+	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
 });
 
 describe("tracked detached children", () => {
@@ -75,6 +80,10 @@ describe("tracked detached children", () => {
 		const groups = new Set<number>();
 		const sent: number[] = [];
 		fakeKill(groups, sent);
+		const folder = mkdtempSync(join(tmpdir(), "tracked-children-"));
+		onTestFinished(() => rmSync(folder, { recursive: true, force: true }));
+		const journal = join(folder, "journal.jsonl");
+		vi.stubEnv(ORPHAN_PROCESS_JOURNAL_ENV, journal);
 		const old = fakeChild();
 		trackDetachedChild(old);
 		old.emit("exit", 0);
@@ -82,6 +91,8 @@ describe("tracked detached children", () => {
 		trackDetachedChild(fakeChild());
 
 		untrackDetachedChild(old);
+		// Recovery after a crash still finds the new child.
+		expect(readActiveOrphanProcesses(journal, process.pid).map(({ pid }) => pid)).toEqual([PID]);
 		killTrackedDetachedChildren();
 		expect(sent).toEqual([-PID]);
 	});
