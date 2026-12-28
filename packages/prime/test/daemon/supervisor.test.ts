@@ -453,7 +453,7 @@ function sendLaunch(client: Awaited<ReturnType<typeof wire>>, target: object, op
 }
 
 async function openDiscardFixture(options = {}, receive?: Receive, source?: "saved" | "imported") {
-	let retire: { child: ChildProcess; id: string } | undefined;
+	let retire: { child: ChildProcess; id: string; moved?: boolean } | undefined;
 	let size = 0;
 	const launch = vi.fn(() =>
 		sessionChild((child, frame) => {
@@ -466,8 +466,9 @@ async function openDiscardFixture(options = {}, receive?: Receive, source?: "sav
 				});
 				size = lstatSync(sessionPath).size;
 			}
-			if ((frame.command as { type: string }).type === "retire_if_unused") {
-				retire = { child, id: frame.id };
+			const command = frame.command as { type: string; moved?: boolean };
+			if (command.type === "retire_if_unused") {
+				retire = { child, id: frame.id, moved: command.moved };
 				return true;
 			}
 		}),
@@ -498,6 +499,9 @@ async function openDiscardFixture(options = {}, receive?: Receive, source?: "sav
 		retireReply,
 		get retiring() {
 			return !!retire;
+		},
+		get retiringAfterMove() {
+			return retire?.moved;
 		},
 	};
 }
@@ -1099,7 +1103,7 @@ it.each(["closed", "moved", "partial proof", "deprovision failed"])("AC-54: Cota
 			expect(existsSync(sessionPath)).toBe(true);
 			expect(existsSync(record)).toBe(true);
 		} else {
-			expect(fixture.retiring).toBe(true);
+			expect(fixture.retiringAfterMove).toBe(state === "moved");
 			retireReply({ size: fixture.size });
 			await cleaned.promise;
 			expect(existsSync(sessionPath)).toBe(false);

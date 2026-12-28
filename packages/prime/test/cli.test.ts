@@ -1511,15 +1511,16 @@ if (process.argv[1].endsWith("/daemon/worker.js")) {
 			env,
 		);
 		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
-		if (transport === "broken link") {
-			expect(result.stdout).toContain(notice);
-			return;
-		}
+		if (transport === "broken link") expect(result.stdout).toContain(notice);
+		if (transport === "opted out") expect(existsSync(env.PI_AGENT_DAEMON_SOCKET)).toBe(false);
+		if (transport === "native")
+			expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toMatchObject([
+				{ name: "linked-window", state: "running" },
+			]);
 		if (transport !== "default") {
-			expect({ registered: existsSync(registration), mesh: snapshot(mesh) }).toEqual({
-				registered: false,
-				mesh: before,
-			});
+			// With a broken link the worker still asks to register; the daemon has no mesh and must store nothing.
+			if (transport !== "broken link") expect(existsSync(registration)).toBe(false);
+			expect(snapshot(mesh)).toEqual(before);
 			return;
 		}
 		const {
@@ -2068,6 +2069,7 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		const requests = fixture.events();
 		try {
 			expect(result.status).toBe(0);
+			expect(JSON.parse(successful(["daemon", "list"], fixture.env)).sessions).toHaveLength(1);
 			expect(requests).toEqual([
 				{ kind: "request", text: "thinking witness", images: [], model: "original", reasoning: "high" },
 			]);
