@@ -739,7 +739,7 @@ export class AgentDaemon {
 			},
 			onRunDueError: (error) => {
 				this.log(
-					`Scheduled job check failed; retrying in ${RUN_DUE_RETRY_MS / 1000}s: ${error instanceof Error ? error.message : String(error)}`,
+					`Scheduled job error; next check set at most ${RUN_DUE_RETRY_MS / 1000}s ahead: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			},
 		});

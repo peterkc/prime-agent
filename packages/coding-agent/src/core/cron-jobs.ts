@@ -1129,6 +1129,8 @@ export function migrateLegacyCronJobsToSessionArtifacts(
 
 export class AgentCronScheduler {
 	private timer: ReturnType<typeof setTimeout> | undefined;
+	/** When the current timer is due, in milliseconds since the epoch. */
+	private nextCheckAt: number | undefined;
 	private running = false;
 	private stopped = true;
 	private hasStarted = false;
@@ -1271,17 +1273,12 @@ export class AgentCronScheduler {
 		try {
 			await this.store.recordDispatchResult(dispatchId, result);
 		} catch (error) {
-			// runDue rejects only for the first failure of a batch, so a later one needs its own timer.
-			// With an earlier unsaved result, the current timer already is a retry and must not move back.
-			const needsTimer = this.unrecordedResults.size === 0;
 			this.unrecordedResults.set(dispatchId, result);
-			if (needsTimer && !this.stopped) {
-				try {
-					this.scheduleNext();
-				} catch {
-					// The job files cannot be read now. The retry reads them again and reports it if that still fails.
-					this.scheduleNext(RUN_DUE_RETRY_MS);
-				}
+			// runDue rejects only for the first failure of a batch, so a later one needs its own retry.
+			// An earlier check stays; it also covers the next due job, so no job file is read here.
+			if (!this.stopped) {
+				const checkIn = (this.nextCheckAt ?? Number.POSITIVE_INFINITY) - this.now().getTime();
+				this.scheduleNext(Math.max(0, Math.min(checkIn, RUN_DUE_RETRY_MS)));
 			}
 			throw error;
 		}
@@ -1300,10 +1297,12 @@ export class AgentCronScheduler {
 			clearTimeout(this.timer);
 			this.timer = undefined;
 		}
+		this.nextCheckAt = undefined;
 		const nextDelay = delayMs ?? this.nextCheckDelay();
 		if (nextDelay === undefined) {
 			return;
 		}
+		this.nextCheckAt = this.now().getTime() + nextDelay;
 		this.timer = setTimeout(
 			() => {
 				// A store error must not become an unhandled rejection, which ends a daemon worker.
