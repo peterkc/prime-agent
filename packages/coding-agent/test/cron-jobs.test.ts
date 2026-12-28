@@ -1424,12 +1424,13 @@ describe("AgentCronScheduler", () => {
 	});
 
 	it.each([
-		["missing", undefined],
-		["invalid", "not a date"],
-		["null", null],
+		["missing", undefined, "An older failed run", ". Last run: An older failed run"],
+		["invalid", "not a date", "An older failed run", ". Last run: An older failed run"],
+		["null", null, "An older failed run", ". Last run: An older failed run"],
+		["missing (damaged error)", undefined, 42, ""],
 	])(
 		"peterkc/prime-agent#281 a job with a %s stored next time shows an error and others run",
-		async (_name, nextRunAt) => {
+		async (_name, nextRunAt, savedError, shownError) => {
 			const storePath = makeStorePath(tempDirs);
 			const input = {
 				activeSessionId: "active-1",
@@ -1443,7 +1444,7 @@ describe("AgentCronScheduler", () => {
 			const good = await created.create({ ...input, scheduleText: "*/5 * * * *", prompt: "good" });
 			const saved = JSON.parse(readFileSync(storePath, "utf8"));
 			saved.jobs = saved.jobs.map((job: AgentCronJob) =>
-				job.id === bad.id ? { ...job, nextRunAt, lastError: "An older failed run" } : job,
+				job.id === bad.id ? { ...job, nextRunAt, lastError: savedError } : job,
 			);
 			writeFileSync(storePath, JSON.stringify(saved));
 
@@ -1453,7 +1454,7 @@ describe("AgentCronScheduler", () => {
 			const listed = store.list().find((job) => job.id === bad.id);
 			expect(listed).toMatchObject({
 				status: "active",
-				lastError: "Missing or invalid next run time. Last run: An older failed run",
+				lastError: `Missing or invalid next run time${shownError}`,
 			});
 			expect(listed?.nextRunAt).toBeUndefined();
 
