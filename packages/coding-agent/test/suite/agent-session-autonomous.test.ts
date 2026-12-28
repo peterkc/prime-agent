@@ -2031,44 +2031,50 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#757 a newer failure during a scheduled recovery stops the held turn", async () => {
-		const f = await runningGateFixture(
-			{
-				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
-				autonomous: { enabled: true, maxContinuations: 1 },
-				extensionFactories: [
-					(pi) =>
-						void pi.on("session_before_compact", ({ preparation }) => ({
-							compaction: {
-								summary: "compacted",
-								firstKeptEntryId: preparation.firstKeptEntryId,
-								tokensBefore: preparation.tokensBefore,
-							},
-						})),
+	it.each([
+		["ordinary failure", "bad request"],
+		["overflow", "prompt is too long"],
+	])(
+		"peterkc/prime-agent#757 a newer %s during a scheduled recovery stops the held turn",
+		async (_failure, errorMessage) => {
+			const f = await runningGateFixture(
+				{
+					settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+					autonomous: { enabled: true, maxContinuations: 1 },
+					extensionFactories: [
+						(pi) =>
+							void pi.on("session_before_compact", ({ preparation }) => ({
+								compaction: {
+									summary: "compacted",
+									firstKeptEntryId: preparation.firstKeptEntryId,
+									tokensBefore: preparation.tokensBefore,
+								},
+							})),
+					],
+				},
+				[
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+					fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+					fauxAssistantMessage("Unwanted held turn after two failures."),
 				],
-			},
-			[
-				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
-				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
-				fauxAssistantMessage("Unwanted held turn after two failures."),
-			],
-			(parent) =>
-				void parent.session.prompt("Try a different prompt.", {
-					streamingBehavior: "followUp",
-					suppressAutonomousContinuation: true,
-				}),
-		);
-		try {
-			await f.decide();
-			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(2);
-			f.answer();
-			await f.turn;
-			await f.parent.session.waitForIdle();
-			expect(getAssistantTexts(f.parent)).not.toContain("Unwanted held turn after two failures.");
-		} finally {
-			f.cleanup();
-		}
-	});
+				(parent) =>
+					void parent.session.prompt("Try a different prompt.", {
+						streamingBehavior: "followUp",
+						suppressAutonomousContinuation: true,
+					}),
+			);
+			try {
+				await f.decide();
+				expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(2);
+				f.answer();
+				await f.turn;
+				await f.parent.session.waitForIdle();
+				expect(getAssistantTexts(f.parent)).not.toContain("Unwanted held turn after two failures.");
+			} finally {
+				f.cleanup();
+			}
+		},
+	);
 
 	it("peterkc/prime-agent#698 keeps a gate attempt counted while the held decision runs", async () => {
 		const f = await runningGateFixture(
@@ -2196,6 +2202,97 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				{ reason: "threshold", willRetry: false, result: { summary: "Threshold summary (not a recovery)." } },
 			]);
 			expect(getAssistantTexts(parent)).not.toContain("Continuation.");
+		} finally {
+			answer.resolve();
+			await childTurn.finish();
+			await turn;
+		}
+	});
+
+	it("peterkc/prime-agent#757 a scheduled overflow retry does not excuse a later failure before a threshold compaction", async () => {
+		const parent = await createHarness({
+			settings: {
+				retry: { enabled: false },
+				compaction: { enabled: false, reserveTokens: 8_000, keepRecentTokens: 1 },
+			},
+			models: [{ id: "faux-1", contextWindow: 10_000 }],
+			autonomous: { enabled: true, maxContinuations: 1 },
+			extensionFactories: [
+				(pi) =>
+					void pi.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: `Test summary: ${preparation.firstKeptEntryId}`,
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					})),
+			],
+		});
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, child);
+		parent.session.registerRlmChildSession("worker", child.session);
+		const childTurn = startRetainedTurn(child);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				parent.settingsManager.setCompactionEnabled(true);
+				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+			},
+			() => {
+				parent.settingsManager.setCompactionEnabled(false);
+				const message = fauxAssistantMessage("User check completed.", { timestamp: Date.now() + 100 });
+				return { ...message, usage: { ...message.usage, input: 3_000, totalTokens: 3_000 } };
+			},
+			() => {
+				parent.settingsManager.setCompactionEnabled(true);
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "bad request",
+					timestamp: Date.now() + 100,
+				});
+			},
+			fauxAssistantMessage("Another response."),
+		]);
+		let turn: Promise<unknown> | undefined;
+		try {
+			await childTurn.started;
+			await parent.session.promptAndWait("Check progress.");
+			turn = parent.session.promptAndWait("Overflowing prompt.").catch(() => undefined);
+			await answering.promise;
+			await parent.session.prompt("First queued prompt.", {
+				streamingBehavior: "followUp",
+				suppressAutonomousContinuation: true,
+			});
+			await parent.session.prompt("Second queued prompt.", {
+				streamingBehavior: "followUp",
+				suppressAutonomousContinuation: true,
+			});
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await Reflect.get(parent.session, "_autonomousContinuationResumeTask");
+			expect(parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(3);
+			answer.resolve();
+			await turn;
+			await parent.session.waitForHeadlessIdle().catch(() => undefined);
+			expect(parent.eventsOfType("compaction_end").slice(0, 2)).toMatchObject([
+				{ reason: "overflow", willRetry: true, result: { summary: expect.any(String) } },
+				{ reason: "threshold", willRetry: false, result: { summary: expect.any(String) } },
+			]);
+			const userTexts = parent.sessionManager
+				.getEntries()
+				.flatMap((entry) =>
+					entry.type === "message" && entry.message.role === "user" ? [getMessageText(entry.message)] : [],
+				);
+			expect(userTexts).toEqual([
+				"Check progress.",
+				"Overflowing prompt.",
+				"First queued prompt.",
+				"Second queued prompt.",
+			]);
 		} finally {
 			answer.resolve();
 			await childTurn.finish();

@@ -3526,16 +3526,16 @@ export class AgentSession {
 		}
 	}
 
-	/** Whether the last saved turn failed for good. A scheduled recovery covers only failures before its compaction. */
+	/** Whether the last saved turn failed for good. A scheduled recovery excuses only the overflow that it compacted. */
 	private _lastSavedTurnFailed(): boolean {
 		const branch = this.sessionManager.getBranch();
-		const retryScheduled =
-			this._postCompactionContinuationScheduled &&
-			this._postCompactionContinuationSettlement?.continueAfterSessionInput === true;
+		let compacted = false;
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
-			if (entry.type === "compaction" && retryScheduled) return false;
-			if (entry.type === "message" && entry.message.role === "assistant") return isFailedTurn(entry.message);
+			if (entry.type === "compaction") compacted = true;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const recovering = compacted && this._postCompactionContinuationScheduled && isContextOverflow(entry.message);
+			return isFailedTurn(entry.message) && !recovering;
 		}
 		return false;
 	}
