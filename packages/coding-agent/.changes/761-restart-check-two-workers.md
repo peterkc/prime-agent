@@ -1,0 +1,1 @@
+- Fixed `prime-agent restart --check` hiding the running work of a session when two workers report that session ([#761](https://github.com/peterkc/prime-agent/issues/761)).

@@ -4111,7 +4111,8 @@ export class DaemonSupervisor {
 			? "scheduled job of a client-owned session due or in progress"
 			: "scheduled job of a possibly client-owned session due or in progress";
 		if (privateRows.length > 0) unknown.push(privateJobs);
-		const sessions = new Map(rows.filter((row) => !isPrivateRow(row)).map((row) => [row.sessionId, row]));
+		const visibleRows = rows.filter((row) => !isPrivateRow(row));
+		const sessions = new Map(visibleRows.map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
 		} else {
@@ -4120,7 +4121,8 @@ export class DaemonSupervisor {
 		const report = {
 			sampledAt: new Date(now).toISOString(),
 			horizonMinutes,
-			sessions: [...sessions.values()],
+			// Two workers can report one session. Each checks its own row again before the restart, so keep both.
+			sessions: [...new Set([...visibleRows, ...sessions.values()])],
 			unknown,
 		};
 		if (!includeBlockers) return report;

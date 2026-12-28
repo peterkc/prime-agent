@@ -20,6 +20,7 @@ import {
 	addDueRestartJob,
 	assertRestartPolicy,
 	emptyRestartReadinessSession,
+	parseRestartReadinessSessions,
 	sessionRestartBlockers,
 } from "../src/modes/daemon/restart-readiness.js";
 import type { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
@@ -1208,6 +1209,55 @@ describe("pi-hpdal supervisor restart readiness", () => {
 			});
 			expect(JSON.stringify(during)).not.toContain("private-");
 			expect(await report(supervisor)).toMatchObject({ success: true, data: { sessions: [], unknown: [] } });
+		},
+	);
+
+	it.each(["last", "first"])(
+		"peterkc/prime-agent#761 keeps running work when the worker that left the session answers %s",
+		async (position) => {
+			const supervisor = createSupervisorHarness();
+			const empty = { sessionId: "shared", busyReasons: [], waitingOnUser: [], children: [], dueJobs: [] };
+			const open = {
+				...empty,
+				activeSessionId: "active",
+				busyReasons: ["streaming"],
+				waitingOnUser: ["confirm"],
+				dialogBlockerIds: ["a".repeat(64)],
+				children: [{ id: "child", status: "running" }],
+			};
+			const left = {
+				...empty,
+				busyReasons: ["scheduled job in progress"],
+				dueJobs: [{ id: "job", kind: "cron", nextRunAt: new Date().toISOString() }],
+			};
+			const rows = parseRestartReadinessSessions(position === "last" ? [open, left] : [left, open])!;
+			for (const [index, row] of rows.entries()) {
+				const workerId = `worker-${index}`;
+				supervisor.workers.set(workerId, {
+					descriptor: { lifecycle: "ready", workerId },
+					client: {
+						requestWorker: async () => ({
+							type: "response",
+							command: "worker_restart_readiness",
+							success: true,
+							data: [row],
+						}),
+					},
+					restartPolicyCapable: true,
+				});
+			}
+
+			const response = await supervisor.handleCommand({} as DaemonSocketClient, {
+				type: "restart_readiness",
+				horizonMinutes: 15,
+				includeBlockers: true,
+			});
+			const data = response?.data as { sessions: unknown[]; blockerIds: string[] };
+			expect(data.sessions).toEqual(rows.map(({ dialogBlockerIds: _, ...row }) => row));
+			// Each worker checks its own row against the confirmed report before the restart.
+			for (const row of rows) {
+				assertRestartPolicy({ horizonMinutes: 15, confirmed: data.blockerIds }, sessionRestartBlockers(row));
+			}
 		},
 	);
 
