@@ -1,0 +1,1 @@
+- Fixed sessions started with a relative session folder recording relative paths: `/traces` could not link their subagents to them, and `/traces upload-all` still found the subagents after an interrupted delete ([#778](https://github.com/peterkc/prime-agent/issues/778)).

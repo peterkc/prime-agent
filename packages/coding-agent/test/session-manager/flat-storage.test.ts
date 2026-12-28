@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { SessionManager } from "../../src/core/session-manager.js";
+import { getSessionArtifactPath, SessionManager } from "../../src/core/session-manager.js";
 import { assistantMsg, userMsg } from "../utilities.js";
 
 describe("SessionManager flat storage", () => {
@@ -38,6 +38,35 @@ describe("SessionManager flat storage", () => {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	it.each(["sessions", "sessions/.", "sessions/nested/.."])(
+		"records absolute paths for a session folder given as the relative path %s (peterkc/prime-agent#778)",
+		(name) => {
+			const cwd = process.cwd();
+			const tempDir = mkdtempSync(join(tmpdir(), "session-relative-"));
+			try {
+				process.chdir(tempDir);
+				mkdirSync(join("sessions", "nested"), { recursive: true });
+				const file = (session: SessionManager) => resolve("sessions", `${session.getSessionId()}.jsonl`);
+				const created = createPersistedSession(tempDir, name, "created");
+				const source = join("sessions", `${created.getSessionId()}.jsonl`);
+				const forked = SessionManager.forkFrom(source, tempDir, name);
+				const inMemory = SessionManager.inMemory(tempDir);
+				inMemory.materializeSessionFile(name);
+				for (const session of [created, forked, inMemory]) {
+					expect(session.getSessionFile()).toBe(file(session));
+					// Artifacts stay beside the folder as it was written.
+					expect(resolve(session.getSessionArtifactDir()!)).toBe(
+						resolve(getSessionArtifactPath(name, session.getSessionId())),
+					);
+				}
+				expect(forked.getHeader()?.parentSession).toBe(file(created));
+			} finally {
+				process.chdir(cwd);
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("lists sessions without loading large message bodies into search text", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "session-large-list-"));

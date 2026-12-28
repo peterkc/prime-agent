@@ -375,8 +375,9 @@ function createSessionId(): string {
 	return uuidv7();
 }
 
+/** Absolute: subagents record this path, and its readers can run in another directory. */
 function getSessionFilePath(sessionDir: string, sessionId: string): string {
-	return join(sessionDir, `${sessionId}.jsonl`);
+	return resolve(join(sessionDir, `${sessionId}.jsonl`));
 }
 
 function createUniqueSessionFileTarget(sessionDir: string): { sessionId: string; sessionFile: string } {
@@ -4006,7 +4007,7 @@ export class SessionManager {
 			id: newSessionId,
 			timestamp,
 			cwd: targetCwd,
-			parentSession: forkRotation?.parentSession ?? sourcePath,
+			parentSession: forkRotation?.parentSession ?? resolve(sourcePath),
 			rlmDepth: resolveSessionRlmDepth(sourceHeader, sourcePath),
 			git: captureGitContext(targetCwd) ?? undefined,
 			...(forkRotation ? { rotation: forkRotation.rotation } : {}),
