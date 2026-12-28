@@ -1494,32 +1494,34 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			socket.once("close", () => oldGateEnded.resolve());
 			gateRunning.resolve();
 		});
-		server.listen(0, "127.0.0.1");
-		await once(server, "listening");
-		const { port } = server.address() as AddressInfo;
-		// The old gate connects, waits until the socket ends and then fails.
-		const script =
-			`if(require('fs').existsSync('fixed'))process.exit(0);` +
-			`require('net').connect(${port},'127.0.0.1').on('end',()=>process.exit(1)).resume()`;
-		const parent = await createHarness({
-			autonomous: {
-				enabled: true,
-				maxContinuations: 2,
-				gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "${script}"`] },
-			},
-		});
-		const first = await createHarness({ rlmDepth: 1 });
-		const second = await createHarness({ rlmDepth: 1 });
-		harnesses.push(parent, first, second);
-		initGitRepo(parent.tempDir, { commitFile: "src.rs" });
-		parent.session.registerRlmChildSession("first", first.session);
-		parent.session.registerRlmChildSession("second", second.session);
-		parent.setResponses([
-			fauxAssistantMessage("Waiting for the first child."),
-			fauxAssistantMessage("Waiting for the second child."),
-			fauxAssistantMessage("Unwanted turn."),
-		]);
 		try {
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			const { port } = server.address() as AddressInfo;
+			// The old gate connects, waits until the socket ends and then fails.
+			const script =
+				`if(require('fs').existsSync('fixed')){require('fs').writeFileSync('passed','');process.exit(0)}` +
+				`require('net').connect(${port},'127.0.0.1').on('end',()=>process.exit(1)).resume()`;
+			const parent = await createHarness({
+				autonomous: {
+					enabled: true,
+					maxContinuations: 2,
+					gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "${script}"`] },
+				},
+			});
+			harnesses.push(parent);
+			const first = await createHarness({ rlmDepth: 1 });
+			harnesses.push(first);
+			const second = await createHarness({ rlmDepth: 1 });
+			harnesses.push(second);
+			initGitRepo(parent.tempDir, { commitFile: "src.rs" });
+			parent.session.registerRlmChildSession("first", first.session);
+			parent.session.registerRlmChildSession("second", second.session);
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the first child."),
+				fauxAssistantMessage("Waiting for the second child."),
+				fauxAssistantMessage("Unwanted turn."),
+			]);
 			const firstTurn = startRetainedTurn(first);
 			await firstTurn.started;
 			await parent.session.promptAndWait("Check the first child.");
@@ -1541,6 +1543,8 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 				lastGateFailure: undefined,
 			});
 			expect(sockets).toHaveLength(1);
+			// The newer gate leaves this file.
+			expect(existsSync(join(parent.tempDir, "passed"))).toBe(true);
 			expect(getAssistantTexts(parent)).toEqual(["Waiting for the first child.", "Waiting for the second child."]);
 		} finally {
 			for (const socket of sockets) socket.destroy();
@@ -1548,15 +1552,17 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#698 a gate that fails after /autonomous on leaves the reset retry count alone", async () => {
+	it.each([
+		["status", "keeps the failure of the running gate", ["Waiting for the child."], 1],
+		["on", "gives the held run a new gate", ["Waiting for the child.", "Continued."], 2],
+	])("peterkc/prime-agent#698 /autonomous %s %s", async (command, _effect, texts, attempts) => {
+		const failing = `"${process.execPath}" -e "process.exit(7)"`;
 		const parent = await createHarness({
-			autonomous: {
-				enabled: true,
-				gates: { maxRetries: 1, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
-			},
+			autonomous: { enabled: true, maxContinuations: 1, gates: { maxRetries: 1, commands: [failing] } },
 		});
+		harnesses.push(parent);
 		const child = await createHarness({ rlmDepth: 1 });
-		harnesses.push(parent, child);
+		harnesses.push(child);
 		parent.session.registerRlmChildSession("child", child.session);
 		const deciding = createDeferred();
 		const returnDecision = createDeferred();
@@ -1566,7 +1572,11 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await returnDecision.promise;
 			return decide(...args);
 		});
-		parent.setResponses([fauxAssistantMessage("Waiting for the child."), fauxAssistantMessage("Unwanted turn.")]);
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the child."),
+			fauxAssistantMessage("Continued."),
+			fauxAssistantMessage("Unwanted turn."),
+		]);
 		try {
 			const childTurn = startRetainedTurn(child);
 			await childTurn.started;
@@ -1574,13 +1584,130 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await childTurn.finish();
 			parent.session.resumeQueuedWork();
 			await deciding.promise;
-			await parent.session.prompt("/autonomous on");
+			await parent.session.prompt(`/autonomous ${command}`);
 			returnDecision.resolve();
 			await gate.mock.results[0]!.value;
-			await setImmediate();
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			expect(getAssistantTexts(parent)).toEqual(texts);
+			expect(parent.session.getAutonomousStatus()).toMatchObject({
+				gateAttempts: { [failing]: attempts },
+				lastGateFailure: { exitText: "exited 7" },
+			});
+		} finally {
+			returnDecision.resolve();
+			gate.mockRestore();
+		}
+	});
+
+	/** The first turn uses up one continuation. The second one is held, and the caller decides how its gate ends. */
+	async function heldSecondTurnFixture(commands: string[], rest: Parameters<Harness["setResponses"]>[0]) {
+		const parent = await createHarness({
+			autonomous: { enabled: true, maxContinuations: 2, gates: { maxRetries: 1, commands } },
+		});
+		harnesses.push(parent);
+		const child = await createHarness({ rlmDepth: 1 });
+		harnesses.push(child);
+		parent.session.registerRlmChildSession("child", child.session);
+		const childBusy = createDeferred<ReturnType<typeof startRetainedTurn>>();
+		parent.setResponses([
+			fauxAssistantMessage("First try."),
+			async () => {
+				const turn = startRetainedTurn(child);
+				await turn.started;
+				childBusy.resolve(turn);
+				return fauxAssistantMessage("Waiting for the child.");
+			},
+			...rest,
+		]);
+		await parent.session.promptAndWait("Check the child.");
+		const childTurn = await childBusy.promise;
+		expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(1);
+		return { parent, childTurn };
+	}
+
+	it("peterkc/prime-agent#698 a queued /autonomous on that runs during the gate resets its retry count", async () => {
+		const answering = createDeferred();
+		const answer = createDeferred();
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return decide(...args);
+		});
+		try {
+			const { parent, childTurn } = await heldSecondTurnFixture(
+				[`"${process.execPath}" -e "process.exit(1)"`],
+				[
+					async () => {
+						answering.resolve();
+						await answer.promise;
+						return fauxAssistantMessage("Answered.");
+					},
+					fauxAssistantMessage("Continued."),
+					fauxAssistantMessage("Unwanted turn."),
+				],
+			);
+			const later = parent.session.promptAndWait("Answer this.");
+			await answering.promise;
+			// Queued before the gate starts, so the gate sees no new input.
+			const reset = parent.session.prompt("/autonomous on", { streamingBehavior: "followUp" });
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+			answer.resolve();
+			await Promise.all([later, reset]);
 			await parent.session.waitForIdle();
 			expect(Object.keys(parent.session.getAutonomousStatus().gateAttempts)).toEqual([]);
-			expect(getAssistantTexts(parent)).toEqual(["Waiting for the child."]);
+
+			returnDecision.resolve();
+			await gate.mock.results[0]!.value;
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			// One failure after the reset leaves one retry.
+			expect(getAssistantTexts(parent)).toEqual(["First try.", "Waiting for the child.", "Answered.", "Continued."]);
+		} finally {
+			answer.resolve();
+			returnDecision.resolve();
+			gate.mockRestore();
+		}
+	});
+
+	it("peterkc/prime-agent#698 an aborted gate does not undo the reset by /autonomous on", async () => {
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async () => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return Promise.reject(new DOMException("Aborted", "AbortError"));
+		});
+		try {
+			const { parent, childTurn } = await heldSecondTurnFixture(
+				[],
+				[
+					fauxAssistantMessage("Continued."),
+					fauxAssistantMessage("Continued again."),
+					fauxAssistantMessage("Unwanted turn."),
+				],
+			);
+			await childTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+			await parent.session.prompt("/autonomous on");
+			returnDecision.resolve();
+			await Promise.allSettled([gate.mock.results[0]!.value]);
+			await parent.session.waitForRlmQuiescence();
+			await parent.session.waitForIdle();
+			// The reset allows two new continuations.
+			expect(getAssistantTexts(parent)).toEqual([
+				"First try.",
+				"Waiting for the child.",
+				"Continued.",
+				"Continued again.",
+			]);
+			expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(2);
 		} finally {
 			returnDecision.resolve();
 			gate.mockRestore();

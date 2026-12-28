@@ -3165,6 +3165,8 @@ export class AgentSession {
 			// keep the old one pending.
 			this._disarmAutonomousSubagentKeepAlive();
 			if (this._autonomousContinuationAwaitsRlmWork) {
+				// A gate that still runs belongs to the budget before the reset.
+				this._autonomousHold = {};
 				this._armAutonomousSubagentKeepAlive();
 			}
 		} else if (command.kind === "off") {
@@ -3459,7 +3461,7 @@ export class AgentSession {
 			// Configured quality gates decide whether the run is already done.
 			// The decision runs before the continuation is counted, so a stale
 			// drop never spends one or clobbers a user reset. The gate writes
-			// its retry state to an overlay and reads the limits live.
+			// its retry state to an overlay, so an outdated result is not saved.
 			const gateState: AutonomousRuntimeState = Object.create(this._autonomousState);
 			gateState.gateAttempts = { ...this._autonomousState.gateAttempts };
 			const decision = await shouldAutonomouslyContinue(gateState, lastAssistantMessage, {
@@ -3477,6 +3479,9 @@ export class AgentSession {
 			}
 			// This decision is outdated. The newer hold gets its own.
 			if (this._autonomousHold !== hold) return;
+			this._autonomousState.gateAttempts = gateState.gateAttempts;
+			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
+			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
 			// Re-validate after the gate await: an abort or any user-driven
 			// admission (finished or queued) must not be bypassed by a stale
 			// continuation. Sibling terminal notices are the exception: this
@@ -3488,9 +3493,6 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
-			this._autonomousState.gateAttempts = gateState.gateAttempts;
-			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
-			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
 			if (!decision.shouldContinue) {
 				this._clearAutonomousContinuationAwait();
 				return;
