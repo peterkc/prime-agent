@@ -808,9 +808,11 @@ describe("self-update daemon restart", () => {
 		{ choice: "non-tty", asked: 0, updated: false },
 		{ choice: "force", asked: 0, updated: true },
 	])("asks before the update when a run that is not listed yet may be working (#687): $choice", async (row) => {
-		vi.mocked(probeRunningDaemonSessions).mockImplementationOnce(async (_socketPath, options) =>
-			options?.checkUnlistedWork ? { reachable: true } : { reachable: true, activeSessions: [] },
-		);
+		let checkUnlistedWork: boolean | undefined;
+		vi.mocked(probeRunningDaemonSessions).mockImplementationOnce(async (_socketPath, options) => {
+			checkUnlistedWork = options?.checkUnlistedWork;
+			return checkUnlistedWork ? { reachable: true } : { reachable: true, activeSessions: [] };
+		});
 		const error = vi.spyOn(console, "error").mockImplementation(() => {});
 		const log = vi.spyOn(console, "log").mockImplementation(() => {});
 		const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
@@ -833,6 +835,7 @@ describe("self-update daemon restart", () => {
 			expect(process.exitCode).toBe(row.updated ? undefined : 1);
 			const shown = [...question.mock.calls, ...error.mock.calls].map(([text]) => String(text));
 			expect(shown.some((text) => text.includes("Agents may be running."))).toBe(row.choice !== "force");
+			expect(checkUnlistedWork).toBe(row.choice !== "force");
 		} finally {
 			prompt.mockRestore();
 			error.mockRestore();
