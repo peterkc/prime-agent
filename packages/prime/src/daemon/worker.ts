@@ -32,7 +32,13 @@ import {
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
-import { assertMeshNameAvailable, listMeshPeers, readSessionHeader, withMeshName } from "./cotal-names.ts";
+import {
+	assertMeshNameAvailable,
+	listMeshPeers,
+	readSessionHeader,
+	sessionFamilyLink,
+	withMeshName,
+} from "./cotal-names.ts";
 import { SessionHeartbeats, scheduledJobsPath } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
 import {
@@ -245,18 +251,8 @@ type HostedOpenMode =
 	| { readonly mode: "create"; readonly depth?: number; readonly maxDepth?: number; readonly parentSession?: string }
 	| { readonly mode: Exclude<OpenMode, "create"> };
 
-function launchName(name: string | undefined): string | undefined {
-	const normalized = name?.replace(/[\r\n]+/g, " ").trim();
-	if (normalized === "") throw new DaemonError("invalid_command", "--name requires a non-empty value");
-	return normalized;
-}
-
 function launchClaimant(sessionId: string, header?: SessionHeader | null) {
-	const parent =
-		header?.rlmDepth !== 0 && typeof header?.parentSession === "string"
-			? canonicalSessionPath(header.parentSession)
-			: undefined;
-	return { sessionId, depth: typeof header?.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0, parent };
+	return { sessionId, ...sessionFamilyLink(header?.rlmDepth, header?.parentSession) };
 }
 
 function launchModel({ provider, model, thinking }: LaunchOptions, modelRuntime: ModelRuntime) {
@@ -380,7 +376,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	try {
 		const cwd = descriptor.cwd;
 		const target = launch?.target;
-		const name = launch ? launchName(launch.name) : descriptor.name;
+		const name = launch ? launch.name : descriptor.name;
 		let fork = options.fork;
 		let launchHeader: ReturnType<typeof readNativeSessionHeader> | undefined;
 		if (launch) {
@@ -692,7 +688,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					"trust_mismatch",
 					"Project trust differs from the running session. Reopen it to change trust.",
 				);
-			const name = launchName(launch.name);
+			const { name } = launch;
 			const { model, thinkingLevel, warning } = launchModel(launch, session.modelRuntime);
 			if (names && name)
 				assertMeshNameAvailable(names, launchClaimant(session.sessionId, sessionManager.getHeader()), name);

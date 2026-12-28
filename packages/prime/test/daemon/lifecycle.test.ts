@@ -1000,11 +1000,6 @@ describe("native launch worker", () => {
 			open({ mode: "create", launch: { cwd: f.dir, target: { ...target, sessionId: "a/b" } } }),
 		).rejects.toThrow("Session id must");
 		expect(readFileSync(path, "utf8")).toBe("");
-		rmSync(path);
-		await expect(open({ mode: "create", launch: { cwd: f.dir, target, name: " " } })).rejects.toThrow(
-			"--name requires a non-empty value",
-		);
-		expect(existsSync(path)).toBe(false);
 		writeFileSync(path, "populated");
 		await expect(open({ mode: "create", launch: { cwd: f.dir, target } })).rejects.toMatchObject({ code: "EEXIST" });
 		expect(readFileSync(path, "utf8")).toBe("populated");

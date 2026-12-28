@@ -113,6 +113,41 @@ const RESUME_FLAGS = new Set([
 	"--models",
 ]);
 
+const PLAIN_ONLY_OPTIONS = new Set([
+	"--api-key",
+	"--system-prompt",
+	"--append-system-prompt",
+	"--session-dir",
+	"--models",
+	"--no-tools",
+	"-nt",
+	"--no-builtin-tools",
+	"-nbt",
+	"--tools",
+	"-t",
+	"--exclude-tools",
+	"-xt",
+	"--extension",
+	"-e",
+	"--no-extensions",
+	"-ne",
+	"--no-mcp",
+	"--skill",
+	"--prompt-template",
+	"--theme",
+	"--use-theme",
+	"--no-skills",
+	"-ns",
+	"--no-prompt-templates",
+	"-np",
+	"--no-themes",
+	"--no-context-files",
+	"-nc",
+	"--tui-mode",
+	"--verbose",
+	"--offline",
+]);
+
 export function parseArgs(args: string[]): Args {
 	const result: Args = {
 		messages: [],
@@ -163,14 +198,11 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg === "--model" && i + 1 < args.length) {
 			result.model = args[++i];
 		} else if (arg === "--api-key" && i + 1 < args.length) {
-			result.plainOnlyOption ??= arg;
 			result.apiKey = args[++i];
 		} else if (arg === "--system-prompt" && i + 1 < args.length) {
-			result.plainOnlyOption ??= arg;
 			result.systemPrompt = args[++i];
 		} else if (arg === "--append-system-prompt" && i + 1 < args.length) {
 			result.appendSystemPrompt = result.appendSystemPrompt ?? [];
-			result.plainOnlyOption ??= arg;
 			result.appendSystemPrompt.push(args[++i]);
 		} else if (arg === "--name" || arg === "-n") {
 			if (i + 1 < args.length) {
@@ -187,19 +219,15 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg === "--fork" && i + 1 < args.length) {
 			result.fork = args[++i];
 		} else if (arg === "--session-dir" && i + 1 < args.length) {
-			result.plainOnlyOption ??= arg;
 			result.sessionDir = args[++i];
 		} else if (arg === "--models" && i + 1 < args.length) {
-			result.plainOnlyOption ??= arg;
 			result.models = args[++i]
 				.split(",")
 				.map((s) => s.trim())
 				.filter((pattern) => pattern.length > 0);
 		} else if (arg === "--no-tools" || arg === "-nt") {
-			result.plainOnlyOption ??= arg;
 			result.noTools = true;
 		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
-			result.plainOnlyOption ??= arg;
 			result.noBuiltinTools = true;
 		} else if ((arg === "--tools" || arg === "-t") && i + 1 < args.length) {
 			const tools = args[++i]
@@ -210,11 +238,9 @@ export function parseArgs(args: string[]): Args {
 			if (error) {
 				result.diagnostics.push({ type: "error", message: `${arg}: ${error}` });
 			} else {
-				result.plainOnlyOption ??= arg;
 				result.tools = tools;
 			}
 		} else if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < args.length) {
-			result.plainOnlyOption ??= arg;
 			result.excludeTools = args[++i]
 				.split(",")
 				.map((s) => s.trim())
@@ -240,46 +266,35 @@ export function parseArgs(args: string[]): Args {
 			result.export = args[++i];
 		} else if ((arg === "--extension" || arg === "-e") && i + 1 < args.length) {
 			result.extensions = result.extensions ?? [];
-			result.plainOnlyOption ??= arg;
 			result.extensions.push(args[++i]);
 		} else if (arg === "--no-extensions" || arg === "-ne") {
-			result.plainOnlyOption ??= arg;
 			result.noExtensions = true;
 		} else if (arg === "--no-mcp") {
-			result.plainOnlyOption ??= arg;
 			result.noMcp = true;
 		} else if (arg === "--skill" && i + 1 < args.length) {
 			result.skills = result.skills ?? [];
-			result.plainOnlyOption ??= arg;
 			result.skills.push(args[++i]);
 		} else if (arg === "--prompt-template" && i + 1 < args.length) {
 			result.promptTemplates = result.promptTemplates ?? [];
-			result.plainOnlyOption ??= arg;
 			result.promptTemplates.push(args[++i]);
 		} else if (arg === "--theme" && i + 1 < args.length) {
 			result.themes = result.themes ?? [];
-			result.plainOnlyOption ??= arg;
 			result.themes.push(args[++i]);
 		} else if (arg === "--use-theme") {
 			const themeName = args[i + 1];
 			if (themeName === undefined || themeName.startsWith("-")) {
 				result.diagnostics.push({ type: "error", message: "--use-theme requires a theme name" });
 			} else {
-				result.plainOnlyOption ??= arg;
 				result.useTheme = themeName;
 				i++;
 			}
 		} else if (arg === "--no-skills" || arg === "-ns") {
-			result.plainOnlyOption ??= arg;
 			result.noSkills = true;
 		} else if (arg === "--no-prompt-templates" || arg === "-np") {
-			result.plainOnlyOption ??= arg;
 			result.noPromptTemplates = true;
 		} else if (arg === "--no-themes") {
-			result.plainOnlyOption ??= arg;
 			result.noThemes = true;
 		} else if (arg === "--no-context-files" || arg === "-nc") {
-			result.plainOnlyOption ??= arg;
 			result.noContextFiles = true;
 		} else if (arg === "--list-models") {
 			// Check if next arg is a search pattern (not a flag or file arg)
@@ -291,7 +306,6 @@ export function parseArgs(args: string[]): Args {
 		} else if (arg === "--tui-mode") {
 			const mode = args[i + 1];
 			if (mode === "regular" || mode === "fullscreen") {
-				result.plainOnlyOption ??= arg;
 				result.tuiMode = mode;
 				i++;
 			} else if (mode === undefined || mode.startsWith("-")) {
@@ -304,14 +318,12 @@ export function parseArgs(args: string[]): Args {
 				});
 			}
 		} else if (arg === "--verbose") {
-			result.plainOnlyOption ??= arg;
 			result.verbose = true;
 		} else if (arg === "--approve" || arg === "-a") {
 			result.projectTrustOverride = true;
 		} else if (arg === "--no-approve" || arg === "-na") {
 			result.projectTrustOverride = false;
 		} else if (arg === "--offline") {
-			result.plainOnlyOption ??= arg;
 			result.offline = true;
 		} else if (arg.startsWith("@")) {
 			result.fileArgs.push(arg.slice(1)); // Remove @ prefix
@@ -334,6 +346,8 @@ export function parseArgs(args: string[]): Args {
 		} else if (!arg.startsWith("-")) {
 			result.messages.push(arg);
 		}
+
+		if (PLAIN_ONLY_OPTIONS.has(arg) && !result.unknownFlags.has(arg.slice(2))) result.plainOnlyOption ??= arg;
 
 		// As typed, with the value the branch above consumed: a terminal compares the resume command with pi's
 		// command line, so `-t read` must stay `-t read` and `./ext.ts` must stay relative (Rex does).

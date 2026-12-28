@@ -1,5 +1,41 @@
-import { describe, expect, test } from "vitest";
-import { normalizeSessionName, parseArgs } from "../src/cli/args.ts";
+import { describe, expect, test, vi } from "vitest";
+import { normalizeSessionName, parseArgs, printHelp } from "../src/cli/args.ts";
+
+test("every native option in help is hosted, plain-only, or never hosted", () => {
+	const hosted = `--agent-dir --provider --model --continue -c --resume -r --session --session-id --fork
+		--name -n --thinking --approve -a --no-approve -na`.split(/\s+/);
+	const plain = `--api-key --system-prompt --append-system-prompt --session-dir --models --no-tools -nt
+		--no-builtin-tools -nbt --tools -t --exclude-tools -xt --extension -e --no-extensions -ne --no-mcp
+		--skill --no-skills -ns --prompt-template --no-prompt-templates -np --theme --use-theme --no-themes
+		--no-context-files -nc --verbose --tui-mode --offline`.split(/\s+/);
+	const never = "--help -h --version -v --mode --print -p --export --list-models --no-session".split(" ");
+	const log = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		printHelp();
+		const help = String(log.mock.calls[0]?.[0]);
+		const documented = [...help.matchAll(/^ {2}(--[a-z][a-z-]*(?:, -[a-z]+)?)\s/gm)].flatMap((m) => m[1].split(", "));
+		expect(documented.sort()).toEqual([...hosted, ...plain, ...never].sort());
+	} finally {
+		log.mockRestore();
+	}
+	for (const option of plain) {
+		const parsed = parseArgs([option, option === "--tui-mode" ? "regular" : "read"]);
+		expect(parsed.diagnostics, option).toEqual([]);
+		expect(parsed.plainOnlyOption, option).toBe(option);
+	}
+	// --agent-dir is consumed before parseArgs and can select the hosted agent home.
+	for (const option of [...hosted, ...never].filter((option) => option !== "--agent-dir")) {
+		const parsed = parseArgs([option, option === "--mode" ? "text" : option === "--thinking" ? "high" : "read"]);
+		expect(parsed.unknownFlags.size, option).toBe(0);
+		expect(parsed.plainOnlyOption, option).toBeUndefined();
+	}
+});
+
+test("only a parsed option can be the first plain opt-out", () => {
+	expect(parseArgs(["--name", "--no-tools", "-ne", "--verbose"]).plainOnlyOption).toBe("-ne");
+	expect(parseArgs(["--api-key"]).plainOnlyOption).toBeUndefined();
+	expect(parseArgs(["--", "--offline"]).plainOnlyOption).toBeUndefined();
+});
 
 describe("parseArgs", () => {
 	describe("--version flag", () => {

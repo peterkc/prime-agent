@@ -1008,6 +1008,26 @@ it.each(["same file", "same exact ID", "detached winner"])(
 	},
 );
 
+it("AC-53: launch refuses a blank name before reserving a window or opening a transcript", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const client = await wire(socketPath());
+	try {
+		const path = join(dir, "unopened.jsonl");
+		sendLaunch(client, { type: "create", path }, { name: " \r\n " });
+		expect(await client.read()).toEqual({
+			id: "launch",
+			success: false,
+			code: "invalid_command",
+			error: "--name requires a non-empty value",
+		});
+		expect(launch).not.toHaveBeenCalled();
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		client.close();
+	}
+});
+
 it("AC-53: launch preserves the header but drops custody when the worker fails after writing", async () => {
 	const path = join(dir, "late.jsonl");
 	const header = `${JSON.stringify({ type: "session", id: "late", cwd: dir })}\n`;

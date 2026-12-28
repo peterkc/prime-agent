@@ -157,6 +157,12 @@ export function assertExternalAgyPeer(root: string, entry: DirectoryEntry): void
 	}
 }
 
+/** A depth-zero fork keeps its source as provenance, not as a family link. */
+export function sessionFamilyLink(rlmDepth: unknown, parentSession: unknown) {
+	const parent = rlmDepth !== 0 && typeof parentSession === "string" ? canonicalSessionPath(parentSession) : undefined;
+	return { depth: typeof rlmDepth === "number" ? rlmDepth : parent ? 1 : 0, parent };
+}
+
 export function readSessionHeader(
 	file: string,
 	sessionId?: string,
@@ -180,16 +186,9 @@ export function readSessionHeader(
 		(sessionId !== undefined && header.id !== sessionId)
 	)
 		throw new Error("Enrollment transcript identity mismatch");
-	// A top-level fork keeps its source in the header as provenance, not as a family link.
-	const parent =
-		header.rlmDepth !== 0 && typeof header.parentSession === "string"
-			? canonicalSessionPath(header.parentSession)
-			: undefined;
-	const depth = typeof header.rlmDepth === "number" ? header.rlmDepth : parent ? 1 : 0;
 	return {
 		sessionId: header.id,
-		depth,
-		parent,
+		...sessionFamilyLink(header.rlmDepth, header.parentSession),
 		cwd: typeof header.cwd === "string" ? header.cwd : undefined,
 		unparentedRoot: header.rlmDepth === 0 && header.parentSession === undefined,
 	};

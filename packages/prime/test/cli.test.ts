@@ -1893,7 +1893,7 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 					...(forking ? ["--thinking", "low", "fork input"] : []),
 				],
 				[
-					["Cancel", forking ? "\r" : "\x1b[B".repeat(choice === "plain" ? 2 : 1) + "\r"],
+					["Cancel", forking ? "\r" : `${"\x1b[B".repeat(choice === "plain" ? 2 : 1)}\r`],
 					...(forking ? [["launch answer 1", "/quit\r"] as const] : []),
 				],
 				env,

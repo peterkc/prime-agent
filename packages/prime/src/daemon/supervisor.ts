@@ -1161,7 +1161,7 @@ export async function supervise(
 		const window: WindowRequest = { socket, id };
 		try {
 			if (root?.opening && target.type !== "open" && !existingId) await root.opening;
-			let launch: WorkerLaunch = options;
+			let launch: WorkerLaunch = { ...options, name };
 			if (path && (existingId !== undefined || root)) {
 				const header = statSync(path).isFile() && readNativeSessionHeader(path, Number.POSITIVE_INFINITY);
 				const expected = existingId ?? target.sessionId;
@@ -1176,7 +1176,7 @@ export async function supervise(
 						"location_mismatch",
 						`Session is hosted in ${root.descriptor.cwd}. Use ${APP_NAME} daemon attach ${root.descriptor.activeSessionId}.`,
 					);
-				launch = { ...options, target: { type: "open", path, sessionId: header.id } };
+				launch = { ...launch, target: { type: "open", path, sessionId: header.id } };
 			}
 			let warning: string | undefined;
 			let trustNotice: string | undefined;
