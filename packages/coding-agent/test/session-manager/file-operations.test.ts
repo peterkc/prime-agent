@@ -44,6 +44,12 @@ vi.mock("../../src/core/session-rotation-state.js", async (importOriginal) => {
 	};
 });
 
+const nextUuids = vi.hoisted((): string[] => []);
+vi.mock("crypto", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("crypto")>();
+	return { ...actual, randomUUID: () => nextUuids.shift() ?? actual.randomUUID() };
+});
+
 const fullReadCounter = vi.hoisted(() => ({
 	suffix: undefined as string | undefined,
 	count: 0,
@@ -841,6 +847,27 @@ describe("migrateSessionEntries", () => {
 		expect(first!.parentId).toBeNull();
 		expect(String(second!.id)).toHaveLength(8);
 		expect(second!.parentId).toBe(first!.id);
+	});
+
+	it("peterkc/prime-agent#805 gives v1 entries unique ids when a random id repeats", () => {
+		nextUuids.push("aaaaaaaa", "bbbbbbbb", "aaaaaaaa", "cccccccc");
+		const entries = [
+			{ type: "session", id: "sess-1", timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
+			...["one", "two", "three"].map((content) => ({
+				type: "message",
+				timestamp: "2025-01-01T00:00:01Z",
+				message: { role: "user", content, timestamp: 1 },
+			})),
+		] as unknown as FileEntry[];
+
+		migrateSessionEntries(entries);
+
+		expect(nextUuids).toEqual([]);
+		expect(entries.slice(1)).toMatchObject([
+			{ id: "aaaaaaaa", parentId: null },
+			{ id: "bbbbbbbb", parentId: "aaaaaaaa" },
+			{ id: "cccccccc", parentId: "bbbbbbbb" },
+		]);
 	});
 
 	it("is idempotent for entries that already carry ids", () => {
