@@ -1551,6 +1551,32 @@ describe("AgentCronScheduler", () => {
 		});
 	});
 
+	it("peterkc/prime-agent#281 a changed label keeps showing why a heartbeat cannot run", async () => {
+		const storePath = makeStorePath(tempDirs);
+		const created = await new AgentCronJobStore(storePath).createRlmHeartbeat({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/s.jsonl",
+			cwd: "/tmp",
+			scheduleText: "every 10s",
+			prompt: "check",
+			now: start,
+		});
+		const file = JSON.parse(readFileSync(storePath, "utf8"));
+		file.jobs = [{ ...file.jobs[0], nextRunAt: null, lastError: "An older failed run" }];
+		writeFileSync(storePath, JSON.stringify(file));
+
+		const store = new AgentCronJobStore(storePath);
+		const updated = await store.updateRlmHeartbeat("active-1", created.id, { label: "new" });
+		const lastError = "Missing or invalid next run time. Earlier error: An older failed run";
+		expect(updated).toMatchObject({ label: "new", status: "active", lastError });
+		const [listed] = store.list();
+		expect(listed).toEqual(updated);
+		expect(Object.isFrozen(listed)).toBe(true);
+		const [saved] = JSON.parse(readFileSync(storePath, "utf8")).jobs as AgentCronJob[];
+		expect(saved).toMatchObject({ label: "new", lastError: "An older failed run" });
+	});
+
 	it("peterkc/prime-agent#281 a running one-time job shows no error", async () => {
 		const storePath = makeStorePath(tempDirs);
 		const created = await new AgentCronJobStore(storePath).create({

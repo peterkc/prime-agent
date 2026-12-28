@@ -514,7 +514,10 @@ export class AgentCronJobStore {
 			});
 			return { jobs: next, result: updated };
 		});
-		return updated;
+		if (!updated) return undefined;
+		// The new label or prompt of a job that cannot run must not hide why.
+		const dispatches = this.readStates().flatMap((state) => state.dispatches);
+		return withScheduleErrors({ jobs: [updated], dispatches })[0];
 	}
 
 	async deleteRlmHeartbeat(activeSessionId: string, id: string, now = new Date()): Promise<AgentCronJob | undefined> {
@@ -1946,7 +1949,7 @@ function withScheduleErrors(state: CronJobsState): AgentCronJob[] {
 			lastError = errorMessage(error);
 		}
 		if (job.lastError && typeof job.lastError === "string") lastError += `. Earlier error: ${job.lastError}`;
-		return { ...withoutNextRunAt(job), lastError };
+		return Object.freeze({ ...withoutNextRunAt(job), lastError });
 	});
 }
 
