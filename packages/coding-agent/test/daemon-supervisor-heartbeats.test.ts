@@ -1260,9 +1260,10 @@ describe("pi-hpdal supervisor restart readiness", () => {
 	});
 
 	it.each([
-		["the session itself", "root"],
-		["a finished subagent of the session", "child"],
-	])("peterkc/prime-agent#755 does not name a private session through a due job of %s", async (_case, owned) => {
+		["a due job of the session", "root", []],
+		["a due job of a finished subagent of the session", "child", []],
+		["a running job of the session", "root", ["scheduled job in progress"]],
+	])("peterkc/prime-agent#755 does not name a private session through %s", async (_case, owned, busyReasons) => {
 		const supervisor = createSupervisorHarness();
 		const artifactDir = mkdtempSync(join(tmpdir(), "prime-supervisor-readiness-"));
 		tempDirs.push(artifactDir);
@@ -1283,6 +1284,7 @@ describe("pi-hpdal supervisor restart readiness", () => {
 		const requestWorker = vi.fn(async ({ dueBefore }: { dueBefore: number }) => {
 			const sessions = new Map([[row.sessionId, row]]);
 			for (const job of store.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			sessions.get("private-session")?.busyReasons.push(...busyReasons);
 			return {
 				type: "response",
 				command: "worker_restart_readiness",
@@ -1323,7 +1325,10 @@ describe("pi-hpdal supervisor restart readiness", () => {
 				success: true,
 				data: {
 					sessions: [row, { sessionId: "left-session", dueJobs: [{ kind: "cron" }] }],
-					unknown: ["client-owned sessions not inspected"],
+					unknown: [
+						"client-owned sessions not inspected",
+						...busyReasons.map(() => "scheduled job of a client-owned session in progress"),
+					],
 				},
 			});
 		}

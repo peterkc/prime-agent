@@ -4109,12 +4109,14 @@ export class DaemonSupervisor {
 					...this.workerRosterEntries(worker).map(({ summary }) => summary.sessionId),
 				]),
 		);
-		const sessions = new Map(
-			workerSessions
-				.flat()
-				.filter((row) => row.activeSessionId !== undefined || !privateSessionIds.has(row.sessionId))
-				.map((row) => [row.sessionId, row]),
-		);
+		const isPrivateRow = (row: RestartReadinessSession) =>
+			row.activeSessionId === undefined && privateSessionIds.has(row.sessionId);
+		const rows = workerSessions.flat();
+		// The worker can still run a job of that session. Count the work without naming the session.
+		if (rows.some((row) => isPrivateRow(row) && row.busyReasons.length > 0)) {
+			unknown.push("scheduled job of a client-owned session in progress");
+		}
+		const sessions = new Map(rows.filter((row) => !isPrivateRow(row)).map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
 		} else {
