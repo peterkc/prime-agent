@@ -60,6 +60,72 @@ async function runtimeWithProvider(
 }
 
 describe("ModelRuntime credential synchronization", () => {
+	it.each(["returns its own models", "propagates its own failure"] as const)(
+		"a superseded availability pass %s without publishing",
+		async (outcome) => {
+			const id = "ambient-extension";
+			const env = "PI_TEST_AMBIENT_EXTENSION_KEY";
+			vi.stubEnv(env, undefined);
+			const firstSignal = new AbortController().signal;
+			const secondSignal = new AbortController().signal;
+			const firstStarted = Promise.withResolvers<void>();
+			const secondStarted = Promise.withResolvers<void>();
+			const finishFirst = Promise.withResolvers<void>();
+			const finishSecond = Promise.withResolvers<void>();
+			const firstError = new Error("superseded auth check failed");
+			const registered = provider(id);
+			registered.auth.apiKey!.check = async ({ ctx, signal }) => {
+				if (signal === firstSignal) {
+					firstStarted.resolve();
+					await finishFirst.promise;
+					if (outcome === "propagates its own failure") throw firstError;
+				} else if (signal === secondSignal) {
+					secondStarted.resolve();
+					await finishSecond.promise;
+				}
+				return (await ctx.env(env)) ? { type: "api_key", source: env } : undefined;
+			};
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsPath: null,
+				allowModelNetwork: false,
+			});
+			const registrationRefresh = vi.spyOn(runtime, "refresh");
+			try {
+				runtime.registerNativeProvider(registered);
+				await registrationRefresh.mock.results[0]!.value;
+			} finally {
+				registrationRefresh.mockRestore();
+			}
+			const before = runtime.getAvailableSnapshot();
+			const expected = expect.objectContaining({ provider: id, id: "dynamic" });
+			expect(before).not.toContainEqual(expected);
+			vi.stubEnv(env, "fixture-key");
+
+			const first = runtime.getAvailable(undefined, { signal: firstSignal });
+			const firstResult = Promise.allSettled([first]);
+			let second: ReturnType<ModelRuntime["refresh"]> | undefined;
+			try {
+				await firstStarted.promise;
+				second = runtime.refresh({ allowNetwork: false, signal: secondSignal });
+				await secondStarted.promise;
+				finishFirst.resolve();
+				if (outcome === "returns its own models") await expect(first).resolves.toContainEqual(expected);
+				else await expect(first).rejects.toMatchObject({ cause: firstError });
+				expect(runtime.getAvailableSnapshot()).toEqual(before);
+				expect(runtime.getError()).toBeUndefined();
+				finishSecond.resolve();
+				await second;
+				expect(runtime.getAvailableSnapshot()).toContainEqual(expected);
+			} finally {
+				finishFirst.resolve();
+				finishSecond.resolve();
+				await firstResult;
+				await Promise.allSettled([second]);
+			}
+		},
+	);
+
 	it("publishes locally consistent availability before login and logout resolve", async () => {
 		const credentials = AuthStorage.inMemory();
 		const runtime = await runtimeWithProvider(provider("dynamic"), credentials);

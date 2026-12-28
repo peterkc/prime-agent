@@ -1329,6 +1329,7 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/core/agent-session.ts`
   - `packages/coding-agent/src/core/input-controller.ts`
   - `packages/coding-agent/src/core/model-resolver.ts`
+  - `packages/coding-agent/src/core/model-runtime.ts`
   - `packages/coding-agent/src/core/session-manager.ts`
   - `packages/coding-agent/src/core/settings-manager.ts`
   - `packages/coding-agent/src/index.ts`
@@ -1345,6 +1346,8 @@ still needed, including wiring covered by another entry.
   A window sends a separate move only after Fork; the supervisor checks the
   original folder again, using the launch fork path without writing the source.
   Plain and hosted openings share the `enabledModels` scope and first-model rule.
+  Availability reads return their own model list even when a newer pass owns
+  the shared snapshot.
   Daemon start reads only global settings for `httpProxy`, without a project.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when Pi exposes the same pre-transcript launch
