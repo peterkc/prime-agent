@@ -7,7 +7,7 @@
 
 import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
@@ -63,7 +63,7 @@ import { createEventBus, type EventBus } from "./core/event-bus.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension, LoadExtensionsResult, ProjectTrustContext } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
+import { resolveCliModel, resolveStartupModelScope } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import type { ProgressEvent } from "./core/package-manager.ts";
@@ -582,10 +582,9 @@ function resolveHostedLaunchTarget(
 
 function buildSessionOptions(
 	parsed: Args,
-	scopedModels: ScopedModel[],
+	{ scopedModels, first }: ReturnType<typeof resolveStartupModelScope>,
 	hasExistingSession: boolean,
 	modelRuntime: ModelRuntime,
-	settingsManager: SettingsManager,
 ): {
 	options: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
@@ -629,42 +628,12 @@ function buildSessionOptions(
 		}
 	}
 
-	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
-		// Check if saved default is in scoped models - use it if so, otherwise first scoped model
-		const savedProvider = settingsManager.getDefaultProvider();
-		const savedModelId = settingsManager.getDefaultModel();
-		const savedModel = savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
-		const savedInScope = savedModel ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel)) : undefined;
-
-		if (savedInScope) {
-			options.model = savedInScope.model;
-			// Use thinking level from scoped model config if explicitly set
-			if (!parsed.thinking && savedInScope.thinkingLevel) {
-				options.thinkingLevel = savedInScope.thinkingLevel;
-			}
-		} else {
-			options.model = scopedModels[0].model;
-			// Use thinking level from first scoped model if explicitly set
-			if (!parsed.thinking && scopedModels[0].thinkingLevel) {
-				options.thinkingLevel = scopedModels[0].thinkingLevel;
-			}
-		}
+	if (!options.model && !hasExistingSession && first) {
+		options.model = first.model;
+		if (!parsed.thinking && first.thinkingLevel) options.thinkingLevel = first.thinkingLevel;
 	}
-
-	// Thinking level from CLI (takes precedence over scoped model thinking levels set above)
-	if (parsed.thinking) {
-		options.thinkingLevel = parsed.thinking;
-	}
-
-	// Scoped models for Ctrl+P cycling
-	// Keep thinking level undefined when not explicitly set in the model pattern.
-	// Undefined means "inherit current session thinking level" during cycling.
-	if (scopedModels.length > 0) {
-		options.scopedModels = scopedModels.map((sm) => ({
-			model: sm.model,
-			thinkingLevel: sm.thinkingLevel,
-		}));
-	}
+	if (parsed.thinking) options.thinkingLevel = parsed.thinking;
+	if (scopedModels.length > 0) options.scopedModels = scopedModels;
 
 	// API key from CLI - set as a non-persistent runtime override
 	// (handled by caller before createAgentSession)
@@ -1019,6 +988,10 @@ async function runMain(
 	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
 	else if (launch?.open && parsed.unknownFlags.size === 0) {
+		if (parsed.name !== undefined && !normalizeSessionName(parsed.name)) {
+			console.error(chalk.red("Error: --name requires a non-empty value"));
+			process.exit(1);
+		}
 		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager, true);
 		let selected: ReturnType<typeof resolveHostedLaunchTarget>;
 		try {
@@ -1040,7 +1013,7 @@ async function runMain(
 		const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
 		if (collision) throw new Error(collision);
 		const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
-		let remember = reuseStartupTrust ? startupTrustUpdates : undefined;
+		let remember: ProjectTrustUpdate[] | undefined;
 		const files = parsed.fileArgs.length
 			? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
 			: [];
@@ -1054,16 +1027,18 @@ async function runMain(
 			async resolveTrust(resident) {
 				if (parsed.projectTrustOverride !== undefined)
 					return { kind: "explicit", trusted: parsed.projectTrustOverride };
-				if (reuseStartupTrust) return { kind: "choice", trusted: reuseStartupTrust.trusted };
+				if (!hasTrustRequiringProjectResources(selected.cwd)) return;
+				if (reuseStartupTrust) {
+					remember = startupTrustUpdates;
+					return { kind: "choice", trusted: reuseStartupTrust.trusted };
+				}
 				if (resident) return;
 				const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-				const extensions = hasTrustRequiringProjectResources(selected.cwd)
-					? await loadStartupTrustExtensions(
-							selected.cwd,
-							SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
-							createEventBus(),
-						)
-					: undefined;
+				const extensions = await loadStartupTrustExtensions(
+					selected.cwd,
+					SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
+					createEventBus(),
+				);
 				const trusted = await decideTrust(
 					selected.cwd,
 					extensions,
@@ -1206,25 +1181,22 @@ async function runMain(
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-		const { scopedModels, diagnostics: modelScopeDiagnostics } =
-			modelPatterns && modelPatterns.length > 0
-				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
-						signal: AbortSignal.timeout(15_000),
-					})
-				: { scopedModels: [], diagnostics: [] };
+		const available = modelPatterns?.length
+			? await modelRuntime.getAvailable(undefined, { signal: AbortSignal.timeout(15_000) })
+			: [];
+		const modelScope = resolveStartupModelScope(modelPatterns, available, modelRuntime, settingsManager);
 		// Returned as diagnostics instead of printed: this factory runs again on /new, /resume and /fork,
 		// while the interactive TUI draws on the terminal (#11264).
-		diagnostics.push(...modelScopeDiagnostics);
+		diagnostics.push(...modelScope.diagnostics);
 		const {
 			options: sessionOptions,
 			cliThinkingFromModel,
 			diagnostics: sessionOptionDiagnostics,
 		} = buildSessionOptions(
 			parsed,
-			scopedModels,
+			modelScope,
 			sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
-			settingsManager,
 		);
 		diagnostics.push(...sessionOptionDiagnostics);
 

@@ -1130,6 +1130,7 @@ it.each(["before options", "after options"])(
 		const path = transcript("target");
 		const child = sessionChild((worker, { id, command }) => {
 			if (command.type === "detach") detached.resolve();
+			if (command.type === "apply_launch_options" && command.check) return;
 			if (command.type === "apply_launch_options") {
 				applications++;
 				writeFileSync(path, "applied", { flag: "a" });
@@ -1160,6 +1161,124 @@ it.each(["before options", "after options"])(
 	},
 );
 
+it("a launch lost while checking options never attaches or writes", async () => {
+	const validation = Promise.withResolvers<() => void>();
+	const effects: string[] = [];
+	const child = sessionChild((worker, { id, command }) => {
+		if (command.type === "apply_launch_options" && command.check) {
+			validation.resolve(() => worker.emit("message", { id, success: true, data: { trusted: false } }));
+			return true;
+		}
+		if (command.type === "attach_terminal" || command.type === "apply_launch_options") effects.push(command.type);
+	});
+	await start(() => child);
+	const path = transcript("target");
+	const before = readFileSync(path, "utf8");
+	await openTranscript(path);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "target" }, { thinking: "high" });
+		const ready = await Promise.race([validation.promise, client.read()]);
+		expect(ready).toEqual(expect.any(Function));
+		await client.end();
+		(ready as () => void)();
+		await request({ type: "list" });
+		expect(effects).toEqual([]);
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		client.close();
+	}
+});
+
+it("a launch names the different hosting folder and attach ID", async () => {
+	await start(() => sessionChild());
+	const path = transcript("target");
+	const before = readFileSync(path, "utf8");
+	const cwd = join(dir, "hosting");
+	mkdirSync(cwd);
+	const root = (await request({ type: "create", cwd, sessionPath: path })) as Descriptor;
+	const rosterBefore = await request({ type: "list" });
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "target" }, { model: "other" });
+		const refusal = await client.read();
+		expect(refusal).toMatchObject({ success: false, code: "location_mismatch", error: expect.stringContaining(cwd) });
+		expect(refusal).toMatchObject({
+			error: expect.stringContaining(`pi-agent daemon attach ${root.activeSessionId}`),
+		});
+		expect(await request({ type: "list" })).toEqual(rosterBefore);
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		client.close();
+	}
+});
+
+it.each(["another root", "this parked root"] as const)(
+	"launch a stopped root with an ID registered to %s",
+	async (owner) => {
+		writeRoster(["a"]);
+		const path = join(dir, "a");
+		const before = `${JSON.stringify({ type: "session", id: "mesh-a", cwd: dir })}\n`;
+		writeFileSync(path, before);
+		const endpoint = { sessionId: "mesh-a", activeSessionId: "a", runtimeKind: "top-level" } as const;
+		const tried = Promise.withResolvers<void>();
+		const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+			kind: "cotal",
+			meshRoot: dir,
+			config: { space: "fixture", server: "nats://127.0.0.1:1" },
+			followUp: false,
+		});
+		const enrolled = vi.spyOn(cotal.CotalMesh.prototype, "enrolledRoot").mockImplementation(() => {
+			tried.resolve();
+			return owner === "this parked root" ? { endpoint, path } : undefined;
+		});
+		const register = vi.spyOn(cotal.CotalMesh.prototype, "register").mockResolvedValue();
+		const active = vi.spyOn(cotal.CotalMesh.prototype, "hasRegistration").mockImplementation((id) => id === "mesh-a");
+		const launch = vi
+			.fn(() => sessionChild())
+			.mockReturnValueOnce(
+				childFor((worker, { id, command }) => {
+					if (command.type !== "open") return;
+					worker.emit("message", {
+						id,
+						success: false,
+						code: "session_already_active",
+						error: "startup writer busy",
+					});
+					return true;
+				}),
+			);
+		try {
+			await start(launch);
+			await tried.promise;
+			const client = await wire(socketPath());
+			try {
+				sendLaunch(client, { type: "open", path, sessionId: "mesh-a" });
+				if (owner === "another root") {
+					expect(await client.read()).toMatchObject({ success: false, code: "session_already_active" });
+					expect(launch).toHaveBeenCalledTimes(1);
+				} else {
+					expect(await nextWireWindow(client)).toMatchObject({ activeSessionId: "a", sessionId: "mesh-a" });
+					expect(register).toHaveBeenCalledWith(
+						expect.objectContaining({ endpoint }),
+						expect.anything(),
+						expect.any(Function),
+					);
+					expect(launch).toHaveBeenCalledTimes(2);
+				}
+				expect(readFileSync(path, "utf8")).toBe(before);
+			} finally {
+				client.close();
+			}
+		} finally {
+			active.mockRestore();
+			register.mockRestore();
+			enrolled.mockRestore();
+			transport.mockRestore();
+		}
+	},
+);
+
 it("AC-73: launch reports only its own mesh failure and refuses an already registered exact ID", async () => {
 	const meshRoot = join(dir, "mesh");
 	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
@@ -1168,11 +1287,14 @@ it("AC-73: launch reports only its own mesh failure and refuses an already regis
 		config: { space: "fixture", server: "nats://127.0.0.1:1" },
 		followUp: false,
 	});
-	const launch = vi.fn(() =>
-		childFor((child, { id, command }) => {
+	const activation = new Map<string, string[]>();
+	const launch = vi.fn(() => {
+		let sessionId: string;
+		return childFor((child, { id, command }) => {
+			if (command.type === "activate_terminal") activation.set(sessionId, command.notices ?? []);
 			if (command.type !== "open") return;
 			const { activeSessionId, sessionPath: path } = command.descriptor;
-			const sessionId = command.launch?.target.sessionId ?? "first";
+			sessionId = command.launch?.target.sessionId ?? "first";
 			if (command.mode === "create")
 				writeFileSync(path, `${JSON.stringify({ type: "session", id: sessionId, cwd: dir })}\n`);
 			const endpoint = { activeSessionId, sessionId, runtimeKind: "top-level" };
@@ -1184,8 +1306,8 @@ it("AC-73: launch reports only its own mesh failure and refuses an already regis
 			});
 			child.emit("message", { type: "mesh_register", id: "register", session: { endpoint, path } });
 			return true;
-		}),
-	);
+		});
+	});
 	try {
 		await start(launch);
 		const first = transcript("first");
@@ -1206,11 +1328,7 @@ it("AC-73: launch reports only its own mesh failure and refuses an already regis
 		try {
 			sendLaunch(client, { type: "open", path: next, sessionId: "next" });
 			expect(await nextWireWindow(client)).toMatchObject({ sessionId: "next" });
-			expect(await client.read()).toMatchObject({
-				type: "terminal_notice",
-				code: "launch_notice",
-				message: expect.stringMatching(/Unexpected end of JSON/),
-			});
+			expect(activation.get("next")).toEqual([expect.stringMatching(/Unexpected end of JSON/)]);
 			const path = join(dir, "duplicate.jsonl");
 			sendLaunch(duplicate, { type: "create", path, sessionId: "first" });
 			expect(await duplicate.read()).toMatchObject({
@@ -1236,10 +1354,7 @@ it("AC-73: launch reports only its own mesh failure and refuses an already regis
 			try {
 				sendLaunch(fresh, { type: "create", path: join(dir, "foreign-local.jsonl"), sessionId: "foreign" });
 				expect(await nextWireWindow(fresh)).toMatchObject({ sessionId: "foreign" });
-				expect(await fresh.read()).toMatchObject({
-					type: "terminal_notice",
-					message: "Enrollment belongs to a different transcript",
-				});
+				expect(activation.get("foreign")).toEqual(["Enrollment belongs to a different transcript"]);
 				expect(readFileSync(enrollment, "utf8")).toBe(foreign);
 			} finally {
 				fresh.close();

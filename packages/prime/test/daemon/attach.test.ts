@@ -5065,6 +5065,63 @@ it.for(["agent theme", "settings path", "missing"] as const)(
 	},
 );
 
+it.for([
+	["no saved answer", null, undefined, false],
+	["saved refusal", false, undefined, false],
+	["saved approval", true, undefined, false],
+	["explicit approve", null, "--approve", true],
+	["explicit refuse", null, "--no-approve", false],
+] as const)("empty launch folder trust and reload (%s)", async ([, remembered, flag, trusted], ctx) => {
+	const f = await fixture(ctx);
+	const cwd = join(f.dir, "empty-project");
+	mkdirSync(cwd);
+	if (remembered !== null) new ProjectTrustStore(join(f.dir, "agent")).set(cwd, remembered);
+	writeFileSync(
+		join(f.dir, "agent", "extensions", "trust-witness.js"),
+		`
+export default pi => {
+	pi.registerCommand("trust-witness", { handler: async (_, ctx) => {
+		ctx.ui.setWidget("trust", ["Trust before reload: " + ctx.isProjectTrusted()]);
+	} });
+	pi.on("session_start", (event, ctx) => {
+		if (event.reason === "reload") ctx.ui.setWidget("trust", ["Trust after reload: " + ctx.isProjectTrusted()]);
+	});
+};`,
+	);
+	const args = ["--model", "local/echo", "--name", "trust case", ...(flag ? [flag] : [])];
+	const window = cliTerminal(f, args, {}, cwd);
+	await window.rendered("Press ctrl+o to show full startup help");
+	window.send("/trust-witness\r");
+	await window.rendered(/Trust before reload: (true|false)/);
+	expect(window.output()).toContain(`Trust before reload: ${trusted}`);
+	const project = join(cwd, CONFIG_DIR_NAME, "extensions");
+	const loaded = join(f.dir, "project-loaded");
+	mkdirSync(project, { recursive: true });
+	writeFileSync(
+		join(project, "loaded.js"),
+		`import { writeFileSync } from "node:fs";
+export default () => writeFileSync(${JSON.stringify(loaded)}, "loaded");`,
+	);
+	window.send("/reload\r");
+	await window.rendered(/Trust after reload: (true|false)/);
+	expect(window.output()).toContain(`Trust after reload: ${trusted}`);
+	expect(existsSync(loaded)).toBe(trusted);
+	window.send("/quit\r");
+	expect(await window.exit).toEqual([0, null]);
+
+	const next = cliTerminal(f, ["--model", "local/echo", "--name", "reopen trust case"], {}, cwd);
+	if (remembered === null) {
+		await next.rendered("Trust project folder?");
+		next.send("\x1b");
+	}
+	await next.rendered("Press ctrl+o to show full startup help");
+	next.send("/trust-witness\r");
+	await next.rendered(/Trust before reload: (true|false)/);
+	expect(next.output()).toContain(`Trust before reload: ${remembered === true}`);
+	next.send("/quit\r");
+	expect(await next.exit).toEqual([0, null]);
+});
+
 it("keeps the same identity refusal for direct attach and resume of a replaced stopped transcript", async (ctx) => {
 	const f = await fixture(ctx);
 	const target = (await f.send({ type: "create", cwd: f.dir, message: "target" })) as Descriptor & {

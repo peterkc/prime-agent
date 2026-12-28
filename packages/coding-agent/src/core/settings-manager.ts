@@ -234,15 +234,13 @@ function projectSettingsFile(cwd: string): string | undefined {
 export class FileSettingsStorage implements SettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string | undefined;
-	private cwd: string;
+	private cwd: string | undefined;
 	private changelogPath: string;
 
-	constructor(cwd: string, agentDir: string) {
-		const resolvedCwd = resolvePath(cwd);
-		const resolvedAgentDir = resolvePath(agentDir);
-		this.globalSettingsPath = getSettingsPath(resolvedAgentDir);
-		this.cwd = resolvedCwd;
-		this.projectSettingsPath = projectSettingsFile(resolvedCwd);
+	constructor(cwd: string | undefined, agentDir: string) {
+		this.cwd = cwd === undefined ? undefined : resolvePath(cwd);
+		this.globalSettingsPath = getSettingsPath(resolvePath(agentDir));
+		this.projectSettingsPath = this.cwd === undefined ? undefined : projectSettingsFile(this.cwd);
 		this.changelogPath = getChangelogVersionsPath();
 	}
 
@@ -291,11 +289,14 @@ export class FileSettingsStorage implements SettingsStorage {
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		if (path !== undefined) this.withPathLock(path, fn);
-		else if (fn(undefined) !== undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
+		else if (fn(undefined) !== undefined) this.assertProjectWritable();
 	}
 
 	assertProjectWritable(): void {
-		if (this.projectSettingsPath === undefined) throw new LocationError(noProjectFolderMessage(this.cwd));
+		if (this.projectSettingsPath === undefined)
+			throw new LocationError(
+				this.cwd === undefined ? "No project folder was selected" : noProjectFolderMessage(this.cwd),
+			);
 	}
 
 	private withPathLock(
@@ -417,6 +418,11 @@ export class SettingsManager {
 			global: getSettingsPath(resolvedAgentDir),
 			project: projectSettingsFile(resolvedCwd),
 		});
+	}
+
+	/** Read global settings without a project cwd, as when starting the daemon. */
+	static readGlobalSettings(agentDir: string = getAgentDir()): Settings {
+		return SettingsManager.tryLoadFromStorage(new FileSettingsStorage(undefined, agentDir), "global").settings;
 	}
 
 	/** Create a SettingsManager from an arbitrary storage backend */

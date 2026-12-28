@@ -1,0 +1,1 @@
+- Changed ordinary interactive launches to open hosted windows, with fork-only recovery for saved sessions whose project folder is missing.

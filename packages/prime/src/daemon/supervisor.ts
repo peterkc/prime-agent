@@ -15,6 +15,7 @@ import {
 import { createConnection, createServer, type Socket } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+	APP_NAME,
 	assertValidSessionId,
 	type HostedMissingProject,
 	type HostedWindowDraft,
@@ -304,7 +305,6 @@ interface WindowRequest {
 	reservation?: Attachment;
 	draft?: HostedWindowDraft;
 	parking?: Promise<void>;
-	trusted?: boolean;
 }
 type OpenPreparation = Pick<Extract<WorkerCommand, { type: "open" }>, "checkedHeader" | "fork" | "launch">;
 interface Root {
@@ -575,6 +575,7 @@ export async function supervise(
 		id?: string,
 		move?: { images: HostedWindowDraft["images"]; notice: string },
 		input?: LaunchCommand["input"],
+		notices?: string[],
 	) {
 		assertAttachment(attachment);
 		const source = attachment.source;
@@ -588,7 +589,13 @@ export async function supervise(
 		if (source) retireDraft(source, true);
 		// Activation (including any launch input) is ordered ahead of input from the acknowledged window.
 		void attachment.worker
-			.send({ type: "activate_terminal", bindingId: attachment.id, ...(move && { move }), ...(input && { input }) })
+			.send({
+				type: "activate_terminal",
+				bindingId: attachment.id,
+				...(move && { move }),
+				...(input && { input }),
+				...(notices?.length && { notices }),
+			})
 			.catch(() => {
 				if (attachment.root.attachment === attachment)
 					disconnectAttachment(attachment.root, attachment.worker, {
@@ -660,6 +667,16 @@ export async function supervise(
 			await closing;
 			return open(root, mode, recovering, preparation, window);
 		}
+		const launchSessionId = preparation?.launch?.target.sessionId;
+		if (
+			launchSessionId !== undefined &&
+			launchSessionId !== root.wakeMeshId &&
+			mesh?.hasRegistration(launchSessionId)
+		)
+			throw new DaemonError(
+				"session_already_active",
+				`Mesh session ${launchSessionId} is already registered in this daemon`,
+			);
 		// Recovery, wakes and restarts get here after awaiting; only the state folder's owner starts workers.
 		lease.assertHeld();
 		let renamed = false;
@@ -846,7 +863,6 @@ export async function supervise(
 				// Queue open before yielding to the terminal profile reply on the socket.
 				if (window?.source) parkMoveSource(window);
 				const result = (await opened) as WorkerOpened;
-				if (window && preparation?.launch) window.trusted = result.trusted;
 				root.lastError = undefined;
 				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
@@ -1152,21 +1168,19 @@ export async function supervise(
 				if (
 					!header ||
 					(expected !== undefined && header.id !== expected) ||
-					(header.cwd && canonicalSessionPath(header.cwd) !== cwd) ||
-					(root && canonicalSessionPath(root.descriptor.cwd) !== cwd)
+					(header.cwd && canonicalSessionPath(header.cwd) !== cwd)
 				)
 					throw new DaemonError("location_mismatch", "Session identity or project changed before opening");
+				if (root && canonicalSessionPath(root.descriptor.cwd) !== cwd)
+					throw new DaemonError(
+						"location_mismatch",
+						`Session is hosted in ${root.descriptor.cwd}. Use ${APP_NAME} daemon attach ${root.descriptor.activeSessionId}.`,
+					);
 				launch = { ...options, target: { type: "open", path, sessionId: header.id } };
 			}
 			let warning: string | undefined;
-			let ignoredTrust = false;
+			let trustNotice: string | undefined;
 			if (!root) {
-				const sessionId = launch.target.sessionId;
-				if (sessionId !== undefined && mesh?.hasRegistration(sessionId))
-					throw new DaemonError(
-						"session_already_active",
-						`Mesh session ${sessionId} is already registered in this daemon`,
-					);
 				await createRoot({ type: "create", cwd, name, sessionPath: path }, { launch }, window);
 			} else if (launch.target.type === "open") {
 				const sessionId = launch.target.sessionId;
@@ -1174,43 +1188,32 @@ export async function supervise(
 				if (root.worker || root.opening) {
 					const worker = root.opening ? await root.opening : root.worker!;
 					assertTargetIdentity(root, sessionId, "after");
+					const request = { type: "apply_launch_options", launch: { ...launch, target: launch.target } } as const;
+					await bounded(worker.send({ ...request, check: true }), OPEN_MS, "Worker did not check launch options");
 					const binding = await reserveAndAttachWindow(root, worker, window);
 					assertAttachment(binding);
 					const applied = (await bounded(
-						worker.send({ type: "apply_launch_options", launch: { ...launch, target: launch.target } }),
+						worker.send(request),
 						OPEN_MS,
 						"Worker did not apply launch options",
 					)) as { trusted: boolean; warning?: string };
-					window.trusted = applied.trusted;
 					warning = applied.warning;
-					ignoredTrust = launch.trust?.kind === "choice";
+					if (launch.trust?.kind === "choice")
+						trustNotice = `The running session stays ${applied.trusted ? "trusted" : "untrusted"}.`;
 				} else await open(root, "reopen", undefined, { launch }, window);
 			}
 			const binding = window.reservation;
 			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
 			if (!root && target.type === "create" && !target.path && !target.sessionId && !name && !input)
 				binding.root.draftBinding = binding.id;
-			commitNativeWindow(binding, id, undefined, input);
 			const meshFailure =
 				transport.kind === "refused"
 					? transport.reason
 					: mesh?.registrationFailure(binding.root.endpoint!.sessionId);
-			for (const message of [
-				ignoredTrust
-					? `The running session stays ${window.trusted ? "trusted" : "untrusted"}.`
-					: !launch.trust && window.trusted === false
-						? "The session opened untrusted."
-						: undefined,
-				warning,
-				meshFailure,
-			])
-				if (message)
-					writeTerminal(binding, {
-						type: "terminal_notice",
-						bindingId: binding.id,
-						code: "launch_notice",
-						message: message.slice(0, 256),
-					});
+			const notices = [trustNotice, warning, meshFailure].flatMap((message) =>
+				message ? [message.slice(0, 256)] : [],
+			);
+			commitNativeWindow(binding, id, undefined, input, notices);
 		} catch (error) {
 			const binding = window.reservation;
 			if (binding && !binding.committed) releaseAttachment(binding);

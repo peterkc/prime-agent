@@ -2618,6 +2618,10 @@ export class InteractiveMode {
 		this.showStatus(notice);
 	}
 
+	showHostedLaunchNotices(notices: readonly string[]): void {
+		for (const notice of notices) this.showWarning(notice);
+	}
+
 	private async moveHostedWindow(
 		operation: Exclude<HostedWindowOperation, { type: "rename" | "rename_file" | "delete_file" }>,
 	): Promise<void> {

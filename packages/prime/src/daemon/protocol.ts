@@ -186,7 +186,7 @@ export type WorkerCommand =
 			windowBinding?: string;
 	  }
 	| { type: "retire_if_unused"; moved: boolean }
-	| { type: "apply_launch_options"; launch: ExistingLaunch }
+	| { type: "apply_launch_options"; launch: ExistingLaunch; check?: true }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }
 	| { type: "prepare_terminal_move"; bindingId: string; text: string }
@@ -195,6 +195,7 @@ export type WorkerCommand =
 			bindingId: string;
 			move?: { images: HostedWindowDraft["images"]; notice: string };
 			input?: LaunchCommand["input"];
+			notices?: string[];
 	  }
 	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
 	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<HostedWindowOperation, { type: "fork" }>, "type">)
@@ -422,7 +423,7 @@ export const terminalWindowOutput = Type.Union([
 		{
 			...terminalBinding,
 			type: Type.Literal("terminal_notice"),
-			code: Type.Union([Type.Literal("terminal_input_too_large"), Type.Literal("launch_notice")]),
+			code: Type.Literal("terminal_input_too_large"),
 			message: Type.String({ maxLength: 256 }),
 		},
 		{ additionalProperties: false },
@@ -456,7 +457,6 @@ export type WorkerOutbound = (Reply & { type?: undefined }) | FamilyRequest | Te
 export interface WorkerOpened {
 	opened: true;
 	endpoint: AgentSessionMessageEndpoint;
-	trusted?: boolean;
 }
 export const rootCreated = Type.Object({
 	activeSessionId: text,

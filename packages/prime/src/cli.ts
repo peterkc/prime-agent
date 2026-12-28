@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import {
 	APP_NAME,
 	applyAgentDirArg,
+	applyHttpProxySettings,
 	configureHttpDispatcher,
 	ENV_PREFIX,
 	getDaemonSocket,
@@ -11,6 +12,7 @@ import {
 	type MainOptions,
 	main,
 	resolveLocations,
+	SettingsManager,
 	setSessionWriteGuard,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
@@ -62,6 +64,15 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 	if (rest.length && (verb === "start" || verb === "stop" || verb === "status" || verb === "list"))
 		throw new DaemonError("usage", DAEMON_USAGE);
 	if (verb === "start") {
+		const selected = resolveLocations({
+			agentDir,
+			agentSource: agentDir === undefined ? undefined : "flag",
+			daemonSocketFlag: socket,
+		});
+		withResolvedLocations(selected, () => {
+			const { httpProxy } = SettingsManager.readGlobalSettings(selected.agent.path);
+			if (typeof httpProxy === "string") applyHttpProxySettings(httpProxy);
+		});
 		const env = { ...process.env };
 		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
 		// Workers and their shells read a selection from the environment, so hand it down as an absolute path.
@@ -244,10 +255,7 @@ export async function run(
 					agentDirFlag: parsed.agentDir,
 					useCliLocationFallback: true,
 					interactiveLaunch: {
-						open: (launch) =>
-							launchWindow(launch, () =>
-								daemon(["start", "--socket", launch.locations.daemonSocket.path], parsed.agentDir),
-							),
+						open: (launch) => launchWindow(launch, () => daemon(["start"], parsed.agentDir)),
 						onPlainOptOut: (option) => console.error(`Starting a plain session because of ${option}.`),
 					},
 				});

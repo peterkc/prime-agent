@@ -889,7 +889,8 @@ still needed, including wiring covered by another entry.
   the current session and draft. A failed replacement after teardown is fatal.
   In plain Pi, this includes choosing to continue or fork when `/import` or
   `/resume` finds a missing folder. Hosted launches and window moves offer only
-  Fork and Cancel; an explicit plain route such as `--no-mcp` keeps all three choices.
+  Fork and Cancel; an explicit plain launch with a session file path keeps
+  all three choices.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
   A failure in the session's own agent-event handling, including a throwing
@@ -1326,7 +1327,10 @@ still needed, including wiring covered by another entry.
   - `packages/coding-agent/src/cli/file-processor.ts`
   - `packages/coding-agent/src/cli/initial-message.ts`
   - `packages/coding-agent/src/core/agent-session.ts`
+  - `packages/coding-agent/src/core/input-controller.ts`
+  - `packages/coding-agent/src/core/model-resolver.ts`
   - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
   - `packages/coding-agent/src/index.ts`
   - `packages/coding-agent/src/main.ts`
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
@@ -1340,6 +1344,8 @@ still needed, including wiring covered by another entry.
   The hosted missing-folder offer reuses the native selector without Continue.
   A window sends a separate move only after Fork; the supervisor checks the
   original folder again, using the launch fork path without writing the source.
+  Plain and hosted openings share the `enabledModels` scope and first-model rule.
+  Daemon start reads only global settings for `httpProxy`, without a project.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when Pi exposes the same pre-transcript launch
   decision, post-commit input handling, and fork-only hosted recovery.

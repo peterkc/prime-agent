@@ -1,0 +1,1 @@
+- Added launch-time model scoping and trust choices for hosted Pi windows.

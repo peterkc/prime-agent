@@ -23,6 +23,7 @@ import {
 	readSessionHeader as readNativeSessionHeader,
 	resolveCliModel,
 	resolveProjectTrusted,
+	resolveStartupModelScope,
 	type SessionHeader,
 	SessionManager,
 	SettingsManager,
@@ -379,7 +380,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	try {
 		const cwd = descriptor.cwd;
 		const target = launch?.target;
-		const name = launchName(launch?.name) ?? descriptor.name;
+		const name = launch ? launchName(launch.name) : descriptor.name;
 		let fork = options.fork;
 		let launchHeader: ReturnType<typeof readNativeSessionHeader> | undefined;
 		if (launch) {
@@ -481,20 +482,37 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		}
 		const services = resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime));
 		const restoreEmptySession = mode !== "create" || fork !== undefined;
-		if (restoreEmptySession) {
-			const context = sessionManager.buildSessionContext();
-			if (!context.messages.length) {
-				if (!context.model && !requestedModel?.model)
-					preferred.model = resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
-				if (
-					requestedModel?.thinkingLevel === undefined &&
-					!sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change")
-				)
-					preferred.thinkingLevel = descriptor.thinking;
+		const context = restoreEmptySession ? sessionManager.buildSessionContext() : undefined;
+		if (context && !context.messages.length) {
+			if (!context.model && !requestedModel?.model)
+				preferred.model = resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
+			if (
+				requestedModel?.thinkingLevel === undefined &&
+				!sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change")
+			)
+				preferred.thinkingLevel = descriptor.thinking;
+		}
+		let scope: ReturnType<typeof resolveStartupModelScope> | undefined;
+		let scopeWarning: string | undefined;
+		if (!parent) {
+			try {
+				scope = resolveStartupModelScope(
+					services.settingsManager.getEnabledModels(),
+					modelRuntime.getAvailableSnapshot(),
+					modelRuntime,
+					services.settingsManager,
+				);
+				if (!preferred.model && !descriptor.model && !context?.messages.length && !context?.model && scope.first) {
+					preferred.model = scope.first.model;
+					preferred.thinkingLevel ??= scope.first.thinkingLevel;
+				}
+			} catch (error) {
+				scopeWarning = `Could not resolve model scope: ${String(error)}`;
 			}
 		}
 		const { session, modelFallbackMessage } = await createAgentSession({
 			...preferred,
+			scopedModels: scope?.scopedModels,
 			cwd,
 			agentDir,
 			modelRuntime,
@@ -516,6 +534,8 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			[
 				...services.diagnostics,
 				...collectSettingsDiagnostics(services.settingsManager),
+				...(scope?.diagnostics ?? []),
+				...(scopeWarning ? [{ type: "warning" as const, message: scopeWarning }] : []),
 				...(requestedModel?.warning ? [{ type: "warning" as const, message: requestedModel.warning }] : []),
 			],
 		);
@@ -659,7 +679,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				);
 			return { name: session.sessionName };
 		}
-		async function applyLaunchOptions(launch: ExistingLaunch) {
+		async function applyLaunchOptions(launch: ExistingLaunch, check?: true) {
 			if (
 				launch.cwd !== canonicalSessionPath(cwd) ||
 				launch.target.path !== lease.sessionPath ||
@@ -676,6 +696,11 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			const { model, thinkingLevel, warning } = launchModel(launch, session.modelRuntime);
 			if (names && name)
 				assertMeshNameAvailable(names, launchClaimant(session.sessionId, sessionManager.getHeader()), name);
+			if (check) {
+				if (model && !(await session.modelRuntime.checkAuth(model.provider)))
+					throw new Error(`No API key for ${model.provider}/${model.id}`);
+				return;
+			}
 			if (model) await session.setModel(model);
 			if (thinkingLevel !== undefined) session.setThinkingLevel(thinkingLevel);
 			if (name && name !== session.sessionName) await rename(name);
@@ -1051,7 +1076,6 @@ export async function serveWorker(channel: WorkerChannel) {
 					return {
 						opened: true,
 						endpoint: hosted.current().endpoint,
-						...(command.launch && { trusted: hosted.session.settingsManager.isProjectTrusted() }),
 					} satisfies WorkerOpened;
 				} finally {
 					opening = undefined;
@@ -1073,7 +1097,7 @@ export async function serveWorker(channel: WorkerChannel) {
 				throw new DaemonError("command_not_dispatched", "Window is no longer attached");
 			switch (command.type) {
 				case "apply_launch_options":
-					return hosted.applyLaunchOptions(command.launch);
+					return hosted.applyLaunchOptions(command.launch, command.check);
 				case "attach_terminal": {
 					if (!terminal) throw new DaemonError("command_not_dispatched", "Worker terminal is unavailable");
 					terminal.claim(command.bindingId, true, false);
@@ -1099,6 +1123,7 @@ export async function serveWorker(channel: WorkerChannel) {
 					terminal?.activate(command.bindingId, () => {
 						if (command.move)
 							hosted?.presentation?.commitHostedWindowMove(command.move.images, command.move.notice);
+						if (command.notices) hosted?.presentation?.showHostedLaunchNotices(command.notices);
 					});
 					if (command.input && terminal?.liveBinding?.id === command.bindingId)
 						await hosted.presentation?.submitHostedLaunchInput(command.input);

@@ -31,6 +31,7 @@ import {
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } from "vitest";
+import * as cotal from "../../src/daemon/cotal.ts";
 import { CotalMesh } from "../../src/daemon/cotal.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
@@ -40,7 +41,7 @@ import { ReplKernelManager } from "../../src/kernel/repl-manager.ts";
 import { BASH_ACTIVITY_DISPLAY_MIME, isRecord } from "../../src/kernel/shared.ts";
 import { isProcessAlive } from "../../src/utils/child-process.ts";
 import { runCli, writeLocalModel } from "./fixtures.ts";
-import { nextWireWindow, wire } from "./wire.ts";
+import { nextWireWindow, wire, wirePaint } from "./wire.ts";
 
 type Root = Descriptor & { workerPid: number };
 
@@ -866,11 +867,15 @@ describe("native launch worker", () => {
 			authPath: locations.files.auth.path,
 			modelsPath: locations.files.models.path,
 		});
-		const descriptor = { activeSessionId: randomUUID(), cwd: f.dir, sessionPath: join(f.dir, "launch.jsonl") };
+		const descriptor: Descriptor = {
+			activeSessionId: randomUUID(),
+			cwd: f.dir,
+			sessionPath: join(f.dir, "launch.jsonl"),
+		};
 		return {
 			descriptor,
 			open: (
-				options: Pick<Parameters<typeof openHostedSession>[0], "launch" | "mesh"> & {
+				options: Pick<Parameters<typeof openHostedSession>[0], "launch" | "mesh" | "parent" | "selection"> & {
 					mode: "create" | "import" | "reopen";
 				},
 			) =>
@@ -1003,6 +1008,101 @@ describe("native launch worker", () => {
 		writeFileSync(path, "populated");
 		await expect(open({ mode: "create", launch: { cwd: f.dir, target } })).rejects.toMatchObject({ code: "EEXIST" });
 		expect(readFileSync(path, "utf8")).toBe("populated");
+	});
+
+	it("a launch reopen takes its name from the saved transcript", async () => {
+		const { descriptor, open } = await launchFixture();
+		const initial = await open({ mode: "create" });
+		const sessionId = initial.session.sessionId;
+		await initial.close("restart");
+		descriptor.name = "older roster name";
+		SessionManager.open(descriptor.sessionPath).appendSessionInfo("offline rename");
+		const before = readFileSync(descriptor.sessionPath, "utf8");
+		const hosted = await open({
+			mode: "reopen",
+			launch: { cwd: f.dir, target: { type: "open", path: descriptor.sessionPath, sessionId } },
+		});
+		try {
+			expect(hosted.session.sessionName).toBe("offline rename");
+			expect(readFileSync(descriptor.sessionPath, "utf8")).toBe(before);
+		} finally {
+			await hosted.close("delete");
+		}
+	});
+
+	it.each([
+		["first in list", ["local/other:high", "local/echo"], undefined, undefined, "other", ["other", "echo"]],
+		["saved default in list", ["local/other", "local/echo"], "echo", undefined, "echo", ["other", "echo"]],
+		["explicit outside list", ["local/other"], undefined, "local/echo", "echo", ["other"]],
+		["reopen saved empty", ["local/other"], undefined, undefined, "echo", ["other"]],
+		["unavailable scope", ["fixture-provider/no-match-witness-37"], "echo", undefined, "echo", []],
+	] as const)(
+		"root model scope at open (%s)",
+		async (scenario, enabledModels, defaultModel, model, expected, scope) => {
+			await f.startModel();
+			const { descriptor, open } = await launchFixture();
+			writeFileSync(
+				join(f.agent, "settings.json"),
+				JSON.stringify({ enabledModels, defaultProvider: "local", defaultModel }),
+			);
+			const previous = scenario === "reopen saved empty";
+			if (previous) {
+				const timestamp = new Date(0).toISOString();
+				writeFileSync(
+					descriptor.sessionPath,
+					[
+						{ type: "session", version: 3, id: "previous", cwd: f.dir, timestamp },
+						{ type: "model_change", id: "model", parentId: null, provider: "local", modelId: "echo", timestamp },
+					]
+						.map((row) => `${JSON.stringify(row)}\n`)
+						.join(""),
+				);
+			}
+			const hosted = await open({
+				mode: previous ? "reopen" : "create",
+				launch: {
+					cwd: f.dir,
+					target: previous
+						? { type: "open", path: descriptor.sessionPath, sessionId: "previous" }
+						: { type: "create" },
+					model,
+				},
+			});
+			try {
+				expect(hosted.session.model?.id).toBe(expected);
+				expect(hosted.session.scopedModels.map(({ model }) => model.id)).toEqual(scope);
+				if (scenario === "first in list") expect(hosted.session.thinkingLevel).toBe("high");
+			} finally {
+				await hosted.close("delete");
+			}
+		},
+	);
+
+	it("a child inherits its model without the root's model scope", async () => {
+		await f.startModel();
+		writeFileSync(join(f.agent, "settings.json"), '{"enabledModels":["local/other"]}');
+		const root = await (await launchFixture()).open({
+			mode: "create",
+			launch: { cwd: f.dir, target: { type: "create" }, model: "local/echo" },
+		});
+		try {
+			const next = await launchFixture();
+			next.descriptor.sessionPath = join(f.dir, "child.jsonl");
+			const child = await next.open({
+				mode: "create",
+				parent: { current: root.current, children: () => [] },
+				selection: { model: root.session.model, thinkingLevel: root.session.thinkingLevel },
+			});
+			try {
+				expect(root.session.scopedModels.map(({ model }) => model.id)).toEqual(["other"]);
+				expect(child.session.model?.id).toBe("echo");
+				expect(child.session.scopedModels).toEqual([]);
+			} finally {
+				await child.close("delete");
+			}
+		} finally {
+			await root.close("delete");
+		}
 	});
 
 	it.each([true, false])("AC-70: request-local trust %s is not inherited by reopen", async (trusted) => {
@@ -1146,9 +1246,17 @@ describe("native launch worker", () => {
 	});
 });
 
-it("AC-36: the launch command commits a real worker window with selected options", async () => {
+it("AC-36/c1: a real launch keeps its notices on the painted window", async () => {
 	await f.startModel();
-	await f.start();
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "refused",
+		reason: "Mesh fixture warning",
+	});
+	try {
+		await f.start();
+	} finally {
+		transport.mockRestore();
+	}
 	const client = await wire(f.path);
 	const path = join(f.dir, "explicit.jsonl");
 	try {
@@ -1198,16 +1306,10 @@ it("AC-36: the launch command commits a real worker window with selected options
 				activeSessionId: window.activeSessionId,
 				sessionId: "picked",
 			});
-			expect(await resume.read()).toMatchObject({
-				type: "terminal_notice",
-				code: "launch_notice",
-				message: expect.stringMatching(/untrusted/i),
-			});
-			expect(await resume.read()).toMatchObject({
-				type: "terminal_notice",
-				code: "launch_notice",
-				message: expect.stringContaining("Using custom model id"),
-			});
+			const paint = await wirePaint(resume, /\x1b\[\?2026l/);
+			expect(paint).toContain("The running session stays untrusted.");
+			expect(paint).toContain("Using custom model id");
+			expect(paint).toContain("Mesh fixture warning");
 			await resume.end();
 		} finally {
 			resume.close();
@@ -1229,7 +1331,7 @@ it("AC-36: the launch command commits a real worker window with selected options
 				["launch"],
 				workerLocationFrame(resolveLocations()),
 			);
-			await expect(nextWireWindow(contradiction)).rejects.toThrow(/trust_mismatch/);
+			expect(await contradiction.read()).toMatchObject({ id: "contradict", success: false, code: "trust_mismatch" });
 			expect(readFileSync(path, "utf8")).toBe(before);
 		} finally {
 			contradiction.close();
@@ -1238,6 +1340,100 @@ it("AC-36: the launch command commits a real worker window with selected options
 		client.close();
 	}
 });
+
+it.each(["trust", "unknown model", "missing credentials", "mesh name"] as const)(
+	"a headless launch refusal sends no window reservation (%s)",
+	async (fault) => {
+		await f.startModel();
+		const modelPath = join(f.agent, "models.json");
+		const models = JSON.parse(readFileSync(modelPath, "utf8"));
+		models.providers.unconfigured = { ...models.providers.local, apiKey: undefined };
+		writeFileSync(modelPath, JSON.stringify(models));
+		const meshRoot = join(f.dir, "mesh");
+		const transport =
+			fault === "mesh name"
+				? vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+						kind: "cotal",
+						meshRoot,
+						config: { space: "fixture", server: "nats://127.0.0.1:1" },
+						followUp: false,
+					})
+				: undefined;
+		const register =
+			fault === "mesh name" ? vi.spyOn(CotalMesh.prototype, "register").mockResolvedValue() : undefined;
+		try {
+			await f.start();
+			const root = (await request({ type: "create", cwd: f.dir, model: "local/echo" })) as Root;
+			const before = readFileSync(root.sessionPath, "utf8");
+			const sessionId = SessionManager.open(root.sessionPath).getSessionId();
+			if (fault === "mesh name") {
+				const sessionFile = join(f.dir, "other.jsonl");
+				writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "other", cwd: f.dir })}\n`);
+				const id = `U${"A".repeat(55)}`;
+				mkdirSync(join(meshRoot, "directory"), { recursive: true });
+				mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+				writeFileSync(
+					join(meshRoot, "directory", "other.json"),
+					JSON.stringify({
+						sessionId: "other",
+						name: "Taken",
+						principal: `local.${id}`,
+						homeSocket: f.path,
+					}),
+				);
+				writeFileSync(
+					join(meshRoot, "enrollments", "other.json"),
+					JSON.stringify({
+						sessionId: "other",
+						sessionFile,
+						identity: { id, seed: "fixture only" },
+						lifecycleUid: "fixture",
+						allowSubscribe: [],
+					}),
+					{ mode: 0o600 },
+				);
+			}
+			const options = {
+				trust: { trust: { kind: "explicit", trusted: true } },
+				"unknown model": { model: "does-not-exist", provider: "not-a-provider" },
+				"missing credentials": { model: "unconfigured/echo" },
+				"mesh name": { name: "Taken" },
+			}[fault];
+			const reason = {
+				trust: /Project trust differs/,
+				"unknown model": /Unknown provider/,
+				"missing credentials": /No API key for unconfigured\/echo/,
+				"mesh name": /already used by other/,
+			}[fault];
+			const client = await wire(f.path);
+			try {
+				client.send(
+					"refuse",
+					{
+						type: "launch",
+						window: true,
+						cwd: f.dir,
+						target: { type: "open", path: root.sessionPath, sessionId },
+						...options,
+					},
+					["launch"],
+					workerLocationFrame(resolveLocations()),
+				);
+				expect(await client.read()).toMatchObject({
+					id: "refuse",
+					success: false,
+					error: expect.stringMatching(reason),
+				});
+				expect(readFileSync(root.sessionPath, "utf8")).toBe(before);
+			} finally {
+				client.close();
+			}
+		} finally {
+			register?.mockRestore();
+			transport?.mockRestore();
+		}
+	},
+);
 
 it.each(["invalid model", "foreign lease"])("AC-53: launch refuses before writing (%s)", async (fault) => {
 	await f.start();

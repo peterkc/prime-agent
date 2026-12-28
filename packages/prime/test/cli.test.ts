@@ -672,6 +672,37 @@ it("AC-36: native startup hands read-only session selections to the host before 
 	}
 });
 
+it("an early trust answer for a removed sessionDir file is not remembered", async () => {
+	const cwd = realpathSync(dir);
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const settings = join(cwd, ".prime", "agent", "settings.json");
+	put(settings, '{"sessionDir":"temporary-project-sessions"}');
+	const trust = new ProjectTrustStore(join(dir, "agent"));
+	const resolved = vi.fn();
+	try {
+		await main([], {
+			extensionFactories: [
+				(pi) => {
+					pi.on("project_trust", () => {
+						rmSync(settings);
+						return { trusted: "yes", remember: true };
+					});
+				},
+			],
+			interactiveLaunch: {
+				open: async (launch) => {
+					resolved(await launch.resolveTrust(false));
+					launch.onOpened();
+				},
+			},
+		});
+		expect(resolved).toHaveBeenCalledExactlyOnceWith(undefined);
+		expect(trust.get(cwd)).toBeNull();
+	} finally {
+		restoreTty();
+	}
+});
+
 it("AC-70: launch trust is decided for the selected project and saved only after open", async () => {
 	const cwd = realpathSync(dir);
 	const target = join(cwd, "target");
@@ -1400,6 +1431,70 @@ describe("Given the installed pi-agent command and a disposable home", { timeout
 			{ name: "first-window", state: "running" },
 			{ name: "second-window", state: "running" },
 		]);
+	});
+
+	it("automatic daemon start keeps the default name and no socket in its worker shell", () => {
+		const { PI_AGENT_DAEMON_SOCKET: _socket, ...env } = writerEnv(join(dir, "sessions"));
+		const socket = join(dir, "pi", "daemon", "sdk-v1.sock");
+		cleanups.push(async () => {
+			if (existsSync(socket)) successful(["daemon", "stop"], env);
+		});
+		const result = launchInteractiveSteps(
+			["--name", "default fixture"],
+			[
+				[
+					"Press ctrl+o to show full startup help",
+					`!printf 'socket-env:%s\\n' "\${PI_AGENT_DAEMON_SOCKET-unset}"\r`,
+				],
+				[`socket-env:unset|socket-env:${socket}`, "/quit\r"],
+			],
+			{ ...env, NODE_DISABLE_COMPILE_CACHE: "1" },
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("socket-env:unset");
+		expect(JSON.parse(successful(["daemon", "list"], env))).toMatchObject({ name: "default", socket });
+	});
+
+	it.each(["settings", "shell wins", "unset"] as const)("daemon start resolves proxy variables (%s)", (scenario) => {
+		const env = writerEnv(join(dir, "sessions"));
+		const settings = join(dir, "selected-settings.json");
+		const output = join(dir, "proxy-witness.json");
+		const proxy = "http://127.0.0.1:1";
+		const shell = "http://127.0.0.1:2";
+		put(
+			settings,
+			JSON.stringify({ agentMessageTransport: "native", httpProxy: scenario === "unset" ? undefined : proxy }),
+		);
+		put(
+			join(env.PI_AGENT_CODING_AGENT_DIR, "extensions", "observe.js"),
+			`import { writeFileSync } from "node:fs";
+export default () => writeFileSync(${JSON.stringify(output)}, JSON.stringify([process.env.HTTP_PROXY, process.env.HTTPS_PROXY]));`,
+		);
+		const selected = {
+			...env,
+			PI_AGENT_SETTINGS_FILE: settings,
+			...(scenario === "shell wins" ? { HTTP_PROXY: shell, HTTPS_PROXY: shell } : {}),
+		};
+		startDaemon(selected);
+		successful(["daemon", "create", "--model", "fixture/fixture-model"], selected);
+		const expected = { settings: proxy, "shell wins": shell, unset: null }[scenario];
+		expect(JSON.parse(readFileSync(output, "utf8"))).toEqual([expected, expected]);
+	});
+
+	it.each(["model", "provider", "name"] as const)("native empty %s option on launch", async (option) => {
+		const env = writerEnv(join(dir, "sessions"));
+		const daemon = option === "name" ? await watchDaemonContact() : undefined;
+		if (!daemon) startDaemon(env);
+		const result = launchInteractiveSteps(
+			[`--${option}`, "", ...(option === "provider" ? ["--model", "fixture/fixture-model"] : [])],
+			daemon ? [] : [["Press ctrl+o to show full startup help", "/quit\r"]],
+			{ ...env, ...daemon?.env },
+		);
+		if (daemon) {
+			expect(result.status).toBe(1);
+			expect(result.stdout).toContain("Error: --name requires a non-empty value");
+			await daemon.expectUnused();
+		} else expect(result.status, result.error?.message ?? result.stdout).toBe(0);
 	});
 
 	it("AC-38–42: packaged hosted continue, resume, explicit path, exact ID and fork keep native identity", () => {
