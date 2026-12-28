@@ -278,6 +278,7 @@ const refusedLoops = {
 	"if block as the body": "while (busy()) if (ready) { count += 1; await tick(); }",
 	"do without braces": "do await tick(); while (busy());",
 	"for-await inside": "while (busy()) for await (const y of ys) use(y);",
+	"await using inside": "while (busy()) {\n\tawait using lock = take();\n}",
 };
 
 const allowedLoops = {
@@ -339,7 +340,8 @@ test("reads loops only in JavaScript and TypeScript files", async (t) => {
 	const extensions = ["cjs", "cts", "js", "jsx", "md", "mjs", "mts", "tsx"];
 	for (const extension of extensions) {
 		const path = join(root, `packages/example/test/loop.${extension}`);
-		await writeFile(path, "async function wait() {\n\twhile (busy()) await tick();\n}\n");
+		const end = extension === "cjs" ? "return;\n" : "";
+		await writeFile(path, `async function wait() {\n\twhile (busy()) await tick();\n}\n${end}`);
 	}
 	const refused = [...check(root).stderr.matchAll(/loop\.(\w+):2 \[await-loop\]/g)].map((match) => match[1]);
 	assert.deepEqual(refused, extensions.filter((extension) => extension !== "md"));

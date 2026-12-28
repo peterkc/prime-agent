@@ -334,6 +334,7 @@ function childNodes(node) {
 
 function awaitsInside(node) {
 	if (node.type === "AwaitExpression" || (node.type === "ForOfStatement" && node.await)) return true;
+	if (node.type === "VariableDeclaration" && node.kind === "await using") return true;
 	return childNodes(node).some((child) => !/Function/.test(child.type) && awaitsInside(child));
 }
 
@@ -390,7 +391,9 @@ function scan(content, path = "") {
 	const extension = path.match(/\.[cm]?([jt]sx?)$/)?.[1];
 	if (extension) {
 		try {
-			const program = parseAst(content, { lang: extension.startsWith("ts") ? extension : "jsx" }, path);
+			const lang = extension.startsWith("ts") ? extension : "jsx";
+			// Node runs a .cjs file as a function body, so it may return at the top level.
+			const program = parseAst(content, path.endsWith(".cjs") ? { lang, sourceType: "commonjs" } : { lang }, path);
 			for (const loop of awaitLoops(program)) awaitLoopLines.add(lineAt(loop.start));
 		} catch (error) {
 			if (error.code !== "PARSE_ERROR") throw error;
