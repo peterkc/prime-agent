@@ -3414,6 +3414,10 @@ export class AgentSession {
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
+			// The work of a newer hold can settle while this attempt still runs.
+			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) {
+				this._maybeResumeAutonomousContinuationAfterRlmWork();
+			}
 		});
 	}
 
@@ -3454,23 +3458,26 @@ export class AgentSession {
 				cwd: this._cwd,
 				signal: this.agent.signal,
 			});
-			if (!decision.shouldContinue) {
-				this._clearAutonomousContinuationAwait();
-				return;
-			}
-			// Re-validate after the gate await: an abort, mode-off, a goal takeover,
-			// or any user-driven admission (finished or queued) must not be
-			// bypassed by a stale continuation. Sibling terminal notices are
-			// the exception: this owed continuation is exactly the wake that
-			// reads them.
-			const admissions = this._sessionInputArrivalEpoch - beforeGates.arrivalEpoch;
-			const noticeAdmissions = this._rlmTerminalNoticeAdmissionCount - beforeGates.noticeAdmissions;
-			const userDrivenAdmissions = admissions > noticeAdmissions;
 			if (
 				this._disposed ||
 				this._disposing ||
 				!this._autonomousState.enabled ||
-				this._goalOwnsContinuationWakeup() ||
+				this._goalOwnsContinuationWakeup()
+			) {
+				this._clearAutonomousContinuationAwait();
+				return;
+			}
+			// This decision is outdated. The newer hold gets its own.
+			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) return;
+			// Re-validate after the gate await: an abort or any user-driven
+			// admission (finished or queued) must not be bypassed by a stale
+			// continuation. Sibling terminal notices are the exception: this
+			// owed continuation is exactly the wake that reads them.
+			const admissions = this._sessionInputArrivalEpoch - beforeGates.arrivalEpoch;
+			const noticeAdmissions = this._rlmTerminalNoticeAdmissionCount - beforeGates.noticeAdmissions;
+			const userDrivenAdmissions = admissions > noticeAdmissions;
+			if (
+				!decision.shouldContinue ||
 				this._sessionInputAbortEpoch !== beforeGates.abortEpoch ||
 				userDrivenAdmissions
 			) {

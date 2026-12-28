@@ -1412,6 +1412,140 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 	}
 
 	it.each([
+		["before", "failed"],
+		["after", "failed"],
+		["before", "passed"],
+	])(
+		"peterkc/prime-agent#698 keeps a newer hold when its child finishes %s the old gate has %s",
+		async (order, oldGate) => {
+			const parent = await createHarness({
+				autonomous: {
+					enabled: true,
+					maxContinuations: 1,
+					// The outdated attempt counts too, so leave a retry for the newer hold.
+					gates: { maxRetries: 2, commands: [`"${process.execPath}" -e "process.exit(1)"`] },
+				},
+			});
+			const first = await createHarness({ rlmDepth: 1 });
+			const second = await createHarness({ rlmDepth: 1 });
+			harnesses.push(parent, first, second);
+			parent.session.registerRlmChildSession("first", first.session);
+			parent.session.registerRlmChildSession("second", second.session);
+			const deciding = createDeferred();
+			const returnDecision = createDeferred();
+			const continued = createDeferred();
+			const decide = autonomous.shouldAutonomouslyContinue;
+			const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+				deciding.resolve();
+				await returnDecision.promise;
+				return oldGate === "passed" ? { shouldContinue: false, reason: "not_needed" } : decide(...args);
+			});
+			parent.setResponses([
+				fauxAssistantMessage("Waiting for the first child."),
+				fauxAssistantMessage("Waiting for the second child."),
+				() => {
+					continued.resolve();
+					return fauxAssistantMessage("Continued.");
+				},
+			]);
+			try {
+				const firstTurn = startRetainedTurn(first);
+				await firstTurn.started;
+				await parent.session.promptAndWait("Check the first child.");
+				await firstTurn.finish();
+				parent.session.resumeQueuedWork();
+				await deciding.promise;
+				const secondTurn = startRetainedTurn(second);
+				await secondTurn.started;
+				await parent.session.promptAndWait("Check the second child.");
+
+				if (order === "before") await secondTurn.finish();
+				returnDecision.resolve();
+				await gate.mock.results[0]!.value;
+				await setImmediate();
+				if (order === "after") {
+					expect(getUserTexts(parent)).toEqual(["Check the first child.", "Check the second child."]);
+					await secondTurn.finish();
+					parent.session.resumeQueuedWork();
+				}
+
+				await continued.promise;
+				await parent.session.waitForIdle();
+				expect(getAssistantTexts(parent)).toEqual([
+					"Waiting for the first child.",
+					"Waiting for the second child.",
+					"Continued.",
+				]);
+			} finally {
+				returnDecision.resolve();
+				gate.mockRestore();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#698 does not run an old decision while the child of a newer hold works", async () => {
+		const parent = await createHarness({ autonomous: { enabled: true, maxContinuations: 1 } });
+		const first = await createHarness({ rlmDepth: 1 });
+		const second = await createHarness({ rlmDepth: 1 });
+		harnesses.push(parent, first, second);
+		parent.session.registerRlmChildSession("first", first.session);
+		parent.session.registerRlmChildSession("second", second.session);
+		const answering = createDeferred();
+		const answer = createDeferred();
+		const deciding = createDeferred();
+		const returnDecision = createDeferred();
+		const continued = createDeferred();
+		const decide = autonomous.shouldAutonomouslyContinue;
+		const gate = vi.spyOn(autonomous, "shouldAutonomouslyContinue").mockImplementationOnce(async (...args) => {
+			deciding.resolve();
+			await returnDecision.promise;
+			return decide(...args);
+		});
+		parent.setResponses([
+			fauxAssistantMessage("Waiting for the first child."),
+			async () => {
+				answering.resolve();
+				await answer.promise;
+				return fauxAssistantMessage("Waiting for the second child.");
+			},
+			() => {
+				continued.resolve();
+				return fauxAssistantMessage("Continued.");
+			},
+		]);
+		try {
+			const firstTurn = startRetainedTurn(first);
+			await firstTurn.started;
+			await parent.session.promptAndWait("Check the first child.");
+			// This turn is admitted before the gate starts, so the gate sees no new input.
+			const secondPrompt = parent.session.promptAndWait("Check the second child.");
+			await answering.promise;
+			await firstTurn.finish();
+			parent.session.resumeQueuedWork();
+			await deciding.promise;
+			const secondTurn = startRetainedTurn(second);
+			await secondTurn.started;
+			answer.resolve();
+			await secondPrompt;
+			returnDecision.resolve();
+			await gate.mock.results[0]!.value;
+			await setImmediate();
+			await parent.session.waitForIdle();
+			expect(getUserTexts(parent)).toEqual(["Check the first child.", "Check the second child."]);
+
+			await secondTurn.finish();
+			parent.session.resumeQueuedWork();
+			await continued.promise;
+			await parent.session.waitForIdle();
+			expect(getAssistantTexts(parent).at(-1)).toBe("Continued.");
+		} finally {
+			answer.resolve();
+			returnDecision.resolve();
+			gate.mockRestore();
+		}
+	});
+
+	it.each([
 		["overflows and its recovery is cancelled", "prompt is too long"],
 		["fails", "bad request"],
 	])("peterkc/prime-agent#703 drops a decision when a running turn %s", async (_ending, errorMessage) => {
