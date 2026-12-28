@@ -223,6 +223,16 @@ function agentMessageId(message: Extract<SessionInput, { type: "custom" }>["mess
 /** Queue state lives with the root worker. Pi owns preparation, transcript append and model execution. */
 export class DaemonInput implements SessionInputController {
 	private port!: SessionInputPort;
+	private used = false;
+	noteDirectUserAction() {
+		if (this.suspended) throw new Error("Session input is suspended");
+		this.used = true;
+	}
+	fenceUnused(): boolean {
+		if (this.used || this.suspended || this.busy || this.actions.size) return false;
+		this.suspended = "dispose";
+		return true;
+	}
 	private readonly actions = new Map<SessionInput, Action>();
 	private queue: Action[] = [];
 	private injected: Action[] = [];
@@ -412,7 +422,7 @@ export class DaemonInput implements SessionInputController {
 		custody: ActionCustody,
 		{ prepareUser, holdContext }: { prepareUser?: () => Promise<boolean>; holdContext?: boolean } = {},
 	): InputTicket {
-		if (this.suspended) throw new Error("Session input is suspended");
+		this.noteDirectUserAction();
 		const a = createAction(input, custody);
 		this.actions.set(input, a);
 		const note = contextOnly(input);

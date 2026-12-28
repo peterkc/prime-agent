@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { UserMessage } from "@earendil-works/pi-ai";
 import {
 	AgentSessionRuntime,
+	APP_NAME,
+	assertValidSessionId,
 	buildSessionContext,
 	builtInExtensions,
 	type CreateAgentSessionOptions,
@@ -12,14 +14,19 @@ import {
 	createAgentSession,
 	createAgentSessionServices,
 	deleteSessionFile,
+	getBranchSelection,
 	type HostedWindowOperation,
 	hasTrustRequiringProjectResources,
 	InteractiveMode,
+	MissingHostedProjectError,
 	ModelRuntime,
 	ProjectTrustStore,
 	type ResolvedLocations,
+	readSessionHeader as readNativeSessionHeader,
 	resolveCliModel,
 	resolveProjectTrusted,
+	resolveStartupModelScope,
+	type SessionHeader,
 	SessionManager,
 	SettingsManager,
 	withResolvedLocations,
@@ -27,10 +34,22 @@ import {
 import ipython from "../ipython.ts";
 import type { HostRequestHandlers } from "../kernel/shared.ts";
 import type { MeshSession } from "./cotal.ts";
-import { assertMeshNameAvailable, listMeshPeers, readSessionHeader, withMeshName } from "./cotal-names.ts";
-import { SessionHeartbeats } from "./heartbeats.ts";
+import {
+	assertMeshNameAvailable,
+	listMeshPeers,
+	readSessionHeader,
+	sessionFamilyLink,
+	withMeshName,
+} from "./cotal-names.ts";
+import { SessionHeartbeats, scheduledJobsPath } from "./heartbeats.ts";
 import { DaemonInput } from "./input.ts";
-import { acquireSessionLease, assertSessionFile, type SessionFileIdentity, waitForSessionLease } from "./lease.ts";
+import {
+	acquireSessionLease,
+	assertSessionFile,
+	canonicalSessionPath,
+	type SessionFileIdentity,
+	waitForSessionLease,
+} from "./lease.ts";
 import {
 	type AgentMessageReceipt,
 	type AgentMessageSchedulingOptions,
@@ -46,13 +65,16 @@ import {
 import {
 	DaemonError,
 	type Descriptor,
+	type ExistingLaunch,
 	type FamilyRequest,
 	type ForkProjection,
 	failure,
+	type LaunchOptions,
 	type OpenMode,
 	type Reply,
 	type WorkerCommand,
 	type WorkerInbound,
+	type WorkerLaunch,
 	type WorkerOpened,
 	type WorkerOutbound,
 } from "./protocol.ts";
@@ -73,6 +95,7 @@ export async function loadWorkerResources(
 	hostHandlers?: HostRequestHandlers,
 	onSnapshotError?: (message: string) => void,
 	modelRuntime?: ModelRuntime,
+	trustOverride?: boolean,
 ) {
 	const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	const services = await createAgentSessionServices({
@@ -89,6 +112,7 @@ export async function loadWorkerResources(
 		},
 		resourceLoaderReloadOptions: {
 			resolveProjectTrust: async ({ extensionsResult }) => {
+				if (trustOverride !== undefined) return trustOverride;
 				// Fail closed when no project resources exist at session open: resources added
 				// later load only after the session is reopened, or in a new session, so an
 				// empty workspace is never trusted and never bypasses global project_trust hooks.
@@ -205,6 +229,7 @@ interface HostedSessionOptions {
 	readonly descriptor: Descriptor;
 	readonly checkedHeader?: { readonly sessionId: string; readonly cwd?: string };
 	readonly fork?: ForkProjection;
+	readonly launch?: WorkerLaunch;
 
 	readonly recovering?: true;
 	readonly window?: { terminal: WorkerTerminalRelay; startupSignal: AbortSignal };
@@ -228,11 +253,28 @@ type HostedOpenMode =
 	| { readonly mode: "create"; readonly depth?: number; readonly maxDepth?: number; readonly parentSession?: string }
 	| { readonly mode: Exclude<OpenMode, "create"> };
 
+function launchClaimant(sessionId: string, header?: SessionHeader | null) {
+	return { sessionId, ...sessionFamilyLink(header?.rlmDepth, header?.parentSession) };
+}
+
+function launchModel({ provider, model, thinking }: LaunchOptions, modelRuntime: ModelRuntime) {
+	if (provider && !model) throw new DaemonError("invalid_command", "--provider requires --model");
+	const resolved = resolveCliModel({ cliProvider: provider, cliModel: model, cliThinking: thinking, modelRuntime });
+	if (resolved.error) throw new DaemonError("unknown_model", resolved.error);
+	return { ...resolved, thinkingLevel: thinking ?? resolved.thinkingLevel };
+}
+
+/** Save an explicit choice even if the current model clamps it, so a later model can use it. */
+function saveRequestedEffort(sessionManager: SessionManager, level: string) {
+	const saved = sessionManager.getBranch().findLast((entry) => entry.type === "thinking_level_change");
+	if (saved?.thinkingLevel !== level) sessionManager.appendThinkingLevelChange(level);
+}
+
 export async function openHostedSession(options: HostedSessionOptions & HostedOpenMode) {
 	const {
 		descriptor,
 		checkedHeader,
-		fork,
+		launch,
 		mode,
 		recovering,
 		modelRuntime,
@@ -341,7 +383,43 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 	}
 	try {
 		const cwd = descriptor.cwd;
-		if (checkedHeader) {
+		const target = launch?.target;
+		const name = launch ? launch.name : descriptor.name;
+		let fork = options.fork;
+		let launchHeader: ReturnType<typeof readNativeSessionHeader> | undefined;
+		if (launch) {
+			const { target } = launch;
+			if ((mode === "create") === (target.type === "open"))
+				throw new DaemonError("invalid_command", "Launch target does not match worker open mode");
+			if (canonicalSessionPath(cwd) !== launch.cwd || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+				throw new DaemonError("location_mismatch", "Session project changed before opening");
+			if (
+				target.type !== "fork" &&
+				target.path !== undefined &&
+				canonicalSessionPath(target.path) !== lease.sessionPath
+			)
+				throw new DaemonError("location_mismatch", "Session path changed before opening");
+			if (target.type === "open") {
+				if (!statSync(lease.sessionPath).isFile())
+					throw new DaemonError("invalid_session", "Session file is not available");
+				launchHeader = readNativeSessionHeader(lease.sessionPath, Number.POSITIVE_INFINITY);
+				if (
+					launchHeader?.id !== target.sessionId ||
+					(launchHeader.cwd && canonicalSessionPath(launchHeader.cwd) !== launch.cwd)
+				)
+					throw new DaemonError("location_mismatch", "Session identity or project changed before opening");
+			} else if (target.sessionId !== undefined) assertValidSessionId(target.sessionId);
+			if (target.type === "fork") {
+				const parentSession = canonicalSessionPath(target.sourcePath);
+				const entries = storage.read(parentSession);
+				if (!entries?.length)
+					throw new DaemonError("invalid_session", `Cannot fork invalid session file: ${parentSession}`);
+				const projected = SessionManager.inMemory(cwd, undefined, entries);
+				if (projected.getSessionName()) projected.appendSessionInfo("");
+				fork = { parentSession, entries: projected.getEntries() };
+			}
+		}
+		if (checkedHeader && !launchHeader) {
 			if (!statSync(lease.sessionPath).isFile())
 				throw new DaemonError("invalid_session", "Session file is not available");
 			const header = readSessionHeader(lease.sessionPath, checkedHeader.sessionId);
@@ -354,13 +432,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			)
 				throw new DaemonError("location_mismatch", "Session project changed before opening");
 		}
+		const claimant = launch && names && launchClaimant(target?.sessionId ?? descriptor.activeSessionId, launchHeader);
+		if (names && claimant && name) assertMeshNameAvailable(names, claimant, name);
 		const handlers: HostRequestHandlers = {};
-		// Imports must reserve their name before loading extensions.
+		// Existing imports reserve their name before loading extensions.
 		const resources =
-			mode === "import"
-				? undefined
-				: await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime);
-		const preferred = { ...selection };
+			mode !== "import" || launch
+				? await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime, launch?.trust?.trusted)
+				: undefined;
+		const requestedModel = launch && launchModel(launch, modelRuntime);
+		const preferred = {
+			...selection,
+			...(requestedModel && { model: requestedModel.model, thinkingLevel: requestedModel.thinkingLevel }),
+		};
 		if (mode === "create") {
 			if (!preferred.model && descriptor.model) {
 				const result = resolveCliModel({ cliModel: descriptor.model, modelRuntime });
@@ -370,11 +454,12 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			preferred.thinkingLevel ??= descriptor.thinking;
 			storage.createHeader(
 				cwd,
-				descriptor.activeSessionId,
+				target?.sessionId ?? descriptor.activeSessionId,
 				options.depth ?? 0,
 				options.maxDepth,
 				fork?.parentSession ?? options.parentSession,
 				fork?.entries,
+				target?.type === "create" && target.path !== undefined,
 			);
 		} else {
 			try {
@@ -385,25 +470,52 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				throw error;
 			}
 		}
+		if (mode === "import" && names && claimant && launchHeader && !name) {
+			const storedName = storage
+				.read(lease.sessionPath)
+				?.findLast((entry) => entry.type === "session_info")
+				?.name?.trim();
+			if (storedName) assertMeshNameAvailable(names, claimant, storedName);
+		}
 		const sessionManager = SessionManager.open(lease.sessionPath, undefined, undefined, storage);
 		if (mode !== "create") {
-			const name = (mode === "import" ? descriptor.name : undefined) ?? sessionManager.getSessionName();
-			await syncRootName?.(name);
-			if (mode === "import" && names && name)
-				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), name);
+			const initialName = (mode === "import" ? name : undefined) ?? sessionManager.getSessionName();
+			await syncRootName?.(initialName);
+			if (!launch && mode === "import" && names && initialName)
+				assertMeshNameAvailable(names, readSessionHeader(lease.sessionPath), initialName);
 		}
 		const services = resources ?? (await loadWorkerResources(cwd, agentDir, handlers, onSnapshotError, modelRuntime));
 		const restoreEmptySession = mode !== "create" || fork !== undefined;
-		if (restoreEmptySession) {
-			const context = sessionManager.buildSessionContext();
-			if (!context.messages.length) {
-				if (!context.model) preferred.model = resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
-				if (!sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change"))
-					preferred.thinkingLevel = descriptor.thinking;
+		const context = restoreEmptySession ? sessionManager.buildSessionContext() : undefined;
+		if (context && !context.messages.length) {
+			if (!context.model && !requestedModel?.model)
+				preferred.model = resolveCliModel({ cliModel: descriptor.model, modelRuntime }).model;
+			if (
+				requestedModel?.thinkingLevel === undefined &&
+				!sessionManager.getBranch().some((entry) => entry.type === "thinking_level_change")
+			)
+				preferred.thinkingLevel = descriptor.thinking;
+		}
+		let scope: ReturnType<typeof resolveStartupModelScope> | undefined;
+		let scopeWarning: string | undefined;
+		if (!parent) {
+			try {
+				const patterns = services.settingsManager.getEnabledModels();
+				const available = patterns?.length
+					? await modelRuntime.getAvailable(undefined, { signal: AbortSignal.timeout(15_000) })
+					: [];
+				scope = resolveStartupModelScope(patterns, available, modelRuntime, services.settingsManager);
+				if (!preferred.model && !descriptor.model && !context?.messages.length && !context?.model && scope.first) {
+					preferred.model = scope.first.model;
+					preferred.thinkingLevel ??= scope.first.thinkingLevel;
+				}
+			} catch (error) {
+				scopeWarning = `Could not resolve model scope: ${String(error)}`;
 			}
 		}
 		const { session, modelFallbackMessage } = await createAgentSession({
 			...preferred,
+			scopedModels: scope?.scopedModels,
 			cwd,
 			agentDir,
 			modelRuntime,
@@ -422,11 +534,29 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			async () => {
 				throw new Error("Hosted session replacement is not supported");
 			},
-			[...services.diagnostics, ...collectSettingsDiagnostics(services.settingsManager)],
+			[
+				...services.diagnostics,
+				...collectSettingsDiagnostics(services.settingsManager),
+				...(scope?.diagnostics ?? []),
+				...(scopeWarning ? [{ type: "warning" as const, message: scopeWarning }] : []),
+				...(requestedModel?.warning ? [{ type: "warning" as const, message: requestedModel.warning }] : []),
+			],
 		);
 		runtime = hostedRuntime;
-		if (mode !== "reopen" && descriptor.name && session.sessionName !== descriptor.name)
-			session.setSessionName(descriptor.name);
+		if (restoreEmptySession && requestedModel) {
+			if (requestedModel.model) {
+				const { provider, id } = requestedModel.model;
+				const branch = sessionManager.getBranch();
+				const saved = getBranchSelection(branch, (provider, id) => modelRuntime.getModel(provider, id));
+				if (saved?.provider !== provider || saved.modelId !== id) sessionManager.appendModelChange(provider, id);
+			}
+			if (requestedModel.thinkingLevel !== undefined)
+				saveRequestedEffort(sessionManager, requestedModel.thinkingLevel);
+		}
+		if ((mode !== "reopen" || launch) && name && session.sessionName !== name) {
+			session.setSessionName(name);
+			if (mode === "reopen") await syncRootName?.(session.sessionName);
+		}
 		const rlm = new RlmHost(
 			session,
 			lease,
@@ -564,6 +694,41 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 					`Name saved to the transcript; publication failed: ${write.publicationError}`,
 				);
 			return { name: session.sessionName };
+		}
+		async function applyLaunchOptions(launch: ExistingLaunch, check?: true) {
+			if (
+				launch.cwd !== canonicalSessionPath(cwd) ||
+				launch.target.path !== lease.sessionPath ||
+				launch.target.sessionId !== session.sessionId
+			)
+				throw new DaemonError("location_mismatch", "Session identity or project changed before attaching");
+			const trusted = session.settingsManager.isProjectTrusted();
+			if (launch.trust?.kind === "explicit" && launch.trust.trusted !== trusted)
+				throw new DaemonError(
+					"trust_mismatch",
+					"Project trust differs from the running session. Reopen it to change trust.",
+				);
+			if (launch.trust?.kind === "choice" && !launch.trust.trusted && trusted)
+				throw new DaemonError(
+					"trust_mismatch",
+					`The session is running trusted. This launch did not change saved project trust. To join it anyway, use ${APP_NAME} daemon attach ${descriptor.activeSessionId}.`,
+				);
+			const { name } = launch;
+			const { model, thinkingLevel, warning } = launchModel(launch, session.modelRuntime);
+			if (names && name)
+				assertMeshNameAvailable(names, launchClaimant(session.sessionId, sessionManager.getHeader()), name);
+			if (check) {
+				if (model && !(await session.modelRuntime.checkAuth(model.provider)))
+					throw new Error(`No API key for ${model.provider}/${model.id}`);
+				return;
+			}
+			if (model) await session.setModel(model);
+			if (thinkingLevel !== undefined) {
+				session.setThinkingLevel(thinkingLevel);
+				saveRequestedEffort(sessionManager, thinkingLevel);
+			}
+			if (name && name !== session.sessionName) await rename(name);
+			return { trusted, ...(warning && { warning }) };
 		}
 		const familyHandlers = familyMessageHostHandlers(
 			current,
@@ -726,6 +891,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 				await stopping;
 			}
 		}
+		const initialEntryCount = sessionManager.getEntryCount();
 		const { window } = options;
 		if (!window || !(await showWindow(window.terminal, { startupSignal: window.startupSignal })))
 			await session.bindExtensions(headlessBindings);
@@ -743,6 +909,19 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 		if (mode !== "create") rlm.recover(recovered);
 		meshReady.resolve();
 		return {
+			retireIfUnused(moved: boolean) {
+				if (
+					!presentation?.canDiscardHostedDraft(moved) ||
+					session.isBashRunning ||
+					session.hasPendingBashMessages ||
+					lstatSync(scheduledJobsPath(lease.sessionPath), { throwIfNoEntry: false }) ||
+					sessionManager.getEntryCount() !== initialEntryCount
+				)
+					return false;
+				lease.assertHeld();
+				const file = lstatSync(lease.sessionPath);
+				return file.isFile() && inputController.fenceUnused() && { size: file.size };
+			},
 			session,
 			inputController,
 			close,
@@ -750,6 +929,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			current,
 			familyHandlers,
 			rename,
+			applyLaunchOptions,
 			showWindow,
 			get presentation() {
 				return presentation;
@@ -845,6 +1025,7 @@ export async function serveWorker(channel: WorkerChannel) {
 	let opening: Promise<Awaited<ReturnType<typeof openHostedSession>>> | undefined;
 	let hosted: Awaited<ReturnType<typeof openHostedSession>> | undefined;
 	let promptedBeforeAttach = false;
+	let retired = false;
 	const inputController = new DaemonInput(() => hosted?.stopDialogsUntilIdle());
 	let launch: Extract<WorkerCommand, { type: "open" }> | undefined;
 	let terminal: WorkerTerminalRelay | undefined;
@@ -866,6 +1047,12 @@ export async function serveWorker(channel: WorkerChannel) {
 	await serveWorkerIpc(
 		channel,
 		withWorkerLocations(async (command, selected) => {
+			if (retired) throw new DaemonError("command_not_dispatched", "Session is not available");
+			if (command.type === "retire_if_unused") {
+				const proof = hosted?.retireIfUnused(command.moved) ?? false;
+				retired = proof !== false;
+				return proof;
+			}
 			if (command.type === "mesh_deliver") {
 				const entry = meshRecipients.get(command.sessionId);
 				await entry?.ready;
@@ -893,6 +1080,7 @@ export async function serveWorker(channel: WorkerChannel) {
 						descriptor: command.descriptor,
 						checkedHeader: command.checkedHeader,
 						fork: command.fork,
+						launch: command.launch,
 						recovering: command.recovering,
 						modelRuntime,
 						agentDir: selected.agent.path,
@@ -909,7 +1097,10 @@ export async function serveWorker(channel: WorkerChannel) {
 				);
 				try {
 					hosted = await opening;
-					return { opened: true, endpoint: hosted.current().endpoint } satisfies WorkerOpened;
+					return {
+						opened: true,
+						endpoint: hosted.current().endpoint,
+					} satisfies WorkerOpened;
 				} finally {
 					opening = undefined;
 				}
@@ -929,6 +1120,8 @@ export async function serveWorker(channel: WorkerChannel) {
 			)
 				throw new DaemonError("command_not_dispatched", "Window is no longer attached");
 			switch (command.type) {
+				case "apply_launch_options":
+					return hosted.applyLaunchOptions(command.launch, command.check);
 				case "attach_terminal": {
 					if (!terminal) throw new DaemonError("command_not_dispatched", "Worker terminal is unavailable");
 					terminal.claim(command.bindingId, true, false);
@@ -954,7 +1147,10 @@ export async function serveWorker(channel: WorkerChannel) {
 					terminal?.activate(command.bindingId, () => {
 						if (command.move)
 							hosted?.presentation?.commitHostedWindowMove(command.move.images, command.move.notice);
+						if (command.notices) hosted?.presentation?.showHostedLaunchNotices(command.notices);
 					});
+					if (command.input && terminal?.liveBinding?.id === command.bindingId)
+						await hosted.presentation?.submitHostedLaunchInput(command.input);
 					return;
 				case "before_switch": {
 					const result = await withMoveDialog(live?.signal, () =>
@@ -1061,6 +1257,8 @@ export async function serveWorker(channel: WorkerChannel) {
 		(reply) => {
 			const waiter = pending.get(reply.id);
 			if (reply.success) waiter?.resolve(reply.data);
+			else if (reply.code === "missing_session_cwd" && reply.missingProject)
+				waiter?.reject(new MissingHostedProjectError(reply.missingProject));
 			else waiter?.reject(new DaemonError(reply.code, reply.error));
 		},
 		(relay) => {

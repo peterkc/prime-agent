@@ -5,8 +5,9 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides, takeProgramResumeToken } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { applyAgentDirArg } from "./cli/agent-dir-arg.ts";
@@ -32,7 +33,7 @@ import { runAuthLogout } from "./cli/auth-logout.ts";
 import { createProcessLoginTerminal } from "./cli/auth-terminal.ts";
 import { resolveCredentialForPrint } from "./cli/credential-print.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
-import { buildInitialMessage } from "./cli/initial-message.ts";
+import { buildInitialMessage, type LaunchInput } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
@@ -62,7 +63,7 @@ import { createEventBus, type EventBus } from "./core/event-bus.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension, LoadExtensionsResult, ProjectTrustContext } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
-import { resolveCliModel, resolveModelScopeWithDiagnostics, type ScopedModel } from "./core/model-resolver.ts";
+import { resolveCliModel, resolveStartupModelScope } from "./core/model-resolver.ts";
 import { ModelRuntime } from "./core/model-runtime.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import type { ProgressEvent } from "./core/package-manager.ts";
@@ -75,7 +76,12 @@ import {
 	getMissingSessionCwdOptions,
 	MissingSessionCwdError,
 } from "./core/session-cwd.ts";
-import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
+import {
+	assertValidSessionId,
+	findMostRecentSession,
+	readSessionHeader,
+	SessionManager,
+} from "./core/session-manager.ts";
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
@@ -411,16 +417,28 @@ function forkSessionOrExit(sourcePath: string, cwd: string, sessionDir?: string,
 	}
 }
 
-export async function createSessionManager(
+type NewSessionSelection = { type: "create"; sessionId?: string };
+type ForkSessionSelection = { type: "fork"; sourcePath: string; sessionId?: string };
+type StartupSessionSelection =
+	| NewSessionSelection
+	| ForkSessionSelection
+	| { type: "recent" }
+	| { type: "open" | "session"; path: string };
+
+type HostedLaunchTarget =
+	| (NewSessionSelection & { path?: string })
+	| ForkSessionSelection
+	| { type: "open"; path: string; sessionId: string };
+
+type SessionLocation = ReturnType<typeof resolveSessionLocation>;
+
+async function selectStartupSession(
 	parsed: Args,
 	cwd: string,
 	sessionDir: string | undefined,
 	settingsManager: SettingsManager,
-): Promise<SessionManager> {
-	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
-		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
-	}
-
+	hosted = false,
+): Promise<StartupSessionSelection> {
 	if (parsed.fork) {
 		if (parsed.sessionId) {
 			const existingTarget = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
@@ -436,7 +454,7 @@ export async function createSessionManager(
 			case "path":
 			case "local":
 			case "global":
-				return forkSessionOrExit(resolved.path, cwd, sessionDir, parsed.sessionId);
+				return { type: "fork", sourcePath: resolved.path, sessionId: parsed.sessionId };
 
 			case "not_found":
 				console.error(chalk.red(`No session found matching '${resolved.arg}'`));
@@ -450,16 +468,17 @@ export async function createSessionManager(
 		switch (resolved.type) {
 			case "path":
 			case "local":
-				return openSessionOrExit(resolved.path, sessionDir);
+				return { type: "session", path: resolved.path };
 
 			case "global": {
+				if (hosted && resolved.cwd && !existsSync(resolved.cwd)) return { type: "session", path: resolved.path };
 				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 				const shouldFork = await promptConfirm("Fork this session into current directory?");
 				if (!shouldFork) {
 					console.log(chalk.dim("Aborted."));
 					process.exit(0);
 				}
-				return forkSessionOrExit(resolved.path, cwd, sessionDir);
+				return { type: "fork", sourcePath: resolved.path };
 			}
 
 			case "not_found":
@@ -479,20 +498,20 @@ export async function createSessionManager(
 				console.log(chalk.dim("No session selected"));
 				process.exit(0);
 			}
-			return SessionManager.open(selectedPath, sessionDir);
+			return { type: "open", path: selectedPath };
 		} finally {
 			stopThemeWatcher();
 		}
 	}
 
 	if (parsed.continue) {
-		return SessionManager.continueRecent(cwd, sessionDir);
+		return { type: "recent" };
 	}
 
 	if (parsed.sessionId) {
 		const existingSession = findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
 		if (existingSession) {
-			return SessionManager.open(existingSession.path, sessionDir);
+			return { type: "open", path: existingSession.path };
 		}
 		console.error(
 			chalk.yellow(
@@ -501,15 +520,71 @@ export async function createSessionManager(
 		);
 	}
 
-	return SessionManager.create(cwd, sessionDir, { id: parsed.sessionId });
+	return { type: "create", sessionId: parsed.sessionId };
+}
+
+function openStartupSession(
+	selection: StartupSessionSelection,
+	cwd: string,
+	sessionDir: string | undefined,
+): SessionManager {
+	switch (selection.type) {
+		case "session":
+			return openSessionOrExit(selection.path, sessionDir);
+		case "open":
+			return SessionManager.open(selection.path, sessionDir);
+		case "fork":
+			return forkSessionOrExit(selection.sourcePath, cwd, sessionDir, selection.sessionId);
+		case "recent":
+			return SessionManager.continueRecent(cwd, sessionDir);
+		case "create":
+			return SessionManager.create(cwd, sessionDir, { id: selection.sessionId });
+	}
+}
+
+export async function createSessionManager(
+	parsed: Args,
+	cwd: string,
+	sessionDir: string | undefined,
+	settingsManager: SettingsManager,
+): Promise<SessionManager> {
+	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
+		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
+	}
+	return openStartupSession(await selectStartupSession(parsed, cwd, sessionDir, settingsManager), cwd, sessionDir);
+}
+
+function resolveHostedLaunchTarget(
+	selection: StartupSessionSelection,
+	cwd: string,
+	sessionLocation: SessionLocation,
+): { cwd: string; target: HostedLaunchTarget } {
+	const launchCwd = canonicalizePath(cwd);
+	if (selection.type === "create") return { cwd: launchCwd, target: selection };
+	if (selection.type === "fork") {
+		return { cwd: launchCwd, target: { ...selection, sourcePath: canonicalizePath(selection.sourcePath) } };
+	}
+	const selectedPath =
+		selection.type === "recent"
+			? findMostRecentSession(sessionLocation.path, sessionLocation.layout === "flat" ? cwd : undefined)
+			: selection.path;
+	if (!selectedPath) return { cwd: launchCwd, target: { type: "create" } };
+	const path = canonicalizePath(selectedPath);
+	const stat = statSync(path, { throwIfNoEntry: false });
+	if (!stat || (stat.isFile() && stat.size === 0)) return { cwd: launchCwd, target: { type: "create", path } };
+	const header = stat.isFile() ? readSessionHeader(path, Number.POSITIVE_INFINITY) : undefined;
+	if (!header) throw new Error(`Invalid session file: ${path}`);
+	return {
+		cwd: typeof header.cwd === "string" && header.cwd ? canonicalizePath(resolvePath(header.cwd)) : launchCwd,
+		target: { type: "open", path, sessionId: header.id },
+	};
 }
 
 function buildSessionOptions(
 	parsed: Args,
-	scopedModels: ScopedModel[],
+	{ scopedModels, first }: ReturnType<typeof resolveStartupModelScope>,
 	hasExistingSession: boolean,
 	modelRuntime: ModelRuntime,
-	settingsManager: SettingsManager,
 ): {
 	options: CreateAgentSessionOptions;
 	cliThinkingFromModel: boolean;
@@ -553,42 +628,12 @@ function buildSessionOptions(
 		}
 	}
 
-	if (!options.model && scopedModels.length > 0 && !hasExistingSession) {
-		// Check if saved default is in scoped models - use it if so, otherwise first scoped model
-		const savedProvider = settingsManager.getDefaultProvider();
-		const savedModelId = settingsManager.getDefaultModel();
-		const savedModel = savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
-		const savedInScope = savedModel ? scopedModels.find((sm) => modelsAreEqual(sm.model, savedModel)) : undefined;
-
-		if (savedInScope) {
-			options.model = savedInScope.model;
-			// Use thinking level from scoped model config if explicitly set
-			if (!parsed.thinking && savedInScope.thinkingLevel) {
-				options.thinkingLevel = savedInScope.thinkingLevel;
-			}
-		} else {
-			options.model = scopedModels[0].model;
-			// Use thinking level from first scoped model if explicitly set
-			if (!parsed.thinking && scopedModels[0].thinkingLevel) {
-				options.thinkingLevel = scopedModels[0].thinkingLevel;
-			}
-		}
+	if (!options.model && !hasExistingSession && first) {
+		options.model = first.model;
+		if (!parsed.thinking && first.thinkingLevel) options.thinkingLevel = first.thinkingLevel;
 	}
-
-	// Thinking level from CLI (takes precedence over scoped model thinking levels set above)
-	if (parsed.thinking) {
-		options.thinkingLevel = parsed.thinking;
-	}
-
-	// Scoped models for Ctrl+P cycling
-	// Keep thinking level undefined when not explicitly set in the model pattern.
-	// Undefined means "inherit current session thinking level" during cycling.
-	if (scopedModels.length > 0) {
-		options.scopedModels = scopedModels.map((sm) => ({
-			model: sm.model,
-			thinkingLevel: sm.thinkingLevel,
-		}));
-	}
+	if (parsed.thinking) options.thinkingLevel = parsed.thinking;
+	if (scopedModels.length > 0) options.scopedModels = scopedModels;
 
 	// API key from CLI - set as a non-persistent runtime override
 	// (handled by caller before createAgentSession)
@@ -619,6 +664,23 @@ export interface MainOptions {
 	agentDirFlag?: string;
 	/** Executable entry points only: keep locations visible outside the startup async scope. */
 	useCliLocationFallback?: boolean;
+	/** Executable integration at the native interactive decision, before opening a transcript. */
+	interactiveLaunch?: {
+		readonly open?: (launch: {
+			readonly args: Args;
+			readonly input?: LaunchInput;
+			readonly cwd: string;
+			readonly locations: ResolvedLocations;
+			readonly target: HostedLaunchTarget;
+			readonly programResumeToken: ReturnType<typeof takeProgramResumeToken>;
+			readonly resolveTrust: (
+				resident: boolean,
+			) => Promise<{ kind: "explicit" | "choice"; trusted: boolean } | undefined>;
+			/** Called once the matching window open commits, not on refusal or interruption. */
+			readonly onOpened: () => void;
+		}) => Promise<void>;
+		readonly onPlainOptOut?: (option: string) => void;
+	};
 }
 
 function getConfigFolderCollisionMessage(cwd: string, agentDir: string): string | undefined {
@@ -672,7 +734,16 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	});
 	const bindLocations = options?.useCliLocationFallback ? withCliResolvedLocations : withResolvedLocations;
 	return bindLocations(locations, () =>
-		runMain(args, parsed, cwd, locations, extensionFactories, programResumeToken, offlineMode),
+		runMain(
+			args,
+			parsed,
+			cwd,
+			locations,
+			extensionFactories,
+			programResumeToken,
+			offlineMode,
+			options?.interactiveLaunch,
+		),
 	);
 }
 
@@ -684,6 +755,7 @@ async function runMain(
 	extensionFactories: InlineExtension[],
 	programResumeToken: ReturnType<typeof takeProgramResumeToken>,
 	offlineMode: boolean,
+	interactiveLaunch: MainOptions["interactiveLaunch"],
 ) {
 	const agentDir = locations.agent.path;
 	const startupFolderMessage = getConfigFolderCollisionMessage(cwd, agentDir);
@@ -834,6 +906,16 @@ async function runMain(
 		extensionFactories,
 	} satisfies Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
 
+	function loadStartupTrustExtensions(cwd: string, settingsManager: SettingsManager, eventBus: EventBus) {
+		return new DefaultResourceLoader({
+			...resourceLoaderOptions,
+			eventBus,
+			cwd,
+			agentDir,
+			settingsManager,
+		}).loadProjectTrustExtensions();
+	}
+
 	// Select the transcript after native trust, but defer project resource loading until the target cwd is known.
 	let startupTrust: { extensions: LoadExtensionsResult; eventBus: EventBus; trusted: boolean } | undefined;
 	let startupTrustUpdates: ProjectTrustUpdate[] | undefined;
@@ -848,14 +930,7 @@ async function runMain(
 	) {
 		if (startupTrusted === undefined) {
 			const eventBus = createEventBus();
-			const loader = new DefaultResourceLoader({
-				...resourceLoaderOptions,
-				eventBus,
-				cwd,
-				agentDir,
-				settingsManager: startupSettingsManager,
-			});
-			const extensions = await loader.loadProjectTrustExtensions();
+			const extensions = await loadStartupTrustExtensions(cwd, startupSettingsManager, eventBus);
 			applyStartupTheme();
 			startupTrusted = await decideTrust(
 				cwd,
@@ -898,7 +973,95 @@ async function runMain(
 		cwd,
 		startupSettingsManager.getProjectSettings().sessionDir,
 	);
+	const launch =
+		appMode === "interactive" &&
+		!parsed.help &&
+		parsed.listModels === undefined &&
+		!parsed.noSession &&
+		parsed.diagnostics.length === 0 &&
+		!isTruthyEnvFlag(process.env.PI_STARTUP_BENCHMARK)
+			? interactiveLaunch
+			: undefined;
+	const plainOptOut =
+		parsed.plainOnlyOption ?? (sessionLocation.source === "project settings" ? "project sessionDir" : undefined);
 	const sessionDir = sessionLocation.layout === "flat" ? sessionLocation.path : undefined;
+	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
+	if (plainOptOut) launch?.onPlainOptOut?.(plainOptOut);
+	else if (launch?.open && parsed.unknownFlags.size === 0) {
+		if (parsed.name !== undefined && !normalizeSessionName(parsed.name)) {
+			console.error(chalk.red("Error: --name requires a non-empty value"));
+			process.exit(1);
+		}
+		const selection = await selectStartupSession(parsed, cwd, sessionDir, startupSettingsManager, true);
+		let selected: ReturnType<typeof resolveHostedLaunchTarget>;
+		try {
+			selected = resolveHostedLaunchTarget(selection, cwd, sessionLocation);
+		} catch (error) {
+			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+			process.exit(1);
+		}
+		if (selected.target.type === "open" && !existsSync(selected.cwd)) {
+			const issue = { sessionCwd: selected.cwd, fallbackCwd: cwd };
+			const choice = await showStartupSelector(
+				startupSettingsManager,
+				formatMissingSessionCwdPrompt(issue),
+				getMissingSessionCwdOptions(issue).filter(({ value }) => value !== "continue"),
+			);
+			if (choice !== "fork") process.exit(0);
+			selected = { cwd: canonicalizePath(cwd), target: { type: "fork", sourcePath: selected.target.path } };
+		}
+		const collision = getConfigFolderCollisionMessage(selected.cwd, agentDir);
+		if (collision) throw new Error(collision);
+		const reuseStartupTrust = sameStartupProject(selected.cwd) ? startupTrust : undefined;
+		let remember: ProjectTrustUpdate[] | undefined;
+		const files = parsed.fileArgs.length
+			? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
+			: [];
+		// A hosted refusal is terminal: never run the native transcript path after attempting it.
+		return await launch.open({
+			args: parsed,
+			input: files.length || parsed.messages.length ? { files, messages: parsed.messages } : undefined,
+			locations,
+			programResumeToken,
+			...selected,
+			async resolveTrust(resident) {
+				if (parsed.projectTrustOverride !== undefined)
+					return { kind: "explicit", trusted: parsed.projectTrustOverride };
+				if (reuseStartupTrust?.trusted !== false && !hasTrustRequiringProjectResources(selected.cwd)) return;
+				if (reuseStartupTrust) {
+					remember = startupTrustUpdates;
+					return { kind: "choice", trusted: reuseStartupTrust.trusted };
+				}
+				if (resident) return;
+				const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+				const extensions = await loadStartupTrustExtensions(
+					selected.cwd,
+					SettingsManager.create(selected.cwd, agentDir, { projectTrusted: false }),
+					createEventBus(),
+				);
+				const trusted = await decideTrust(
+					selected.cwd,
+					extensions,
+					createProjectTrustContext({
+						cwd: selected.cwd,
+						mode: "interactive",
+						settingsManager: startupSettingsManager,
+						hasUI: true,
+					}),
+					diagnostics,
+					(updates) => {
+						remember = updates;
+					},
+				);
+				writeDiagnosticsToStderr(diagnostics);
+				return { kind: "choice", trusted };
+			},
+			onOpened() {
+				if (remember) trustStore.setMany(remember);
+				remember = undefined;
+			},
+		});
+	}
 	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
 	const selectedFolderMessage = getConfigFolderCollisionMessage(sessionManager.getCwd(), agentDir);
 	if (selectedFolderMessage) {
@@ -945,7 +1108,6 @@ async function runMain(
 		parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(sessionCwd)
 			? sessionCwd
 			: undefined;
-	const sameStartupProject = (runtimeCwd: string) => pathsEqual(canonicalizePath(runtimeCwd), canonicalizePath(cwd));
 	function takeStartupTrust(runtimeCwd: string) {
 		const prepared = startupTrust;
 		startupTrust = undefined;
@@ -1019,25 +1181,22 @@ async function runMain(
 		];
 
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
-		const { scopedModels, diagnostics: modelScopeDiagnostics } =
-			modelPatterns && modelPatterns.length > 0
-				? await resolveModelScopeWithDiagnostics(modelPatterns, modelRuntime, {
-						signal: AbortSignal.timeout(15_000),
-					})
-				: { scopedModels: [], diagnostics: [] };
+		const available = modelPatterns?.length
+			? await modelRuntime.getAvailable(undefined, { signal: AbortSignal.timeout(15_000) })
+			: [];
+		const modelScope = resolveStartupModelScope(modelPatterns, available, modelRuntime, settingsManager);
 		// Returned as diagnostics instead of printed: this factory runs again on /new, /resume and /fork,
 		// while the interactive TUI draws on the terminal (#11264).
-		diagnostics.push(...modelScopeDiagnostics);
+		diagnostics.push(...modelScope.diagnostics);
 		const {
 			options: sessionOptions,
 			cliThinkingFromModel,
 			diagnostics: sessionOptionDiagnostics,
 		} = buildSessionOptions(
 			parsed,
-			scopedModels,
+			modelScope,
 			sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
-			settingsManager,
 		);
 		diagnostics.push(...sessionOptionDiagnostics);
 
@@ -1100,6 +1259,10 @@ async function runMain(
 		...runtime.takeUnreportedDiagnostics(),
 	]);
 	const hasRuntimeErrors = runtime.diagnostics.some((diagnostic) => diagnostic.type === "error");
+	// Unknown long options keep the native path. Announce only those it actually recognized.
+	if (launch?.onPlainOptOut && !plainOptOut && !hasRuntimeErrors && parsed.unknownFlags.size > 0) {
+		launch.onPlainOptOut(`--${parsed.unknownFlags.keys().next().value}`);
+	}
 
 	if (parsed.help) {
 		writeDiagnosticsToStderr(startupDiagnostics);

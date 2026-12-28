@@ -65,6 +65,22 @@ export class MissingSessionCwdError extends Error {
 	}
 }
 
+export interface HostedMissingProject {
+	readonly path: string;
+	readonly cwd: string;
+	readonly sessionId: string;
+	readonly activeSessionId?: string;
+}
+
+export class MissingHostedProjectError extends Error {
+	readonly target: HostedMissingProject;
+
+	constructor(target: HostedMissingProject) {
+		super(`Target session project is not available: ${target.cwd}`);
+		this.target = target;
+	}
+}
+
 export function assertSessionCwdExists(sessionManager: SessionCwdSource, fallbackCwd: string): void {
 	const issue = getMissingSessionCwdIssue(sessionManager, fallbackCwd);
 	if (issue) {

@@ -1,5 +1,5 @@
 import { fork } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	chmodSync,
@@ -13,10 +13,15 @@ import {
 	unlinkSync,
 } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+	APP_NAME,
+	assertValidSessionId,
+	type HostedMissingProject,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	MissingHostedProjectError,
+	readSessionHeader as readNativeSessionHeader,
 	resolveLocations,
 	resolveProjectLocation,
 	resolveSessionLocation,
@@ -49,6 +54,7 @@ import {
 	type ForkProjection,
 	failure,
 	greeting,
+	type LaunchCommand,
 	type OpenMode,
 	type Reply,
 	readSocketLines,
@@ -63,6 +69,7 @@ import {
 	type TerminalPaintFlushed,
 	type TerminalRenderFrame,
 	type WorkerCommand,
+	type WorkerLaunch,
 	type WorkerOpened,
 	type WorkerOutbound,
 	workerLocationFrame,
@@ -121,7 +128,10 @@ function launchWorker() {
 	});
 }
 class RootWorker {
-	readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+	readonly pending = new Map<
+		string,
+		{ type: WorkerCommand["type"]; resolve: (value: unknown) => void; reject: (error: Error) => void }
+	>();
 	readonly exited: Promise<void>;
 	readonly child: ReturnType<typeof launchWorker>;
 	readonly terminal: TerminalWrites<TerminalInput | TerminalPaintFlushed>;
@@ -129,7 +139,7 @@ class RootWorker {
 		child: ReturnType<typeof launchWorker>,
 		onExit: () => void,
 		onFamilyRequest: (request: FamilyRequest) => Promise<unknown>,
-		onTerminal: (event: TerminalRenderFrame | TerminalClosed) => void,
+		onTerminal: (event: TerminalRenderFrame | TerminalClosed, ipcFailed?: true) => void,
 	) {
 		this.child = child;
 		this.terminal = new TerminalWrites(
@@ -139,7 +149,7 @@ class RootWorker {
 					child.send(frame, (error) => (error ? reject(error) : resolve())),
 				);
 			},
-			(bindingId) => onTerminal({ type: "terminal_closed", bindingId }),
+			(bindingId) => onTerminal({ type: "terminal_closed", bindingId }, true),
 		);
 		this.child.on("message", async (reply: WorkerOutbound) => {
 			if (
@@ -199,7 +209,7 @@ class RootWorker {
 		if (!this.child.connected) throw new DaemonError("command_not_dispatched", "Worker is disconnected");
 		const id = randomUUID();
 		const waiter = Promise.withResolvers<unknown>();
-		this.pending.set(id, waiter);
+		this.pending.set(id, { type: command.type, ...waiter });
 		const request = { id, command };
 		const dispatch = () => {
 			try {
@@ -296,6 +306,7 @@ interface WindowRequest {
 	draft?: HostedWindowDraft;
 	parking?: Promise<void>;
 }
+type OpenPreparation = Pick<Extract<WorkerCommand, { type: "open" }>, "checkedHeader" | "fork" | "launch">;
 interface Root {
 	attachment?: Attachment;
 	renamingTo?: string;
@@ -307,6 +318,8 @@ interface Root {
 	meshClosing?: Promise<void>;
 	wakeMeshId?: string;
 	wakeMeshClosing?: Promise<void>;
+	draftBinding?: string;
+	retiring?: Promise<void>;
 	removing?: boolean;
 	lastError?: string;
 }
@@ -512,7 +525,7 @@ export async function supervise(
 		assertSocketOpen(socket);
 		if (attachments.get(socket) !== source || root.attachment)
 			throw new DaemonError("session_already_active", "An answering window is already attached");
-		if (root.closing || root.removing)
+		if (root.closing || root.removing || root.retiring)
 			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 		const attachment: Attachment = {
 			id: randomUUID(),
@@ -561,23 +574,34 @@ export async function supervise(
 		attachment: Attachment,
 		id?: string,
 		move?: { images: HostedWindowDraft["images"]; notice: string },
+		input?: LaunchCommand["input"],
+		notices?: string[],
 	) {
 		assertAttachment(attachment);
-		if (attachment.source) {
-			assertAttachment(attachment.source);
-			releaseAttachment(attachment.source);
+		const source = attachment.source;
+		if (source) {
+			assertAttachment(source);
+			releaseAttachment(source);
 			attachment.source = undefined;
 		}
-		// This activation is ordered ahead of input sent after the public acknowledgment.
+		attachment.committed = true;
+		if (attachment.root.draftBinding !== attachment.id) attachment.root.draftBinding = undefined;
+		if (source) retireDraft(source, true);
+		// Activation (including any launch input) is ordered ahead of input from the acknowledged window.
 		void attachment.worker
-			.send({ type: "activate_terminal", bindingId: attachment.id, ...(move && { move }) })
+			.send({
+				type: "activate_terminal",
+				bindingId: attachment.id,
+				...(move && { move }),
+				...(input && { input }),
+				...(notices?.length && { notices }),
+			})
 			.catch(() => {
 				if (attachment.root.attachment === attachment)
 					disconnectAttachment(attachment.root, attachment.worker, {
 						reason: "Worker could not activate the terminal.",
 					});
 			});
-		attachment.committed = true;
 		if (id)
 			writeTerminal(attachment, {
 				id,
@@ -590,6 +614,8 @@ export async function supervise(
 			});
 	}
 	async function reserveAndAttachWindow(root: Root, worker: RootWorker, window: WindowRequest) {
+		if (root.retiring) await root.retiring;
+		if (root.worker !== worker) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 		const binding = reserveNativeWindow(root, worker, window, root.endpoint?.sessionId);
 		const ready = bounded(
 			worker.send({ type: "attach_terminal", bindingId: binding.id }),
@@ -605,6 +631,8 @@ export async function supervise(
 			throw new DaemonError("session_already_active", "An answering window is already attached");
 		const window: WindowRequest = { socket, id };
 		try {
+			if (root.retiring) await root.retiring;
+			if (root.removing) throw new DaemonError("command_not_dispatched", "Session is not available to attach");
 			let worker: RootWorker;
 			if (!root.worker && !root.opening) {
 				const { sessionId } = checkedSession(root.descriptor.sessionPath);
@@ -626,7 +654,7 @@ export async function supervise(
 		root: Root,
 		mode: OpenMode,
 		recovering?: true,
-		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+		preparation?: OpenPreparation,
 		window?: WindowRequest,
 	): Promise<RootWorker> {
 		if (stopping || root.removing || (roots.get(root.descriptor.activeSessionId) !== root && !creating.has(root)))
@@ -639,6 +667,16 @@ export async function supervise(
 			await closing;
 			return open(root, mode, recovering, preparation, window);
 		}
+		const launchSessionId = preparation?.launch?.target.sessionId;
+		if (
+			launchSessionId !== undefined &&
+			launchSessionId !== root.wakeMeshId &&
+			mesh?.hasRegistration(launchSessionId)
+		)
+			throw new DaemonError(
+				"session_already_active",
+				`Mesh session ${launchSessionId} is already registered in this daemon`,
+			);
 		// Recovery, wakes and restarts get here after awaiting; only the state folder's owner starts workers.
 		lease.assertHeld();
 		let renamed = false;
@@ -646,7 +684,10 @@ export async function supervise(
 			launch(),
 			() => {
 				disconnectAttachment(root, worker, { reason: "Session worker disconnected. Input was not resent." });
-				if (root.worker === worker) root.worker = undefined;
+				if (root.worker === worker) {
+					root.worker = undefined;
+					root.draftBinding = undefined;
+				}
 				if (mesh) {
 					const closing = mesh.close(worker).finally(() => {
 						if (root.meshClosing === closing) root.meshClosing = undefined;
@@ -761,11 +802,13 @@ export async function supervise(
 					delivery: { ...request.delivery, from: root.endpoint, fromRelationship: "sibling" },
 				});
 			},
-			(frame) => {
+			(frame, ipcFailed) => {
 				const binding = root.attachment;
 				if (binding?.worker !== worker || binding.id !== frame.bindingId || binding.socket.destroyed) return;
 				if (frame.type === "terminal_closed") {
+					const discard = !ipcFailed && frame.reason === undefined && !binding.moving;
 					disconnectAttachment(root, worker, frame);
+					if (discard) retireDraft(binding, false);
 				} else if (attachments.get(binding.socket) === binding) {
 					if (frame.type === "terminal_paint_end") {
 						// IPC completion alone does not mean the window socket has room for another repaint.
@@ -795,7 +838,8 @@ export async function supervise(
 		root.opening = (async () => {
 			let provisional: Attachment | undefined;
 			try {
-				if (window) provisional = reserveNativeWindow(root, worker, window, preparation?.checkedHeader?.sessionId);
+				const expectedId = preparation?.launch?.target.sessionId ?? preparation?.checkedHeader?.sessionId;
+				if (window) provisional = reserveNativeWindow(root, worker, window, expectedId);
 				const opened = bounded(
 					worker.send({
 						type: "open",
@@ -980,7 +1024,7 @@ export async function supervise(
 	}
 	async function createRoot(
 		command: Extract<Command, { type: "create" }>,
-		preparation?: { checkedHeader?: { sessionId: string; cwd?: string }; fork?: ForkProjection },
+		preparation?: OpenPreparation,
 		window?: WindowRequest,
 	) {
 		const id = randomUUID(),
@@ -1006,7 +1050,9 @@ export async function supervise(
 		creating.add(root);
 		let worker: RootWorker;
 		try {
-			worker = await open(root, command.sessionPath ? "import" : "create", undefined, preparation, window);
+			const target = preparation?.launch?.target;
+			const importing = target ? target.type === "open" : Boolean(command.sessionPath);
+			worker = await open(root, importing ? "import" : "create", undefined, preparation, window);
 			if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
 			if (root.removing) throw new DaemonError("command_not_dispatched", "Session closed while opening");
 			roots.set(id, root);
@@ -1029,6 +1075,150 @@ export async function supervise(
 	function checkedSession(path: string) {
 		if (!statSync(path).isFile()) throw new DaemonError("invalid_session", "Target is not a session file");
 		return readSessionHeader(path);
+	}
+	function checkMoveProject(
+		path: string,
+		sessionId: string,
+		cwd?: string,
+		activeSessionId?: string,
+	): asserts cwd is string {
+		const project = cwd ? statSync(cwd, { throwIfNoEntry: false }) : undefined;
+		if (cwd && !project) throw new MissingHostedProjectError({ path, cwd, sessionId, activeSessionId });
+		if (!project?.isDirectory())
+			throw new DaemonError("invalid_session", `Target session project is not available: ${cwd ?? path}`);
+	}
+	function checkMissingProject(target: HostedMissingProject) {
+		const path = canonicalSessionPath(target.path);
+		const owner = transcriptOwner(path);
+		const header = checkedSession(path);
+		const project = owner?.descriptor.cwd ?? header.cwd;
+		if (
+			path !== target.path ||
+			header.sessionId !== target.sessionId ||
+			project !== target.cwd ||
+			owner?.descriptor.activeSessionId !== target.activeSessionId
+		)
+			throw new DaemonError("location_mismatch", "The saved session changed before the fork");
+		if (owner && (owner.attachment || owner.closing || owner.removing || owner.retiring))
+			throw new DaemonError("command_not_dispatched", "Target session is not available");
+		if (statSync(target.cwd, { throwIfNoEntry: false }))
+			throw new DaemonError("location_mismatch", `Target session project is available again: ${target.cwd}`);
+	}
+	async function launchNativeWindow(command: LaunchCommand, socket: Socket, id: string) {
+		assertSocketOpen(socket);
+		if (attachments.has(socket))
+			throw new DaemonError("session_already_active", "An answering window is already attached");
+		const { input, ...options } = command;
+		const { cwd, target } = options;
+		if (input?.files.some((path) => !isAbsolute(path)))
+			throw new DaemonError("invalid_command", "Launch input file paths must be absolute");
+		if (canonicalSessionPath(cwd) !== cwd || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+			throw new DaemonError("location_mismatch", "Launch project must be an existing canonical directory");
+		const name = normalizeStoredSessionName(command.name);
+		if (command.name !== undefined && !name)
+			throw new DaemonError("invalid_command", "--name requires a non-empty value");
+		const requested = target.type === "fork" ? target.sourcePath : target.path;
+		const canonical = requested && canonicalSessionPath(requested);
+		if (requested && (!isAbsolute(requested) || (target.type !== "create" && requested !== canonical)))
+			throw new DaemonError("location_mismatch", "Launch transcript path changed before opening");
+		let path = target.type === "fork" ? undefined : canonical;
+		let existingId = target.type === "open" ? target.sessionId : undefined;
+		if (target.type !== "open" && target.sessionId !== undefined) {
+			const { sessionId } = target;
+			assertValidSessionId(sessionId);
+			const location = resolveSessionLocation(locations, cwd, undefined, () => sessionSetting);
+			const selected = withResolvedLocations(
+				locations,
+				() => SessionManager.findById(cwd, sessionId, location.layout === "flat" ? location.path : undefined),
+				sessionSetting ?? null,
+			);
+			if (selected) {
+				const found = canonicalSessionPath(selected);
+				if (target.type === "fork" || (path && found !== path))
+					throw new DaemonError(
+						"session_already_active",
+						`Session ID ${target.sessionId} already identifies another launch target`,
+					);
+				path = found;
+				existingId = target.sessionId;
+			}
+			// Pending exact-ID launches in this project compete for the same transcript lease.
+			if (!path) {
+				const key = createHash("sha256").update(cwd).update("\0").update(sessionId).digest("hex");
+				path = canonicalSessionPath(join(location.path, `${key}.jsonl`));
+			}
+		}
+		const root = path ? transcriptOwner(path) : undefined;
+		if (root?.retiring) await root.retiring;
+		if (root?.attachment) throw new DaemonError("session_already_active", "An answering window is already attached");
+		if (root && (root.closing || root.removing || root.renamingTo !== undefined))
+			throw new DaemonError("command_not_dispatched", "Session is not available to attach");
+		if (root && target.type === "fork")
+			throw new DaemonError("session_already_active", "Fork target is already hosted");
+		const conflict = name && nameConflict(root, name);
+		if (conflict) throw conflict;
+		if (root && name) root.renamingTo = name;
+		const window: WindowRequest = { socket, id };
+		try {
+			if (root?.opening && target.type !== "open" && !existingId) await root.opening;
+			let launch: WorkerLaunch = { ...options, name };
+			if (path && (existingId !== undefined || root)) {
+				const header = statSync(path).isFile() && readNativeSessionHeader(path, Number.POSITIVE_INFINITY);
+				const expected = existingId ?? target.sessionId;
+				if (
+					!header ||
+					(expected !== undefined && header.id !== expected) ||
+					(header.cwd && canonicalSessionPath(header.cwd) !== cwd)
+				)
+					throw new DaemonError("location_mismatch", "Session identity or project changed before opening");
+				if (root && canonicalSessionPath(root.descriptor.cwd) !== cwd)
+					throw new DaemonError(
+						"location_mismatch",
+						`Session is hosted in ${root.descriptor.cwd}. Use ${APP_NAME} daemon attach ${root.descriptor.activeSessionId}.`,
+					);
+				launch = { ...launch, target: { type: "open", path, sessionId: header.id } };
+			}
+			let warning: string | undefined;
+			let trustNotice: string | undefined;
+			if (!root) {
+				await createRoot({ type: "create", cwd, name, sessionPath: path }, { launch }, window);
+			} else if (launch.target.type === "open") {
+				const sessionId = launch.target.sessionId;
+				assertTargetIdentity(root, sessionId, "before");
+				if (root.worker || root.opening) {
+					const worker = root.opening ? await root.opening : root.worker!;
+					assertTargetIdentity(root, sessionId, "after");
+					const request = { type: "apply_launch_options", launch: { ...launch, target: launch.target } } as const;
+					await bounded(worker.send({ ...request, check: true }), OPEN_MS, "Worker did not check launch options");
+					const binding = await reserveAndAttachWindow(root, worker, window);
+					assertAttachment(binding);
+					const applied = (await bounded(
+						worker.send(request),
+						OPEN_MS,
+						"Worker did not apply launch options",
+					)) as { trusted: boolean; warning?: string };
+					warning = applied.warning;
+					if (launch.trust?.kind === "choice" && launch.trust.trusted !== applied.trusted)
+						trustNotice = `The running session stays ${applied.trusted ? "trusted" : "untrusted"}.`;
+				} else await open(root, "reopen", undefined, { launch }, window);
+			}
+			const binding = window.reservation;
+			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
+			if (!root && target.type === "create" && !target.path && !target.sessionId && !name && !input)
+				binding.root.draftBinding = binding.id;
+			const meshFailure =
+				transport.kind === "refused"
+					? transport.reason
+					: mesh?.registrationFailure(binding.root.endpoint!.sessionId);
+			const notices = [trustNotice, warning, meshFailure].filter((message): message is string => !!message);
+			commitNativeWindow(binding, id, undefined, input, notices);
+		} catch (error) {
+			const binding = window.reservation;
+			if (binding && !binding.committed) releaseAttachment(binding);
+			throw error;
+		} finally {
+			if (root && name) root.renamingTo = undefined;
+		}
 	}
 	async function moveAttachment(source: Attachment, operation: HostedWindowOperation, id: string) {
 		const { socket } = source;
@@ -1065,6 +1255,7 @@ export async function supervise(
 						? transcriptOwner(pickerPath)
 						: undefined;
 			if (candidate) {
+				if (candidate.retiring) await candidate.retiring;
 				if (candidate.closing || candidate.removing)
 					throw new DaemonError("command_not_dispatched", "Target session is not available");
 				if (candidate.attachment)
@@ -1075,12 +1266,13 @@ export async function supervise(
 					checkedSession(candidate.descriptor.sessionPath).sessionId;
 				assertTargetIdentity(candidate, sessionId, "before");
 				// One-shot create --session may run from a folder other than the transcript's original cwd.
+				checkMoveProject(
+					canonicalSessionPath(candidate.descriptor.sessionPath),
+					sessionId,
+					candidate.descriptor.cwd,
+					candidate.descriptor.activeSessionId,
+				);
 				resolveProjectLocation(locations.project, candidate.descriptor.cwd);
-				if (!statSync(candidate.descriptor.cwd, { throwIfNoEntry: false })?.isDirectory())
-					throw new DaemonError(
-						"invalid_session",
-						`Target session project is not available: ${candidate.descriptor.cwd}`,
-					);
 				await source.worker.send({
 					type: "before_switch",
 					bindingId,
@@ -1104,11 +1296,7 @@ export async function supervise(
 				const path = pickerPath ?? canonicalSessionPath(resolve(cwd, operation.path));
 				assertUnownedSessionPath(path);
 				const header = checkedSession(path);
-				if (!header.cwd || !statSync(header.cwd, { throwIfNoEntry: false })?.isDirectory())
-					throw new DaemonError(
-						"invalid_session",
-						`Target session project is not available: ${header.cwd ?? path}`,
-					);
+				checkMoveProject(path, header.sessionId, header.cwd);
 				const checkedHeader = { sessionId: header.sessionId, cwd: resolve(header.cwd) };
 				resolveProjectLocation(locations.project, checkedHeader.cwd);
 				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
@@ -1120,6 +1308,21 @@ export async function supervise(
 				));
 				target = created;
 				imported = true;
+			} else if (operation.type === "fork_missing") {
+				checkMissingProject(operation.target);
+				const path = operation.target.path;
+				await source.worker.send({ type: "before_switch", bindingId, reason: "resume", path });
+				assertAttachment(source);
+				checkMissingProject(operation.target);
+				const forkCwd = canonicalSessionPath(cwd);
+				({ root: created } = await createRoot(
+					{ type: "create", cwd: forkCwd },
+					{
+						launch: { cwd: forkCwd, target: { type: "fork", sourcePath: path } },
+					},
+					window,
+				));
+				target = created;
 			} else if (operation.type === "fork") {
 				// The fork projection comes from the bound worker, not from the public SDK request.
 				const fork = (await source.worker.send({
@@ -1155,7 +1358,7 @@ export async function supervise(
 			};
 			const notice = imported
 				? "Imported the original session file in place. No copy was made."
-				: operation.type === "fork"
+				: operation.type === "fork" || operation.type === "fork_missing"
 					? "Forked into an unnamed session."
 					: "Session changed.";
 			if (movedDraft.text) {
@@ -1284,15 +1487,66 @@ export async function supervise(
 				"session_has_children",
 				`Delete refused: this session has children: ${children.map(({ id, sessionId }) => `${id} (${sessionId})`).join(", ")}`,
 			);
-		return { path, dev: file.dev, ino: file.ino };
+		return { path, dev: file.dev, ino: file.ino, size: file.size };
 	}
 	async function deleteRoot(root: Root) {
 		if (!mesh) throw new DaemonError("mesh_required", "Delete needs the shared mesh to prove session ownership");
 		if (root.attachment)
 			throw new DaemonError("session_already_active", "Delete refused while there is an attached window");
-		const { path, dev, ino } = ownedTranscript(root);
+		const file = ownedTranscript(root);
+		return removeOwnedRoot(root, file, mesh.rootEnrollment(root.descriptor.activeSessionId, file.path));
+	}
+	function retireDraft({ root, worker, id, committed }: Attachment, moved: boolean) {
+		if (
+			!committed ||
+			root.draftBinding !== id ||
+			root.worker !== worker ||
+			root.attachment ||
+			root.retiring ||
+			root.closing ||
+			root.removing ||
+			root.renamingTo ||
+			stopping ||
+			[...worker.pending.values()].some(
+				({ type }) => type === "prompt" || type === "mesh_deliver" || type === "family_deliver",
+			)
+		)
+			return;
+		const activeId = root.descriptor.activeSessionId;
+		const log = (error: unknown) => console.error(`Cannot discard draft ${activeId}: ${String(error)}`);
+		root.retiring = (async () => {
+			lease.assertHeld();
+			const file = ownedTranscript(root);
+			const proof = mesh?.rootEnrollment(activeId, file.path);
+			const result = await worker.send({ type: "retire_if_unused", moved });
+			if (
+				result === false ||
+				stopping ||
+				roots.get(activeId) !== root ||
+				root.worker !== worker ||
+				root.attachment ||
+				root.closing ||
+				root.removing
+			)
+				return;
+			const size = (result as { size?: number } | undefined)?.size;
+			if (typeof size !== "number") throw new Error("Worker did not confirm draft retirement");
+			const deletion = removeOwnedRoot(root, file, proof, size);
+			deletions.add(deletion);
+			void deletion.catch(log).finally(() => deletions.delete(deletion));
+		})()
+			.catch(log)
+			.finally(() => {
+				root.retiring = undefined;
+			});
+	}
+	async function removeOwnedRoot(
+		root: Root,
+		{ path, dev, ino }: ReturnType<typeof ownedTranscript>,
+		proof?: ReturnType<CotalMesh["rootEnrollment"]>,
+		unusedSize?: number,
+	) {
 		const id = root.descriptor.activeSessionId;
-		const proof = mesh.rootEnrollment(id, path);
 		root.removing = true;
 		let step = "worker close";
 		let transcriptRemoved = false;
@@ -1310,14 +1564,21 @@ export async function supervise(
 				};
 				const unlink = () => {
 					const checked = ownedTranscript(root);
-					if (checked.path !== path || checked.dev !== dev || checked.ino !== ino || writer.sessionPath !== path)
+					if (
+						checked.path !== path ||
+						checked.dev !== dev ||
+						checked.ino !== ino ||
+						writer.sessionPath !== path ||
+						(unusedSize !== undefined && checked.size !== unusedSize)
+					)
 						throw new Error("Transcript identity changed while closing the session");
 					assertCustody();
 					unlinkSync(path);
 					transcriptRemoved = true;
 					if (lstatSync(path, { throwIfNoEntry: false })) throw new Error("Transcript still exists");
 				};
-				await mesh.deleteOwnedRoot(proof, assertCustody, unlink);
+				if (proof) await mesh!.deleteOwnedRoot(proof, assertCustody, unlink);
+				else unlink();
 				meshRemoved = true;
 			} finally {
 				try {
@@ -1341,7 +1602,7 @@ export async function supervise(
 					? error
 					: new DaemonError(
 							"delete_incomplete",
-							`Delete failed at ${step}: ${String(error)}. ${meshRemoved ? "Transcript and mesh records removed." : "Transcript and mesh records not removed; worker may have stopped."} ${step === "roster save" ? "Roster save unconfirmed." : "Roster kept."}`,
+							`Delete failed at ${step}: ${String(error)}. ${meshRemoved ? (proof ? "Transcript and mesh records removed." : "Transcript removed.") : "Transcript and mesh records not removed; worker may have stopped."} ${step === "roster save" ? "Roster save unconfirmed." : "Roster kept."}`,
 						);
 			root.lastError = failure.message;
 			// After unlink, keep any residual roster entry unavailable for this supervisor lifetime.
@@ -1349,7 +1610,7 @@ export async function supervise(
 			throw failure;
 		}
 	}
-	async function dispatch(command: Exclude<Command, { type: "shutdown" | "attach" }>): Promise<unknown> {
+	async function dispatch(command: Exclude<Command, { type: "shutdown" | "attach" | "launch" }>): Promise<unknown> {
 		if (command.type === "list") {
 			const roster = Array.from(roots.values(), summary);
 			const visited = new Set<string>();
@@ -1534,6 +1795,7 @@ export async function supervise(
 			attachments.delete(socket);
 			releaseAttachment(attachment);
 			if (attachment.source) releaseAttachment(attachment.source);
+			else if (!attachment.moving) retireDraft(attachment, false);
 		};
 		socket.on("end", detach);
 		socket.on("close", () => {
@@ -1557,7 +1819,10 @@ export async function supervise(
 						"Only the startup question may be answered before attachment",
 					);
 				if (command.type !== "attach" && requiresMatchingLocations(command)) {
-					const cwd = command.type === "create" ? command.cwd : roots.get(command.activeSessionId)?.descriptor.cwd;
+					const cwd =
+						command.type === "create" || command.type === "launch"
+							? command.cwd
+							: roots.get(command.activeSessionId)?.descriptor.cwd;
 					assertLocations(clientLocations, cwd);
 				}
 				if (stopping) throw new DaemonError("command_not_dispatched", "Supervisor is shutting down");
@@ -1572,6 +1837,11 @@ export async function supervise(
 					const root = resolveAttachRoot(command.activeSessionId);
 					assertLocations(clientLocations, root.descriptor.cwd);
 					await attachNativeWindow(root, socket, id);
+					return;
+				}
+				if (command.type === "launch") {
+					windowRole = true;
+					await launchNativeWindow(command, socket, id);
 					return;
 				}
 				if (command.type === "create" && command.window) {

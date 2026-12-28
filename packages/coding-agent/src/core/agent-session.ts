@@ -2090,6 +2090,11 @@ export class AgentSession {
 		return this.sessionManager.getSessionId();
 	}
 
+	/** Lets a hosted prompt sequence detect a user stop between individual admissions. */
+	get userStopEpoch(): number {
+		return this._userStopEpoch;
+	}
+
 	/** Current session display name, if set */
 	get sessionName(): string | undefined {
 		return this.sessionManager.getSessionName();
@@ -3141,9 +3146,18 @@ export class AgentSession {
 		options.preflightResult?.("queued");
 	}
 
-	/**
-	 * Try to execute an extension command. Returns true if command was found and executed.
-	 */
+	noteDirectUserAction(): void {
+		this._inputController?.noteDirectUserAction?.();
+	}
+
+	trackDirectUserAction<T, U>(run: (input: T) => U): (input: T) => U {
+		return (input) => {
+			this.noteDirectUserAction();
+			return run(input);
+		};
+	}
+
+	/** Try to execute an extension command. Returns true if the command was found and executed. */
 	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
@@ -3152,6 +3166,7 @@ export class AgentSession {
 
 		const command = this._extensionRunner.getCommand(commandName);
 		if (!command) return false;
+		this.noteDirectUserAction();
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();

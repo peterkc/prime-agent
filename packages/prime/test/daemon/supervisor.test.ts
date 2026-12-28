@@ -17,9 +17,15 @@ import {
 } from "node:fs";
 import { createConnection, createServer, Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
-import { ENV_AGENT_DIR, ENV_PREFIX, getCapabilities, resolveLocations } from "@earendil-works/pi-coding-agent";
+import {
+	AgentSession,
+	ENV_AGENT_DIR,
+	ENV_PREFIX,
+	getCapabilities,
+	resolveLocations,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -44,8 +50,8 @@ import * as storage from "../../src/daemon/storage.ts";
 import { childSessionPath, writeChildLedger } from "../../src/daemon/storage.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import type { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
-import { serveWorkerIpc } from "../../src/daemon/worker.ts";
-import { attachWireWindow, whileWorkersLive, wire } from "./wire.ts";
+import { serveWorker, serveWorkerIpc } from "../../src/daemon/worker.ts";
+import { attachWireWindow, nextWireWindow, whileWorkersLive, wire } from "./wire.ts";
 
 let dir: string, running: Promise<void> | undefined;
 beforeEach(() => {
@@ -179,6 +185,7 @@ it("advertises commands and optional features and rejects unsupported requests b
 				"prompt",
 				"notify",
 				"attach",
+				"launch",
 				"abort",
 				"wait_for_idle",
 				"kill",
@@ -197,6 +204,8 @@ it("advertises commands and optional features and rejects unsupported requests b
 		}
 		c.send("legacy-attach", { type: "attach", activeSessionId: "missing" });
 		expect(await c.read()).toMatchObject({ id: "legacy-attach", code: "invalid_command" });
+		c.send("headless-launch", { type: "launch", cwd: dir, target: { type: "create" } });
+		expect(await c.read()).toMatchObject({ id: "headless-launch", code: "invalid_command" });
 		for (const type of ["prompt", "abort"]) {
 			c.send(type, {
 				type,
@@ -433,6 +442,980 @@ function transcript(name: string) {
 	writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id: name, cwd: dir })}\n`);
 	return sessionPath;
 }
+
+function sendLaunch(client: Awaited<ReturnType<typeof wire>>, target: object, options = {}, id = "launch") {
+	client.send(
+		id,
+		{ type: "launch", window: true, cwd: dir, target, ...options },
+		["launch"],
+		workerLocationFrame(resolveLocations()),
+	);
+}
+
+async function openDiscardFixture(options = {}, receive?: Receive) {
+	let retire: { child: ChildProcess; id: string } | undefined;
+	let size = 0;
+	const launch = vi.fn(() =>
+		sessionChild((child, frame) => {
+			if (receive?.(child, frame)) return true;
+			if (frame.command.type === "open" && frame.command.mode === "create") {
+				const { activeSessionId: id, sessionPath, cwd } = frame.command.descriptor;
+				mkdirSync(dirname(sessionPath), { recursive: true });
+				writeFileSync(sessionPath, `${JSON.stringify({ type: "session", id, cwd, rlmDepth: 0 })}\n`, {
+					flag: "wx",
+				});
+				size = lstatSync(sessionPath).size;
+			}
+			if ((frame.command as { type: string }).type === "retire_if_unused") {
+				retire = { child, id: frame.id };
+				return true;
+			}
+		}),
+	);
+	await start(launch);
+	const window = await wire(socketPath());
+	sendLaunch(window, { type: "create" }, options);
+	const binding = await nextWireWindow(window);
+	const child = launch.mock.results[0].value;
+	const retireReply = (data: unknown) => {
+		const held = retire;
+		retire = undefined;
+		if (held?.child.connected) held.child.emit("message", { id: held.id, success: true, data });
+	};
+	return {
+		window,
+		binding,
+		child,
+		size,
+		retireReply,
+		get retiring() {
+			return !!retire;
+		},
+	};
+}
+
+it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft decision (%s)", async (state) => {
+	const fixture = await openDiscardFixture();
+	const { window, binding, child, retireReply } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
+		expect(fixture.retiring).toBe(true);
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		// This reply follows the attach request on the same socket. No reservation may precede it.
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		if (state === "exited") child.disconnect();
+		else retireReply(state === "used" ? false : { size: fixture.size });
+		if (state === "unused") {
+			expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "command_not_dispatched" });
+		} else {
+			const next = await nextWireWindow(contender);
+			expect(next).toMatchObject({ activeSessionId: binding.activeSessionId });
+			if (state === "used") {
+				child.emit("message", { type: "terminal_closed", bindingId: next.bindingId });
+				expect(await contender.read()).toMatchObject({ type: "terminal_closed", bindingId: next.bindingId });
+				expect(fixture.retiring).toBe(false);
+			}
+		}
+	} finally {
+		retireReply(false);
+		window.close();
+		contender.close();
+	}
+});
+
+it("an unused launch with a model still discards its draft", async () => {
+	const fixture = await openDiscardFixture({ model: "fixture/other" });
+	const { window, child, binding, retireReply } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		const { sessions } = (await request({ type: "list" })) as { sessions: { sessionPath: string }[] };
+		const path = sessions[0]!.sessionPath;
+		expect(existsSync(path)).toBe(true);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		expect(fixture.retiring).toBe(true);
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		retireReply({ size: fixture.size });
+		expect(await contender.read()).toMatchObject({ id: "attach", code: "command_not_dispatched" });
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		retireReply(false);
+		window.close();
+		contender.close();
+	}
+});
+
+it.each([{ name: "kept" }, { input: { files: [], messages: ["initial text"] } }])(
+	"AC-55: a named launch or one with input is not marked (%j)",
+	async (options) => {
+		const fixture = await openDiscardFixture(options);
+		try {
+			fixture.child.emit("message", { type: "terminal_closed", bindingId: fixture.binding.bindingId });
+			expect(await fixture.window.read()).toMatchObject({ type: "terminal_closed" });
+			expect(fixture.retiring).toBe(false);
+		} finally {
+			fixture.retireReply(false);
+			fixture.window.close();
+		}
+	},
+);
+
+async function discardWorker(openSource: string) {
+	const agent = join(dir, "extensions");
+	mkdirSync(agent);
+	writeFileSync(join(agent, "draft.js"), openSource);
+	const channel = Object.assign(new EventEmitter(), {
+		connected: true,
+		send(frame: { id?: string; type?: string; bindingId?: string; sequence?: number }, done: () => void) {
+			if (frame.type === "terminal_paint_end")
+				queueMicrotask(() =>
+					channel.emit("message", {
+						type: "terminal_paint_flushed",
+						bindingId: frame.bindingId,
+						sequence: frame.sequence,
+					}),
+				);
+			if (frame.type === undefined) channel.emit(`reply:${frame.id}`, frame);
+			if (frame.type === "window_move") channel.emit("move", frame);
+			done();
+			return true;
+		},
+	});
+	const running = serveWorker(channel);
+	const descriptor = { activeSessionId: "draft", cwd: dir, sessionPath: join(dir, "draft.jsonl") };
+	let next = 0;
+	async function send(command: WorkerRequest["command"]) {
+		const id = String(++next);
+		const result = once(channel, `reply:${id}`);
+		channel.emit("message", { id, command });
+		return (await result)[0];
+	}
+	async function close() {
+		channel.connected = false;
+		channel.emit("disconnect");
+		await running;
+	}
+	function capabilities(bindingId: string) {
+		channel.emit("message", {
+			type: "terminal_capabilities",
+			bindingId,
+			columns: 100,
+			rows: 30,
+			kittyProtocolActive: false,
+			trueColor: true,
+			hyperlinks: false,
+			images: null,
+		});
+	}
+	try {
+		const open = send({
+			type: "open",
+			mode: "create",
+			descriptor,
+			windowBinding: "draft",
+			sessionSetting: null,
+			locations: resolveLocations(),
+			launch: { cwd: dir, target: { type: "create" } },
+		});
+		capabilities("draft");
+		expect(await open).toMatchObject({ success: true });
+		expect(await send({ type: "activate_terminal", bindingId: "draft" })).toMatchObject({ success: true });
+		return {
+			send,
+			close,
+			descriptor,
+			capabilities,
+			moving: () => once(channel, "move"),
+			type(text: string) {
+				channel.emit("message", {
+					type: "terminal_input",
+					bindingId: "draft",
+					bytes: [Buffer.from(text).toString("base64")],
+				});
+			},
+		};
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+it.each([
+	"idle",
+	"startup entry",
+	"editor draft",
+	"extension command",
+	"extension shortcut",
+	"terminal input listener",
+	"custom editor key",
+	"running Pi Bash hook",
+	"job file",
+])("AC-54/55: the worker's discard decision for %s", async (state) => {
+	const worker = await discardWorker(`export default function (pi) {
+			pi.on("session_start", () => { ${state === "startup entry" ? 'pi.appendEntry("startup-fixture");' : ""} });
+			pi.registerCommand("draft-keep", { description: "Record use without a transcript entry", handler() {} });
+			pi.registerShortcut("f8", { description: "Use the draft", handler() {} });
+			${state === "terminal input listener" ? `pi.on("session_start", (_event, ctx) => ctx.ui.onTerminalInput(() => ({ consume: true })));` : ""}
+			${
+				state === "custom editor key"
+					? `pi.on("session_start", (_event, ctx) => ctx.ui.setEditorComponent(() => ({
+				getText: () => "", setText() {}, render: () => [""], invalidate() {}, handleInput() {},
+			})));`
+					: ""
+			}
+			${
+				state === "running Pi Bash hook"
+					? `pi.on("user_bash", () => new Promise(resolve => {
+				process.emit("draft-test-bash", () => resolve({ result: { output: "", exitCode: 0, cancelled: false, truncated: false } }));
+			}));`
+					: ""
+			}
+		}`);
+	const { send, descriptor, capabilities } = worker;
+	const prompt = { type: "prompt" as const, activeSessionId: descriptor.activeSessionId, message: "/draft-keep" };
+	let finishBash: (() => void) | undefined;
+	try {
+		if (state === "extension shortcut") worker.type("\x1b[19~");
+		if (state === "terminal input listener" || state === "custom editor key") worker.type("x");
+		if (state === "running Pi Bash hook") {
+			const entered = once(process, "draft-test-bash");
+			worker.type("!fixture");
+			worker.type("\r");
+			[finishBash] = await entered;
+		}
+		if (state === "editor draft") worker.type("unsent composer text");
+		if (state === "extension command") expect(await send(prompt)).toMatchObject({ success: true });
+		if (state === "job file") {
+			mkdirSync(`${descriptor.sessionPath}.artifacts`);
+			writeFileSync(`${descriptor.sessionPath}.artifacts/scheduled-jobs.json`, "unreadable job state");
+		}
+		await send({ type: "detach", bindingId: "draft" });
+		const decision = await send({ type: "retire_if_unused", moved: false });
+		if (state === "idle") {
+			expect(decision).toMatchObject({ success: true, data: { size: lstatSync(descriptor.sessionPath).size } });
+			expect(await send(prompt)).toMatchObject({ success: false, code: "command_not_dispatched" });
+		} else {
+			expect(decision).toMatchObject({ success: true, data: false });
+			if (state === "startup entry")
+				expect(readFileSync(descriptor.sessionPath, "utf8")).toContain("startup-fixture");
+			expect(await send(prompt)).toMatchObject({ success: true });
+			const attached = send({ type: "attach_terminal", bindingId: "kept" });
+			capabilities("kept");
+			expect(await attached).toMatchObject({ success: true });
+		}
+	} finally {
+		finishBash?.();
+		await worker.close();
+	}
+});
+
+it.each([false, true])("AC-54: a moved draft differs from late source text (%s)", async (late) => {
+	let setText: ((text: string) => void) | undefined;
+	const bind = AgentSession.prototype.bindExtensions;
+	const observe = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementationOnce(async function (
+		this: AgentSession,
+		bindings,
+	) {
+		setText = bindings.uiContext?.setEditorText;
+		await bind.call(this, bindings);
+	});
+	const worker = await discardWorker("export default function () {}");
+	try {
+		const move = worker.moving();
+		worker.type("/new");
+		worker.type("\r");
+		await move;
+		worker.type("parked draft");
+		const { send } = worker;
+		expect(await send({ type: "park_terminal", bindingId: "draft" })).toMatchObject({
+			success: true,
+			data: { text: "parked draft" },
+		});
+		if (late) {
+			if (!setText) throw new Error("Missing editor setter");
+			setText("parked draft with a late edit");
+		}
+		expect(await send({ type: "retire_if_unused", moved: true })).toMatchObject({
+			success: true,
+			data: late ? false : { size: expect.any(Number) },
+		});
+	} finally {
+		observe.mockRestore();
+		await worker.close();
+	}
+});
+
+it.each([false, true])("AC-131: a failed move never discards an unused source (window closes: %s)", async (closes) => {
+	const parked = Promise.withResolvers<void>();
+	const fixture = await openDiscardFixture({}, (child, { id, command }) => {
+		if (command.type !== (closes ? "park_terminal" : "before_switch")) return;
+		if (closes) parked.resolve();
+		else
+			child.emit("message", {
+				id,
+				success: false,
+				code: "session_change_cancelled",
+				error: "held move refused",
+			});
+		return true;
+	});
+	const { window, binding, child, retireReply } = fixture;
+	try {
+		if (closes) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const move = moveFrom(child, binding.bindingId, "move", { type: "new" });
+		if (closes) {
+			await parked.promise;
+			expect(await window.read()).toMatchObject({ type: "terminal_reserved" });
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(await window.read()).toMatchObject({
+				type: "terminal_closed",
+				reason: expect.stringContaining("finish parking"),
+			});
+		}
+		expect(await move).toMatchObject({ success: false });
+		if (!closes)
+			expect(await moveFrom(child, binding.bindingId, "again", { type: "new" })).toMatchObject({
+				code: "session_change_cancelled",
+			});
+		expect(fixture.retiring).toBe(false);
+		const status = await request({ type: "list" });
+		expect(status).toMatchObject({
+			sessions: [
+				expect.objectContaining({ activeSessionId: binding.activeSessionId }),
+				...(closes ? [expect.any(Object)] : []),
+			],
+		});
+	} finally {
+		retireReply(false);
+		window.close();
+	}
+});
+
+it.each([true, false])(
+	"AC-55: admission keeps a draft even after the unwritten queue is empty (%s)",
+	async (admitted) => {
+		const controller = new DaemonInput();
+		controller.bind({
+			busy: () => false,
+			transcript: () => [],
+			append: () => {},
+			inject: async () => {},
+			run: async () => false,
+		});
+		const draft = { type: "user", text: "held text", behavior: "followUp" } as const;
+		if (admitted) {
+			controller.suspend("user-stop");
+			const ticket = controller.admit(draft);
+			expect(await ticket.accepted).toBe("queued");
+			expect(controller.restoreWindowInput(() => {})).toBe(1);
+			await ticket.completed;
+		}
+		expect(controller.fenceUnused()).toBe(!admitted);
+		if (!admitted) {
+			try {
+				expect(() => controller.admit(draft)).toThrow("Session input is suspended");
+			} finally {
+				controller.suspend("dispose");
+			}
+		}
+	},
+);
+
+it("AC-54: losing an unused native launch removes its file and saved roster row", async () => {
+	writeFileSync(join(dir, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+	const removed = Promise.withResolvers<void>();
+	const write = storage.writeAtomic;
+	const observe = vi.spyOn(storage, "writeAtomic").mockImplementation((path, contents, ...rest) => {
+		write(path, contents, ...rest);
+		if (path === roster() && contents === "[]") removed.resolve();
+	});
+	const reached = Promise.withResolvers<void>();
+	let release: (() => void) | undefined;
+	await start(() => {
+		const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], { execArgv: [] });
+		const send = child.send.bind(child);
+		vi.spyOn(child, "send").mockImplementation((frame, ...args) => {
+			if ((frame as WorkerRequest).command?.type !== "retire_if_unused") return send(frame, ...args);
+			release = () => {
+				send(frame, ...args);
+			};
+			reached.resolve();
+			return true;
+		});
+		return child;
+	});
+	const window = await wire(socketPath());
+	const contender = await wire(socketPath());
+	try {
+		sendLaunch(window, { type: "create" });
+		const { activeSessionId } = await nextWireWindow(window);
+		const {
+			sessions: [{ sessionPath }],
+		} = (await request({ type: "list" })) as { sessions: Descriptor[] };
+		expect(existsSync(sessionPath)).toBe(true);
+		await window.end();
+		await reached.promise;
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		contender.send("barrier", { type: "list" });
+		expect(await contender.read()).toMatchObject({ id: "barrier", success: true });
+		release?.();
+		release = undefined;
+		expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "command_not_dispatched" });
+		await removed.promise;
+		expect(existsSync(sessionPath)).toBe(false);
+		expect(readFileSync(roster(), "utf8")).not.toContain(activeSessionId);
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+	} finally {
+		release?.();
+		window.close();
+		contender.close();
+		observe.mockRestore();
+	}
+});
+
+it.each(["cleaned", "partial proof", "deprovision failed"])("AC-54: Cotal draft cleanup: %s", async (state) => {
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot: dir,
+		config: { space: "fixture", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const deprovision = vi.spyOn(
+		cotal.CotalMesh.prototype as unknown as { deprovision(): Promise<void> },
+		"deprovision",
+	);
+	if (state === "deprovision failed") deprovision.mockRejectedValue(new Error("deprovision refused"));
+	else deprovision.mockResolvedValue(undefined);
+	const cleaned = Promise.withResolvers<void>();
+	const remove = cotal.CotalMesh.prototype.deleteOwnedRoot;
+	const observe = vi.spyOn(cotal.CotalMesh.prototype, "deleteOwnedRoot").mockImplementation(async function (
+		this: cotal.CotalMesh,
+		...args
+	) {
+		try {
+			await remove.apply(this, args);
+		} finally {
+			cleaned.resolve();
+		}
+	});
+	const log = vi.spyOn(console, "error").mockImplementation(() => {});
+	const fixture = await openDiscardFixture();
+	const { window, child, binding, retireReply } = fixture;
+	try {
+		const {
+			sessions: [{ sessionPath }],
+		} = (await request({ type: "list" })) as { sessions: Descriptor[] };
+		const principal = `U${"A".repeat(55)}`;
+		const record = join(dir, "enrollments", `${binding.sessionId}.json`);
+		const directory = join(dir, "directory", `${binding.sessionId}.json`);
+		mkdirSync(dirname(record));
+		mkdirSync(dirname(directory));
+		writeFileSync(
+			record,
+			JSON.stringify({
+				sessionId: binding.sessionId,
+				sessionFile: sessionPath,
+				identity: { id: principal, seed: "fixture" },
+				lifecycleUid: "a".repeat(26),
+				allowSubscribe: [],
+			}),
+			{ mode: 0o600 },
+		);
+		if (state !== "partial proof")
+			writeFileSync(
+				directory,
+				JSON.stringify({
+					sessionId: binding.sessionId,
+					principal: `local.${principal}`,
+					homeSocket: socketPath(),
+				}),
+			);
+		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
+		expect(await window.read()).toMatchObject({ type: "terminal_closed" });
+		if (state === "partial proof") {
+			expect(fixture.retiring).toBe(false);
+			expect(existsSync(sessionPath)).toBe(true);
+			expect(existsSync(record)).toBe(true);
+		} else {
+			expect(fixture.retiring).toBe(true);
+			retireReply({ size: fixture.size });
+			await cleaned.promise;
+			expect(existsSync(sessionPath)).toBe(false);
+			expect([existsSync(record), existsSync(directory)]).toEqual(Array(2).fill(state === "deprovision failed"));
+			if (state === "deprovision failed") {
+				await expect(
+					request({ type: "prompt", activeSessionId: binding.activeSessionId, message: "unavailable" }),
+				).rejects.toThrow("Session is not available");
+				expect(readFileSync(roster(), "utf8")).toContain(binding.activeSessionId);
+				expect(log).toHaveBeenCalledWith(expect.stringContaining("broker deprovision"));
+			} else expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		}
+	} finally {
+		retireReply(false);
+		window.close();
+		observe.mockRestore();
+		deprovision.mockRestore();
+		transport.mockRestore();
+		log.mockRestore();
+	}
+});
+
+it.each(["same file", "same exact ID", "detached winner"])(
+	"AC-51: launch reserves one worker for the %s",
+	async (kind) => {
+		const target =
+			kind !== "same exact ID"
+				? { type: "open", path: transcript("shared"), sessionId: "shared" }
+				: { type: "create", sessionId: "shared" };
+		const held = Promise.withResolvers<{ child: ChildProcess; frame: WorkerRequest }>();
+		const launch = vi.fn(() =>
+			childFor((child, frame) => {
+				if (frame.command.type !== "open") return;
+				held.resolve({ child, frame });
+				return true;
+			}),
+		);
+		await start(launch);
+		const winner = await wire(socketPath());
+		const other = await wire(socketPath());
+		let finish: (() => void) | undefined;
+		try {
+			sendLaunch(winner, target);
+			const reserved = await winner.read();
+			expect(reserved).toMatchObject({ type: "terminal_reserved" });
+			const { child, frame } = await held.promise;
+			if (frame.command.type !== "open") throw new Error("Fixture did not hold open");
+			const { descriptor } = frame.command;
+			finish = () =>
+				child.emit("message", {
+					id: frame.id,
+					success: true,
+					data: { opened: true, endpoint: { activeSessionId: descriptor.activeSessionId, sessionId: "shared" } },
+				});
+			if (kind === "detached winner") {
+				await winner.end();
+				sendLaunch(other, target);
+				finish();
+				finish = undefined;
+				expect(await nextWireWindow(other)).toMatchObject({
+					activeSessionId: descriptor.activeSessionId,
+					sessionId: "shared",
+				});
+			} else {
+				sendLaunch(other, target);
+				expect(await other.read()).toMatchObject({ id: "launch", success: false, code: "session_already_active" });
+				finish();
+				finish = undefined;
+				expect(await winner.read()).toMatchObject({ id: "launch", success: true, data: { sessionId: "shared" } });
+			}
+			expect(launch).toHaveBeenCalledTimes(1);
+		} finally {
+			finish?.();
+			winner.close();
+			other.close();
+		}
+	},
+);
+
+it("AC-53: launch refuses a blank name before reserving a window or opening a transcript", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const client = await wire(socketPath());
+	try {
+		const path = join(dir, "unopened.jsonl");
+		sendLaunch(client, { type: "create", path }, { name: " \r\n " });
+		expect(await client.read()).toEqual({
+			id: "launch",
+			success: false,
+			code: "invalid_command",
+			error: "--name requires a non-empty value",
+		});
+		expect(launch).not.toHaveBeenCalled();
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		client.close();
+	}
+});
+
+it("AC-53: launch preserves the header but drops custody when the worker fails after writing", async () => {
+	const path = join(dir, "late.jsonl");
+	const header = `${JSON.stringify({ type: "session", id: "late", cwd: dir })}\n`;
+	const child = childFor((worker, { id, command }) => {
+		if (command.type !== "open") return;
+		writeFileSync(command.descriptor.sessionPath, header);
+		worker.emit("message", failure(id, new Error("after writing fixture header")));
+		return true;
+	});
+	await start(() => child);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "create", path, sessionId: "late" });
+		expect(await client.read()).toMatchObject({ type: "terminal_reserved" });
+		expect(await client.read()).toMatchObject({
+			id: "launch",
+			success: false,
+			error: "after writing fixture header",
+		});
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [] });
+		expect(existsSync(roster())).toBe(false);
+		expect(child.connected).toBe(false);
+		expect(readFileSync(path, "utf8")).toBe(header);
+	} finally {
+		client.close();
+	}
+});
+
+it("AC-53: launch keeps the worker after socket loss during the successful roster save", async () => {
+	const path = transcript("saved");
+	const child = sessionChild();
+	await start(() => child);
+	let serverSocket: Socket | undefined;
+	const emit = Server.prototype.emit;
+	const observeConnection = vi.spyOn(Server.prototype as EventEmitter, "emit").mockImplementation(function (
+		this: Server,
+		event,
+		...args
+	) {
+		if (event === "connection" && args[0] instanceof Socket) serverSocket = args[0];
+		return Reflect.apply(emit, this, [event, ...args]);
+	});
+	const saved = Promise.withResolvers<void>();
+	const write = storage.writeAtomic;
+	const observeSave = vi.spyOn(storage, "writeAtomic").mockImplementationOnce((path, data) => {
+		write(path, data);
+		expect(path).toBe(roster());
+		if (!serverSocket) throw new Error("Missing window socket at roster save");
+		serverSocket.destroy();
+		saved.resolve();
+	});
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "saved" });
+		const reservation = await client.read();
+		expect(reservation).toMatchObject({ type: "terminal_reserved" });
+		await saved.promise;
+		await expect(client.read()).rejects.toThrow("Socket closed before reply");
+		expect(await request({ type: "list" })).toMatchObject({ sessions: [{ sessionPath: path, state: "running" }] });
+		expect(JSON.parse(readFileSync(roster(), "utf8"))).toMatchObject([{ sessionPath: path }]);
+		expect(child.connected).toBe(true);
+	} finally {
+		observeConnection.mockRestore();
+		observeSave.mockRestore();
+		client.close();
+	}
+});
+
+it("AC-97: launch refuses a selected path redirected to a different file with the same ID", async () => {
+	const launch = vi.fn(() => sessionChild());
+	await start(launch);
+	const path = transcript("selected");
+	const original = readFileSync(path, "utf8");
+	const other = join(dir, "other.jsonl");
+	writeFileSync(other, original);
+	rmSync(path);
+	symlinkSync(other, path);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "selected" });
+		expect(await client.read()).toMatchObject({ success: false, code: "location_mismatch" });
+		expect(launch).not.toHaveBeenCalled();
+		expect(readFileSync(other, "utf8")).toBe(original);
+	} finally {
+		client.close();
+	}
+});
+
+it("AC-43: a launch refuses an occupied roster name without applying resident options", async () => {
+	let applications = 0;
+	await start(() =>
+		sessionChild((_, { command }) => {
+			if (command.type === "apply_launch_options") applications++;
+		}),
+	);
+	const path = transcript("target");
+	await openTranscript(path);
+	await request({ type: "create", cwd: dir, sessionPath: transcript("other"), name: "Taken" });
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(
+			client,
+			{ type: "open", path, sessionId: "target" },
+			{ name: "taken", model: "other", thinking: "high" },
+		);
+		expect(await client.read()).toMatchObject({ success: false, code: "session_name_in_use" });
+		expect(applications).toBe(0);
+	} finally {
+		client.close();
+	}
+});
+
+it.each(["before options", "after options"])(
+	"AC-53: launch window loss %s preserves the right state",
+	async (point) => {
+		const paused = Promise.withResolvers<() => void>();
+		const detached = Promise.withResolvers<void>();
+		const pauseAt = point === "before options" ? "attach_terminal" : "apply_launch_options";
+		let applications = 0;
+		const path = transcript("target");
+		const child = sessionChild((worker, { id, command }) => {
+			if (command.type === "detach") detached.resolve();
+			if (command.type === "apply_launch_options" && command.check) return;
+			if (command.type === "apply_launch_options") {
+				applications++;
+				writeFileSync(path, "applied", { flag: "a" });
+			}
+			if (command.type !== pauseAt) return;
+			paused.resolve(() => worker.emit("message", { id, success: true, data: { trusted: false } }));
+			return true;
+		});
+		await start(() => child);
+		await openTranscript(path);
+		const client = await wire(socketPath());
+		let resume: (() => void) | undefined;
+		try {
+			sendLaunch(client, { type: "open", path, sessionId: "target" }, { model: "other" });
+			expect(await client.read()).toMatchObject({ type: "terminal_reserved" });
+			resume = await paused.promise;
+			await client.end();
+			await detached.promise;
+			resume();
+			resume = undefined;
+			expect(await request({ type: "list" })).toMatchObject({ sessions: [{ sessionPath: path, state: "running" }] });
+			expect(applications).toBe(point === "before options" ? 0 : 1);
+			expect(readFileSync(path, "utf8").endsWith("applied")).toBe(point === "after options");
+		} finally {
+			resume?.();
+			client.close();
+		}
+	},
+);
+
+it("a launch lost while checking options never attaches or writes", async () => {
+	const validation = Promise.withResolvers<() => void>();
+	const effects: string[] = [];
+	const child = sessionChild((worker, { id, command }) => {
+		if (command.type === "apply_launch_options" && command.check) {
+			validation.resolve(() => worker.emit("message", { id, success: true, data: { trusted: false } }));
+			return true;
+		}
+		if (command.type === "attach_terminal" || command.type === "apply_launch_options") effects.push(command.type);
+	});
+	await start(() => child);
+	const path = transcript("target");
+	const before = readFileSync(path, "utf8");
+	await openTranscript(path);
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "target" }, { thinking: "high" });
+		const ready = await Promise.race([validation.promise, client.read()]);
+		expect(ready).toEqual(expect.any(Function));
+		await client.end();
+		(ready as () => void)();
+		await request({ type: "list" });
+		expect(effects).toEqual([]);
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		client.close();
+	}
+});
+
+it("a launch names the different hosting folder and attach ID", async () => {
+	await start(() => sessionChild());
+	const path = transcript("target");
+	const before = readFileSync(path, "utf8");
+	const cwd = join(dir, "hosting");
+	mkdirSync(cwd);
+	const root = (await request({ type: "create", cwd, sessionPath: path })) as Descriptor;
+	const rosterBefore = await request({ type: "list" });
+	const client = await wire(socketPath());
+	try {
+		sendLaunch(client, { type: "open", path, sessionId: "target" }, { model: "other" });
+		const refusal = await client.read();
+		expect(refusal).toMatchObject({ success: false, code: "location_mismatch", error: expect.stringContaining(cwd) });
+		expect(refusal).toMatchObject({
+			error: expect.stringContaining(`pi-agent daemon attach ${root.activeSessionId}`),
+		});
+		expect(await request({ type: "list" })).toEqual(rosterBefore);
+		expect(readFileSync(path, "utf8")).toBe(before);
+	} finally {
+		client.close();
+	}
+});
+
+it.each(["another root", "this parked root"] as const)(
+	"launch a stopped root with an ID registered to %s",
+	async (owner) => {
+		writeRoster(["a"]);
+		const path = join(dir, "a");
+		const before = `${JSON.stringify({ type: "session", id: "mesh-a", cwd: dir })}\n`;
+		writeFileSync(path, before);
+		const endpoint = { sessionId: "mesh-a", activeSessionId: "a", runtimeKind: "top-level" } as const;
+		const tried = Promise.withResolvers<void>();
+		const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+			kind: "cotal",
+			meshRoot: dir,
+			config: { space: "fixture", server: "nats://127.0.0.1:1" },
+			followUp: false,
+		});
+		const enrolled = vi.spyOn(cotal.CotalMesh.prototype, "enrolledRoot").mockImplementation(() => {
+			tried.resolve();
+			return owner === "this parked root" ? { endpoint, path } : undefined;
+		});
+		const register = vi.spyOn(cotal.CotalMesh.prototype, "register").mockResolvedValue();
+		const active = vi.spyOn(cotal.CotalMesh.prototype, "hasRegistration").mockImplementation((id) => id === "mesh-a");
+		const launch = vi
+			.fn(() => sessionChild())
+			.mockReturnValueOnce(
+				childFor((worker, { id, command }) => {
+					if (command.type !== "open") return;
+					worker.emit("message", {
+						id,
+						success: false,
+						code: "session_already_active",
+						error: "startup writer busy",
+					});
+					return true;
+				}),
+			);
+		try {
+			await start(launch);
+			await tried.promise;
+			const client = await wire(socketPath());
+			try {
+				sendLaunch(client, { type: "open", path, sessionId: "mesh-a" });
+				if (owner === "another root") {
+					expect(await client.read()).toMatchObject({ success: false, code: "session_already_active" });
+					expect(launch).toHaveBeenCalledTimes(1);
+				} else {
+					expect(await nextWireWindow(client)).toMatchObject({ activeSessionId: "a", sessionId: "mesh-a" });
+					expect(register).toHaveBeenCalledWith(
+						expect.objectContaining({ endpoint }),
+						expect.anything(),
+						expect.any(Function),
+					);
+					expect(launch).toHaveBeenCalledTimes(2);
+				}
+				expect(readFileSync(path, "utf8")).toBe(before);
+			} finally {
+				client.close();
+			}
+		} finally {
+			active.mockRestore();
+			register.mockRestore();
+			enrolled.mockRestore();
+			transport.mockRestore();
+		}
+	},
+);
+
+it("AC-73: launch reports only its own mesh failure and refuses an already registered exact ID", async () => {
+	const meshRoot = join(dir, "mesh");
+	const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+		kind: "cotal",
+		meshRoot,
+		config: { space: "fixture", server: "nats://127.0.0.1:1" },
+		followUp: false,
+	});
+	const activation = new Map<string, string[]>();
+	const launch = vi.fn(() => {
+		let sessionId: string;
+		return childFor((child, { id, command }) => {
+			if (command.type === "activate_terminal") activation.set(sessionId, command.notices ?? []);
+			if (command.type !== "open") return;
+			const { activeSessionId, sessionPath: path } = command.descriptor;
+			sessionId = command.launch?.target.sessionId ?? "first";
+			if (command.mode === "create")
+				writeFileSync(path, `${JSON.stringify({ type: "session", id: sessionId, cwd: dir })}\n`);
+			const endpoint = { activeSessionId, sessionId, runtimeKind: "top-level" };
+			child.once("family-result", (reply) => {
+				child.emit(
+					"message",
+					reply.success ? { id, success: true, data: { opened: true, endpoint } } : { ...reply, id },
+				);
+			});
+			child.emit("message", { type: "mesh_register", id: "register", session: { endpoint, path } });
+			return true;
+		});
+	});
+	try {
+		await start(launch);
+		const first = transcript("first");
+		writeFileSync(
+			first,
+			`${readFileSync(first, "utf8")
+				.trimEnd()
+				.padEnd(64 * 1024)}\n`,
+		);
+		await openTranscript(first);
+		expect(await request({ type: "list", status: true })).toMatchObject({
+			meshError: "Enrollment transcript identity mismatch",
+		});
+		const next = transcript("next");
+		writeFileSync(next, `\n${readFileSync(next, "utf8")}`);
+		const client = await wire(socketPath());
+		const duplicate = await wire(socketPath());
+		try {
+			sendLaunch(client, { type: "open", path: next, sessionId: "next" });
+			expect(await nextWireWindow(client)).toMatchObject({ sessionId: "next" });
+			expect(activation.get("next")).toEqual([expect.stringMatching(/Unexpected end of JSON/)]);
+			const path = join(dir, "duplicate.jsonl");
+			sendLaunch(duplicate, { type: "create", path, sessionId: "first" });
+			expect(await duplicate.read()).toMatchObject({
+				success: false,
+				code: "session_already_active",
+				error: expect.stringContaining("already registered in this daemon"),
+			});
+			expect(existsSync(path)).toBe(false);
+			expect(existsSync(join(meshRoot, "enrollments", "first.json"))).toBe(false);
+			expect(launch).toHaveBeenCalledTimes(2);
+
+			mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+			const enrollment = join(meshRoot, "enrollments", "foreign.json");
+			const foreign = JSON.stringify({
+				sessionId: "foreign",
+				sessionFile: transcript("other-folder"),
+				identity: { id: `U${"A".repeat(55)}`, seed: "unused" },
+				lifecycleUid: "fixture",
+				allowSubscribe: [],
+			});
+			writeFileSync(enrollment, foreign, { mode: 0o600 });
+			const fresh = await wire(socketPath());
+			try {
+				sendLaunch(fresh, { type: "create", path: join(dir, "foreign-local.jsonl"), sessionId: "foreign" });
+				expect(await nextWireWindow(fresh)).toMatchObject({ sessionId: "foreign" });
+				expect(activation.get("foreign")).toEqual(["Enrollment belongs to a different transcript"]);
+				expect(readFileSync(enrollment, "utf8")).toBe(foreign);
+			} finally {
+				fresh.close();
+			}
+		} finally {
+			client.close();
+			duplicate.close();
+		}
+	} finally {
+		transport.mockRestore();
+	}
+});
 
 function relayChild(
 	receive?: (frame: { bindingId: string; bytes: string }) => void,
@@ -765,6 +1748,76 @@ it("pauses the move open budget for the shown target question and drops retired 
 		vi.useRealTimers();
 	}
 });
+
+it.each(["still missing", "folder returned", "session replaced"])(
+	"AC-64/107: a second move to recover a missing project (%s)",
+	async (scenario) => {
+		const cwd = join(dir, "removed");
+		const path = join(dir, "target.jsonl");
+		const saved = `${JSON.stringify({ type: "session", id: "target", cwd })}\n`;
+		writeFileSync(path, saved);
+		const sourceWorker = relayChild();
+		const opened = vi.fn((child: ChildProcess, { id, command }: WorkerRequest) => {
+			if (command.type !== "open") return false;
+			const { activeSessionId } = command.descriptor;
+			child.emit("message", {
+				id,
+				success: true,
+				data: { opened: true, endpoint: { activeSessionId, sessionId: "fork-id" } },
+			});
+			return true;
+		});
+		const launch = vi.fn(() => relayChild(undefined, opened)).mockReturnValueOnce(sourceWorker);
+		await start(launch);
+		const source = await openTranscript(transcript("source"));
+		const client = await wire(socketPath());
+		try {
+			const bindingId = await bind(client, source, "source");
+			const target = { path, cwd, sessionId: "target" };
+			await expect(moveFrom(sourceWorker, bindingId, "resume", { type: "import", path })).resolves.toMatchObject({
+				id: "resume",
+				success: false,
+				code: "missing_session_cwd",
+				missingProject: target,
+			});
+			expect(launch).toHaveBeenCalledTimes(1);
+			if (scenario === "folder returned") mkdirSync(cwd);
+			if (scenario === "session replaced") writeFileSync(path, saved.replace('"target"', '"replacement"'));
+			const before = readFileSync(path, "utf8");
+			const fork = moveFrom(sourceWorker, bindingId, "fork", {
+				type: "fork_missing",
+				target,
+				cwd: join(dir, "bogus"),
+			});
+			if (scenario === "still missing") {
+				await Promise.all([
+					finishWireMove(client, "fork", "fork-id"),
+					expect(fork).resolves.toMatchObject({ id: "fork", success: true }),
+				]);
+				expect(opened).toHaveBeenCalledWith(
+					expect.anything(),
+					expect.objectContaining({
+						command: expect.objectContaining({
+							mode: "create",
+							descriptor: expect.objectContaining({ cwd: dir }),
+							launch: { cwd: dir, target: { type: "fork", sourcePath: path } },
+						}),
+					}),
+				);
+			} else {
+				await expect(Promise.race([fork, client.read()])).resolves.toMatchObject({
+					id: "fork",
+					success: false,
+					code: "location_mismatch",
+				});
+				expect(launch).toHaveBeenCalledTimes(1);
+			}
+			expect(readFileSync(path, "utf8")).toBe(before);
+		} finally {
+			client.close();
+		}
+	},
+);
 
 it("refuses picker rename if the selected alias changes under the lease", async () => {
 	const worker = sessionChild();

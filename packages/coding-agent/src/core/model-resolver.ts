@@ -14,6 +14,7 @@ import { minimatch } from "minimatch";
 import { isValidThinkingLevel } from "../cli/args.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
+import type { SettingsManager } from "./settings-manager.ts";
 
 /** Default chat model IDs for providers with built-in chat models. */
 export const defaultModelPerProvider: Partial<Record<KnownProvider, string>> = {
@@ -415,6 +416,25 @@ export async function resolveModelScopeWithDiagnostics(
 	options?: AuthOperationOptions,
 ): Promise<ResolveModelScopeResult> {
 	return resolveModelScopeFromModels(patterns, await modelRuntime.getAvailable(undefined, options));
+}
+
+/** Resolve the startup list and Pi's default within it without refreshing the catalog. */
+export function resolveStartupModelScope(
+	patterns: string[] | undefined,
+	available: readonly Model<Api>[],
+	modelRuntime: ModelRuntime,
+	settings: SettingsManager,
+) {
+	const result = patterns?.length
+		? resolveModelScopeFromModels(patterns, available)
+		: { scopedModels: [], diagnostics: [] };
+	const savedProvider = settings.getDefaultProvider();
+	const savedModelId = settings.getDefaultModel();
+	const savedModel = savedProvider && savedModelId ? modelRuntime.getModel(savedProvider, savedModelId) : undefined;
+	const savedInScope = savedModel
+		? result.scopedModels.find(({ model }) => modelsAreEqual(model, savedModel))
+		: undefined;
+	return { ...result, first: savedInScope ?? result.scopedModels.at(0) };
 }
 
 export interface ResolveCliModelResult {

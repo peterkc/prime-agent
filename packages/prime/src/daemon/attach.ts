@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { writeSync } from "node:fs";
+import { watch, writeSync } from "node:fs";
 import { createConnection } from "node:net";
+import { dirname } from "node:path";
 import type { Writable } from "node:stream";
 import {
 	APP_NAME,
@@ -8,6 +9,7 @@ import {
 	getCapabilities,
 	getDefaultExternalEditorCommand,
 	isKeyRelease,
+	type MainOptions,
 	matchesKey,
 	ProcessTerminal,
 	ProgramResumeReporter,
@@ -18,16 +20,21 @@ import {
 	takeProgramResumeToken,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { Check } from "typebox/value";
+import { canonicalSessionPath } from "./lease.ts";
 import {
+	type Command,
 	DaemonError,
 	decodeTerminalBytes,
 	type ForegroundRequest,
 	type ForegroundResult,
 	hello,
+	type LaunchCommand,
 	protocol,
 	readSocketLines,
 	reply,
+	request,
 	TERMINAL_BACKLOG_BYTES,
 	TERMINAL_INPUT_BYTES,
 	TERMINAL_INPUT_EVENTS,
@@ -337,6 +344,128 @@ function suspendWindow(signal: AbortSignal): Promise<void> {
 	});
 }
 
+const OPEN_MS = 60_000;
+const launchRequires = ["launch", "matching_locations", "terminal_relay"] as const;
+type NativeLaunch = Parameters<NonNullable<NonNullable<MainOptions["interactiveLaunch"]>["open"]>>[0];
+const launchRoster = Type.Object({
+	sessions: Type.Array(
+		Type.Object({
+			runtimeKind: Type.Optional(Type.String()),
+			sessionPath: Type.String(),
+			state: Type.String(),
+		}),
+	),
+});
+
+function checkWindowHello(line: string, requires: readonly string[]) {
+	let frame: unknown;
+	try {
+		frame = JSON.parse(line);
+	} catch (error) {
+		if (requires !== launchRequires) throw error;
+		throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
+	}
+	if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
+	if (requires.some((feature) => !frame.capabilities.includes(feature)))
+		throw new DaemonError(
+			"unsupported_capability",
+			requires === launchRequires
+				? "The selected daemon does not support launch. Run pi-agent daemon stop for this socket, then launch again."
+				: "The selected daemon does not support attach",
+		);
+}
+
+async function launchHello(path: string, signal: AbortSignal): Promise<boolean> {
+	const socket = createConnection({ path, signal });
+	try {
+		for await (const line of readSocketLines(socket, () => TERMINAL_LINE_BYTES)) {
+			checkWindowHello(line, launchRequires);
+			return true;
+		}
+		throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
+	} catch (error) {
+		if (signal.aborted) throw signal.reason;
+		if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ECONNREFUSED"))
+			return false;
+		throw error;
+	} finally {
+		socket.destroy();
+	}
+}
+
+export async function waitForLaunchDaemon(path: string, budget = OPEN_MS) {
+	const timeout = new DaemonError(
+		"ELOCKED",
+		`The selected socket ${path} did not become ready; the state folder is locked by another supervisor.`,
+	);
+	const waiting = new AbortController();
+	const final = new AbortController();
+	let changed = Promise.withResolvers<void>();
+	const watcher = watch(dirname(path), () => changed.resolve());
+	watcher.on("error", (error) => waiting.abort(error));
+	waiting.signal.addEventListener("abort", () => changed.resolve(), { once: true });
+	// Reserve time for the final Hello within the same budget, including a socket that does not greet.
+	const deadline = setTimeout(() => final.abort(timeout), budget);
+	const lastHello = setTimeout(() => waiting.abort(timeout), budget - Math.min(1_000, budget / 2));
+	try {
+		try {
+			while (!waiting.signal.aborted) {
+				changed = Promise.withResolvers<void>();
+				if (await launchHello(path, waiting.signal)) return;
+				await changed.promise;
+			}
+			waiting.signal.throwIfAborted();
+		} catch (error) {
+			if (error !== timeout) throw error;
+		}
+		if (!(await launchHello(path, final.signal))) throw timeout;
+	} finally {
+		clearTimeout(lastHello);
+		clearTimeout(deadline);
+		watcher.close();
+	}
+}
+
+export async function launchWindow(launch: NativeLaunch, start: () => Promise<unknown>): Promise<void> {
+	const { locations, cwd, target, args, input, programResumeToken, onOpened } = launch;
+	const path = locations.daemonSocket.path;
+	if (!(await launchHello(path, AbortSignal.timeout(OPEN_MS)))) {
+		try {
+			await start();
+		} catch (error) {
+			if (!(error instanceof DaemonError) || error.code !== "ELOCKED") throw error;
+			await waitForLaunchDaemon(path);
+		}
+	}
+	let resident = false;
+	if (target.type === "open") {
+		const roster = await request({ type: "list" }, undefined, path);
+		if (!Check(launchRoster, roster)) throw new DaemonError("invalid_envelope", "Invalid daemon session list");
+		resident = roster.sessions.some((row) => {
+			if (row.runtimeKind === "subagent" || (row.state !== "running" && row.state !== "starting")) return false;
+			try {
+				return canonicalSessionPath(row.sessionPath) === target.path;
+			} catch {
+				// An unrelated damaged roster path cannot identify this target.
+				return false;
+			}
+		});
+	}
+	const command: LaunchCommand = {
+		type: "launch",
+		window: true,
+		cwd,
+		target,
+		name: args.name,
+		provider: args.provider || undefined,
+		model: args.model || undefined,
+		thinking: args.thinking,
+		input: input && { files: [...input.files], messages: [...input.messages] },
+		trust: await launch.resolveTrust(resident),
+	};
+	await attachSelectedWindow(command, locations, programResumeToken, onOpened);
+}
+
 /** Run one window on one connection. Dropped connections never replay input. */
 export async function attachWindow(activeSessionId: string, agentDir?: string, socketFlag?: string): Promise<void> {
 	if (!process.stdin.isTTY || !process.stdout.isTTY)
@@ -346,10 +475,17 @@ export async function attachWindow(activeSessionId: string, agentDir?: string, s
 		agentSource: agentDir === undefined ? undefined : "flag",
 		daemonSocketFlag: socketFlag,
 	});
-	return withResolvedLocations(selected, () => attachSelectedWindow(activeSessionId, selected));
+	return withResolvedLocations(selected, () =>
+		attachSelectedWindow({ type: "attach", activeSessionId, window: true }, selected, takeProgramResumeToken()),
+	);
 }
 
-async function attachSelectedWindow(activeSessionId: string, selected: ResolvedLocations): Promise<void> {
+async function attachSelectedWindow(
+	command: Extract<Command, { type: "attach" | "launch" }>,
+	selected: ResolvedLocations,
+	token: ReturnType<typeof takeProgramResumeToken>,
+	onOpened?: () => void,
+): Promise<void> {
 	const socket = createConnection(selected.daemonSocket.path);
 	const id = randomUUID();
 	let greeted = false;
@@ -359,7 +495,6 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 	let reason: string | undefined;
 	let interrupted = false;
 	const wasRaw = !!process.stdin.isRaw;
-	const token = takeProgramResumeToken();
 	const reporter = token
 		? new ProgramResumeReporter(
 				token,
@@ -413,17 +548,26 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 	process.stdin.on("error", interrupt);
 	try {
 		for await (const line of readSocketLines(socket, () => TERMINAL_LINE_BYTES)) {
-			const frame: unknown = JSON.parse(line);
 			if (!greeted) {
-				if (!Check(hello, frame)) throw new DaemonError("invalid_envelope", "Incompatible daemon greeting");
-				const requires = ["attach", "matching_locations", "terminal_relay"] as const;
-				if (requires.some((feature) => !frame.capabilities.includes(feature)))
-					throw new DaemonError("unsupported_capability", "The selected daemon does not support attach");
+				const requires =
+					command.type === "launch" ? launchRequires : ["attach", "matching_locations", "terminal_relay"];
+				checkWindowHello(line, requires);
 				greeted = true;
-				socket.write(
-					`${JSON.stringify({ type: "command", id, protocol, command: { type: "attach", activeSessionId, window: true }, requires, locations: workerLocationFrame(selected) })}\n`,
-				);
-			} else if (Check(terminalReservation, frame)) {
+				const frame = JSON.stringify({
+					type: "command",
+					id,
+					protocol,
+					command,
+					requires,
+					locations: workerLocationFrame(selected),
+				});
+				if (command.type === "launch" && Buffer.byteLength(frame) > TERMINAL_LINE_BYTES)
+					throw new DaemonError("terminal_frame_too_large", "Launch command exceeds the window wire limit");
+				socket.write(`${frame}\n`);
+				continue;
+			}
+			const frame: unknown = JSON.parse(line);
+			if (Check(terminalReservation, frame)) {
 				if (reservation || (!committed && frame.id !== id) || frame.bindingId === committed?.bindingId)
 					throw new DaemonError("invalid_envelope", "Unexpected terminal reservation");
 				reservation = frame;
@@ -441,11 +585,17 @@ async function attachSelectedWindow(activeSessionId: string, selected: ResolvedL
 					!reservation ||
 					!Check(terminalAttachment, frame.data) ||
 					frame.data.bindingId !== reservation.bindingId ||
-					frame.data.activeSessionId !== reservation.activeSessionId
+					frame.data.activeSessionId !== reservation.activeSessionId ||
+					(!committed &&
+						command.type === "launch" &&
+						command.target.sessionId !== undefined &&
+						frame.data.sessionId !== command.target.sessionId)
 				)
 					throw new DaemonError("invalid_envelope", "Daemon attached a different session than it reserved");
+				const first = !committed;
 				committed = reservation;
 				reservation = undefined;
+				if (first) onOpened?.();
 				reporter?.report();
 			} else {
 				const end = foreground.receive(frame);

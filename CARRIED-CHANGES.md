@@ -887,8 +887,10 @@ still needed, including wiring covered by another entry.
   interactive editor and pickers report a refused write instead of exiting or
   showing an unsaved name or label. A replacement refused before teardown keeps
   the current session and draft. A failed replacement after teardown is fatal.
-  This includes choosing to continue or fork when /import or /resume finds a
-  missing folder.
+  In plain Pi, this includes choosing to continue or fork when `/import` or
+  `/resume` finds a missing folder. Hosted launches and window moves offer only
+  Fork and Cancel; an explicit plain launch with a session file path keeps
+  all three choices.
   Refused transcript writes during a run or its cleanup release idle waiters.
   A start that fails before dispatch does not report a started or settled run.
   A failure in the session's own agent-event handling, including a throwing
@@ -1057,7 +1059,9 @@ still needed, including wiring covered by another entry.
   response before subscribing and shows startup diagnostics once per presentation. Only hosted views
   can create an assistant row from an update or end without a start. A move applies the draft before
   activating the target window. A failed move restores the prior text only if the target composer has
-  not changed since preparation. A successful move clears the source only if it still holds the parked text. Hosted
+  not changed since preparation. A successful move clears the source only if it still holds the parked text.
+  The discard check treats that transferred text as empty. `packages/coding-agent/src/core/input-controller.ts`
+  lets the daemon count extension commands, shortcuts and direct input handlers as use before they run. Hosted
   inline custom dialogs keep the composer's current text, including changes an extension made in its dialog.
   The coding-agent entry point exposes the terminal interface, `matchesKey`, `isKeyRelease`, and the
   existing settings diagnostic collector to Prime. While a reservation is pending, the foreground
@@ -1112,7 +1116,9 @@ still needed, including wiring covered by another entry.
   reattaching that binding or stopping a target worker that opened successfully. The native interface replaces
   the old projected history and dialog protocol. Validate model and credentials at admission
   and keep stop, failed-create and cleanup effects scoped to their owner.
-  `cli.ts` also starts direct sessions, sets up the kernel, and handles `notify`.
+  Eligible interactive launches start or join the selected daemon and use the same window
+  relay as explicit attach. Retire this routing when upstream offers the same selectors,
+  project trust, plain opt-outs and startup custody. `cli.ts` also sets up the kernel and handles `notify`.
 - **Kind:** required integration
 - **Removal condition:** Retire each path only when the replacement preserves
   its socket and transcript custody, stop and recovery behavior, remote input
@@ -1312,3 +1318,43 @@ still needed, including wiring covered by another entry.
 - **Kind:** intentional difference.
 - **Removal condition:** Remove when pi's built-in MCP integration watches MCP
   Events on stdio servers and hands each occurrence to the session as input.
+
+## Stage 2e: native interactive launch routing (D5, D7)
+
+- **Files:**
+  - `packages/coding-agent/src/core/session-cwd.ts`
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/cli/file-processor.ts`
+  - `packages/coding-agent/src/cli/initial-message.ts`
+  - `packages/coding-agent/src/core/agent-session.ts`
+  - `packages/coding-agent/src/core/input-controller.ts`
+  - `packages/coding-agent/src/core/model-resolver.ts`
+  - `packages/coding-agent/src/core/model-runtime.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/src/core/settings-manager.ts`
+  - `packages/coding-agent/src/index.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/test/args.test.ts`
+  - `packages/coding-agent/test/model-runtime-credential-sync.test.ts`
+- **Reason:** The Prime entry can use Pi’s parsed interactive launch, selected
+  session, project trust and trusted session location before Pi opens a
+  transcript. Selecting writes nothing. Pi identifies plain-only
+  options without exposing their values, and still owns the plain dispatch,
+  extension flags and diagnostics. The hosted window reuses the native file
+  reader, prompt composition and admission after commit. A user stop ends the
+  launch sequence; the existing input controller still owns admitted prompts.
+  The hosted missing-folder offer reuses the native selector without Continue.
+  A window sends a separate move only after Fork; the supervisor checks the
+  original folder again, using the launch fork path without writing the source.
+  Plain and hosted openings share the `enabledModels` scope and first-model rule.
+  Availability reads return their own model list even when a newer pass owns
+  the shared snapshot.
+  Daemon start reads only global settings for `httpProxy`, without a project.
+- **Kind:** upstreamable hook.
+- **Removal condition:** Remove when Pi exposes the same pre-transcript launch
+  decision, post-commit input handling, and fork-only hosted recovery. Remove
+  each shared hook when Pi provides the same scope and first-choice rule
+  (`resolveStartupModelScope`), per-call availability results under overlap
+  (`ModelRuntime.getAvailable()`), or global-only settings reads
+  (`SettingsManager.readGlobalSettings`).

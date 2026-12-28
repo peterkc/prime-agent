@@ -367,7 +367,11 @@ export class ModelRuntime implements Models {
 		};
 	}
 
-	private async runAvailabilityRefresh(seq: number, errorSeq: number, signal: AbortSignal): Promise<void> {
+	private async runAvailabilityRefresh(
+		seq: number,
+		errorSeq: number,
+		signal: AbortSignal,
+	): Promise<readonly Model<Api>[]> {
 		const providers = this.models.getProviders();
 		const [available, checks, credentials] = await Promise.all([
 			this.models.getAvailable(undefined, { signal }),
@@ -381,7 +385,7 @@ export class ModelRuntime implements Models {
 			),
 			this.credentials.list({ signal }),
 		]);
-		if (seq !== this.availabilityRefreshSeq) return;
+		if (seq !== this.availabilityRefreshSeq) return available;
 		const auth = new Map(checks);
 		const configuredProviders = new Set(
 			checks
@@ -396,9 +400,10 @@ export class ModelRuntime implements Models {
 			auth,
 		};
 		if (errorSeq === this.availabilityErrorSeq) this.availabilityError = undefined;
+		return available;
 	}
 
-	private queueAvailabilityRefresh(signal?: AbortSignal): Promise<void> {
+	private queueAvailabilityRefresh(signal?: AbortSignal): Promise<readonly Model<Api>[]> {
 		const seq = ++this.availabilityRefreshSeq;
 		for (const [providerId, providerSeq] of this.providerAvailabilitySeq) {
 			this.providerAvailabilitySeq.set(providerId, providerSeq + 1);
@@ -535,8 +540,7 @@ export class ModelRuntime implements Models {
 				throw error;
 			}
 		}
-		await this.queueAvailabilityRefresh(options?.signal);
-		return this.snapshot.available;
+		return this.queueAvailabilityRefresh(options?.signal);
 	}
 
 	getAvailableSnapshot(): readonly Model<Api>[] {

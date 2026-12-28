@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import {
 	getDaemonSocket,
+	type HostedMissingProject,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	MissingHostedProjectError,
 	type ResolvedLocations,
 	readSelectedSettingsSessionDir,
 	resolveLocations,
@@ -22,6 +24,7 @@ export const capabilities = [
 	"prompt",
 	"notify",
 	"attach",
+	"launch",
 	"abort",
 	"wait_for_idle",
 	"kill",
@@ -51,6 +54,41 @@ const commandSchema = Type.Union([
 	Type.Object({ type: Type.Literal("prompt"), activeSessionId: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("notify"), target: text, message: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("attach"), activeSessionId: text, window: Type.Literal(true) }),
+	Type.Object(
+		{
+			type: Type.Literal("launch"),
+			window: Type.Literal(true),
+			cwd: text,
+			target: Type.Union([
+				Type.Object({ type: Type.Literal("open"), path: text, sessionId: text }, { additionalProperties: false }),
+				Type.Object(
+					{ type: Type.Literal("create"), path: Type.Optional(text), sessionId: Type.Optional(text) },
+					{ additionalProperties: false },
+				),
+				Type.Object(
+					{ type: Type.Literal("fork"), sourcePath: text, sessionId: Type.Optional(text) },
+					{ additionalProperties: false },
+				),
+			]),
+			name: Type.Optional(text),
+			provider: Type.Optional(text),
+			model: Type.Optional(text),
+			thinking: Type.Optional(thinking),
+			input: Type.Optional(
+				Type.Object(
+					{ files: Type.Array(text), messages: Type.Array(Type.String()) },
+					{ additionalProperties: false },
+				),
+			),
+			trust: Type.Optional(
+				Type.Object(
+					{ kind: Type.Union([Type.Literal("explicit"), Type.Literal("choice")]), trusted: Type.Boolean() },
+					{ additionalProperties: false },
+				),
+			),
+		},
+		{ additionalProperties: false },
+	),
 	Type.Object({ type: Type.Literal("abort"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({ type: Type.Literal("delete"), activeSessionId: text }, { additionalProperties: false }),
 	Type.Object({
@@ -59,6 +97,7 @@ const commandSchema = Type.Union([
 	}),
 ]);
 export type Command = Static<typeof commandSchema>;
+export type LaunchCommand = Extract<Command, { type: "launch" }>;
 const protocolSchema = Type.Object({ name: Type.Literal(protocol.name), version: Type.Literal(protocol.version) });
 const envelope = Type.Object({
 	type: Type.Literal("command"),
@@ -92,8 +131,10 @@ export function decodeCommand(frame: unknown): { id: string; command: Command; l
 }
 export type Reply =
 	| { id: string; success: true; data: unknown }
-	| { id: string; success: false; code: string; error: string };
+	| { id: string; success: false; code: string; error: string; missingProject?: HostedMissingProject };
 export function failure(id: string, error: unknown): Extract<Reply, { success: false }> {
+	if (error instanceof MissingHostedProjectError)
+		return { id, success: false, code: "missing_session_cwd", error: error.message, missingProject: error.target };
 	return {
 		id,
 		success: false,
@@ -118,6 +159,18 @@ export interface ForkProjection {
 	readonly parentSession: string;
 	readonly draft?: string;
 }
+export interface LaunchOptions {
+	readonly cwd: string;
+	readonly name?: string;
+	readonly provider?: string;
+	readonly model?: string;
+	readonly thinking?: ThinkingLevel;
+	readonly trust?: { readonly kind: "explicit" | "choice"; readonly trusted: boolean };
+}
+export type WorkerLaunch = LaunchOptions & { readonly target: Readonly<LaunchCommand["target"]> };
+export type ExistingLaunch = WorkerLaunch & {
+	readonly target: Extract<WorkerLaunch["target"], { type: "open" }>;
+};
 export type WorkerCommand =
 	| {
 			type: "open";
@@ -128,13 +181,22 @@ export type WorkerCommand =
 			recovering?: true;
 			checkedHeader?: { sessionId: string; cwd?: string };
 			fork?: ForkProjection;
+			launch?: WorkerLaunch;
 			mesh?: { root?: string };
 			windowBinding?: string;
 	  }
+	| { type: "retire_if_unused"; moved: boolean }
+	| { type: "apply_launch_options"; launch: ExistingLaunch; check?: true }
 	| Extract<Command, { type: "prompt" }>
 	| { type: "attach_terminal" | "detach" | "park_terminal"; bindingId: string }
 	| { type: "prepare_terminal_move"; bindingId: string; text: string }
-	| { type: "activate_terminal"; bindingId: string; move?: { images: HostedWindowDraft["images"]; notice: string } }
+	| {
+			type: "activate_terminal";
+			bindingId: string;
+			move?: { images: HostedWindowDraft["images"]; notice: string };
+			input?: LaunchCommand["input"];
+			notices?: string[];
+	  }
 	| { type: "before_switch"; bindingId: string; reason: "new" | "resume"; path?: string }
 	| ({ type: "project_fork"; bindingId: string } & Omit<Extract<HostedWindowOperation, { type: "fork" }>, "type">)
 	| { type: "rename"; bindingId?: string; name: string; file?: SessionFileIdentity }
@@ -417,7 +479,7 @@ export const reply = Type.Union([
 ]);
 
 type LocationCommand =
-	| Extract<Command, { type: "create" | "prompt" | "attach" | "delete" }>
+	| Extract<Command, { type: "create" | "prompt" | "attach" | "delete" | "launch" }>
 	| { type: "restart" | "wait_for_idle" | "abort"; activeSessionId: string };
 
 /** These commands can start or replace a worker or send it input. */
@@ -426,6 +488,7 @@ export function requiresMatchingLocations(command: Command): command is Location
 		command.type === "create" ||
 		command.type === "prompt" ||
 		command.type === "attach" ||
+		command.type === "launch" ||
 		command.type === "delete" ||
 		command.type === "restart" ||
 		command.type === "wait_for_idle" ||

@@ -64,6 +64,7 @@ describe("InteractiveMode keeps collapsed paste content when it moves a draft", 
 		const defaultEditor = new CustomEditor(ui, getEditorTheme(), keybindings);
 		const editor: EditorComponent = defaultEditor;
 		const host = {
+			options: {},
 			ui,
 			keybindings,
 			defaultEditor,

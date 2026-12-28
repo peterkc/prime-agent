@@ -41,6 +41,7 @@ import {
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { run } from "../src/cli.ts";
+import { launchWindow, waitForLaunchDaemon } from "../src/daemon/attach.ts";
 import { readEnrollment } from "../src/daemon/cotal-names.ts";
 import { acquireSessionLease } from "../src/daemon/lease.ts";
 import * as daemonProtocol from "../src/daemon/protocol.ts";
@@ -126,6 +127,48 @@ afterEach(async () => {
 		vi.unstubAllEnvs();
 		vi.unstubAllGlobals();
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("refuses an oversized launch frame before writing a command", async () => {
+	const path = join(dir, "launch-limit.sock");
+	const sockets = new Set<Socket>();
+	const incoming: string[] = [];
+	const server = net.createServer((socket) => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+		socket.setEncoding("utf8");
+		socket.on("data", (data: string) => incoming.push(data));
+		socket.write(`${JSON.stringify(daemonProtocol.greeting)}\n`);
+	});
+	server.listen(path);
+	await once(server, "listening");
+	try {
+		const start = vi.fn();
+		await expect(
+			launchWindow(
+				{
+					args: { messages: [], fileArgs: [], unknownFlags: new Map(), resumeFlags: [], diagnostics: [] },
+					input: { files: [], messages: ["é".repeat(daemonProtocol.TERMINAL_LINE_BYTES / 2)] },
+					locations: resolveLocations({ daemonSocketFlag: path }),
+					cwd: dir,
+					target: { type: "create" },
+					programResumeToken: undefined,
+					resolveTrust: async () => undefined,
+					onOpened: vi.fn(),
+				},
+				start,
+			),
+		).rejects.toMatchObject({
+			code: "terminal_frame_too_large",
+			message: "Launch command exceeds the window wire limit",
+		});
+		expect(start).not.toHaveBeenCalled();
+		await Promise.all([...sockets].map((socket) => once(socket, "close")));
+		expect(incoming).toEqual([]);
+	} finally {
+		for (const socket of sockets) socket.destroy();
+		await new Promise<void>((done) => server.close(() => done()));
 	}
 });
 
@@ -472,6 +515,298 @@ it("reports the stack of a non-daemon startup error", async () => {
 	expect(logged.stack).toContain("at failDuringStartup");
 });
 
+function interactiveSessionLaunch(cwd: string) {
+	vi.spyOn(process, "cwd").mockReturnValue(cwd);
+	vi.stubEnv("PI_AGENT_HOME", join(dir, "product"));
+	vi.stubEnv("PI_STARTUP_BENCHMARK", undefined);
+	const terminal = [process.stdin, process.stdout].map((stream) => ({
+		stream,
+		descriptor: Object.getOwnPropertyDescriptor(stream, "isTTY"),
+	}));
+	for (const { stream } of terminal) Object.defineProperty(stream, "isTTY", { configurable: true, value: true });
+	return () => {
+		for (const { stream, descriptor } of terminal) {
+			if (descriptor) Object.defineProperty(stream, "isTTY", descriptor);
+			else Reflect.deleteProperty(stream, "isTTY");
+		}
+	};
+}
+
+it("AC-36: native startup hands read-only session selections to the host before any plain writer", async () => {
+	const cwd = realpathSync(dir);
+	const sessions = join(dir, "sessions");
+	vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+	const file = join(sessions, "saved.jsonl");
+	const transcript = JSON.stringify({
+		type: "session",
+		version: 3,
+		id: "saved-id",
+		timestamp: "2026-01-01T00:00:00.000Z",
+		cwd,
+	});
+	put(file, transcript);
+	const alias = join(cwd, "alias.jsonl");
+	symlinkSync(file, alias);
+	const empty = join(cwd, "empty.jsonl");
+	put(empty, "");
+	const absent = join(cwd, "absent.jsonl");
+	// Native open accepts headers and prefixes past the 1 MiB discovery scan. No trailing newline, so a repair would show.
+	const largeId = "a".repeat(1024 * 1024 + 1);
+	const largeHeader = join(cwd, "large-header.jsonl");
+	const largeHeaderText = JSON.stringify({ type: "session", version: 3, id: largeId, cwd });
+	put(largeHeader, largeHeaderText);
+	const largePrefix = join(cwd, "large-prefix.jsonl");
+	const largePrefixText = `${"x".repeat(1024 * 1024 + 1)}\n${JSON.stringify({ type: "session", version: 3, id: "large-prefix", cwd })}`;
+	put(largePrefix, largePrefixText);
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const denied = new Error("fixture refused hosted open");
+	const writerReached = new Error("Reached the plain writer");
+	const create = vi.spyOn(SessionManager, "create").mockImplementation(() => {
+		throw writerReached;
+	});
+	const openPlain = vi.spyOn(SessionManager, "open").mockImplementation(() => {
+		throw writerReached;
+	});
+	const open = vi.fn().mockResolvedValue(undefined);
+	try {
+		for (const [args, target] of [
+			[[], { type: "create" }],
+			[["--continue"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", alias], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", "saved"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", "saved-id"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session-id", "saved-id"], { type: "open", path: file, sessionId: "saved-id" }],
+			[["--session", absent], { type: "create", path: absent }],
+			[["--session", empty], { type: "create", path: empty }],
+			[["--session", largeHeader], { type: "open", path: largeHeader, sessionId: largeId }],
+			[["--session", largePrefix], { type: "open", path: largePrefix, sessionId: "large-prefix" }],
+			[["--fork", file], { type: "fork", sourcePath: file }],
+		] as const) {
+			open.mockClear();
+			await main([...args], { interactiveLaunch: { open } });
+			expect(open).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					cwd,
+					target,
+					locations: expect.objectContaining({ sessionRoot: expect.objectContaining({ path: sessions }) }),
+				}),
+			);
+		}
+		const invalid = join(cwd, "invalid.jsonl");
+		put(invalid, "not a transcript");
+		open.mockClear();
+		const refused = new Error("invalid selection refused");
+		const exit = vi.spyOn(process, "exit").mockImplementationOnce(() => {
+			throw refused;
+		});
+		const diagnostic = vi.spyOn(console, "error").mockImplementationOnce(() => {});
+		try {
+			await expect(main(["--session", invalid], { interactiveLaunch: { open } })).rejects.toBe(refused);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+			expect(diagnostic).toHaveBeenCalledExactlyOnceWith(
+				expect.stringContaining(`Invalid session file: ${invalid}`),
+			);
+		} finally {
+			exit.mockRestore();
+			diagnostic.mockRestore();
+		}
+		expect(open).not.toHaveBeenCalled();
+		expect(readFileSync(invalid, "utf8")).toBe("not a transcript");
+
+		open.mockRejectedValueOnce(denied);
+		await expect(
+			main(
+				[
+					"--mode",
+					"text",
+					"--session-id",
+					"exact-id",
+					"--name",
+					"--no-mcp",
+					"--provider",
+					"fixture",
+					"--model",
+					"fixture-model",
+					"--thinking",
+					"medium",
+					"--no-approve",
+				],
+				{ interactiveLaunch: { open } },
+			),
+		).rejects.toBe(denied);
+		expect(open).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				target: { type: "create", sessionId: "exact-id" },
+				args: expect.objectContaining({
+					mode: "text",
+					name: "--no-mcp",
+					provider: "fixture",
+					model: "fixture-model",
+					thinking: "medium",
+					projectTrustOverride: false,
+				}),
+			}),
+		);
+		expect(openPlain).not.toHaveBeenCalled();
+		expect(create).not.toHaveBeenCalled();
+		expect(readFileSync(file, "utf8")).toBe(transcript);
+		expect(readFileSync(empty, "utf8")).toBe("");
+		expect(readFileSync(largeHeader, "utf8") === largeHeaderText).toBe(true);
+		expect(readFileSync(largePrefix, "utf8") === largePrefixText).toBe(true);
+		expect(existsSync(absent)).toBe(false);
+
+		const note = join(cwd, "note.md");
+		put(note, "launch file witness");
+		for (const [args, input] of [
+			[["--", "--offline", "mcp"], { files: [], messages: ["--offline", "mcp"] }],
+			[["@note.md"], { files: [note], messages: [] }],
+		] as const) {
+			open.mockClear();
+			await main([...args], { interactiveLaunch: { open } });
+			expect(open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input }));
+		}
+		expect(openPlain).not.toHaveBeenCalled();
+		expect(create).not.toHaveBeenCalled();
+	} finally {
+		restoreTty();
+	}
+});
+
+it("an early trust answer for a removed sessionDir file is not remembered", async () => {
+	const cwd = realpathSync(dir);
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const settings = join(cwd, ".prime", "agent", "settings.json");
+	put(settings, '{"sessionDir":"temporary-project-sessions"}');
+	const trust = new ProjectTrustStore(join(dir, "agent"));
+	const resolved = vi.fn();
+	try {
+		await main([], {
+			extensionFactories: [
+				(pi) => {
+					pi.on("project_trust", () => {
+						rmSync(settings);
+						return { trusted: "yes", remember: true };
+					});
+				},
+			],
+			interactiveLaunch: {
+				open: async (launch) => {
+					resolved(await launch.resolveTrust(false));
+					launch.onOpened();
+				},
+			},
+		});
+		expect(resolved).toHaveBeenCalledExactlyOnceWith(undefined);
+		expect(trust.get(cwd)).toBeNull();
+	} finally {
+		restoreTty();
+	}
+});
+
+it("AC-70: launch trust is decided for the selected project and saved only after open", async () => {
+	const cwd = realpathSync(dir);
+	const target = join(cwd, "target");
+	const called: string[] = [];
+	const agentDir = join(dir, "agent");
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const sessionPath = join(cwd, "saved.jsonl");
+	put(sessionPath, JSON.stringify({ type: "session", version: 3, id: "saved", cwd: target }));
+	const sentinel = join(cwd, "unexpected-project-load");
+	put(
+		join(target, ".prime", "agent", "extensions", "forbidden.ts"),
+		`
+import { writeFileSync } from "node:fs";
+export default () => writeFileSync(${JSON.stringify(sentinel)}, "loaded");`,
+	);
+	const options: NonNullable<Parameters<typeof main>[1]> = {
+		extensionFactories: [
+			(pi) => {
+				pi.on("project_trust", ({ cwd }) => {
+					called.push(cwd);
+					return { trusted: "no", remember: true };
+				});
+			},
+		],
+	};
+	const trust = new ProjectTrustStore(agentDir);
+	const refused = new Error("fixture refused hosted open");
+	vi.spyOn(SessionManager, "open").mockImplementation(() => {
+		throw new Error("Hosted trust fixture reached the plain writer");
+	});
+	try {
+		await expect(
+			main(["--session", sessionPath], {
+				...options,
+				interactiveLaunch: {
+					open: async (launch) => {
+						expect(launch.cwd).toBe(target);
+						expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+						expect(trust.get(target)).toBeNull();
+						throw refused;
+					},
+				},
+			}),
+		).rejects.toBe(refused);
+		expect(trust.get(target)).toBeNull();
+		await main(["--session", sessionPath], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(true)).toBeUndefined();
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target]);
+		await main(["--session", sessionPath], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+					expect(trust.get(target)).toBeNull();
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target, target]);
+		expect(trust.get(target)).toBe(false);
+		expect(trust.get(cwd)).toBeNull();
+		expect(existsSync(sentinel)).toBe(false);
+
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"not-selected"}');
+		await main([], {
+			...options,
+			interactiveLaunch: {
+				open: async (launch) => {
+					expect(await launch.resolveTrust(false)).toEqual({ kind: "choice", trusted: false });
+					launch.onOpened();
+				},
+			},
+		});
+		expect(called).toEqual([target, target, cwd]);
+		expect(trust.get(cwd)).toBe(false);
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", join(dir, "environment-sessions"));
+		for (const [flag, trusted] of [
+			["--no-approve", false],
+			["--approve", true],
+		] as const) {
+			await main([flag, "--session", sessionPath], {
+				...options,
+				interactiveLaunch: {
+					open: async (launch) => {
+						expect(await launch.resolveTrust(true)).toEqual({ kind: "explicit", trusted });
+						launch.onOpened();
+					},
+				},
+			});
+		}
+		expect(called).toEqual([target, target, cwd]);
+		expect(trust.get(target)).toBe(false);
+	} finally {
+		restoreTty();
+	}
+});
+
 // Only stop a hung test or launch. The assertions use process results, never elapsed time.
 const LAUNCH_HANG_GUARD_MS = 90_000;
 const PACKAGE_TEST_HANG_GUARD_MS = 180_000;
@@ -481,7 +816,7 @@ const primePackage = JSON.parse(readFileSync(primeManifest, "utf8"));
 const binEntry = fileURLToPath(new URL(primePackage.bin["pi-agent"], primeManifest));
 const buildVersion = primePackage.version;
 
-function put(path: string, data: string): void {
+function put(path: string, data: string | Buffer): void {
 	mkdirSync(dirname(path), { recursive: true });
 	writeFileSync(path, data);
 }
@@ -615,23 +950,73 @@ function seedProject(root: string, sessionDir: string) {
 	extensionAt(join(root, "extensions"), "project-extension");
 }
 
+async function watchDaemonContact() {
+	const path = join(dir, "route.sock");
+	let accepted = 0;
+	const server = net.createServer((socket) => {
+		accepted++;
+		socket.end();
+	});
+	cleanups.push(async () => {
+		if (server.listening) await new Promise<void>((done) => server.close(() => done()));
+	});
+	server.listen(path);
+	await once(server, "listening");
+	return {
+		env: { PI_AGENT_DAEMON_SOCKET: path },
+		async expectUnused() {
+			// Drain the accept queue after the synchronous child has exited. A control
+			// connection proves the listener was reachable and counts as exactly one accept.
+			const control = net.createConnection(path);
+			try {
+				control.resume();
+				await once(control, "end");
+				expect(accepted, "Unexpected connection to the daemon socket").toBe(1);
+			} finally {
+				control.destroy();
+			}
+		},
+	};
+}
+
 function launchInteractive(args: string[], selectWhen = "", keys = "\r", extra: NodeJS.ProcessEnv = {}) {
 	return launchInteractiveSteps(args, selectWhen ? [[selectWhen, keys]] : [], { PI_STARTUP_BENCHMARK: "1", ...extra });
 }
 
 function launchInteractiveSteps(
 	args: string[],
-	steps: readonly (readonly [string, string])[],
+	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
 	extra: NodeJS.ProcessEnv,
 	entry = binEntry,
+	pipe?: "stdin" | "stdout",
+) {
+	const { python, argv, options } = interactiveInvocation(args, steps, extra, entry, pipe);
+	return spawnSync(python, argv, options);
+}
+
+function interactiveInvocation(
+	args: string[],
+	steps: readonly (readonly [prompt: string, keys: string, removeFirst?: string])[],
+	extra: NodeJS.ProcessEnv,
+	entry = binEntry,
+	pipe?: "stdin" | "stdout",
 ) {
 	const python = fileURLToPath(new URL("../runtime/.venv/bin/python", import.meta.url));
 	const terminal = `
 import errno, json, os, pty, struct, sys, termios, fcntl
-steps = [(prompt.encode().split(b"|"), keys.encode()) for prompt, keys in json.loads(sys.argv[1])]
+steps = [(prompt.encode().split(b"|"), keys.encode(), *remove) for prompt, keys, *remove in json.loads(sys.argv[1])]
+pipe = sys.argv[2]
+piped_stdout = os.dup(1) if pipe == "stdout" else None
 pid, fd = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[2], sys.argv[2:])
+    if pipe == "stdin":
+        with open(os.devnull, "rb") as empty_input:
+            os.dup2(empty_input.fileno(), 0)
+    if piped_stdout is not None:
+        os.dup2(piped_stdout, 1)
+    os.execv(sys.argv[3], sys.argv[3:])
+if piped_stdout is not None:
+    os.close(piped_stdout)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 rendered = b""
 try:
@@ -643,7 +1028,9 @@ try:
         if steps:
             rendered += data
             if any(prompt in rendered for prompt in steps[0][0]):
-                _, keys = steps.pop(0)
+                _, keys, *remove = steps.pop(0)
+                for path in remove:
+                    os.remove(path)
                 if not keys:
                     break
                 os.write(fd, keys)
@@ -657,20 +1044,24 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `;
 	const cwd = join(dir, "project");
 	mkdirSync(cwd, { recursive: true });
-	return spawnSync(python, ["-c", terminal, JSON.stringify(steps), process.execPath, entry, ...args], {
-		cwd,
-		env: {
-			PATH: process.env.PATH,
-			USER: process.env.USER,
-			HOME: dir,
-			TMPDIR: dir,
-			TERM: "xterm-256color",
-			COLORTERM: "truecolor",
-			...extra,
+	return {
+		python,
+		argv: ["-c", terminal, JSON.stringify(steps), pipe ?? "", process.execPath, entry, ...args],
+		options: {
+			cwd,
+			env: {
+				PATH: process.env.PATH,
+				USER: process.env.USER,
+				HOME: dir,
+				TMPDIR: dir,
+				TERM: "xterm-256color",
+				COLORTERM: "truecolor",
+				...extra,
+			},
+			encoding: "utf8" as const,
+			timeout: LAUNCH_HANG_GUARD_MS,
 		},
-		encoding: "utf8",
-		timeout: LAUNCH_HANG_GUARD_MS,
-	});
+	};
 }
 
 function writerEnv(sessionDir: string) {
@@ -684,6 +1075,70 @@ function writerEnv(sessionDir: string) {
 		PI_AGENT_DAEMON_SOCKET: join(dir, "s.sock"),
 		PI_OFFLINE: "1",
 	};
+}
+
+type LaunchModelEvent =
+	| { kind: "request"; text: string; images: string[]; model: string; reasoning?: string }
+	| { kind: "command"; text: string };
+
+function launchInputFixture(extraExtension = "") {
+	// The detached supervisor can flush its compile cache after acknowledging stop.
+	const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+	const log = join(dir, "requests.jsonl");
+	put(
+		join(env.PI_AGENT_CODING_AGENT_DIR, "extensions", "launch-input.ts"),
+		`
+import { appendFileSync, rmSync } from "node:fs";
+import { createConnection } from "node:net";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default pi => {
+	const record = (event) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(event) + "\\n");
+	const model = (id) => ({ id, reasoning: true, input: ["text", "image"] });
+	const faux = fauxProvider({ provider: "launch", models: [model("original"), model("selected")] });
+	faux.setResponses(Array.from({ length: 12 }, () => async (context, options, state, model) => {
+		const message = context.messages.findLast(m => m.role === "user");
+		const content = message?.content;
+		const text = typeof content === "string" ? content : content?.filter(c => c.type === "text").map(c => c.text).join("") ?? "";
+		const images = Array.isArray(content) ? content.filter(c => c.type === "image").map(c => c.mimeType) : [];
+		record({ kind: "request", text, images, model: model.id, reasoning: options?.reasoning });
+		const number = state.callCount;
+		if (text === "busy-anchor") await holdBusy(options?.signal);
+		return fauxAssistantMessage("launch answer " + number);
+	}));
+	const busyStarted = Promise.withResolvers();
+	const busyRelease = Promise.withResolvers();
+	let holdBusy = (signal) => {
+		busyStarted.resolve();
+		if (signal?.aborted) busyRelease.resolve();
+		else signal?.addEventListener("abort", busyRelease.resolve, { once: true });
+		return busyRelease.promise;
+	};
+	pi.on("input", (event) => { if (event.text === "release-busy") busyRelease.resolve(); });
+	pi.registerProvider(faux.provider);
+	${extraExtension}
+};`,
+	);
+	return {
+		env,
+		events: (): LaunchModelEvent[] =>
+			existsSync(log)
+				? readFileSync(log, "utf8")
+						.trim()
+						.split("\n")
+						.map((line) => JSON.parse(line))
+				: [],
+		args: ["--no-approve", "--model", "launch/original"],
+	};
+}
+
+function writeLaunchPixel() {
+	put(
+		join(dir, "project", "pixel.png"),
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+			"base64",
+		),
+	);
 }
 
 function writerFixture() {
@@ -952,6 +1407,1136 @@ it("AC-2: picker delete refuses a live owner and excludes acquisition through un
 
 // test-policy: allow explicit-test-timeout -- The packaged CLI rows assert process replies and files. This only guards hangs during multiple cold starts.
 describe("Given the installed pi-agent command and a disposable home", { timeout: PACKAGE_TEST_HANG_GUARD_MS }, () => {
+	const nameAndClose = (name: string) =>
+		[
+			["Press ctrl+o to show full startup help", `/name ${name}\r`],
+			[`Session name set: ${name}`, "/quit\r"],
+		] as const;
+
+	it("AC-36: a bare packaged launch starts its daemon and the next window joins it", () => {
+		// The supervisor acknowledges shutdown before Node flushes its compile cache at process exit.
+		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+		cleanups.push(async () => {
+			if (existsSync(env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], env);
+		});
+		const launchWindow = (name: string) => launchInteractiveSteps([], nameAndClose(name), env);
+		const first = launchWindow("first-window");
+		expect(first.error, first.stdout).toBeUndefined();
+		expect(first.status, first.stdout).toBe(0);
+		const daemon = JSON.parse(successful(["daemon", "list"], env));
+		expect(daemon.sessions).toMatchObject([{ name: "first-window", state: "running" }]);
+		const next = launchWindow("second-window");
+		expect(next.status, next.error?.message ?? next.stdout).toBe(0);
+		const joined = JSON.parse(successful(["daemon", "list"], env));
+		expect(joined.pid).toBe(daemon.pid);
+		expect(joined.sessions).toMatchObject([
+			{ name: "first-window", state: "running" },
+			{ name: "second-window", state: "running" },
+		]);
+	});
+
+	it("automatic daemon start keeps the default name and no socket in its worker shell", () => {
+		const { PI_AGENT_DAEMON_SOCKET: _socket, ...env } = writerEnv(join(dir, "sessions"));
+		const socket = join(dir, "pi", "daemon", "sdk-v1.sock");
+		cleanups.push(async () => {
+			if (existsSync(socket)) successful(["daemon", "stop"], env);
+		});
+		const result = launchInteractiveSteps(
+			["--name", "default fixture"],
+			[
+				[
+					"Press ctrl+o to show full startup help",
+					`!printf 'socket-env:%s\\n' "\${PI_AGENT_DAEMON_SOCKET-unset}"\r`,
+				],
+				[`socket-env:unset|socket-env:${socket}`, "/quit\r"],
+			],
+			{ ...env, NODE_DISABLE_COMPILE_CACHE: "1" },
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("socket-env:unset");
+		expect(JSON.parse(successful(["daemon", "list"], env))).toMatchObject({ name: "default", socket });
+	});
+
+	it.each(["settings", "shell wins", "unset"] as const)("daemon start resolves proxy variables (%s)", (scenario) => {
+		const env = writerEnv(join(dir, "sessions"));
+		const settings = join(dir, "selected-settings.json");
+		const output = join(dir, "proxy-witness.json");
+		const proxy = "http://127.0.0.1:1";
+		const shell = "http://127.0.0.1:2";
+		put(
+			settings,
+			JSON.stringify({ agentMessageTransport: "native", httpProxy: scenario === "unset" ? undefined : proxy }),
+		);
+		put(
+			join(env.PI_AGENT_CODING_AGENT_DIR, "extensions", "observe.js"),
+			`import { writeFileSync } from "node:fs";
+export default () => writeFileSync(${JSON.stringify(output)}, JSON.stringify([process.env.HTTP_PROXY, process.env.HTTPS_PROXY]));`,
+		);
+		const selected = {
+			...env,
+			PI_AGENT_SETTINGS_FILE: settings,
+			...(scenario === "shell wins" ? { HTTP_PROXY: shell, HTTPS_PROXY: shell } : {}),
+		};
+		startDaemon(selected);
+		successful(["daemon", "create", "--model", "fixture/fixture-model"], selected);
+		const expected = { settings: proxy, "shell wins": shell, unset: null }[scenario];
+		expect(JSON.parse(readFileSync(output, "utf8"))).toEqual([expected, expected]);
+	});
+
+	it.each(["model", "provider", "name"] as const)("native empty %s option on launch", async (option) => {
+		const env = writerEnv(join(dir, "sessions"));
+		const daemon = option === "name" ? await watchDaemonContact() : undefined;
+		if (!daemon) startDaemon(env);
+		const result = launchInteractiveSteps(
+			[`--${option}`, "", ...(option === "provider" ? ["--model", "fixture/fixture-model"] : [])],
+			daemon ? [] : [["Press ctrl+o to show full startup help", "/quit\r"]],
+			{ ...env, ...daemon?.env },
+		);
+		if (daemon) {
+			expect(result.status).toBe(1);
+			expect(result.stdout).toContain("Error: --name requires a non-empty value");
+			await daemon.expectUnused();
+		} else expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+	});
+
+	it("AC-38–42: packaged hosted continue, resume, explicit path, exact ID and fork keep native identity", () => {
+		const cwd = join(dir, "project");
+		const sessions = join(dir, "sessions");
+		const env = { ...writerEnv(sessions), NODE_DISABLE_COMPILE_CACHE: "1" };
+		const selected = SessionManager.create(cwd, sessions, { id: "chosen-fixture" });
+		selected.appendMessage({ role: "user", content: "chosen fixture history", timestamp: 0 });
+		selected.appendSessionInfo("chosen selector row");
+		const path = selected.getSessionFile()!;
+		startDaemon(env);
+		const done = ["Press ctrl+o to show full startup help", "/quit\r"] as const;
+		for (const [args, inputs] of [
+			[["--continue"], [done]],
+			[["--resume"], [["chosen selector row", "\r"], done]],
+			[["--session", path], [done]],
+			[["--session-id", "chosen-fixture"], [done]],
+		] as const) {
+			const result = launchInteractiveSteps([...args], inputs, env);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			const roster = JSON.parse(successful(["daemon", "list"], env)).sessions;
+			expect(roster).toHaveLength(1);
+			expect(roster[0]).toMatchObject({ sessionPath: path, name: "chosen selector row" });
+		}
+		const exact = launchInteractiveSteps(["--session-id", "new-exact-id"], [done], env);
+		expect(exact.status, exact.error?.message ?? exact.stdout).toBe(0);
+		const forked = launchInteractiveSteps(["--fork", path], [done], env);
+		expect(forked.status, forked.error?.message ?? forked.stdout).toBe(0);
+		const roster = JSON.parse(successful(["daemon", "list"], env)).sessions as {
+			sessionPath: string;
+			name?: string;
+		}[];
+		expect(roster).toHaveLength(3);
+		const transcripts = roster.slice(1).map(({ sessionPath }) => readFileSync(sessionPath, "utf8"));
+		expect(JSON.parse(transcripts[0]!.split("\n")[0]!)).toMatchObject({ id: "new-exact-id" });
+		expect(JSON.parse(transcripts[1]!.split("\n")[0]!)).toMatchObject({ parentSession: path, rlmDepth: 0 });
+		expect(transcripts[1]).toContain("chosen fixture history");
+		expect(roster[2]!.name).toBeUndefined();
+	});
+
+	it("AC-39: cancelling the native picker does not contact the daemon", async () => {
+		const daemon = await watchDaemonContact();
+		const sessions = join(dir, "sessions");
+		const cwd = join(dir, "project");
+		const selected = SessionManager.create(cwd, sessions);
+		selected.appendMessage({ role: "user", content: "cancel selector row", timestamp: 0 });
+		const path = selected.getSessionFile()!;
+		const before = readFileSync(path, "utf8");
+		const result = launchInteractiveSteps(["--resume"], [["cancel selector row", "\x1b"]], {
+			...writerEnv(sessions),
+			...daemon.env,
+		});
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(readFileSync(path, "utf8")).toBe(before);
+	});
+
+	it.each([
+		{ answer: "yes", keys: "\r", stored: true },
+		{ answer: "no", keys: "jjj\r", stored: false },
+		{ answer: "session only", keys: "jj\r", stored: null },
+	])("AC-68–70: hosted chooser remembers $answer only as requested", ({ answer, keys, stored }) => {
+		const cwd = join(dir, "project");
+		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"theme":"dark"}');
+		const marker = join(dir, "opened");
+		put(
+			join(cwd, ".prime", "agent", "extensions", "witness.ts"),
+			`
+import { writeFileSync } from 'node:fs';
+export default pi => { pi.on('session_start', () => writeFileSync(${JSON.stringify(marker)}, 'trusted')); };
+`,
+		);
+		startDaemon(env);
+		const result = launchInteractiveSteps(
+			[],
+			[["Do not trust (this session only)", keys], ...nameAndClose("trust-witness")],
+			env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Trust project folder?");
+		expect(new ProjectTrustStore(env.PI_AGENT_CODING_AGENT_DIR).get(cwd)).toBe(stored);
+		expect(existsSync(marker)).toBe(answer !== "no");
+		const roster = JSON.parse(successful(["daemon", "list"], env)).sessions;
+		expect(roster).toHaveLength(1);
+		const path = roster[0].sessionPath;
+		if (answer === "session only") {
+			const resident = launchInteractiveSteps(
+				["--session", path],
+				[["Press ctrl+o to show full startup help", "/quit\r"]],
+				env,
+			);
+			expect(resident.status, resident.error?.message ?? resident.stdout).toBe(0);
+			expect(resident.stdout).not.toContain("Trust project folder?");
+			expect(new ProjectTrustStore(env.PI_AGENT_CODING_AGENT_DIR).get(cwd)).toBeNull();
+		}
+		const matching = launchInteractiveSteps(
+			["--session", path, answer === "no" ? "--no-approve" : "--approve"],
+			[["Press ctrl+o to show full startup help", "/quit\r"]],
+			env,
+		);
+		expect(matching.status, matching.error?.message ?? matching.stdout).toBe(0);
+		expect(matching.stdout).not.toContain("Trust project folder?");
+		const contradiction = launchInteractiveSteps(
+			["--session", path, answer === "no" ? "--approve" : "--no-approve"],
+			[],
+			env,
+		);
+		expect(contradiction.status, contradiction.error?.message ?? contradiction.stdout).toBe(1);
+		expect(contradiction.stdout).toContain("trust_mismatch");
+	});
+
+	it.each([
+		{ choice: "Do not trust", keys: "jjj\r" },
+		{ choice: "Do not trust (this session only)", keys: "jjjj\r" },
+		{ choice: "already saved as Do not trust", keys: undefined },
+	])("refuses $choice at startup without sending input or changing saved project trust", ({ keys }) => {
+		const cwd = join(dir, "project");
+		const fixture = launchInputFixture();
+		const { PI_AGENT_CODING_AGENT_SESSION_DIR: _sessions, ...env } = fixture.env;
+		const project = join(cwd, ".prime", "agent");
+		const path = join(cwd, "trusted.jsonl");
+		const input = join(cwd, "input.txt");
+		const trustFile = join(env.PI_AGENT_CODING_AGENT_DIR, "trust.json");
+		put(input, "Private launch file");
+		startDaemon(env);
+		const done = ["Press ctrl+o to show full startup help", "/quit\r"] as const;
+		const initial = launchInteractiveSteps(
+			["--session", path, "--approve", "--name", "Original", "--model", "launch/original"],
+			[done],
+			env,
+		);
+		expect(initial.status, initial.error?.message ?? initial.stdout).toBe(0);
+		put(join(project, "settings.json"), '{"sessionDir":"project-sessions"}');
+		const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+		const initialBytes = readFileSync(path, "utf8");
+		const trust = new ProjectTrustStore(env.PI_AGENT_CODING_AGENT_DIR);
+		if (keys === undefined) trust.set(cwd, false);
+		const previous = existsSync(trustFile) ? readFileSync(trustFile, "utf8") : undefined;
+		const result = launchInteractiveSteps(
+			["--session", path, `@${input}`, "Denied launch input", "--name", "Unwanted"],
+			[
+				...(keys ? [["Do not trust (this session only)", keys] as const] : []),
+				["Press ctrl+o to show full startup help", "/quit\r"],
+			],
+			env,
+		);
+		expect(result.stdout).toContain("trust_mismatch");
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain(`daemon attach ${sessions[0].activeSessionId}`);
+		expect(result.stdout).toContain("This launch did not change saved project trust.");
+		expect(readFileSync(path, "utf8")).toBe(initialBytes);
+		expect(existsSync(trustFile) ? readFileSync(trustFile, "utf8") : undefined).toBe(previous);
+		expect(fixture.events()).toEqual([]);
+	});
+
+	it("keeps a startup trust denial when the project's trust resource disappears in the session picker", () => {
+		const cwd = join(dir, "project");
+		const fixture = launchInputFixture();
+		const { PI_AGENT_CODING_AGENT_SESSION_DIR: _sessions, ...env } = fixture.env;
+		const settings = join(cwd, ".prime", "agent", "settings.json");
+		startDaemon(env);
+		const done = ["Press ctrl+o to show full startup help", "/quit\r"] as const;
+		const initial = launchInteractiveSteps(
+			["--approve", "--name", "Picker row", "--model", "launch/original", "first message"],
+			[["launch answer 1", "/quit\r"]],
+			env,
+		);
+		expect(initial.status, initial.error?.message ?? initial.stdout).toBe(0);
+		const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+		const before = readFileSync(sessions[0].sessionPath, "utf8");
+		const events = fixture.events();
+		put(settings, '{"sessionDir":"project-sessions"}');
+		const result = launchInteractiveSteps(
+			["--resume", "Denied launch input"],
+			[["Do not trust (this session only)", "jjjj\r"], ["Picker row", "\r", settings], done],
+			env,
+		);
+		expect(existsSync(settings)).toBe(false);
+		expect(result.stdout).toContain("trust_mismatch");
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(readFileSync(sessions[0].sessionPath, "utf8")).toBe(before);
+		expect(fixture.events()).toEqual(events);
+	});
+
+	it("AC-51: two packaged launchers share a supervisor that first holds the lock without a published socket", async () => {
+		const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+		const held = Promise.withResolvers<Socket>();
+		const watched = Promise.withResolvers<void>();
+		const signal = net.createServer((socket) => {
+			socket.once("data", (data) => {
+				if (data.toString() === "held") held.resolve(socket);
+				else if (data.toString() === "watch") {
+					watched.resolve();
+					socket.end();
+				}
+			});
+		});
+		signal.listen(0, "127.0.0.1");
+		await once(signal, "listening");
+		const port = (signal.address() as AddressInfo).port;
+		const preload = join(dir, "window-race.mjs");
+		put(
+			preload,
+			`
+import fs from 'node:fs';
+import net from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
+const report = (message) => { const socket = net.createConnection(${port}, '127.0.0.1'); socket.once('connect', () => socket.write(message)); return socket; };
+if (process.argv[1].endsWith('/daemon/supervisor.js') && process.env.FIXTURE_WINNER) {
+  const listen = net.Server.prototype.listen;
+  net.Server.prototype.listen = function (...args) {
+    report('held').once('data', () => listen.apply(this, args));
+    return this;
+  };
+}
+if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
+  const watch = fs.watch;
+  fs.watch = function (...args) { const watcher = watch.apply(this, args); report('watch'); return watcher; };
+  syncBuiltinESMExports();
+}
+`,
+		);
+		const start = (winner: boolean) => {
+			const { python, argv, options } = interactiveInvocation(
+				[],
+				nameAndClose(winner ? "race-winner" : "race-joiner"),
+				{
+					...env,
+					NODE_OPTIONS: `--import=${preload}`,
+					...(winner && { FIXTURE_WINNER: "1" }),
+				},
+			);
+			return promisify(execFile)(python, argv, options);
+		};
+		const children: Promise<unknown>[] = [];
+		let release: Socket | undefined;
+		try {
+			const one = start(true);
+			children.push(one);
+			release = await Promise.race([
+				held.promise,
+				one.then(() => {
+					throw new Error("Winner escaped its held start");
+				}),
+			]);
+			const two = start(false);
+			children.push(two);
+			await Promise.race([
+				watched.promise,
+				two.then(() => {
+					throw new Error("Joiner escaped its held wait");
+				}),
+			]);
+			release.end("ready");
+			release = undefined;
+			await Promise.all([one, two]);
+			expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toHaveLength(2);
+		} finally {
+			release?.end("ready");
+			await Promise.allSettled(children);
+			if (existsSync(env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], env);
+			await new Promise<void>((done) => signal.close(() => done()));
+		}
+	});
+
+	it.each(["early socket", "incompatible greeting", "different socket"] as const)(
+		"AC-51: read-only readiness preserves the selected socket (%s)",
+		async (scenario) => {
+			const selected = join(dir, "s.sock");
+			const greeting =
+				scenario === "incompatible greeting" ? { type: "hello", protocol: {} } : daemonProtocol.greeting;
+			const endpoint = net.createServer((socket) => socket.end(`${JSON.stringify(greeting)}\n`));
+			try {
+				const path = scenario === "different socket" ? join(dir, "other.sock") : selected;
+				if (scenario === "different socket") {
+					const daemon = { ...writerEnv(join(dir, "sessions")), PI_AGENT_DAEMON_SOCKET: path };
+					startDaemon(daemon);
+					const result = launch(["daemon", "start"], { ...daemon, PI_AGENT_DAEMON_SOCKET: selected });
+					expect(result.stderr).toContain("ELOCKED");
+					await expect(waitForLaunchDaemon(selected, 50)).rejects.toThrow(
+						/did not become ready.*locked by another supervisor/,
+					);
+					return;
+				}
+				if (scenario === "early socket") {
+					endpoint.listen(path);
+					await once(endpoint, "listening");
+					await expect(waitForLaunchDaemon(selected)).resolves.toBeUndefined();
+				} else {
+					const absent = Promise.withResolvers<void>();
+					const connect = net.createConnection;
+					const witness = vi.spyOn(net, "createConnection").mockImplementationOnce((...options) => {
+						const socket = Reflect.apply(connect, net, options) as Socket;
+						socket.once("error", () => absent.resolve());
+						return socket;
+					});
+					syncBuiltinESMExports();
+					try {
+						const waiting = waitForLaunchDaemon(selected);
+						const result = expect(waiting).rejects.toMatchObject({
+							code: "invalid_envelope",
+							message: "Incompatible daemon greeting",
+						});
+						await Promise.race([absent.promise, result]);
+						endpoint.listen(path);
+						await result;
+					} finally {
+						witness.mockRestore();
+						syncBuiltinESMExports();
+					}
+				}
+			} finally {
+				if (endpoint.listening) await new Promise<void>((done) => endpoint.close(() => done()));
+			}
+		},
+	);
+
+	it("AC-52: launch reports its supervisor exiting before ready and does not fall back", () => {
+		const env = writerEnv(join(dir, "sessions"));
+		const preload = join(dir, "supervisor-exit.mjs");
+		put(preload, `if (process.argv[1].endsWith('/daemon/supervisor.js')) process.exit(42);`);
+		const result = launchInteractiveSteps([], [], { ...env, NODE_OPTIONS: `--import=${preload}` });
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain("Supervisor exited before ready: 42");
+		expect(existsSync(env.PI_AGENT_DAEMON_SOCKET)).toBe(false);
+		expect(existsSync(join(dir, "sessions"))).toBe(false);
+	});
+
+	it.each(["old", "interrupt", "lost"] as const)(
+		"AC-53: packaged launch restores its terminal on %s",
+		async (scenario) => {
+			const env = writerEnv(join(dir, "sessions"));
+			const sockets = new Set<Socket>();
+			const commands: unknown[] = [];
+			const server = net.createServer((socket) => {
+				sockets.add(socket);
+				socket.once("close", () => sockets.delete(socket));
+				const hello = daemonProtocol.greeting;
+				socket.write(
+					`${JSON.stringify(scenario === "old" ? { ...hello, capabilities: hello.capabilities.filter((value) => value !== "launch") } : hello)}\n`,
+				);
+				const lines = createInterface({ input: socket });
+				lines.on("line", (line) => {
+					const frame = JSON.parse(line);
+					if (frame.type === "command") {
+						commands.push(frame.command);
+						socket.write(
+							`${JSON.stringify({ type: "terminal_reserved", id: frame.id, bindingId: "opening", activeSessionId: "root" })}\n`,
+						);
+					} else if (frame.type === "terminal_capabilities" && frame.bindingId === "opening") {
+						if (scenario === "lost") socket.end();
+						else
+							socket.write(
+								`${JSON.stringify({ type: "terminal_mode", bindingId: "opening", active: true })}\n${JSON.stringify({ type: "terminal_output", bindingId: "opening", bytes: Buffer.from("opening witness").toString("base64") })}\n`,
+							);
+					}
+				});
+			});
+			server.listen(env.PI_AGENT_DAEMON_SOCKET);
+			await once(server, "listening");
+			const { python, argv, options } = interactiveInvocation(
+				[],
+				scenario === "interrupt" ? [["opening witness", "\x03"]] : [],
+				env,
+			);
+			try {
+				const opening = promisify(execFile)(python, argv, options);
+				if (scenario === "interrupt") {
+					expect((await opening).stdout).toContain("\x1b[?1049l");
+				} else {
+					await expect(opening).rejects.toMatchObject({
+						code: 1,
+						stdout: expect.stringContaining(
+							scenario === "old"
+								? "The selected daemon does not support launch. Run pi-agent daemon stop"
+								: "Daemon disconnected before attachment",
+						),
+					});
+					if (scenario === "lost")
+						await expect(opening).rejects.toMatchObject({ stdout: expect.stringContaining("\x1b[?1049l") });
+				}
+				expect(commands).toEqual(scenario === "old" ? [] : [expect.objectContaining({ type: "launch" })]);
+				expect(existsSync(join(dir, "sessions"))).toBe(false);
+			} finally {
+				for (const socket of sockets) socket.destroy();
+				await new Promise<void>((done) => server.close(() => done()));
+			}
+		},
+	);
+
+	it.each([
+		["message", ["message witness"], ["message witness"], false],
+		["file", ["@info.txt"], ['<file name="FILE">\nfile witness\n</file>\n'], false],
+		["image", ["@pixel.png"], ['<file name="PIXEL"></file>\n'], true],
+		["literal --", ["--", "--thinking", "high"], ["--thinking", "high"], false],
+		["three texts", ["launch-1", "launch-2", "launch-3"], ["launch-1", "launch-2", "launch-3"], false],
+		[
+			"mixed",
+			["@info.txt", "@pixel.png", "launch-1", "launch-2"],
+			['<file name="FILE">\nfile witness\n</file>\n<file name="PIXEL"></file>\nlaunch-1', "launch-2"],
+			true,
+		],
+	] as const)("AC-37/106: packaged hosted launch sends %s once in order", (kind, args, texts, image) => {
+		const fixture = launchInputFixture();
+		const file = join(dir, "project", "info.txt");
+		put(file, "file witness");
+		writeLaunchPixel();
+		startDaemon(fixture.env);
+		const result = launchInteractiveSteps(
+			["--no-approve", "--provider", "launch", "--model", "selected", "--thinking", "low", ...args],
+			[[`launch answer ${texts.length}`, "/quit\r"]],
+			fixture.env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		const roster = JSON.parse(successful(["daemon", "list"], fixture.env));
+		expect(roster.sessions).toHaveLength(1);
+		successful(["daemon", "wait", roster.sessions[0].activeSessionId], fixture.env);
+		if (kind === "message") {
+			const reopened = launchInteractiveSteps(
+				["--session", roster.sessions[0].sessionPath],
+				[["Press ctrl+o to show full startup help", "/quit\r"]],
+				fixture.env,
+			);
+			expect(reopened.status, reopened.error?.message ?? reopened.stdout).toBe(0);
+			successful(["daemon", "wait", roster.sessions[0].activeSessionId], fixture.env);
+		}
+		expect(fixture.events()).toEqual(
+			texts.map((text, index) => ({
+				kind: "request",
+				text: text.replace("FILE", file).replace("PIXEL", join(dir, "project", "pixel.png")),
+				images: image && index === 0 ? ["image/png"] : [],
+				model: "selected",
+				reasoning: "low",
+			})),
+		);
+	});
+
+	it.each(["fork", "fork by ID", "cancel", "plain"] as const)(
+		"AC-44/107: packaged missing project: %s",
+		async (choice) => {
+			const fixture = launchInputFixture();
+			const forking = choice === "fork" || choice === "fork by ID";
+			const path = join(dir, choice === "fork by ID" ? "sessions" : "", "saved.jsonl");
+			const cwd = join(realpathSync(dir), "project");
+			const savedCwd = join(dir, "no-project");
+			const before = [
+				{ type: "session", id: "saved", version: 3, cwd: savedCwd },
+				{
+					type: "session_info",
+					id: "named",
+					parentId: null,
+					name: "saved name",
+					timestamp: new Date(0).toISOString(),
+				},
+			]
+				.map((row) => `${JSON.stringify(row)}\n`)
+				.join("");
+			put(path, before);
+			const daemon = forking ? undefined : await watchDaemonContact();
+			const env = { ...fixture.env, ...daemon?.env };
+			if (forking) startDaemon(env);
+			const result = launchInteractiveSteps(
+				[
+					...fixture.args,
+					"--session",
+					choice === "fork by ID" ? "saved" : path,
+					...(choice === "plain" ? ["--no-mcp"] : []),
+					...(forking ? ["--thinking", "low", "fork input"] : []),
+				],
+				[
+					["Cancel", forking ? "\r" : `${"\x1b[B".repeat(choice === "plain" ? 2 : 1)}\r`],
+					...(forking ? [["launch answer 1", "/quit\r"] as const] : []),
+				],
+				env,
+			);
+			expect(result.stdout).toContain(`Session cwd does not exist: ${savedCwd}`);
+			expect(result.stdout).toContain(`Fork into ${cwd}`);
+			if (choice === "plain") expect(result.stdout).toContain(`Continue in ${cwd}`);
+			else expect(result.stdout).not.toContain(`Continue in ${cwd}`);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			expect(readFileSync(path, "utf8")).toBe(before);
+			if (daemon) {
+				await daemon.expectUnused();
+				expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
+				return;
+			}
+			const { sessions } = JSON.parse(successful(["daemon", "list"], env));
+			expect(sessions).toMatchObject([{ cwd, sessionPath: expect.not.stringMatching(/saved\.jsonl$/) }]);
+			expect(sessions[0].name).toBeUndefined();
+			successful(["daemon", "wait", sessions[0].activeSessionId], env);
+			const fork = SessionManager.open(sessions[0].sessionPath);
+			expect(fork.getHeader()).toMatchObject({ cwd, parentSession: path, rlmDepth: 0 });
+			expect(fork.getSessionId()).not.toBe("saved");
+			expect(fixture.events()).toEqual([
+				{ kind: "request", text: "fork input", images: [], model: "original", reasoning: "low" },
+			]);
+		},
+	);
+
+	it("AC-44: a plain opt-out preserves launch text and image without daemon contact", async () => {
+		const daemon = await watchDaemonContact();
+		const fixture = launchInputFixture();
+		writeLaunchPixel();
+		const result = launchInteractiveSteps(
+			[...fixture.args, "--no-mcp", "@pixel.png", "plain witness"],
+			[["launch answer 1", "/quit\r"]],
+			{ ...fixture.env, ...daemon.env },
+		);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
+		expect(fixture.events()).toEqual([
+			{
+				kind: "request",
+				text: expect.stringContaining("plain witness"),
+				images: ["image/png"],
+				model: "original",
+				reasoning: expect.any(String),
+			},
+		]);
+	});
+
+	it.each(["missing", "directory"] as const)("AC-37: native %s file error precedes daemon contact", async (kind) => {
+		const daemon = await watchDaemonContact();
+		const env = { ...writerEnv(join(dir, "sessions")), ...daemon.env };
+		if (kind === "directory") put(join(dir, "project", "bad-file", "child"), "witness");
+		const args = ["@bad-file", "not sent"];
+		const native = launchInteractiveSteps(["--no-mcp", ...args], [], env);
+		const hosted = launchInteractiveSteps(args, [], env);
+		await daemon.expectUnused();
+		expect(native.status, native.stdout).toBe(1);
+		expect(hosted.status, hosted.stdout).toBe(1);
+		const diagnostic = kind === "missing" ? "File not found:" : "EISDIR: illegal operation on a directory, read";
+		expect(hosted.stdout).toContain(diagnostic);
+		expect(hosted.stdout.split("\n").find((line) => line.includes(diagnostic))).toBe(
+			native.stdout.split("\n").find((line) => line.includes(diagnostic)),
+		);
+		expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
+	});
+
+	it.each(["busy", "paused", "compacting"] as const)(
+		"AC-37/106: a %s running target handles launch texts with the selected model and effort",
+		async (state) => {
+			const hit = Promise.withResolvers<void>();
+			const signal = net.createServer((socket) => {
+				socket.end();
+				hit.resolve();
+			});
+			cleanups.push(async () => {
+				if (signal.listening) await new Promise<void>((done) => signal.close(() => done()));
+			});
+			signal.listen(0, "127.0.0.1");
+			await once(signal, "listening");
+			const port = (signal.address() as AddressInfo).port;
+			const fixture = launchInputFixture(`
+	const signalStarted = () => createConnection(${port}, "127.0.0.1").resume();
+	const hold = holdBusy;
+	holdBusy = (signal) => { signalStarted(); return hold(signal); };
+	pi.registerCommand("hold-compact", { description: "Hold fixture compaction", handler: (_, ctx) => ctx.compact() });
+	pi.on("session_before_compact", async ({ preparation }) => {
+		signalStarted();
+		await busyRelease.promise;
+		return { compaction: { summary: "fixture compacted", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+	});`);
+			const anchor = state === "compacting" ? ["seed one", "seed two"] : ["busy-anchor"];
+			if (state === "compacting")
+				put(
+					join(fixture.env.PI_AGENT_CODING_AGENT_DIR, "settings.json"),
+					'{"agentMessageTransport":"native","compaction":{"enabled":false,"keepRecentTokens":1}}',
+				);
+			startDaemon(fixture.env);
+			const target = JSON.parse(successful(["daemon", "create", "--model", "launch/original"], fixture.env));
+			for (const text of anchor) {
+				successful(["daemon", "prompt", target.activeSessionId, text], fixture.env);
+				if (state === "compacting") successful(["daemon", "wait", target.activeSessionId], fixture.env);
+			}
+			if (state === "compacting")
+				successful(["daemon", "prompt", target.activeSessionId, "/hold-compact"], fixture.env);
+			await hit.promise;
+			if (state === "paused") {
+				for (const [name, value] of Object.entries(fixture.env)) vi.stubEnv(name, value);
+				await expect(
+					daemonProtocol.request({ type: "abort", activeSessionId: target.activeSessionId }),
+				).resolves.toEqual({ aborted: true });
+				expect(JSON.parse(readFileSync(`${target.sessionPath}.held-inputs.json`, "utf8"))).toEqual({
+					paused: true,
+				});
+			}
+			const steps = [[`launch answer ${anchor.length + 3}`, "/quit\r"]] as const;
+			const result = launchInteractiveSteps(
+				[
+					"--no-approve",
+					"--session",
+					target.sessionPath,
+					"--model",
+					"launch/selected",
+					"--thinking",
+					"high",
+					"next-first",
+					"next-second",
+					"release-busy",
+				],
+				steps,
+				fixture.env,
+			);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			successful(["daemon", "wait", target.activeSessionId], fixture.env);
+			const events = fixture.events();
+			expect(events.map(({ text }) => text)).toEqual([...anchor, "next-first", "next-second", "release-busy"]);
+			expect(events.slice(anchor.length)).toEqual(
+				["next-first", "next-second", "release-busy"].map((text) => ({
+					kind: "request",
+					text,
+					images: [],
+					model: "selected",
+					reasoning: "high",
+				})),
+			);
+		},
+	);
+
+	it.each(["command before prompt", "command during prompt"] as const)(
+		"AC-37: launch %s uses native command admission",
+		(order) => {
+			const during = order === "command during prompt";
+			const fixture = launchInputFixture(`
+	pi.registerCommand("launch-witness", { description: "Fixture launch command", handler: async () => {
+		${during ? "await busyStarted.promise;" : "await Promise.resolve();"}
+		record({ kind: "command", text: "command witness" });
+		busyRelease.resolve();
+	}});`);
+			startDaemon(fixture.env);
+			const prompts = during ? ["busy-anchor", "/launch-witness"] : ["/launch-witness", "ordinary prompt"];
+			const result = launchInteractiveSteps(
+				[...fixture.args, ...prompts],
+				[["launch answer 1", "/quit\r"]],
+				fixture.env,
+			);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+			expect(fixture.events().map(({ kind, text }) => [kind, text])).toEqual(
+				during
+					? [
+							["request", "busy-anchor"],
+							["command", "command witness"],
+						]
+					: [
+							["command", "command witness"],
+							["request", "ordinary prompt"],
+						],
+			);
+		},
+	);
+
+	it.each(["while preparing", "during a command", "after first admission"] as const)(
+		"AC-37: a user stop %s leaves later launch texts unsent",
+		(stop) => {
+			const inject =
+				stop === "while preparing"
+					? `pi.on("input", async (event, ctx) => { if (event.text === "first witness") { await Promise.resolve(); interrupt(ctx); } });`
+					: stop === "during a command"
+						? `pi.registerCommand("stop-witness", { description: "Fixture stop", handler: async (_, ctx) => { await Promise.resolve(); interrupt(ctx); } });`
+						: `pi.on("agent_start", (_event, ctx) => interrupt(ctx));`;
+			const draft = join(dir, "draft.txt");
+			const fixture = launchInputFixture(`
+	const interrupt = (ctx) => { ctx.ui.setEditorText("older draft"); ctx.abort(); };
+	${inject}
+	pi.registerShortcut("f8", { description: "Record restored draft", handler: (ctx) => {
+		appendFileSync(${JSON.stringify(draft)}, ctx.ui.getEditorText());
+		ctx.ui.notify("Draft recorded");
+	}});`);
+			startDaemon(fixture.env);
+			const first = stop === "during a command" ? "/stop-witness" : "first witness";
+			const result = launchInteractiveSteps(
+				[...fixture.args, first, "unsent second", "unsent third"],
+				[
+					["Input interrupted before delivery|launch answer 1", "\x1b[19~"],
+					["Draft recorded", "\x03/quit\r"],
+				],
+				fixture.env,
+			);
+			expect(
+				result.status,
+				result.error ? `${result.error.message}\n${result.stdout.slice(-4000)}` : result.stdout,
+			).toBe(0);
+			const roster = JSON.parse(successful(["daemon", "list"], fixture.env));
+			expect(roster.sessions).toHaveLength(1);
+			const { activeSessionId, sessionPath } = roster.sessions[0];
+			successful(["daemon", "wait", activeSessionId], fixture.env);
+			expect(JSON.parse(readFileSync(`${sessionPath}.held-inputs.json`, "utf8"))).toEqual({ paused: true });
+			expect(fixture.events()).toEqual([]);
+			const pending = ["unsent second", "unsent third", "older draft"];
+			if (stop === "while preparing") pending.unshift(first);
+			expect(readFileSync(draft, "utf8")).toBe(pending.join("\n"));
+		},
+	);
+
+	it("AC-37: a second-read failure keeps the window and restores only the typed texts", () => {
+		const path = join(dir, "project", "vanishing.txt");
+		put(path, "never in draft");
+		const fixture = launchInputFixture(`pi.on("session_start", () => rmSync(${JSON.stringify(path)}));`);
+		startDaemon(fixture.env);
+		const result = launchInteractiveSteps(
+			[...fixture.args, "@vanishing.txt", "put back first", "put back second"],
+			[["Files not sent:", "\x03/quit\r"]],
+			fixture.env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("File not found:");
+		expect(result.stdout).toMatch(/put back first[\s\S]*put back second/);
+		expect(result.stdout).not.toContain("never in draft");
+		const roster = JSON.parse(successful(["daemon", "list"], fixture.env));
+		expect(roster.sessions).toEqual([expect.objectContaining({ state: "running" })]);
+		successful(["daemon", "wait", roster.sessions[0].activeSessionId], fixture.env);
+		expect(fixture.events()).toEqual([]);
+	});
+
+	it("AC-37: a cross-folder session reads relative CLI files from the launch folder", () => {
+		const fixture = launchInputFixture();
+		const saved = join(realpathSync(dir), "saved-project");
+		const path = join(saved, "saved.jsonl");
+		put(path, `${JSON.stringify({ type: "session", id: "saved", version: 3, cwd: saved })}\n`);
+		put(join(saved, "info.txt"), "wrong folder");
+		const file = join(dir, "project", "info.txt");
+		put(file, "launch folder witness");
+		startDaemon(fixture.env);
+		const result = launchInteractiveSteps(
+			[...fixture.args, "--session", path, "@info.txt", "text witness"],
+			[["launch answer 1", "/quit\r"]],
+			fixture.env,
+		);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(fixture.events()).toEqual([
+			{
+				kind: "request",
+				text: `<file name="${file}">\nlaunch folder witness\n</file>\ntext witness`,
+				images: [],
+				model: "original",
+				reasoning: expect.any(String),
+			},
+		]);
+	});
+
+	it.each(["refused", "lost before commit"] as const)("AC-37: a launch %s does not send input", (scenario) => {
+		const fixture = launchInputFixture(
+			scenario === "lost before commit"
+				? `pi.on("session_start", async (_event, ctx) => { await ctx.ui.confirm("Opening witness", "This has not committed"); });`
+				: "",
+		);
+		if (scenario === "refused") {
+			startDaemon(fixture.env);
+			const target = JSON.parse(successful(["daemon", "create", "--model", "launch/original"], fixture.env));
+			const result = launchInteractiveSteps(
+				["--approve", "--session", target.sessionPath, "refused input"],
+				[],
+				fixture.env,
+			);
+			expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+			expect(result.stdout).toContain("trust_mismatch");
+			successful(["daemon", "wait", target.activeSessionId], fixture.env);
+		} else {
+			try {
+				const result = launchInteractiveSteps(
+					[...fixture.args, "lost input"],
+					[["Opening witness", ""]],
+					fixture.env,
+				);
+				expect(result.error, result.stdout).toBeUndefined();
+				expect(result.stdout).toContain("Opening witness");
+			} finally {
+				// Join startup cancellation before checking the model calls.
+				if (existsSync(fixture.env.PI_AGENT_DAEMON_SOCKET)) successful(["daemon", "stop"], fixture.env);
+			}
+		}
+		expect(fixture.events()).toEqual([]);
+	});
+	it("rejects a relative launch file path at the daemon before opening a session", async () => {
+		const env = writerEnv(join(dir, "sessions"));
+		startDaemon(env);
+		for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+		const cwd = realpathSync(join(dir, "project"));
+		await expect(
+			daemonProtocol.request({
+				type: "launch",
+				window: true,
+				cwd,
+				target: { type: "create" },
+				input: { files: ["relative.md"], messages: ["not sent"] },
+			}),
+		).rejects.toMatchObject({ code: "invalid_command", message: "Launch input file paths must be absolute" });
+		expect(JSON.parse(successful(["daemon", "list"], env)).sessions).toEqual([]);
+		expect(existsSync(env.PI_AGENT_CODING_AGENT_SESSION_DIR)).toBe(false);
+	});
+
+	it("AC-40: a bad session header refuses before contact without a stack trace", async () => {
+		const daemon = await watchDaemonContact();
+		const cwd = join(dir, "project");
+		const path = join(cwd, "broken.jsonl");
+		put(path, "bad session");
+		const result = launchInteractiveSteps(["--session", path], [], { ...daemon.env, PI_OFFLINE: "1" });
+		await daemon.expectUnused();
+		expect(result.status).toBe(1);
+		expect(result.stdout).toContain(`Invalid session file: ${path}`);
+		expect(result.stdout).not.toMatch(/\n\s+at /);
+		expect(readFileSync(path, "utf8")).toBe("bad session");
+	});
+
+	it.each(
+		[
+			["--print"],
+			["-p"],
+			["--mode", "json"],
+			["--mode", "rpc"],
+			["--help"],
+			["--version"],
+			["--list-models", "fixture-model"],
+			["--export", "saved.jsonl", "export.html"],
+			...["auth", "install", "remove", "uninstall", "update", "list", "config", "mcp"].map((command) => [
+				command,
+				"--help",
+			]),
+		].map((args) => ({ args })),
+	)("AC-44: preserves plain output and exit for $args", async ({ args }) => {
+		const daemon = await watchDaemonContact();
+		const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const cwd = join(dir, "project");
+		const agent = join(dir, ".pi-agent", "agent");
+		seedModel(agent);
+		put(
+			join(cwd, "saved.jsonl"),
+			`${[
+				JSON.stringify({
+					type: "session",
+					version: 3,
+					id: "route-parity",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					cwd,
+				}),
+				JSON.stringify({
+					type: "message",
+					id: "fixture",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					message: { role: "user", content: "saved prompt", timestamp: 0 },
+				}),
+			].join("\n")}\n`,
+		);
+		const invocation = ["--print", "-p", "--mode"].includes(args[0])
+			? [...args, "--session", "saved.jsonl", "--model", "fixture-model"]
+			: args;
+		const env = { ...daemon.env, PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
+		const run = (exe: string) =>
+			launch(invocation, env, args[1] === "rpc" ? '{"type":"get_state","id":"plain"}\n' : "", cwd, exe);
+		const plain = run(entry);
+		const candidate = run(binEntry);
+		await daemon.expectUnused();
+		expect(plain.error).toBeUndefined();
+		expect(plain.status, plain.stderr).toBe(0);
+		expect(candidate.error).toBeUndefined();
+		expect(candidate.status).toBe(plain.status);
+		expect(candidate.stdout).toBe(plain.stdout);
+		expect(candidate.stderr).toBe(plain.stderr);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(["stdin", "stdout"] as const)("AC-44: stays plain with only %s piped", async (pipe) => {
+		const daemon = await watchDaemonContact();
+		const args = ["--model", "fixture-model", "--no-mcp"];
+		const env = { ...daemon.env, PI_OFFLINE: "1" };
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const entry = fileURLToPath(new URL("../../coding-agent/dist/bundle/cli.js", import.meta.url));
+		const plain = launchInteractiveSteps(args, [], env, entry, pipe);
+		const result = launchInteractiveSteps(args, [], env, binEntry, pipe);
+		await daemon.expectUnused();
+		expect(plain.status, plain.error?.message ?? plain.stdout).toBe(0);
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toBe(plain.stdout);
+		expect(result.stderr).toBe(plain.stderr);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(["--no-session", "PI_STARTUP_BENCHMARK"])("AC-44: %s opts out without a notice", async (mode) => {
+		const daemon = await watchDaemonContact();
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const env = {
+			...daemon.env,
+			PI_OFFLINE: "1",
+			...(mode === "PI_STARTUP_BENCHMARK" && { PI_STARTUP_BENCHMARK: "1" }),
+		};
+		const args = ["--model", "fixture-model", "--no-mcp", ...(mode === "--no-session" ? [mode] : [])];
+		const steps = mode === "--no-session" ? [["Press ctrl+o to show full startup help", "/quit\r"] as const] : [];
+		const result = launchInteractiveSteps(args, steps, env);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Press ctrl+o to show full startup help");
+		expect(result.stdout).not.toContain("Starting a plain session because of");
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it.each(
+		[
+			["--no-mcp"],
+			["--no-extensions"],
+			["-ne"],
+			["--extension", "extra.ts"],
+			["-e", "extra.ts"],
+			["--skill", "skill.md"],
+			["--no-skills"],
+			["-ns"],
+			["--prompt-template", "prompt.md"],
+			["--no-prompt-templates"],
+			["-np"],
+			["--theme", "fixture-theme.json"],
+			["--use-theme", "dark"],
+			["--no-themes"],
+			["--no-context-files"],
+			["-nc"],
+			["--verbose"],
+			["--tui-mode", "regular"],
+			["--tools", "read"],
+			["-t", "read"],
+			["--exclude-tools", "bash"],
+			["-xt", "bash"],
+			["--no-tools"],
+			["-nt"],
+			["--no-builtin-tools"],
+			["-nbt"],
+			["--system-prompt", "test-system"],
+			["--append-system-prompt", "test-append"],
+			["--models", "fixture-model"],
+			["--api-key", "sensitive-fixture-value"],
+			["--offline"],
+			["--session-dir", "flag-sessions"],
+			["--route-fixture=sensitive-fixture-value"],
+		].map((args) => ({ args, flag: args[0].split("=")[0] })),
+	)("AC-105: interactive $flag stays plain and names only the option", async ({ args, flag }) => {
+		const daemon = await watchDaemonContact();
+		const shared = join(dir, ".pi-agent", "agent");
+		const cwd = join(dir, "project");
+		const extensionMarker = join(dir, "extension-started");
+		const mcpMarker = join(dir, "mcp-started");
+		seedModel(shared);
+		put(join(shared, "settings.json"), '{"quietStartup":false,"theme":"dark","seenChangelogVersion":"1.9.0"}');
+		put(join(cwd, "extra.ts"), "export default () => {};");
+		put(join(cwd, "skill.md"), "---\nname: skill\ndescription: Fixture\n---\nFixture body.\n");
+		put(join(cwd, "prompt.md"), "Fixture prompt.\n");
+		put(
+			join(cwd, "fixture-theme.json"),
+			readFileSync(new URL("../../coding-agent/src/modes/interactive/theme/dark.json", import.meta.url), "utf8"),
+		);
+		put(
+			join(shared, "extensions", "route-fixture.ts"),
+			`
+import { writeFileSync } from "node:fs";
+export default pi => {
+	pi.registerFlag("route-fixture", { type: "string", description: "Route fixture" });
+	pi.on("session_start", () => writeFileSync(${JSON.stringify(extensionMarker)}, String(pi.getFlag("route-fixture"))));
+};`,
+		);
+		const noExtensions = flag === "--no-extensions" || flag === "-ne";
+		const mcpEnabled = flag === "--offline";
+		if (flag === "--no-mcp" || noExtensions || mcpEnabled) {
+			put(
+				join(shared, "mcp.json"),
+				JSON.stringify({
+					mcpServers: {
+						fixture: {
+							command: process.execPath,
+							args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(mcpMarker)}, 'started')`],
+						},
+					},
+				}),
+			);
+		}
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", ...args],
+			[[mcpEnabled ? "MCP servers need attention:" : "Pi can explain its own features", "/quit\r"]],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.error, result.stdout).toBeUndefined();
+		expect(result.status, result.stdout).toBe(0);
+		expect(
+			result.stdout.split(/\r?\n/).filter((line) => line.startsWith("Starting a plain session because of ")),
+		).toEqual([`Starting a plain session because of ${flag}.`]);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+		if (flag === "--no-mcp" || noExtensions || mcpEnabled) {
+			expect(existsSync(mcpMarker)).toBe(mcpEnabled);
+			expect(existsSync(extensionMarker)).toBe(!noExtensions);
+		}
+		if (flag === "--route-fixture") expect(readFileSync(extensionMarker, "utf8")).toBe("sensitive-fixture-value");
+	});
+
+	it.each([
+		{ args: ["--mode"], diagnostic: "Error: --mode requires text, json, or rpc", status: 1 },
+		{ args: ["--mode", "bogus"], diagnostic: 'Invalid mode "bogus".', status: 1 },
+		{ args: ["--mode", "rpc", "@note.md"], diagnostic: "@file arguments are not supported in RPC mode", status: 1 },
+		{ args: ["--model"], diagnostic: "Unknown option: --model", status: 1 },
+		{ args: ["-z"], diagnostic: "Error: Unknown option: -z", status: 1 },
+		{ args: ["--not-a-flag=ignored"], diagnostic: "Unknown option: --not-a-flag", status: 1 },
+		{ args: ["--thinking", "wrong"], diagnostic: 'Warning: Invalid thinking level "wrong".', status: 0 },
+	])("AC-105: preserves native diagnostics for $args", async ({ args, diagnostic, status }) => {
+		const daemon = await watchDaemonContact();
+		seedModel(join(dir, ".pi-agent", "agent"));
+		const result = launchInteractiveSteps(
+			["--no-approve", "--model", "fixture-model", ...args],
+			status === 0 ? [["Pi can explain its own features", "/quit\r"]] : [],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(status);
+		expect(result.stdout).toContain(diagnostic);
+		expect(result.stdout).not.toContain("Starting a plain session because of");
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
+	it("AC-105: applies a trusted project sessionDir before planning hosted launch", async () => {
+		const daemon = await watchDaemonContact();
+		const cwd = join(dir, "project");
+		const agent = join(dir, ".pi-agent", "agent");
+		seedModel(agent);
+		put(join(cwd, ".prime", "agent", "settings.json"), '{"sessionDir":"project-sessions"}');
+		const source = SessionManager.create(cwd, join(cwd, "project-sessions"));
+		source.appendMessage({ role: "user", content: "belongs to project-sessions", timestamp: 0 });
+		const result = launchInteractiveSteps(
+			["--continue", "--model", "fixture-model"],
+			[
+				["Trust project folder?", "\r"],
+				["belongs to project-sessions", "/quit\r"],
+			],
+			daemon.env,
+		);
+		await daemon.expectUnused();
+		expect(result.status, result.error?.message ?? result.stdout).toBe(0);
+		expect(result.stdout).toContain("Starting a plain session because of project sessionDir.");
+		expect(result.stdout.match(/Trust project folder\?/g)).toHaveLength(1);
+		expect(new ProjectTrustStore(agent).get(cwd)).toBe(true);
+		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
+	});
+
 	it.each([
 		["terminal", "flag"],
 		["coding-agent terminal", "flag"],
@@ -1130,6 +2715,7 @@ try {
 						];
 		const extensions: string[] = [];
 		if (operation === "delete") {
+			extensions.push("--no-mcp"); // Exercise the plain picker's lease refusal, not the hosted picker.
 			steps.push(["Delete session?", "\r"], ["session_already_active|Session deleted", ""]);
 		} else {
 			const extension = join(dir, "follow-up.ts");
@@ -1186,7 +2772,7 @@ export default pi => {
 			const [host] = JSON.parse(successful(["daemon", "list"], env)).sessions;
 			successful(["daemon", "kill", host.activeSessionId], env);
 			const appended = launchInteractiveSteps(
-				["--no-approve", "--model", "fixture-model"],
+				["--no-approve", "--model", "fixture-model", "--no-mcp"],
 				[
 					["Press ctrl+o to show full startup help", "/resume\r"],
 					["writer-fixture", "writer-fixture\r"],
@@ -1275,7 +2861,7 @@ export default pi => pi.registerCommand("try-new", { description: "Fixture new s
 		successful(["daemon", "create", "--session", path, "--model", "fixture-model"], env);
 		const before = readFileSync(path, "utf8");
 		const result = launchInteractiveSteps(
-			["--no-approve", "--model", "fixture-model"],
+			["--no-approve", "--model", "fixture-model", "--no-mcp"],
 			[
 				["Press ctrl+o to show full startup help", "/resume\r"],
 				["writer-fixture", "\x12"],

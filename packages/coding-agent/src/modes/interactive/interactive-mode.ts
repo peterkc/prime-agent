@@ -57,6 +57,8 @@ import {
 } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { spawn } from "child_process";
+import { readFileArguments } from "../../cli/file-processor.ts";
+import { buildInitialMessage, type LaunchInput } from "../../cli/initial-message.ts";
 import {
 	APP_NAME,
 	APP_TITLE,
@@ -125,6 +127,8 @@ import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
+	type HostedMissingProject,
+	MissingHostedProjectError,
 	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
@@ -515,6 +519,7 @@ export type HostedWindowOperation =
 	| { type: "switch"; targetId: string }
 	| { type: "picker" | "import"; path: string }
 	| { type: "fork"; entryId?: string; position: "before" | "at" }
+	| { type: "fork_missing"; target: HostedMissingProject }
 	| { type: "rename"; name: string }
 	| { type: "rename_file"; path: string; name: string }
 	| { type: "delete_file"; path: string };
@@ -2560,6 +2565,11 @@ export class InteractiveMode {
 		return this.editor.getExpandedText?.() ?? this.editor.getText();
 	}
 
+	canDiscardHostedDraft(moved: boolean): boolean {
+		const text = this.hostedComposerText();
+		return !text || (moved && text === this.hostedMoving?.parkedText);
+	}
+
 	/** Remember exactly what left the source without consuming its draft yet. */
 	parkHostedWindowDraft(): HostedWindowDraft {
 		const text = this.hostedComposerText();
@@ -2608,6 +2618,10 @@ export class InteractiveMode {
 		this.showStatus(notice);
 	}
 
+	showHostedLaunchNotices(notices: readonly string[]): void {
+		for (const notice of notices) this.showWarning(notice);
+	}
+
 	private async moveHostedWindow(
 		operation: Exclude<HostedWindowOperation, { type: "rename" | "rename_file" | "delete_file" }>,
 	): Promise<void> {
@@ -2617,7 +2631,27 @@ export class InteractiveMode {
 		}
 		this.hostedMoving = {};
 		try {
-			await this.options.hosted!.operate(operation);
+			const hosted = this.options.hosted!;
+			try {
+				await hosted.operate(operation);
+			} catch (error) {
+				if (!(error instanceof MissingHostedProjectError)) throw error;
+				const signal = hosted.windowSignal();
+				if (!signal || signal.aborted) return;
+				const issue = { sessionCwd: error.target.cwd, fallbackCwd: this.sessionManager.getCwd() };
+				const choices = getMissingSessionCwdOptions(issue).filter(({ value }) => value !== "continue");
+				const label = await this.showExtensionSelector(
+					formatMissingSessionCwdPrompt(issue),
+					choices.map((option) => option.label),
+					{ signal },
+				);
+				if (signal.aborted) return;
+				if (choices.find((choice) => choice.label === label)?.value !== "fork") {
+					this.showStatus("Session change cancelled.");
+					return;
+				}
+				await hosted.operate({ type: "fork_missing", target: error.target });
+			}
 			const { parkedText } = this.hostedMoving;
 			if (parkedText !== undefined) this.replaceUnchangedHostedDraft(parkedText, "");
 		} catch (error) {
@@ -2830,6 +2864,7 @@ export class InteractiveMode {
 				if (matchesKey(data, shortcutStr as KeyId)) {
 					// Run handler async, don't block input
 					const context = this.options.hosted ? extensionRunner.createContext() : createContext();
+					this.session.noteDirectUserAction();
 					Promise.resolve(shortcut.handler(context)).catch((err) => {
 						this.showError(`Shortcut handler error: ${err instanceof Error ? err.message : String(err)}`);
 					});
@@ -3138,7 +3173,8 @@ export class InteractiveMode {
 	private addExtensionTerminalInputListener(
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 	): () => void {
-		const subscription = { handler, unsubscribe: this.ui.addInputListener(handler) };
+		const listener = this.session.trackDirectUserAction(handler);
+		const subscription = { handler: listener, unsubscribe: this.ui.addInputListener(listener) };
 		this.extensionTerminalInputSubscriptions.add(subscription);
 		return () => {
 			subscription.unsubscribe();
@@ -3413,6 +3449,8 @@ export class InteractiveMode {
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
 			const newEditor = factory(this.ui, getEditorTheme(), this.keybindings);
+			if (this.options.hosted && newEditor.handleInput)
+				newEditor.handleInput = this.session.trackDirectUserAction(newEditor.handleInput.bind(newEditor));
 
 			// Wire up callbacks from the default editor
 			newEditor.onSubmit = this.defaultEditor.onSubmit;
@@ -4044,6 +4082,53 @@ export class InteractiveMode {
 		// The submitted paths now belong to this attempt; removed paths are no longer draft attachments.
 		this.hostedClipboardPaths.clear();
 		return clipboard;
+	}
+
+	/** Send CLI input through the same admission as Enter, after the window commits. */
+	async submitHostedLaunchInput({ files, messages }: LaunchInput): Promise<void> {
+		const session = this.session;
+		const sessionId = session.sessionId;
+		const stopEpoch = session.userStopEpoch;
+		const window = this.options.hosted?.windowSignal();
+		let index = 0;
+		try {
+			const { text, images } = await readFileArguments(files, { autoResizeImages: false });
+			const parsed = { messages: [...messages] };
+			const { initialMessage, initialImages } = buildInitialMessage({ parsed, fileText: text, fileImages: images });
+			for (const prompt of [initialMessage ?? "", ...parsed.messages]) {
+				if (index !== 0 || prompt) {
+					if (this.hostedMoving || window?.aborted || this.session !== session || session.sessionId !== sessionId)
+						throw new Error("Session changed or window closed before launch input was sent");
+					if (session.userStopEpoch !== stopEpoch) throw new Error("Input interrupted before delivery");
+					const preflight = Promise.withResolvers<void>();
+					let admitted = false;
+					void session
+						.prompt(prompt, {
+							source: "interactive",
+							streamingBehavior: index === 0 ? "steer" : "followUp",
+							images: index === 0 ? initialImages : undefined,
+							preflightResult: () => {
+								admitted = true;
+								preflight.resolve();
+								this.updatePendingMessagesDisplay();
+								this.ui.requestRender();
+							},
+						})
+						.catch((error: unknown) => {
+							if (admitted) this.showError(error instanceof Error ? error.message : String(error));
+							else preflight.reject(error);
+						});
+					await preflight.promise;
+				}
+				index++;
+			}
+		} catch (error) {
+			const text = messages.slice(index).join("\n");
+			const draft = this.hostedComposerText();
+			if (text) this.editor.setText(draft ? `${text}\n${draft}` : text);
+			const unsentFiles = index === 0 && files.length ? `\nFiles not sent: ${files.join(", ")}` : "";
+			this.showError(`${error instanceof Error ? error.message : String(error)}${unsentFiles}`);
+		}
 	}
 
 	private async submitHostedPrompt(text: string, mode: "steer" | "followUp"): Promise<void> {
@@ -7999,6 +8084,7 @@ export class InteractiveMode {
 	}
 
 	private async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
+		this.session.noteDirectUserAction();
 		const extensionRunner = this.session.extensionRunner;
 
 		// Emit user_bash event to let extensions intercept

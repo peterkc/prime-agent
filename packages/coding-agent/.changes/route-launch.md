@@ -1,0 +1,2 @@
+- Added launch-time model scoping and trust choices for hosted Pi windows.
+- Fixed an available model sometimes missing at startup or in `--list-models` when another model lookup started at the same time.

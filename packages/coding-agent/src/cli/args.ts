@@ -50,6 +50,8 @@ export interface Args {
 	offline?: boolean;
 	tuiMode?: TuiMode;
 	verbose?: boolean;
+	/** First native option that is only supported by a plain interactive launch, as typed and without its value. */
+	plainOnlyOption?: string;
 	projectTrustOverride?: boolean;
 	messages: string[];
 	fileArgs: string[];
@@ -109,6 +111,41 @@ const RESUME_FLAGS = new Set([
 	"--no-approve",
 	"-na",
 	"--models",
+]);
+
+const PLAIN_ONLY_OPTIONS = new Set([
+	"--api-key",
+	"--system-prompt",
+	"--append-system-prompt",
+	"--session-dir",
+	"--models",
+	"--no-tools",
+	"-nt",
+	"--no-builtin-tools",
+	"-nbt",
+	"--tools",
+	"-t",
+	"--exclude-tools",
+	"-xt",
+	"--extension",
+	"-e",
+	"--no-extensions",
+	"-ne",
+	"--no-mcp",
+	"--skill",
+	"--prompt-template",
+	"--theme",
+	"--use-theme",
+	"--no-skills",
+	"-ns",
+	"--no-prompt-templates",
+	"-np",
+	"--no-themes",
+	"--no-context-files",
+	"-nc",
+	"--tui-mode",
+	"--verbose",
+	"--offline",
 ]);
 
 export function parseArgs(args: string[]): Args {
@@ -309,6 +346,8 @@ export function parseArgs(args: string[]): Args {
 		} else if (!arg.startsWith("-")) {
 			result.messages.push(arg);
 		}
+
+		if (PLAIN_ONLY_OPTIONS.has(arg) && !result.unknownFlags.has(arg.slice(2))) result.plainOnlyOption ??= arg;
 
 		// As typed, with the value the branch above consumed: a terminal compares the resume command with pi's
 		// command line, so `-t read` must stay `-t read` and `./ext.ts` must stay relative (Rex does).
