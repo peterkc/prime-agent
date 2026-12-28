@@ -53,12 +53,12 @@ describe("DefaultPackageManager git update", () => {
 	const gitSource = "git:github.com/test/extension";
 
 	beforeEach(() => {
-		// Git starts maintenance in the background after a commit or fetch. It must end before teardown removes the repository.
-		vi.stubEnv("GIT_CONFIG_COUNT", "1");
-		vi.stubEnv("GIT_CONFIG_KEY_0", "gc.autoDetach");
-		vi.stubEnv("GIT_CONFIG_VALUE_0", "false");
 		tempDir = join(tmpdir(), `git-update-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
+		// Git starts maintenance in the background after a commit or fetch. It must end before teardown removes the repository.
+		const gitConfig = join(tempDir, "gitconfig");
+		writeFileSync(gitConfig, "[gc]\n\tautoDetach = false\n");
+		vi.stubEnv("GIT_CONFIG_GLOBAL", gitConfig);
 		remoteDir = join(tempDir, "remote");
 		agentDir = join(tempDir, "agent");
 
