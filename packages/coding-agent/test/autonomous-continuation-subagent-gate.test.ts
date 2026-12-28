@@ -24,8 +24,7 @@ type FakeSession = {
 	_autonomousContinuationResumeTask: Promise<void> | undefined;
 	_continuationHoldEpoch: number;
 	_autonomousContinuationResumeEpoch: number;
-	_lastTurnFailed: boolean;
-	_autonomousResumeAtTurnEnd: boolean;
+	_heldAutonomousTurns: WeakMap<object, unknown>;
 	_lastAssistantMessage: { role: "assistant"; stopReason: string } | undefined;
 	agent: { signal: AbortSignal | undefined; state: { messages: unknown[] } };
 	_disposed: boolean;
@@ -86,8 +85,7 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		_autonomousContinuationResumeTask: undefined,
 		_continuationHoldEpoch: 0,
 		_autonomousContinuationResumeEpoch: 0,
-		_lastTurnFailed: false,
-		_autonomousResumeAtTurnEnd: false,
+		_heldAutonomousTurns: new WeakMap(),
 		_lastAssistantMessage: { role: "assistant", stopReason: "stop" },
 		agent: { signal: undefined, state: { messages: [] } },
 		_disposed: false,
@@ -125,7 +123,6 @@ function fakeSession(overrides: Partial<FakeSession> = {}): FakeSession {
 		"_holdAutonomousContinuationForRlmWork",
 		"_maybeResumeAutonomousContinuationAfterRlmWork",
 		"_resumeOwedAutonomousContinuation",
-		"_settleHoldAfterFailedTurn",
 		"_goalOwnsContinuationWakeup",
 		"_goalBlocksTools",
 		"_deliverAutonomousSubagentKeepAlive",
