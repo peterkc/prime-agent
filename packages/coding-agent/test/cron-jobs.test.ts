@@ -1664,6 +1664,32 @@ describe("AgentCronScheduler", () => {
 			scheduler.stop();
 		});
 
+		it("keeps the retry time of an earlier result when a second run of the same batch cannot be saved", async () => {
+			const { scheduler, broken, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m" });
+			const slow = createDeferred<void>();
+			runJob.mockImplementation(async (job) => {
+				if (job.prompt === "b") await slow.promise;
+				broken.add(job.prompt);
+			});
+			scheduler.start();
+			await advance(80);
+			slow.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			await waitForCronJobsStateLocks();
+			expect([jobState("a"), jobState("b")]).toEqual([
+				["active", 0],
+				["active", 0],
+			]);
+			broken.clear();
+			// 30 seconds after the first failure, 10 seconds after the second.
+			await advance(10);
+			expect([jobState("a"), jobState("b")]).toEqual([
+				["completed", 1],
+				["completed", 1],
+			]);
+			scheduler.stop();
+		});
+
 		it("keeps a repeating job due while its last result cannot be saved, without checking in a loop", async () => {
 			const { store, scheduler, ran, advance } = await setup({ a: "every 1m", b: "in 2m" });
 			const claims = vi.spyOn(store, "claimDue");

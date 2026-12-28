@@ -1,1 +1,1 @@
-- Fixed one scheduled-job result that could not be saved holding back the scheduled jobs of all sessions in the same worker, and its 30-second retry being dropped by a later timer ([#716](https://github.com/peterkc/prime-agent/issues/716)).
+- Fixed a scheduled-job result that could not be saved stopping its worker from claiming new due jobs of all its sessions, and its 30-second retry being dropped by a later timer ([#716](https://github.com/peterkc/prime-agent/issues/716)).

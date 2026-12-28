@@ -1271,9 +1271,11 @@ export class AgentCronScheduler {
 		try {
 			await this.store.recordDispatchResult(dispatchId, result);
 		} catch (error) {
+			// runDue rejects only for the first failure of a batch, so a later one needs its own timer.
+			// With an earlier unsaved result, the current timer already is a retry and must not move back.
+			const needsTimer = this.unrecordedResults.size === 0;
 			this.unrecordedResults.set(dispatchId, result);
-			// runDue reports only the first failure of a batch, so a later one needs its own timer.
-			if (!this.stopped) this.scheduleNext();
+			if (needsTimer && !this.stopped) this.scheduleNext();
 			throw error;
 		}
 	}
