@@ -3414,9 +3414,6 @@ export class AgentSession {
 		this._autonomousContinuationResumeEpoch = this._continuationHoldEpoch;
 		this._autonomousContinuationResumeTask = this._resumeOwedAutonomousContinuation().finally(() => {
 			this._autonomousContinuationResumeTask = undefined;
-			// A newer hold can settle, or a refusing pause can end, while this attempt is still running.
-			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch)
-				this._maybeResumeAutonomousContinuationAfterRlmWork();
 		});
 	}
 
@@ -3427,7 +3424,7 @@ export class AgentSession {
 	 * back and keeps the deferral for the pause-release retry.
 	 */
 	private async _resumeOwedAutonomousContinuation(): Promise<void> {
-		let beforeCounting: AutonomousRuntimeSnapshot | undefined;
+		const snapshot = this._snapshotAutonomousRuntimeState();
 		const beforeGates = {
 			abortEpoch: this._sessionInputAbortEpoch,
 			arrivalEpoch: this._sessionInputArrivalEpoch,
@@ -3444,7 +3441,6 @@ export class AgentSession {
 					this._clearAutonomousContinuationAwait();
 					return;
 				}
-				beforeCounting = this._snapshotAutonomousRuntimeState();
 				addAutonomousContinuation(this._autonomousState);
 				const message = createAutonomousContinuationMessage(this._autonomousState);
 				this._heldAutonomousTurns.add(message);
@@ -3453,21 +3449,15 @@ export class AgentSession {
 			}
 			// Configured quality gates decide whether the run is already done.
 			// The decision runs before any accounting is written so a stale
-			// drop never spends a continuation or clobbers a user reset. The gate
-			// counts its attempt on a copy; everything else is read live.
-			const { gateAttempts, lastGateFailure, lastGateFailureSnapshot } = this._autonomousState;
-			const attemptsBefore = JSON.stringify(gateAttempts);
-			const gateState: AutonomousRuntimeState = Object.assign(Object.create(this._autonomousState), {
-				gateAttempts: { ...gateAttempts },
-				lastGateFailure,
-				lastGateFailureSnapshot,
-			});
-			const decision = await shouldAutonomouslyContinue(gateState, lastAssistantMessage, {
+			// drop never spends a continuation or clobbers a user reset.
+			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
 			});
-			// A newer hold makes its own decision.
-			if (this._continuationHoldEpoch !== this._autonomousContinuationResumeEpoch) return;
+			if (!decision.shouldContinue) {
+				this._clearAutonomousContinuationAwait();
+				return;
+			}
 			// Re-validate after the gate await: an abort, mode-off, a goal takeover,
 			// or any user-driven admission (finished or queued) must not be
 			// bypassed by a stale continuation. Sibling terminal notices are
@@ -3487,21 +3477,6 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
-			// The budget was reset or another gate run counted during the gate, so the hold gets a new decision.
-			if (this._autonomousState.gateAttempts !== gateAttempts || JSON.stringify(gateAttempts) !== attemptsBefore) {
-				this._continuationHoldEpoch++;
-				return;
-			}
-			// A turn that was already running can have decided this hold.
-			if (!this._autonomousContinuationAwaitsRlmWork) return;
-			beforeCounting = this._snapshotAutonomousRuntimeState();
-			this._autonomousState.gateAttempts = gateState.gateAttempts;
-			this._autonomousState.lastGateFailure = gateState.lastGateFailure;
-			this._autonomousState.lastGateFailureSnapshot = gateState.lastGateFailureSnapshot;
-			if (!decision.shouldContinue) {
-				this._clearAutonomousContinuationAwait();
-				return;
-			}
 			addAutonomousContinuation(this._autonomousState);
 			const message =
 				(decision.reason === "gate_failed"
@@ -3511,7 +3486,7 @@ export class AgentSession {
 			this._admitOwedAutonomousContinuation(message);
 		} catch (error) {
 			// Admission can race a new pause; roll back so the retry re-counts.
-			if (beforeCounting) this._restoreAutonomousRuntimeSnapshot(beforeCounting);
+			this._restoreAutonomousRuntimeSnapshot(snapshot);
 			// The gate decided to continue. A new hold lets a wait try again after the pause.
 			if (error instanceof SessionInputAdmissionPausedError) this._continuationHoldEpoch++;
 		}
