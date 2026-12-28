@@ -16,7 +16,12 @@ import {
 	WORKER_HEARTBEAT_SNAPSHOT_MAX_AGE_MS,
 } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
-import { addDueRestartJob, emptyRestartReadinessSession } from "../src/modes/daemon/restart-readiness.js";
+import {
+	addDueRestartJob,
+	assertRestartPolicy,
+	emptyRestartReadinessSession,
+	sessionRestartBlockers,
+} from "../src/modes/daemon/restart-readiness.js";
 import { createDeferred } from "./suite/scheduling.js";
 
 interface PassiveScheduledJobRow {
@@ -1327,11 +1332,30 @@ describe("pi-hpdal supervisor restart readiness", () => {
 					sessions: [row, { sessionId: "left-session", dueJobs: [{ kind: "cron" }] }],
 					unknown: [
 						"client-owned sessions not inspected",
-						...busyReasons.map(() => "scheduled job of a client-owned session in progress"),
+						"scheduled job of a client-owned session due or in progress",
 					],
 				},
 			});
 		}
+
+		const report = await supervisor.handleCommand({} as DaemonSocketClient, {
+			type: "restart_readiness",
+			horizonMinutes: 15,
+			includeBlockers: true,
+		});
+		const { blockerIds } = report?.data as { blockerIds: string[] };
+		// The worker checks its own rows against the confirmed report before the restart.
+		const workerRows = (await requestWorker({ dueBefore: Date.now() + 15 * 60_000 })).data;
+		const workerBlockers = workerRows.flatMap(sessionRestartBlockers);
+		expect(workerBlockers.length).toBeGreaterThan(1);
+		assertRestartPolicy({ horizonMinutes: 15, confirmed: blockerIds }, workerBlockers);
+
+		const unconfirmed = supervisor.handleCommand({} as DaemonSocketClient, {
+			type: "prepare_update_restart",
+			restartPolicy: { horizonMinutes: 15, confirmed: [] },
+		});
+		await expect(unconfirmed).rejects.toThrow("scheduled job of a client-owned session due or in progress");
+		await expect(unconfirmed).rejects.not.toThrow("private-session");
 	});
 });
 

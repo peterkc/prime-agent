@@ -4112,10 +4112,10 @@ export class DaemonSupervisor {
 		const isPrivateRow = (row: RestartReadinessSession) =>
 			row.activeSessionId === undefined && privateSessionIds.has(row.sessionId);
 		const rows = workerSessions.flat();
-		// The worker can still run a job of that session. Count the work without naming the session.
-		if (rows.some((row) => isPrivateRow(row) && row.busyReasons.length > 0)) {
-			unknown.push("scheduled job of a client-owned session in progress");
-		}
+		// Report the work without naming the session.
+		const privateRows = rows.filter(isPrivateRow);
+		const privateJobs = "scheduled job of a client-owned session due or in progress";
+		if (privateRows.length > 0) unknown.push(privateJobs);
 		const sessions = new Map(rows.filter((row) => !isPrivateRow(row)).map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
@@ -4135,6 +4135,9 @@ export class DaemonSupervisor {
 				for (const worker of workers.filter((worker) => !this.isVisibleWorker(worker))) {
 					blockers.push(restartBlocker(reason, "private-worker", worker.descriptor.workerId));
 				}
+			} else if (reason === privateJobs) {
+				// The worker checks its own rows again before the restart, so the user must confirm their IDs.
+				blockers.push(...privateRows.flatMap(sessionRestartBlockers).map(({ id }) => ({ id, label: reason })));
 			} else blockers.push(restartBlocker(reason, "supervisor", reason));
 		}
 		if (policy) assertRestartPolicy(policy, blockers);
