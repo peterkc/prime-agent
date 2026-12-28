@@ -73,7 +73,7 @@ export interface AgentCronSchedulerHooks {
 	beginDispatch?: (dispatch: AgentCronDispatch) => (() => void) | undefined;
 	now?: () => Date;
 	onError?: (job: AgentCronJob, error: unknown) => void;
-	/** A timer-started check failed, or a result could not be saved again; the scheduler retries within RUN_DUE_RETRY_MS. */
+	/** A timer-started check failed, or a result could not be saved again; the next check is set at most RUN_DUE_RETRY_MS ahead. */
 	onRunDueError?: (error: unknown) => void;
 }
 
@@ -1275,7 +1275,14 @@ export class AgentCronScheduler {
 			// With an earlier unsaved result, the current timer already is a retry and must not move back.
 			const needsTimer = this.unrecordedResults.size === 0;
 			this.unrecordedResults.set(dispatchId, result);
-			if (needsTimer && !this.stopped) this.scheduleNext();
+			if (needsTimer && !this.stopped) {
+				try {
+					this.scheduleNext();
+				} catch {
+					// The job files cannot be read now. The retry reads them again and reports it if that still fails.
+					this.scheduleNext(RUN_DUE_RETRY_MS);
+				}
+			}
 			throw error;
 		}
 	}
@@ -1289,12 +1296,11 @@ export class AgentCronScheduler {
 	}
 
 	private scheduleNext(delayMs?: number): void {
-		// Before the old timer goes: this reads job files, and a throw must not leave the scheduler without a timer.
-		const nextDelay = delayMs ?? this.nextCheckDelay();
 		if (this.timer) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
 		}
+		const nextDelay = delayMs ?? this.nextCheckDelay();
 		if (nextDelay === undefined) {
 			return;
 		}

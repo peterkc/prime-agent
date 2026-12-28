@@ -1690,6 +1690,31 @@ describe("AgentCronScheduler", () => {
 			scheduler.stop();
 		});
 
+		it("retries a later result of the batch when the job files cannot be read at its failure", async () => {
+			const { store, scheduler, broken, runJob, advance, jobState } = await setup({ a: "in 1m", b: "in 1m" });
+			const slow = createDeferred<void>();
+			runJob.mockImplementation(async (job) => {
+				if (job.prompt === "b") await slow.promise;
+				broken.add(job.prompt);
+			});
+			scheduler.start();
+			await advance(60);
+			broken.clear();
+			await advance(50);
+			expect(jobState("a")).toEqual(["completed", 1]);
+			vi.spyOn(store, "nextActiveRunAt").mockImplementationOnce(() => {
+				throw new Error("unreadable");
+			});
+			slow.resolve();
+			await vi.advanceTimersByTimeAsync(0);
+			await waitForCronJobsStateLocks();
+			expect(jobState("b")).toEqual(["active", 0]);
+			broken.clear();
+			await advance(30);
+			expect(jobState("b")).toEqual(["completed", 1]);
+			scheduler.stop();
+		});
+
 		it("keeps a repeating job due while its last result cannot be saved, without checking in a loop", async () => {
 			const { store, scheduler, ran, advance } = await setup({ a: "every 1m", b: "in 2m" });
 			const claims = vi.spyOn(store, "claimDue");
