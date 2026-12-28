@@ -2446,7 +2446,10 @@ export class AgentSession {
 	 */
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
-			if (this._goalBlocksTools()) return { block: true, reason: "Goal work is held; no tool may execute." };
+			// The turn stays recorded after its run for a retry or a compaction, but a direct call then is not goal work.
+			if (this.isStreaming && this._goalBlocksTools()) {
+				return { block: true, reason: "Goal work is held; no tool may execute." };
+			}
 			if (toolCall.name === GUARDED_READ && toolCall.id.startsWith("guarded_")) {
 				const emission = this._guardedEmission;
 				if (emission?.id === toolCall.id) {

@@ -1200,6 +1200,68 @@ describe("AgentSession goals", () => {
 		expect(visibleAssistantTexts(h)).toEqual(replies.slice(0, row.answers));
 	});
 
+	it.each([
+		{ limit: "turn cap", maxTurns: 2, status: "limit_reached" },
+		{ limit: "turn cap after a provider retry", maxTurns: 2, status: "limit_reached", failure: "Connection lost." },
+		{
+			limit: "turn cap after a compaction",
+			maxTurns: 2,
+			status: "limit_reached",
+			failure: "prompt is too long: 300000 tokens > 200000 maximum",
+		},
+		{ limit: "token cap", maxTurns: 5, tokenBudget: 10_000, status: "budget_limited" },
+	])("peterkc/prime-agent#777 runs a direct tool call only after the goal turn at its $limit", async (row) => {
+		const execute = vi.fn(async () => ({ content: [fauxText("ran")], details: {} }));
+		const sessionRef: { current?: AgentSession } = {};
+		const h = await createHarness({
+			persistSession: true,
+			settings: { retry: { baseDelayMs: 1 }, compaction: { keepRecentTokens: 1 } },
+			tools: [
+				createFauxIpythonTool(sessionRef),
+				{ name: "probe", label: "Probe", description: "Probe.", parameters: Type.Object({}), execute },
+			],
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "Summary.", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		harnesses.push(h);
+		sessionRef.current = h.session;
+		const direct = () => h.session.runNestedToolCall("direct", "probe", {});
+		const duringLastTurn: Awaited<ReturnType<typeof direct>>[] = [];
+		await startConfirmedGoal(
+			h,
+			"finish the artifact",
+			row.maxTurns,
+			[
+				...(row.tokenBudget ? [] : [fauxAssistantMessage("One.")]),
+				...(row.failure ? [fauxAssistantMessage("", { stopReason: "error", errorMessage: row.failure })] : []),
+				async () => {
+					duringLastTurn.push(...(await Promise.all(row.tokenBudget ? [] : [direct()])));
+					return fauxAssistantMessage(
+						[fauxText("Last. ".repeat(row.tokenBudget ?? 1)), fauxToolCall("probe", {})],
+						{ stopReason: "toolUse" },
+					);
+				},
+			],
+			{ tokenBudget: row.tokenBudget },
+		);
+		await h.session.waitForSessionInputIdle();
+		await h.session.waitForHeadlessIdle();
+		expect(h.session.goalState).toMatchObject({ status: row.status, turnsUsed: row.tokenBudget ? 1 : 2 });
+		expect(h.getPendingResponseCount()).toBe(0);
+		expect(duringLastTurn.map(({ isError }) => isError)).toEqual(row.tokenBudget ? [] : [true]);
+		expect(execute).not.toHaveBeenCalled();
+		expect(h.eventsOfType("auto_retry_start")).toHaveLength(row.limit.endsWith("retry") ? 1 : 0);
+		expect(h.eventsOfType("compaction_end")).toHaveLength(row.limit.endsWith("compaction") ? 1 : 0);
+
+		expect(await direct()).toMatchObject({ isError: false, result: { content: [{ text: "ran" }] } });
+		expect(execute).toHaveBeenCalledOnce();
+	});
+
 	it("peterkc/prime-agent#473 does not wait for paused input when a held goal reached its limit", async () => {
 		const { h, finishChild } = await heldGoalFixture();
 		await h.session.promptAndWait("Use the last goal turn.");
