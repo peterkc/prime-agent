@@ -195,11 +195,12 @@ function spawnStandaloneWorker(
 	workerSocketPath: string,
 	token: string,
 	extraEnv: NodeJS.ProcessEnv = {},
+	entryPath = cliPath,
 ): ProcessHandle {
 	return trackProcess(
 		spawn(
 			paths.executablePath,
-			[tsxPath, cliPath, "--mode", "daemon", "--daemon-socket", workerSocketPath, "--offline"],
+			[tsxPath, entryPath, "--mode", "daemon", "--daemon-socket", workerSocketPath, "--offline"],
 			{
 				cwd: paths.agentDir,
 				env: {
@@ -255,7 +256,8 @@ function registerFixtureProcess(
 	processStartId: string | undefined,
 	role: FixtureProcessIdentity["role"],
 ): FixtureProcessIdentity | undefined {
-	if (pid === undefined) return undefined;
+	// A test that takes supervisor ownership itself records the test runner, which cleanup must never signal.
+	if (pid === undefined || pid === process.pid) return undefined;
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		throw new Error(`Invalid fixture process pid: ${String(pid)}`);
 	}
@@ -299,7 +301,7 @@ function registerFixtureOwnedProcesses(): void {
 	}
 }
 
-function registerFixtureRecord(value: unknown, role: "supervisor" | "worker", path: string): FixtureProcessIdentity {
+function registerFixtureRecord(value: unknown, role: "supervisor" | "worker", path: string): void {
 	if (!value || typeof value !== "object") {
 		throw new Error(`Invalid fixture process record: ${path}`);
 	}
@@ -313,7 +315,7 @@ function registerFixtureRecord(value: unknown, role: "supervisor" | "worker", pa
 	) {
 		throw new Error(`Invalid fixture process identity: ${path}`);
 	}
-	return registerFixtureProcess(record.pid, record.processStartId, role)!;
+	registerFixtureProcess(record.pid, record.processStartId, role);
 }
 
 function readFixtureProcessSnapshot(): Map<number, FixtureProcessSnapshot> {
@@ -588,13 +590,15 @@ function waitForExit(handle: ProcessHandle, timeoutMs = 30_000): Promise<void> {
 	});
 }
 
-async function waitForPath(path: string, timeoutMs = 30_000): Promise<void> {
+async function waitForWorkerSocket(worker: ProcessHandle, path: string, timeoutMs = 30_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (!existsSync(path) && Date.now() < deadline) {
+	while (!existsSync(path)) {
+		const { exitCode, signalCode } = worker.child;
+		if (exitCode !== null || signalCode !== null) {
+			throw new Error(`Worker exited before it opened ${path} (${signalCode ?? exitCode})\n${worker.stderr}`);
+		}
+		if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${path}\n${worker.stderr}`);
 		await delay(25);
-	}
-	if (!existsSync(path)) {
-		throw new Error(`Timed out waiting for ${path}`);
 	}
 }
 
@@ -875,6 +879,32 @@ describe("ENG-4603 worker recovery convergence", () => {
 		await terminateTrackedFixtureProcess(predecessor);
 	}, 150_000);
 
+	it("reports a worker that fails to start and leaves the test runner out of cleanup (#554)", async () => {
+		const paths = await createPaths();
+		const owner = await acquireDaemonSupervisorOwnership({
+			agentDir: paths.agentDir,
+			appVersion: "test",
+			descriptorDir: paths.descriptorDir,
+			generation: "runner-generation",
+			registryDir: paths.registryDir,
+			socketPath: paths.socketPath,
+		});
+		try {
+			expect(owner.record.pid).toBe(process.pid);
+			const missingEntry = join(paths.agentDir, "missing-entry.ts");
+			const socketPath = join(paths.agentDir, "worker.sock");
+			const worker = spawnStandaloneWorker(paths, socketPath, "eng-4603-token", {}, missingEntry);
+			await expect(waitForWorkerSocket(worker, socketPath)).rejects.toThrow(/exited before[\s\S]*missing-entry/);
+			registerFixtureOwnedProcesses();
+			expect([...fixtureProcesses.values()].map(({ pid }) => pid)).not.toContain(process.pid);
+		} finally {
+			await owner.release();
+			for (const [key, { pid }] of fixtureProcesses) {
+				if (pid === process.pid) fixtureProcesses.delete(key);
+			}
+		}
+	});
+
 	it("rejects stale commands at worker receipt and before public journal insertion", async () => {
 		if (process.platform === "win32") return;
 		const workerPaths = await createPaths();
@@ -900,7 +930,7 @@ describe("ENG-4603 worker recovery convergence", () => {
 			socketPath: workerPaths.socketPath,
 		});
 		const worker = spawnStandaloneWorker(workerPaths, workerSocketPath, token, workerEnvironment);
-		await waitForPath(workerSocketPath);
+		await waitForWorkerSocket(worker, workerSocketPath);
 		const socket = createConnection(workerSocketPath);
 		const frames = createFrameReader(socket);
 		await new Promise<void>((resolveConnect, rejectConnect) => {
