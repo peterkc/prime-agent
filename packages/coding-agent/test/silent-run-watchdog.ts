@@ -17,19 +17,23 @@ function descendantPids(root: number): number[] {
 	return found.slice(1);
 }
 
+/** Tries every process before it reports the ones it could not kill. */
 function killDescendants(): void {
+	const failures: string[] = [];
 	for (const pid of descendantPids(process.pid)) {
 		try {
 			process.kill(pid, "SIGKILL");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			if ((error as NodeJS.ErrnoException).code !== "ESRCH") failures.push(`${pid}: ${String(error)}`);
 		}
 	}
+	if (failures.length > 0) throw new Error(failures.join("; "));
 }
 
 export function createSilentRunReporter(limitMs: number, stop: () => void = killDescendants): Reporter {
 	const running = new Map<string, string>();
 	let quietTicks = 0;
+	let timer: NodeJS.Timeout | undefined;
 	const heard = () => {
 		quietTicks = 0;
 	};
@@ -46,13 +50,24 @@ export function createSilentRunReporter(limitMs: number, stop: () => void = kill
 			`\nNo test or hook event for ${limitMs / 1_000} s. Killing all test processes. Files still running:\n${[...running.values()].map((file) => `  ${file}`).join("\n")}`,
 		);
 		heard();
-		stop();
+		try {
+			stop();
+			// Vitest does not report the end of a file whose worker was killed.
+			running.clear();
+		} catch (error) {
+			console.error(
+				`Could not kill every test process, so the next try follows in ${limitMs / 1_000} s. ${String(error)}`,
+			);
+		}
 	};
 	return {
 		onInit() {
+			clearInterval(timer);
 			// test-policy: allow wall-clock-timer -- bounds a run whose workers can no longer fire their own timers
-			setInterval(tick, TICK_MS).unref();
+			timer = setInterval(tick, TICK_MS).unref();
 		},
+		// A cancelled or bailed run leaves files without an end event, and watch mode then sits idle.
+		onTestRunEnd: () => running.clear(),
 		onTestModuleQueued: started,
 		onTestModuleStart: started,
 		onTestModuleEnd(file) {
