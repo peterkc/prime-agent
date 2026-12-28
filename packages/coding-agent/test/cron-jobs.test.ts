@@ -1691,6 +1691,7 @@ describe("AgentCronScheduler", () => {
 		});
 
 		it.each([
+			["retries within 30 seconds without a timer", undefined, 30, ["a", "b"], ["completed", 1]],
 			["retries within 30 seconds", "in 1h", 30, ["a", "b"], ["completed", 1]],
 			["keeps the next job on time", "in 2m", 10, ["a", "b", "c"], ["completed", 1]],
 		] as const)(
@@ -1699,7 +1700,7 @@ describe("AgentCronScheduler", () => {
 				const { store, scheduler, broken, ran, runJob, advance, jobState } = await setup({
 					a: "in 1m",
 					b: "in 1m",
-					c: next,
+					...(next && { c: next }),
 				});
 				const slow = createDeferred<void>();
 				runJob.mockImplementation(async (job) => {
@@ -1712,6 +1713,7 @@ describe("AgentCronScheduler", () => {
 				broken.clear();
 				await advance(50);
 				expect(jobState("a")).toEqual(["completed", 1]);
+				expect(vi.getTimerCount()).toBe(next ? 1 : 0);
 				const unreadable = vi.spyOn(store, "nextActiveRunAt").mockImplementation(() => {
 					throw new Error("unreadable");
 				});

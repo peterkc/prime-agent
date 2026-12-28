@@ -73,7 +73,7 @@ export interface AgentCronSchedulerHooks {
 	beginDispatch?: (dispatch: AgentCronDispatch) => (() => void) | undefined;
 	now?: () => Date;
 	onError?: (job: AgentCronJob, error: unknown) => void;
-	/** A timer-started check failed, or a result could not be saved again; the next check is set at most RUN_DUE_RETRY_MS ahead. */
+	/** A timer-started check failed, or a result could not be saved again; a scheduler that is not stopped checks again. */
 	onRunDueError?: (error: unknown) => void;
 }
 
