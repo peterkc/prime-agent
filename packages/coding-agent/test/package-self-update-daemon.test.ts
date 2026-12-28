@@ -802,6 +802,49 @@ describe("self-update daemon restart", () => {
 		}
 	});
 
+	it.each([
+		{ choice: "accept", asked: 1, updated: true },
+		{ choice: "decline", asked: 1, updated: false },
+		{ choice: "non-tty", asked: 0, updated: false },
+		{ choice: "force", asked: 0, updated: true },
+	])("asks before the update when a run that is not listed yet may be working (#687): $choice", async (row) => {
+		let checkUnlistedWork: boolean | undefined;
+		vi.mocked(probeRunningDaemonSessions).mockImplementationOnce(async (_socketPath, options) => {
+			checkUnlistedWork = options?.checkUnlistedWork;
+			return checkUnlistedWork ? { reachable: true } : { reachable: true, activeSessions: [] };
+		});
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: row.choice !== "non-tty" });
+		const question = vi.fn((_prompt: string, answer: (value: string) => void) => {
+			mockState.calls.push("question");
+			answer(row.choice === "accept" ? "y" : "n");
+		});
+		const prompt = vi
+			.spyOn(readline, "createInterface")
+			.mockReturnValue({ question, close: vi.fn() } as unknown as readline.Interface);
+		try {
+			const force = row.choice === "force" ? ["--force"] : [];
+			await expect(handlePackageCommand(["update", "--self", ...force])).resolves.toBe(true);
+			const steps = mockState.calls.filter((call) => call === "question" || call.startsWith("spawn:npm "));
+			expect(steps).toEqual([
+				...Array(row.asked).fill("question"),
+				...(row.updated ? [expect.stringContaining("spawn:npm ")] : []),
+			]);
+			expect(process.exitCode).toBe(row.updated ? undefined : 1);
+			const shown = [...question.mock.calls, ...error.mock.calls].map(([text]) => String(text));
+			expect(shown.some((text) => text.includes("Agents may be running."))).toBe(row.choice !== "force");
+			expect(checkUnlistedWork).toBe(row.choice !== "force");
+		} finally {
+			prompt.mockRestore();
+			error.mockRestore();
+			log.mockRestore();
+			if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+			else Reflect.deleteProperty(process.stdin, "isTTY");
+		}
+	});
+
 	it("does not prepare or stop the daemon when the package update fails", async () => {
 		mockState.spawnExitCodes = [23];
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
