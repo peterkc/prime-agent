@@ -20,7 +20,7 @@ import {
 	writeSync,
 } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "path";
 import { v7 as uuidv7 } from "uuid";
 import { getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.js";
 import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file.js";
@@ -404,7 +404,9 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 
 /** Not resolve(): it drops a final "." or "..", and artifacts live beside the folder as written. */
 function absoluteSessionDir(sessionDir: string): string {
-	return !sessionDir || isAbsolute(sessionDir) ? sessionDir : `${process.cwd()}/${sessionDir}`;
+	if (!sessionDir || isAbsolute(sessionDir)) return sessionDir;
+	// resolve() also handles a Windows folder such as "C:sessions".
+	return `${resolve(dirname(sessionDir))}${sep}${basename(sessionDir)}`;
 }
 
 export function getSessionArtifactsRoot(sessionDir: string): string {

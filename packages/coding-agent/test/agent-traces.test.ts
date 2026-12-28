@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -597,23 +597,35 @@ describe("agent trace upload", () => {
 	});
 
 	it("skips the subagents of a deleted session that was started with a relative session folder (peterkc/prime-agent#778)", async () => {
-		const sessionDir = join(tempDir, "sessions");
-		const main = writeSession(tempDir, relative(process.cwd(), sessionDir), "relative");
-		const childDir = join(main.getSessionArtifactDir()!, "sub-1");
-		const child = sessionFileOf(writeSession(tempDir, childDir, "child", sessionFileOf(main)));
-		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, sessionFileOf(main)].sort());
-		rmSync(sessionFileOf(main));
-		expect(await findAgentTraceFiles(sessionDir)).toEqual([]);
+		const cwd = process.cwd();
+		try {
+			process.chdir(tempDir);
+			const sessionDir = resolve("sessions");
+			const main = writeSession(tempDir, "sessions", "relative");
+			const childDir = join(main.getSessionArtifactDir()!, "sub-1");
+			const child = sessionFileOf(writeSession(tempDir, childDir, "child", sessionFileOf(main)));
+			expect(await findAgentTraceFiles(sessionDir)).toEqual([child, sessionFileOf(main)].sort());
+			rmSync(sessionFileOf(main));
+			expect(await findAgentTraceFiles(sessionDir)).toEqual([]);
+		} finally {
+			process.chdir(cwd);
+		}
 	});
 
 	it("keeps a subagent transcript that records a relative parent path (#715)", async () => {
-		const sessionDir = join(tempDir, "sessions");
-		const parent = sessionFileOf(writeSession(tempDir, sessionDir, "relative"));
-		const childDir = join(tempDir, "session-artifacts", "relative", "sub-1");
-		const child = sessionFileOf(writeSession(tempDir, childDir, "child", relative(process.cwd(), parent)));
-		// Known limit: older versions wrote such paths. They cannot show that the session was deleted.
-		rmSync(parent);
-		expect(await findAgentTraceFiles(sessionDir)).toEqual([child]);
+		const cwd = process.cwd();
+		try {
+			process.chdir(tempDir);
+			const sessionDir = resolve("sessions");
+			const parent = sessionFileOf(writeSession(tempDir, sessionDir, "relative"));
+			const childDir = resolve("session-artifacts", "relative", "sub-1");
+			const child = sessionFileOf(writeSession(tempDir, childDir, "child", join("sessions", basename(parent))));
+			// Known limit: older versions wrote such paths. They cannot show that the session was deleted.
+			rmSync(parent);
+			expect(await findAgentTraceFiles(sessionDir)).toEqual([child]);
+		} finally {
+			process.chdir(cwd);
+		}
 	});
 
 	it("discovers and uploads saved parent and subagent traces", async () => {
