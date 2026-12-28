@@ -1,6 +1,6 @@
 import { type ChildProcess, fork, type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import {
 	existsSync,
 	globSync,
@@ -37,7 +37,14 @@ import { afterEach, beforeEach, describe, expect, it, type TestContext, vi } fro
 import * as cotal from "../../src/daemon/cotal.ts";
 import { CotalMesh } from "../../src/daemon/cotal.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
-import { type Command, type Descriptor, request, socketPath, workerLocationFrame } from "../../src/daemon/protocol.ts";
+import {
+	type Command,
+	type Descriptor,
+	request,
+	socketPath,
+	type WorkerRequest,
+	workerLocationFrame,
+} from "../../src/daemon/protocol.ts";
 import { supervise } from "../../src/daemon/supervisor.ts";
 import { WorkerTerminalRelay } from "../../src/daemon/terminal-relay.ts";
 import { loadWorkerResources, openHostedSession } from "../../src/daemon/worker.ts";
@@ -46,6 +53,9 @@ import { BASH_ACTIVITY_DISPLAY_MIME, isRecord } from "../../src/kernel/shared.ts
 import { isProcessAlive } from "../../src/utils/child-process.ts";
 import { runCli, writeLocalModel } from "./fixtures.ts";
 import { nextWireWindow, wire, wirePaint } from "./wire.ts";
+
+// test-policy: allow explicit-test-timeout -- Bounds hung real-process tests and hooks; readiness and exit are awaited as events.
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
 type Root = Descriptor & { workerPid: number };
 
@@ -104,7 +114,7 @@ async function localModel(agent: string) {
 	};
 }
 
-function fixture() {
+function fixture(signal: AbortSignal) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pd-")));
 	const agent = join(dir, "a");
 	mkdirSync(agent);
@@ -147,7 +157,7 @@ function fixture() {
 		trace.push(callTrace);
 		const start = performance.now();
 		try {
-			return (await runCli(args, { cwd: dir, env, timeout: 30000 })).trim();
+			return (await runCli(args, { cwd: dir, env, signal })).trim();
 		} finally {
 			callTrace.ms = Math.round(performance.now() - start);
 		}
@@ -192,6 +202,7 @@ function fixture() {
 		run,
 		start,
 		launchSupervisor,
+		worker,
 		async startModel() {
 			model = await localModel(agent);
 			return model;
@@ -217,13 +228,77 @@ function fixture() {
 }
 
 let f: ReturnType<typeof fixture>;
-beforeEach(() => {
-	f = fixture();
+beforeEach(({ signal }) => {
+	f = fixture(signal);
 });
 afterEach(async ({ task }) => {
 	if (task.result?.state === "fail") f.reportFailure();
 	await f.clean();
 });
+
+it.for([
+	{ outcome: "close", model: "local/echo" },
+	{ outcome: "open refusal", model: "missing-provider-4a80993e/no-such-model-4a80993e" },
+])(
+	"#682: worker with a live handle exits without a signal after $outcome",
+	async ({ outcome, model }, { onTestFinished, signal }) => {
+		writeLocalModel(f.agent, "http://127.0.0.1", [{ id: "echo" }], {
+			agentMessageTransport: "native",
+			cacheWarming: "off",
+		});
+		const marker = join(f.dir, "listening");
+		const extensions = join(f.agent, "extensions");
+		mkdirSync(extensions);
+		writeFileSync(
+			join(extensions, "keep-alive.ts"),
+			`import { once } from "node:events";
+import { writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+export default async function () {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  writeFileSync(${JSON.stringify(marker)}, "listening");
+}
+`,
+		);
+		const child = f.worker();
+		const exited = once(child, "exit").catch((error: unknown) => ({ error }));
+		onTestFinished(async () => {
+			if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+			await exited;
+		});
+		const messages = on(child, "message", { close: ["disconnect", "exit"], signal });
+		async function exchange(frame: WorkerRequest) {
+			child.send(frame);
+			const next = await messages.next();
+			if (next.done) throw new Error(`Worker disconnected or exited before replying to ${frame.id}`);
+			return next.value[0];
+		}
+		const opened = await exchange({
+			id: "open",
+			command: {
+				type: "open",
+				mode: "create",
+				descriptor: { activeSessionId: randomUUID(), cwd: f.dir, sessionPath: join(f.dir, "session.jsonl"), model },
+				locations: resolveLocations(),
+				sessionSetting: null,
+			},
+		});
+		expect(readFileSync(marker, "utf8")).toBe("listening");
+		if (outcome === "close") {
+			expect(opened).toMatchObject({ id: "open", success: true, data: { opened: true } });
+			expect(await exchange({ id: "close", command: { type: "close" } })).toEqual({
+				id: "close",
+				success: true,
+				data: { closed: true },
+			});
+		} else {
+			expect(opened).toMatchObject({ id: "open", success: false, code: "unknown_model" });
+		}
+		child.disconnect();
+		expect(await exited).toEqual([0, null]);
+	},
+);
 
 function pythonCell(code: string) {
 	return fauxAssistantMessage(fauxToolCall("ipython", { code }), { stopReason: "toolUse" });
@@ -2277,23 +2352,16 @@ describe("supervisor process", () => {
 		original = await f.launchSupervisor();
 	});
 
-	describe("a second start with a live owner", () => {
-		let start: PromiseSettledResult<string>;
-		beforeEach(async () => {
-			// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
-			[start] = await Promise.allSettled([f.run("daemon", "start")]);
+	it("propagates a startup refusal from supervisor IPC to the CLI", async () => {
+		await expect(f.run("daemon", "start")).rejects.toMatchObject({
+			code: 1,
+			stderr: "ELOCKED: Error: Supervisor already running\n",
 		});
-		it("propagates a startup refusal from supervisor IPC to the CLI", async () => {
-			expect(start).toMatchObject({
-				status: "rejected",
-				reason: { code: 1, stderr: "ELOCKED: Error: Supervisor already running\n" },
-			});
-			expect(await request({ type: "list" })).toEqual({
-				pid: original.child.pid,
-				name: "default",
-				socket: f.path,
-				sessions: [],
-			});
+		expect(await request({ type: "list" })).toEqual({
+			pid: original.child.pid,
+			name: "default",
+			socket: f.path,
+			sessions: [],
 		});
 	});
 
@@ -2436,20 +2504,13 @@ process.disconnect();`,
 });
 
 describe.each(["before", "after"])("--agent-dir %s the daemon command", (order) => {
-	let dir: string;
-	let start: PromiseSettledResult<string>;
-	beforeEach(async () => {
-		dir = join(f.dir, "alternate");
+	it(`uses --agent-dir ${order} the daemon command without moving its socket`, async () => {
+		const dir = join(f.dir, "alternate");
 		mkdirSync(dir);
 		writeFileSync(join(dir, "settings.json"), '{"agentMessageTransport":"native"}');
 		const args =
 			order === "before" ? ["--agent-dir", dir, "daemon", "start"] : ["daemon", "start", "--agent-dir", dir];
-		// Use the hook for cold starts under load: the body allows 5 s, and the hook still fails after 10 s.
-		[start] = await Promise.allSettled([f.run(...args)]);
-	});
-	it(`uses --agent-dir ${order} the daemon command without moving its socket`, async () => {
-		if (start.status === "rejected") throw start.reason;
-		const { pid } = JSON.parse(start.value);
+		const { pid } = JSON.parse(await f.run(...args));
 		expect(statSync(f.path).isSocket()).toBe(true);
 		expect(existsSync(join(dir, "daemon"))).toBe(false);
 		expect(await request({ type: "list", status: true })).toEqual({
