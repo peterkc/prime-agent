@@ -7,6 +7,7 @@ import { PRIME_AGENT_META_NAMESPACE } from "../../src/modes/acp/acp-meta.js";
 import { runAcpModeWithConnection } from "../../src/modes/acp/index.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { createHarness } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 /** Minimal AgentSessionRuntime host over a real faux-backed AgentSession. */
 function runtimeHostFor(session: unknown): AgentSessionRuntime {
@@ -30,14 +31,17 @@ interface ClientHarness {
 	close: () => void;
 }
 
+/** `settling` resolves once the agent waits for the turn's terminal state; from then on it queues the next prompt. */
 function injectWorkAfterHeadlessCompletion(
 	connection: InProcessAgentConnection,
 	session: AgentSession,
 	text: string,
-): () => boolean {
+): { injected: () => boolean; settling: Promise<void> } {
 	const waitForHeadlessCompletion = connection.waitForHeadlessCompletion.bind(connection);
+	const settling = createDeferred();
 	let injected = false;
 	connection.waitForHeadlessCompletion = async (options) => {
+		if (options?.waitForRlmQuiescence) settling.resolve();
 		const status = await waitForHeadlessCompletion(options);
 		if (!options?.waitForRlmQuiescence && !injected) {
 			injected = true;
@@ -50,7 +54,7 @@ function injectWorkAfterHeadlessCompletion(
 		}
 		return status;
 	};
-	return () => injected;
+	return { injected: () => injected, settling: settling.promise };
 }
 
 interface ClientHarnessOptions {
@@ -365,7 +369,7 @@ describe("ACP mode end to end", () => {
 			fauxAssistantMessage("turn two done"),
 		]);
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
-		const injected = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
+		const { injected, settling } = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
 		const { client, updates } = connectAcpClient(connection);
 		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
 		const session = await client.request("session/new", { cwd: harness.tempDir, mcpServers: [] });
@@ -379,7 +383,8 @@ describe("ACP mode end to end", () => {
 			.finally(() => {
 				firstSettled = true;
 			});
-		await vi.waitFor(() => expect(injected()).toBe(true));
+		await Promise.race([settling, first]);
+		expect(injected()).toBe(true);
 		expect(firstSettled).toBe(false);
 		expect(harness.session.isStreaming).toBe(true);
 
@@ -422,7 +427,7 @@ describe("ACP mode end to end", () => {
 		});
 		harness.setResponses([fauxAssistantMessage("turn one done"), () => injectedHeld]);
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
-		const injected = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
+		const { injected } = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
 		const { client } = connectAcpClient(connection);
 		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
 		const session = await client.request("session/new", { cwd: harness.tempDir, mcpServers: [] });
@@ -448,7 +453,7 @@ describe("ACP mode end to end", () => {
 		});
 		harness.setResponses([fauxAssistantMessage("turn one done"), () => injectedHeld]);
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
-		const injected = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
+		const { injected } = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
 		const { client } = connectAcpClient(connection);
 		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
 		const session = await client.request("session/new", { cwd: harness.tempDir, mcpServers: [] });
@@ -487,7 +492,7 @@ describe("ACP mode end to end", () => {
 			fauxAssistantMessage("queued turn done"),
 		]);
 		const connection = new InProcessAgentConnection(runtimeHostFor(harness.session));
-		injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
+		const { settling } = injectWorkAfterHeadlessCompletion(connection, harness.session, "injected work");
 		const { client } = connectAcpClient(connection);
 		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
 		const session = await client.request("session/new", { cwd: harness.tempDir, mcpServers: [] });
@@ -495,7 +500,7 @@ describe("ACP mode end to end", () => {
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "First turn" }],
 		});
-		await vi.waitFor(() => expect(harness.session.isStreaming).toBe(true));
+		await Promise.race([settling, first]);
 
 		const queued = client.request("session/prompt", {
 			sessionId: session.sessionId,
@@ -622,6 +627,7 @@ describe("ACP mode end to end", () => {
 			releaseBarrier = resolve;
 		});
 		let roster = [{ ...child, status: "done" }];
+		const settling = createDeferred();
 		let promptCalls = 0;
 		let connection: any;
 		connection = fakeAcpConnection({
@@ -632,7 +638,9 @@ describe("ACP mode end to end", () => {
 				if (promptCalls === 1) connection.emitChild(child);
 			},
 			onWaitForHeadlessCompletion: async (options) => {
-				if (options?.waitForRlmQuiescence) await barrier;
+				if (!options?.waitForRlmQuiescence) return;
+				settling.resolve();
+				await barrier;
 			},
 		});
 		const { client, updates, close } = connectAcpClient(connection);
@@ -647,17 +655,15 @@ describe("ACP mode end to end", () => {
 			.finally(() => {
 				firstSettled = true;
 			});
-		await vi.waitFor(() => expect(promptCalls).toBe(1));
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(firstSettled).toBe(false);
-
-		let metadata = updates.map((item) => item.update?._meta?.[PRIME_AGENT_META_NAMESPACE]).filter(Boolean);
-		expect(metadata.filter((item) => item.phase === "terminalQuiescence")).toHaveLength(0);
+		await Promise.race([settling.promise, firstPrompt]);
 		const nextPrompt = client.request("session/prompt", {
 			sessionId: session.sessionId,
 			prompt: [{ type: "text", text: "wait for the child" }],
 		});
 		await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(firstSettled).toBe(false);
+		let metadata = updates.map((item) => item.update?._meta?.[PRIME_AGENT_META_NAMESPACE]).filter(Boolean);
+		expect(metadata.filter((item) => item.phase === "terminalQuiescence")).toHaveLength(0);
 		expect(promptCalls).toBe(1);
 
 		roster = [{ ...child, status: "done" }];
