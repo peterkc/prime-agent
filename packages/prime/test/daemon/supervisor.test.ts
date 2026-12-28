@@ -498,11 +498,47 @@ async function openDiscardFixture(options = {}, receive?: Receive, source?: "sav
 	};
 }
 
-it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft decision (%s)", async (state) => {
+it("AC-58: a second attach cannot displace a marked draft's answering window", async () => {
+	const fixture = await openDiscardFixture();
+	const { window, child, binding } = fixture;
+	const contender = await wire(socketPath());
+	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [{ sessionPath }] = JSON.parse(beforeRoster);
+		const before = readFileSync(sessionPath, "utf8");
+		contender.send(
+			"attach",
+			{ type: "attach", activeSessionId: binding.activeSessionId, window: true },
+			["attach"],
+			workerLocationFrame(resolveLocations()),
+		);
+		expect(await contender.read()).toMatchObject({ id: "attach", success: false, code: "session_already_active" });
+		expect(await moveFrom(child, binding.bindingId, "bound", { type: "switch", targetId: "absent" })).toMatchObject({
+			success: false,
+			error: expect.stringContaining("absent"),
+		});
+		expect(fixture.retiring).toBe(false);
+		expect(readFileSync(sessionPath, "utf8")).toBe(before);
+		expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
+	} finally {
+		fixture.retireReply(false);
+		contender.close();
+		window.close();
+	}
+});
+
+it.each([
+	["AC-133", "used"],
+	["AC-132", "unused"],
+	["AC-133", "exited"],
+])("%s: an attach waits for the draft decision (%s)", async (_id, state) => {
 	const fixture = await openDiscardFixture();
 	const { window, binding, child, retireReply } = fixture;
 	const contender = await wire(socketPath());
 	try {
+		const beforeRoster = readFileSync(roster(), "utf8");
+		const [{ sessionPath }] = JSON.parse(beforeRoster);
+		const before = readFileSync(sessionPath, "utf8");
 		child.emit("message", { type: "terminal_closed", bindingId: binding.bindingId });
 		expect(await window.read()).toMatchObject({ type: "terminal_closed", bindingId: binding.bindingId });
 		expect(fixture.retiring).toBe(true);
@@ -526,6 +562,11 @@ it.each(["used", "unused", "exited"])("AC-58: an attach waits for the draft deci
 				child.emit("message", { type: "terminal_closed", bindingId: next.bindingId });
 				expect(await contender.read()).toMatchObject({ type: "terminal_closed", bindingId: next.bindingId });
 				expect(fixture.retiring).toBe(false);
+				expect(await request({ type: "list" })).toMatchObject({
+					sessions: [{ activeSessionId: binding.activeSessionId, sessionPath }],
+				});
+				expect(readFileSync(sessionPath, "utf8")).toBe(before);
+				expect(readFileSync(roster(), "utf8")).toBe(beforeRoster);
 			}
 		}
 	} finally {
