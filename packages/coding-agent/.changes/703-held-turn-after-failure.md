@@ -1,0 +1,1 @@
+- Fixed a held autonomous turn starting after a failed or cancelled context-overflow recovery ([#703](https://github.com/peterkc/prime-agent/issues/703)) or a cancelled retry ([#751](https://github.com/peterkc/prime-agent/issues/751)), also when it was already queued ([#757](https://github.com/peterkc/prime-agent/issues/757)).

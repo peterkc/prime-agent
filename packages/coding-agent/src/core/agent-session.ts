@@ -1016,6 +1016,10 @@ function isGoalContextMessage(message: AgentMessage): boolean {
 	return message.role === "custom" && message.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
 
+function isFailedTurn(message: AssistantMessage | undefined): boolean {
+	return message?.stopReason === "error" || message?.stopReason === "aborted";
+}
+
 function isQueuedGoalContextTurn(action: QueuedSessionAction): boolean {
 	return action.payload.kind === "turn" && action.payload.customMessage?.customType === GOAL_CONTEXT_CUSTOM_TYPE;
 }
@@ -1940,6 +1944,7 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
+	private _heldAutonomousTurns = new WeakSet<AgentMessage>();
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3437,7 +3442,9 @@ export class AgentSession {
 					return;
 				}
 				addAutonomousContinuation(this._autonomousState);
-				this._admitOwedAutonomousContinuation(createAutonomousContinuationMessage(this._autonomousState));
+				const message = createAutonomousContinuationMessage(this._autonomousState);
+				this._heldAutonomousTurns.add(message);
+				this._admitOwedAutonomousContinuation(message);
 				return;
 			}
 			// Configured quality gates decide whether the run is already done.
@@ -3475,6 +3482,7 @@ export class AgentSession {
 				(decision.reason === "gate_failed"
 					? createAutonomousGateFailureContinuationMessage(this._autonomousState)
 					: undefined) ?? createAutonomousContinuationMessage(this._autonomousState);
+			this._heldAutonomousTurns.add(message);
 			this._admitOwedAutonomousContinuation(message);
 		} catch (error) {
 			// Admission can race a new pause; roll back so the retry re-counts.
@@ -3482,6 +3490,20 @@ export class AgentSession {
 			// The gate decided to continue. A new hold lets a wait try again after the pause.
 			if (error instanceof SessionInputAdmissionPausedError) this._continuationHoldEpoch++;
 		}
+	}
+
+	/** Whether the last saved turn failed for good. A scheduled recovery excuses only the overflow that it compacted. */
+	private _lastSavedTurnFailed(): boolean {
+		const branch = this.sessionManager.getBranch();
+		let compacted = false;
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index]!;
+			if (entry.type === "compaction") compacted = true;
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const recovering = compacted && this._postCompactionContinuationScheduled && isContextOverflow(entry.message);
+			return isFailedTurn(entry.message) && !recovering;
+		}
+		return false;
 	}
 
 	/** Admit an already-built owed continuation behind pending notices. */
@@ -8266,6 +8288,20 @@ export class AgentSession {
 				}
 				const first = preselected ?? this._actionStore.selectFirst();
 				if (!first) return;
+				// The last turn is settled here. A held turn is not owed after a failure. The saved branch keeps a failed
+				// turn that a recovery or a retry removed from the context.
+				if (
+					first.payload.kind === "turn" &&
+					this._heldAutonomousTurns.has(primaryDeliveryRecord(first).message) &&
+					this._lastSavedTurnFailed()
+				) {
+					this._cancelSessionActions(
+						(action) => action === first,
+						new Error("Held autonomous turn was dropped after a failed turn."),
+					);
+					this._emitQueueUpdate();
+					continue;
+				}
 				if (first.payload.kind === "session_command") {
 					await this._executeSelectedSessionCommand(first, epoch);
 					return;
@@ -9192,6 +9228,8 @@ export class AgentSession {
 			item.payload.prepared = undefined;
 			for (const record of item.payload.records) {
 				if (record.role === "primary" && record.message.role === "user") {
+					// The user owns the text now.
+					this._heldAutonomousTurns.delete(record.message);
 					record.message.content = item.payload.content?.map((block) => ({ ...block })) ?? mutation.text;
 				}
 			}
