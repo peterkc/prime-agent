@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
+import { silentRunWatchdog } from "./test/silent-run-watchdog.js";
 
 const aiSrcIndex = fileURLToPath(new URL("../ai/src/index.ts", import.meta.url));
 const aiSrcOAuth = fileURLToPath(new URL("../ai/src/oauth.ts", import.meta.url));
@@ -8,6 +9,8 @@ const agentSrcIndex = fileURLToPath(new URL("../agent/src/index.ts", import.meta
 const tuiSrcIndex = fileURLToPath(new URL("../tui/src/index.ts", import.meta.url));
 
 export default defineConfig({
+	// Longer than the longest single test timeout in this package (320 s, compiled-artifact.test.ts).
+	plugins: [silentRunWatchdog(7 * 60_000)],
 	test: {
 		globals: true,
 		environment: "node",
