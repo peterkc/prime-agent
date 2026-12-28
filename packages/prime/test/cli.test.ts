@@ -130,9 +130,9 @@ afterEach(async () => {
 	}
 });
 
-/** Linux resets the connection when a client exits with unread bytes. Any other error still fails the run. */
-function allowReset(error: NodeJS.ErrnoException) {
-	if (error.code !== "ECONNRESET") throw error;
+/** A client that is gone resets the connection or breaks a late write. Any other error still fails the run. */
+function allowClientGone(error: NodeJS.ErrnoException) {
+	if (error.code !== "ECONNRESET" && error.code !== "EPIPE") throw error;
 }
 
 it("refuses an oversized launch frame before writing a command", async () => {
@@ -141,7 +141,7 @@ it("refuses an oversized launch frame before writing a command", async () => {
 	const incoming: string[] = [];
 	const server = net.createServer((socket) => {
 		sockets.add(socket);
-		socket.on("error", allowReset);
+		socket.on("error", allowClientGone);
 		socket.once("close", () => sockets.delete(socket));
 		socket.setEncoding("utf8");
 		socket.on("data", (data: string) => incoming.push(data));
@@ -1845,9 +1845,10 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 				socket.write(
 					`${JSON.stringify(scenario === "old" ? { ...hello, capabilities: hello.capabilities.filter((value) => value !== "launch") } : hello)}\n`,
 				);
+				// Until it closes, readline also emits the socket's errors on the interface.
+				socket.on("error", allowClientGone);
 				const lines = createInterface({ input: socket });
-				// readline takes the socket's errors and emits them on the interface.
-				lines.on("error", allowReset);
+				lines.on("error", allowClientGone);
 				lines.on("line", (line) => {
 					const frame = JSON.parse(line);
 					if (frame.type === "command") {
