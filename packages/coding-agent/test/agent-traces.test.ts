@@ -599,6 +599,9 @@ describe("agent trace upload", () => {
 		const childDir = join(tempDir, "session-artifacts", "relative", "sub-1");
 		const child = sessionFileOf(writeSession(tempDir, childDir, "child", parent));
 		expect(await findAgentTraceFiles(sessionDir)).toEqual([child, resolve(parent)].sort());
+		// Known limit: a relative path cannot show that the session was deleted.
+		rmSync(parent);
+		expect(await findAgentTraceFiles(sessionDir)).toEqual([child]);
 	});
 
 	it("discovers and uploads saved parent and subagent traces", async () => {

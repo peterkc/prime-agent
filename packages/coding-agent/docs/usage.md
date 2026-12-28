@@ -46,7 +46,7 @@ Type `/` in the editor to open command completion. Extensions can register custo
 | `/new` | Start a new session |
 | `/name <name>` | Set session display name |
 | `/session` | Show session file, ID, and message counts |
-| `/traces [status\|on\|off\|preview\|upload-current\|upload-all\|login]` | Preview, upload, or manage opt-in trace sharing. `upload-all` skips a subagent when the transcript of a session above it is gone |
+| `/traces [status\|on\|off\|preview\|upload-current\|upload-all\|login]` | Preview, upload, or manage opt-in trace sharing. `upload-all` skips subagents left over from a deleted session when their recorded parent path shows it; some leftovers can still be included |
 | `/usage`, `/context` | Show the parent and subagent context, token, and cost breakdown |
 | `/speed [on\|off]` | Toggle footer readout of model output tok/sec (latest response and session average) |
 | `/tree` | Jump to any point in the session and continue from there |
