@@ -1,0 +1,1 @@
+- Fixed `/traces upload-all` finding subagent transcripts of a session whose delete had stopped before its folder was removed. It now skips a subagent when its recorded parent path shows that a session above it is gone. Some leftovers can still be included, for example when no parent path or a relative one is recorded ([#715](https://github.com/peterkc/prime-agent/issues/715)).
