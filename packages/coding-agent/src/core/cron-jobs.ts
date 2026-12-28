@@ -918,7 +918,10 @@ export class AgentCronJobStore {
 		}
 		const identity = statJobsFileIdentity(path);
 		if (identity && written && isSameJobsFileIdentity(written, identity)) {
-			this.stateSnapshots.set(path, { identity, state: deepFreezeJobsState(roundTripJobsState(state)) });
+			this.stateSnapshots.set(path, {
+				identity,
+				state: deepFreezeJobsState(withScheduleErrors(roundTripJobsState(state))),
+			});
 		} else {
 			this.stateSnapshots.delete(path);
 		}
@@ -1913,19 +1916,25 @@ function readJobsState(path: string): CronJobsState {
 	}
 	const parsed = JSON.parse(readFileSync(path, "utf-8")) as CronJobsFile;
 	const dispatches = Array.isArray(parsed.dispatches) ? parsed.dispatches.filter(isAgentCronDispatchRecord) : [];
-	const running = new Set(dispatches.map(({ jobId }) => jobId));
 	const jobs = Array.isArray(parsed.jobs) ? parsed.jobs.filter(isAgentCronJob) : [];
-	// A running one-time job has no next time either.
-	return { jobs: jobs.map((job) => (running.has(job.id) ? job : withCheckedNextRunAt(job))), dispatches };
+	return withScheduleErrors({ jobs, dispatches });
 }
 
-/** An active job without a usable next time never runs, so it must show an error. */
-function withCheckedNextRunAt(job: AgentCronJob): AgentCronJob {
-	if (job.status !== "active" || (typeof job.nextRunAt === "string" && Number.isFinite(Date.parse(job.nextRunAt)))) {
-		return job;
-	}
-	const known = job.nextRunAt === undefined ? job.lastError : undefined;
-	return { ...withoutNextRunAt(job), lastError: known ?? "Missing or invalid next run time" };
+/** An active job without a usable next time never runs, so its error says why. A running job may have no next time. */
+function withScheduleErrors(state: CronJobsState): CronJobsState {
+	const running = new Set(state.dispatches.map(({ jobId }) => jobId));
+	const jobs = state.jobs.map((job) => {
+		if (job.status !== "active" || running.has(job.id)) return job;
+		if (typeof job.nextRunAt === "string" && Number.isFinite(Date.parse(job.nextRunAt))) return job;
+		let lastError = "Missing or invalid next run time";
+		try {
+			nextRunAtForSchedule(job.schedule, new Date());
+		} catch (error) {
+			lastError = errorMessage(error);
+		}
+		return { ...withoutNextRunAt(job), lastError };
+	});
+	return { ...state, jobs };
 }
 
 function createJobsFolder(path: string): void {
@@ -1993,13 +2002,7 @@ function recordDispatchResultInState(
 			...job,
 			status: job.schedule.kind === "once" ? ("completed" as const) : job.status,
 			lastRunAt: now.toISOString(),
-			// Without a next time, the last error says why a repeating job stopped.
-			lastError:
-				result.error !== undefined
-					? errorMessage(result.error)
-					: job.schedule.kind !== "once" && job.nextRunAt === undefined
-						? job.lastError
-						: undefined,
+			lastError: result.error === undefined ? undefined : errorMessage(result.error),
 			runCount: job.runCount + 1,
 			updatedAt: now.toISOString(),
 		};
@@ -2021,8 +2024,9 @@ function advanceSchedule(job: AgentCronJob, after: Date): AgentCronJob {
 	try {
 		const nextRunAt = nextRunAtForSchedule(job.schedule, after)?.toISOString();
 		return nextRunAt ? { ...job, nextRunAt } : withoutNextRunAt(job);
-	} catch (error) {
-		return { ...withoutNextRunAt(job), lastError: errorMessage(error) };
+	} catch {
+		// withScheduleErrors shows the reason.
+		return withoutNextRunAt(job);
 	}
 }
 

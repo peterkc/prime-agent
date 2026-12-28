@@ -1442,7 +1442,9 @@ describe("AgentCronScheduler", () => {
 			const bad = await created.createHeartbeat({ ...input, scheduleText: "every 10s", prompt: "bad" });
 			const good = await created.create({ ...input, scheduleText: "*/5 * * * *", prompt: "good" });
 			const saved = JSON.parse(readFileSync(storePath, "utf8"));
-			saved.jobs = saved.jobs.map((job: AgentCronJob) => (job.id === bad.id ? { ...job, nextRunAt } : job));
+			saved.jobs = saved.jobs.map((job: AgentCronJob) =>
+				job.id === bad.id ? { ...job, nextRunAt, lastError: "An older failed run" } : job,
+			);
 			writeFileSync(storePath, JSON.stringify(saved));
 
 			const store = new AgentCronJobStore(storePath);
