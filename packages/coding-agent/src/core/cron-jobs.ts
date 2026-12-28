@@ -1941,10 +1941,10 @@ function withScheduleErrors(state: CronJobsState): CronJobsState {
 		} catch (error) {
 			lastError = errorMessage(error);
 		}
-		// Keep the error of the last run. A state that is read and written again already has both.
-		const runError = typeof job.lastError === "string" ? job.lastError : "";
-		if (runError.startsWith(lastError)) lastError = runError;
-		else if (runError) lastError += `. Last run: ${runError}`;
+		// Keep the earlier error. A state that is read and written again already has both.
+		const earlier = typeof job.lastError === "string" ? job.lastError : "";
+		if (earlier.startsWith(lastError)) lastError = earlier;
+		else if (earlier) lastError += `. Earlier error: ${earlier}`;
 		return { ...withoutNextRunAt(job), lastError };
 	});
 	return { ...state, jobs };

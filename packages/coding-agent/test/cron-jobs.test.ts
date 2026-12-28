@@ -1433,9 +1433,9 @@ describe("AgentCronScheduler", () => {
 	});
 
 	it.each([
-		["missing", undefined, "An older failed run", ". Last run: An older failed run"],
-		["invalid", "not a date", "An older failed run", ". Last run: An older failed run"],
-		["null", null, "An older failed run", ". Last run: An older failed run"],
+		["missing", undefined, "An older failed run", ". Earlier error: An older failed run"],
+		["invalid", "not a date", "An older failed run", ". Earlier error: An older failed run"],
+		["null", null, "An older failed run", ". Earlier error: An older failed run"],
 		["missing (damaged error)", undefined, 42, ""],
 	])(
 		"peterkc/prime-agent#281 a job with a %s stored next time shows an error and others run",
@@ -1497,7 +1497,7 @@ describe("AgentCronScheduler", () => {
 		await store.create({ ...input, scheduleText: "@hourly", prompt: "one" });
 		await new AgentCronJobStore(storePath).create({ ...input, scheduleText: "@hourly", prompt: "two" });
 
-		const lastError = `Invalid cron step: 10/15. Last run: ${runError}`;
+		const lastError = `Invalid cron step: 10/15. Earlier error: ${runError}`;
 		expect(store.list().find((job) => job.id === bad.id)).toMatchObject({ lastError });
 		const saved = JSON.parse(readFileSync(storePath, "utf8")).jobs as AgentCronJob[];
 		expect(saved.find((job) => job.id === bad.id)).toMatchObject({ lastError });
