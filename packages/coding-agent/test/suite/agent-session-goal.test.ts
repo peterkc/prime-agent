@@ -1181,22 +1181,23 @@ describe("AgentSession goals", () => {
 	});
 
 	it.each([
-		{ limit: "turn cap", maxTurns: 2, tokenBudget: undefined, status: "limit_reached", turnsUsed: 2 },
-		{ limit: "token cap", maxTurns: 5, tokenBudget: 10_000, status: "budget_limited", turnsUsed: 1 },
+		{ limit: "turn cap", maxTurns: 2, tokenBudget: undefined, status: "limit_reached", answers: 2 },
+		{ limit: "token cap", maxTurns: 5, tokenBudget: 10_000, status: "budget_limited", answers: 1 },
 	])("peterkc/prime-agent#696 stops a goal in a subagent at its $limit", async (row) => {
 		const h = await createHarness({ persistSession: true, rlmDepth: 1 });
 		harnesses.push(h);
+		const replies = ["One. ".repeat(row.tokenBudget ?? 1), "Two.", "Three."];
 		await startConfirmedGoal(
 			h,
 			"finish the artifact",
 			row.maxTurns,
-			["One. ".repeat(row.tokenBudget ?? 1), "Two.", "Three."].map((text) => fauxAssistantMessage(text)),
+			replies.map((text) => fauxAssistantMessage(text)),
 			{ tokenBudget: row.tokenBudget },
 		);
 		await h.session.waitForIdle();
-		expect(h.session.goalState).toMatchObject({ status: row.status, turnsUsed: row.turnsUsed });
-		expect(restoreGoalState(readSavedSessionBranch(h.session.sessionFile!)).turnsUsed).toBe(row.turnsUsed);
-		expect(visibleAssistantTexts(h)).not.toContain("Three.");
+		expect(h.session.goalState).toMatchObject({ status: row.status, turnsUsed: row.answers });
+		expect(restoreGoalState(readSavedSessionBranch(h.session.sessionFile!)).turnsUsed).toBe(row.answers);
+		expect(visibleAssistantTexts(h)).toEqual(replies.slice(0, row.answers));
 	});
 
 	it("peterkc/prime-agent#473 does not wait for paused input when a held goal reached its limit", async () => {
