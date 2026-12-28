@@ -1944,11 +1944,7 @@ export class AgentSession {
 	// settlement sites never double-fire the resume.
 	private _autonomousContinuationResumeTask: Promise<void> | undefined = undefined;
 	private _autonomousContinuationResumeEpoch = 0;
-	/** Held turns, each with its budget and the counts from before it. */
-	private _heldAutonomousTurns = new WeakMap<
-		AgentMessage,
-		{ budgetStart: number | undefined; before: AutonomousRuntimeSnapshot }
-	>();
+	private _heldAutonomousTurns = new WeakSet<AgentMessage>();
 	// Monotonic count of admitted RLM child terminal notices; differencing
 	// against the arrival epoch separates sibling notices (benign for the
 	// owed continuation) from user-driven admissions.
@@ -3460,10 +3456,7 @@ export class AgentSession {
 				beforeCounting = this._snapshotAutonomousRuntimeState();
 				addAutonomousContinuation(this._autonomousState);
 				const message = createAutonomousContinuationMessage(this._autonomousState);
-				this._heldAutonomousTurns.set(message, {
-					budgetStart: this._autonomousState.startedAt,
-					before: beforeCounting,
-				});
+				this._heldAutonomousTurns.add(message);
 				this._admitOwedAutonomousContinuation(message);
 				return;
 			}
@@ -3472,6 +3465,7 @@ export class AgentSession {
 			// drop never spends a continuation or clobbers a user reset. The gate
 			// counts its attempt on a copy; everything else is read live.
 			const { gateAttempts, lastGateFailure, lastGateFailureSnapshot } = this._autonomousState;
+			const attemptsBefore = JSON.stringify(gateAttempts);
 			const gateState: AutonomousRuntimeState = Object.assign(Object.create(this._autonomousState), {
 				gateAttempts: { ...gateAttempts },
 				lastGateFailure,
@@ -3502,8 +3496,8 @@ export class AgentSession {
 				this._clearAutonomousContinuationAwait();
 				return;
 			}
-			// The budget was reset during the gate, so the hold gets a new decision.
-			if (this._autonomousState.gateAttempts !== gateAttempts) {
+			// The budget was reset or another gate run counted during the gate, so the hold gets a new decision.
+			if (this._autonomousState.gateAttempts !== gateAttempts || JSON.stringify(gateAttempts) !== attemptsBefore) {
 				this._continuationHoldEpoch++;
 				return;
 			}
@@ -3522,10 +3516,7 @@ export class AgentSession {
 				(decision.reason === "gate_failed"
 					? createAutonomousGateFailureContinuationMessage(this._autonomousState)
 					: undefined) ?? createAutonomousContinuationMessage(this._autonomousState);
-			this._heldAutonomousTurns.set(message, {
-				budgetStart: this._autonomousState.startedAt,
-				before: beforeCounting,
-			});
+			this._heldAutonomousTurns.add(message);
 			this._admitOwedAutonomousContinuation(message);
 		} catch (error) {
 			// Admission can race a new pause; roll back so the retry re-counts.
@@ -3535,11 +3526,13 @@ export class AgentSession {
 		}
 	}
 
+	/** Whether the last saved turn failed for good. A scheduled recovery covers only failures before its compaction. */
 	private _lastSavedTurnFailed(): boolean {
-		const messages = this.sessionManager
-			.getBranch()
-			.flatMap((entry) => (entry.type === "message" ? [entry.message] : []));
-		return isFailedTurn(this._findLastAssistantInMessages(messages));
+		for (const entry of this.sessionManager.getBranch().reverse()) {
+			if (entry.type === "compaction" && this._postCompactionContinuationScheduled) return false;
+			if (entry.type === "message" && entry.message.role === "assistant") return isFailedTurn(entry.message);
+		}
+		return false;
 	}
 
 	/** Admit an already-built owed continuation behind pending notices. */
@@ -8322,30 +8315,22 @@ export class AgentSession {
 						continue;
 					}
 				}
-				// The last turn is settled here, unless its recovery is still scheduled. A held turn is not owed after a
-				// failure. The saved branch keeps a failed turn that a recovery or a retry removed from the context.
-				if (!this._postCompactionContinuationScheduled) {
-					const cancelled = this._cancelSessionActions(
-						(action) =>
-							action.payload.kind === "turn" &&
-							this._heldAutonomousTurns.has(primaryDeliveryRecord(action).message) &&
-							this._lastSavedTurnFailed(),
-						new Error("Held autonomous turn was dropped after a failed turn."),
-					);
-					for (const action of cancelled.reverse()) {
-						const held = this._heldAutonomousTurns.get(primaryDeliveryRecord(action).message);
-						// A budget reset has already cleared the counts of an older turn.
-						if (!held || held.budgetStart !== this._autonomousState.startedAt) continue;
-						const continuationsUsed = this._autonomousState.continuationsUsed - 1;
-						this._restoreAutonomousRuntimeSnapshot({ ...held.before, continuationsUsed });
-					}
-					if (cancelled.length > 0) {
-						this._emitQueueUpdate();
-						continue;
-					}
-				}
 				const first = preselected ?? this._actionStore.selectFirst();
 				if (!first) return;
+				// The last turn is settled here. A held turn is not owed after a failure. The saved branch keeps a failed
+				// turn that a recovery or a retry removed from the context.
+				if (
+					first.payload.kind === "turn" &&
+					this._heldAutonomousTurns.has(primaryDeliveryRecord(first).message) &&
+					this._lastSavedTurnFailed()
+				) {
+					this._cancelSessionActions(
+						(action) => action === first,
+						new Error("Held autonomous turn was dropped after a failed turn."),
+					);
+					this._emitQueueUpdate();
+					continue;
+				}
 				if (first.payload.kind === "session_command") {
 					await this._executeSelectedSessionCommand(first, epoch);
 					return;
@@ -9272,6 +9257,8 @@ export class AgentSession {
 			item.payload.prepared = undefined;
 			for (const record of item.payload.records) {
 				if (record.role === "primary" && record.message.role === "user") {
+					// The user owns the text now.
+					this._heldAutonomousTurns.delete(record.message);
 					record.message.content = item.payload.content?.map((block) => ({ ...block })) ?? mutation.text;
 				}
 			}

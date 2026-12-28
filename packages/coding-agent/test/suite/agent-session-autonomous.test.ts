@@ -1914,6 +1914,189 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		}
 	});
 
+	it("peterkc/prime-agent#703 runs a held turn after a queued prompt succeeds", async () => {
+		const f = await runningGateFixture(
+			{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+				fauxAssistantMessage("Human recovery succeeded."),
+				fauxAssistantMessage("Held work continued."),
+			],
+			(parent) =>
+				void parent.session.prompt("Human recovery.", {
+					streamingBehavior: "followUp",
+					suppressAutonomousContinuation: true,
+				}),
+		);
+		try {
+			await f.decide();
+			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(2);
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForRlmQuiescence();
+			expect(getAssistantTexts(f.parent).at(-1)).toBe("Held work continued.");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#703 keeps a held turn that the user edited in the queue", async () => {
+		const f = await runningGateFixture(
+			{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+				fauxAssistantMessage("My manually edited prompt ran."),
+			],
+		);
+		try {
+			await f.decide();
+			const session = f.parent.session;
+			const [previous] = session.getSessionActionSnapshot().followUps;
+			expect(
+				session.mutateQueuedMessage("followUp", 0, previous!, {
+					type: "replace",
+					lane: "followUp",
+					text: "My explicit request.",
+				}),
+			).toBe("applied");
+			f.answer();
+			await f.turn;
+			await session.waitForRlmQuiescence();
+			expect(getUserTexts(f.parent)).toContain("My explicit request.");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#698 keeps a gate attempt counted after the held turn was queued", async () => {
+		const f = await runningGateFixture(
+			{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+				fauxAssistantMessage("Unwanted."),
+			],
+		);
+		const newer = vi.spyOn(autonomous, "refreshAutonomousQualityGates").mockImplementationOnce(async (state) => {
+			state.gateAttempts.verifier = 1;
+			state.lastGateFailure = { command: "verifier", attempt: 1, exitText: "failed", output: "new failure" };
+			return "failed";
+		});
+		try {
+			await f.decide();
+			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(1);
+			await f.parent.session.refreshAutonomousGates();
+			expect(f.parent.session.getAutonomousStatus().lastGateFailure?.output).toBe("new failure");
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			expect(f.parent.session.getAutonomousStatus().gateAttempts).toEqual({ verifier: 1 });
+			expect(f.parent.session.getAutonomousStatus().lastGateFailure?.output).toBe("new failure");
+		} finally {
+			newer.mockRestore();
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#757 a dropped held turn leaves a new budget alone", async () => {
+		const clock = vi.spyOn(Date, "now").mockReturnValue(1700000000000);
+		let reset: Promise<unknown> | undefined;
+		let queued: Promise<unknown> | undefined;
+		try {
+			const f = await runningGateFixture(
+				{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+				[
+					fauxAssistantMessage("OK."),
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+					fauxAssistantMessage("Unwanted."),
+				],
+				(parent) => {
+					reset = parent.session.prompt("/autonomous on", { streamingBehavior: "followUp" });
+					queued = parent.session.prompt("Check later.", { streamingBehavior: "followUp" });
+				},
+			);
+			try {
+				await f.decide();
+				expect(f.parent.session.getAutonomousStatus().continuationsUsed).toBe(1);
+				f.answer();
+				await f.turn;
+				await reset;
+				await queued;
+				await f.parent.session.waitForRlmQuiescence();
+				expect(f.parent.session.getAutonomousStatus().continuationsUsed).toBe(0);
+			} finally {
+				f.cleanup();
+			}
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("peterkc/prime-agent#757 a newer failure during a scheduled recovery stops the held turn", async () => {
+		const f = await runningGateFixture(
+			{
+				settings: { retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } },
+				autonomous: { enabled: true, maxContinuations: 1 },
+				extensionFactories: [
+					(pi) =>
+						void pi.on("session_before_compact", ({ preparation }) => ({
+							compaction: {
+								summary: "compacted",
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+							},
+						})),
+				],
+			},
+			[
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "bad request" }),
+				fauxAssistantMessage("Unwanted held turn after two failures."),
+			],
+			(parent) =>
+				void parent.session.prompt("Try a different prompt.", {
+					streamingBehavior: "followUp",
+					suppressAutonomousContinuation: true,
+				}),
+		);
+		try {
+			await f.decide();
+			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toHaveLength(2);
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent)).not.toContain("Unwanted held turn after two failures.");
+		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#698 keeps a gate attempt counted while the held decision runs", async () => {
+		const f = await runningGateFixture(
+			{ settings: { retry: { enabled: false } }, autonomous: { enabled: true, maxContinuations: 1 } },
+			[fauxAssistantMessage("Checked."), fauxAssistantMessage("Continued.")],
+		);
+		const newer = vi.spyOn(autonomous, "refreshAutonomousQualityGates").mockImplementationOnce(async (state) => {
+			state.gateAttempts.verifier = 1;
+			state.lastGateFailure = { command: "verifier", attempt: 1, exitText: "failed", output: "new failure" };
+			return "failed";
+		});
+		try {
+			await f.parent.session.refreshAutonomousGates();
+			await f.decide();
+			expect(f.parent.session.getAutonomousStatus().lastGateFailure?.output).toBe("new failure");
+			f.answer();
+			await f.turn;
+			await f.parent.session.waitForRlmQuiescence();
+			await f.parent.session.waitForIdle();
+			expect(getAssistantTexts(f.parent).at(-1)).toBe("Continued.");
+			expect(f.parent.session.getAutonomousStatus().gateAttempts).toEqual({ verifier: 1 });
+			expect(f.parent.session.getAutonomousStatus().lastGateFailure?.output).toBe("new failure");
+		} finally {
+			newer.mockRestore();
+			f.cleanup();
+		}
+	});
+
 	it.each([
 		["when that recovery is cancelled", false],
 		["after a queued command reset the budget", true],
@@ -1968,8 +2151,11 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 		expect(getAssistantTexts(parent)).toEqual(["Waiting for the child.", ...(reset ? ["Checked."] : [])]);
 		expect(parent.getPendingResponseCount()).toBe(1);
 		const status = parent.session.getAutonomousStatus();
-		expect(status).toMatchObject({ continuationsUsed: 0, gateAttempts: {} });
-		expect(status.lastGateFailure).toBeUndefined();
+		// A dropped turn stays counted. A new budget starts at zero.
+		expect(status).toMatchObject(
+			reset ? { continuationsUsed: 0, gateAttempts: {} } : { continuationsUsed: 1, gateAttempts: { [command]: 1 } },
+		);
+		expect(status.lastGateFailure === undefined).toBe(reset);
 	});
 
 	it("peterkc/prime-agent#698 keeps the gate result of a running turn that has decided the hold", async () => {
@@ -1988,6 +2174,33 @@ describe("AgentSession autonomous continuations vs subagents", () => {
 			await f.decide();
 			expect(f.parent.session.getAutonomousStatus()).toEqual(decided);
 		} finally {
+			f.cleanup();
+		}
+	});
+
+	it("peterkc/prime-agent#698 queues no second held turn after a running turn has decided the hold", async () => {
+		const continued = createDeferred();
+		const finish = createDeferred();
+		const f = await runningGateFixture({ autonomous: { enabled: true, maxContinuations: 3 } }, [
+			fauxAssistantMessage("Checked."),
+			async () => {
+				continued.resolve();
+				await finish.promise;
+				return fauxAssistantMessage("Continued.");
+			},
+			fauxAssistantMessage("Continued again."),
+			fauxAssistantMessage("Continued a third time."),
+		]);
+		try {
+			f.answer();
+			await continued.promise;
+			await f.decide();
+			expect(f.parent.session.getSessionActionRecoverySnapshot().actions).toEqual([]);
+			expect(f.parent.session.getAutonomousStatus().continuationsUsed).toBe(1);
+		} finally {
+			finish.resolve();
+			await f.turn;
+			await f.parent.session.waitForIdle();
 			f.cleanup();
 		}
 	});
