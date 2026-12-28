@@ -1636,12 +1636,16 @@ function nextCronRunAfter(expression: string, after: Date): Date {
 	deadline.setFullYear(deadline.getFullYear() + CRON_SEARCH_YEARS);
 	// Steps in absolute time, so that a repeated local hour is visited twice.
 	let candidate = new Date((Math.floor(after.getTime() / ONE_MINUTE_MS) + 1) * ONE_MINUTE_MS);
+	// A job for every hour runs in a repeated hour too and makes up no run. Other jobs run once.
+	const everyHour = fields.hour.size === 24;
 	while (candidate <= deadline) {
-		if (!matchesCronDay(candidate, fields)) {
+		const wall = localWallTime(candidate);
+		if (!everyHour && matchesSkippedTime(candidate, wall, fields)) return candidate;
+		if (!matchesCronDay(wall, fields)) {
 			candidate = new Date(candidate.getFullYear(), candidate.getMonth(), candidate.getDate() + 1);
 			continue;
 		}
-		if (matchesCronTime(candidate, fields)) {
+		if (matchesCronTime(wall, fields) && (everyHour || !isRepeatedLocalTime(candidate))) {
 			return candidate;
 		}
 		candidate = new Date(candidate.getTime() + ONE_MINUTE_MS);
@@ -1724,28 +1728,33 @@ function parseCronNumber(value: string | undefined, min: number, max: number): n
 	return parsed;
 }
 
-function matchesCronDay(date: Date, fields: CronFields): boolean {
-	const day = date.getDay();
+/** The local time of a moment, readable with the UTC getters, so that a skipped local time keeps its own date. */
+function localWallTime(date: Date): Date {
+	return new Date(date.getTime() - date.getTimezoneOffset() * ONE_MINUTE_MS);
+}
+
+function matchesCronDay(wall: Date, fields: CronFields): boolean {
+	const day = wall.getUTCDay();
 	const weekdayMatches = fields.dayOfWeek.has(day) || (day === 0 && fields.dayOfWeek.has(7));
-	const monthDayMatches = fields.dayOfMonth.has(date.getDate());
+	const monthDayMatches = fields.dayOfMonth.has(wall.getUTCDate());
 	return (
-		fields.month.has(date.getMonth() + 1) &&
+		fields.month.has(wall.getUTCMonth() + 1) &&
 		(fields.eitherDay ? weekdayMatches || monthDayMatches : weekdayMatches && monthDayMatches)
 	);
 }
 
-/** A job that does not run every hour runs once in a repeated hour, and right after a skipped hour. */
-function matchesCronTime(date: Date, fields: CronFields): boolean {
-	const minuteOfDay = date.getHours() * 60 + date.getMinutes();
-	const matches = (minute: number) => fields.hour.has(Math.floor(minute / 60)) && fields.minute.has(minute % 60);
-	if (fields.hour.size === 24) {
-		return matches(minuteOfDay);
-	}
+function matchesCronTime(wall: Date, fields: CronFields): boolean {
+	return fields.hour.has(wall.getUTCHours()) && fields.minute.has(wall.getUTCMinutes());
+}
+
+/** True right after a skipped hour in which the job had a run. */
+function matchesSkippedTime(date: Date, wall: Date, fields: CronFields): boolean {
 	const skippedMinutes = new Date(date.getTime() - ONE_MINUTE_MS).getTimezoneOffset() - date.getTimezoneOffset();
-	for (let minute = Math.max(0, minuteOfDay - skippedMinutes); minute < minuteOfDay; minute++) {
-		if (matches(minute)) return true;
+	for (let minute = skippedMinutes; minute > 0; minute--) {
+		const skipped = new Date(wall.getTime() - minute * ONE_MINUTE_MS);
+		if (matchesCronDay(skipped, fields) && matchesCronTime(skipped, fields)) return true;
 	}
-	return matches(minuteOfDay) && !isRepeatedLocalTime(date);
+	return false;
 }
 
 function isRepeatedLocalTime(date: Date): boolean {

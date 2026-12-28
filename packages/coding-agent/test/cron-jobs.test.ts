@@ -130,6 +130,15 @@ describe("parseAgentCronSchedule", () => {
 			runs.map((run) => `2026-${run}:00.000Z`),
 		);
 	});
+
+	it("peterkc/prime-agent#281 makes up a run when the skipped hour ends at midnight", () => {
+		// March 28: 23:00 to 23:59 does not exist. Midnight is March 29, 01:00Z.
+		expect(cronRuns("30 23 * * *", "2026-03-28T12:00:00Z", 2, "America/Nuuk")).toEqual([
+			"2026-03-29T01:00:00.000Z",
+			"2026-03-30T00:30:00.000Z",
+		]);
+		expect(cronRuns("30 23 28 3 *", "2026-03-28T12:00:00Z", 1, "America/Nuuk")).toEqual(["2026-03-29T01:00:00.000Z"]);
+	});
 });
 
 /** The next runs of a cron expression. Each search starts at the run before it. */
