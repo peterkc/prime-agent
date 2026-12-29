@@ -2616,6 +2616,47 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	it("refuses a passive child whose session file has no readable header and keeps the parent usable (peterkc/prime-agent#816)", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-lazy-rlm-headerless-"));
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createAgentMessageController(
+					getCurrentState: () => ActiveSessionState | undefined,
+				): AgentSessionMessageController;
+			};
+			const parentState = await internals.createRuntime({
+				type: "create",
+				sessionPath: fixture.parentSessionFile,
+			});
+
+			const send = () =>
+				internals
+					.createAgentMessageController(() => parentState)
+					.sendAgentMessage({ target: "renamed-worker", message: "report progress" });
+			const intact = readFileSync(fixture.childSessionFile, "utf8");
+			const damaged = `damaged${intact.slice(10)}`;
+			writeFileSync(fixture.childSessionFile, damaged);
+
+			await expect(send()).rejects.toThrow("Unknown active session: renamed-worker");
+			await expect(
+				internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile }),
+			).rejects.toThrow(
+				`Session file has no valid session header: ${fixture.childSessionFile}. It was left unchanged.`,
+			);
+			expect(readFileSync(fixture.childSessionFile, "utf8")).toBe(damaged);
+			expect([...internals.sessions.values()]).toEqual([parentState]);
+
+			// The refusal releases the child's lease: the repaired file opens through the same parent.
+			writeFileSync(fixture.childSessionFile, intact);
+			await expect(send()).resolves.toMatchObject({ deliveryStatus: "delivered" });
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("does not match a renamed passive child by its stale registry name", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-lazy-rlm-renamed-"));
 		try {
