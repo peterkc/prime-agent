@@ -122,22 +122,34 @@ describe("session leases", () => {
 		expect(existsSync(directory)).toBe(true);
 	});
 
-	it("finds the enrolled original behind a live lease for another letter case of the same file (peterkc/prime-agent#275)", () => {
+	it("treats two paths with one native path as the same file (peterkc/prime-agent#275)", () => {
 		const agentDir = createTempDir();
 		const meshRoot = join(agentDir, "mesh");
-		const [original, copy] = ["original.jsonl", "Copy.jsonl"].map((name) => join(agentDir, name)) as [string, string];
-		for (const path of [original, copy]) writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
+		const [original, saved, alias] = ["original.jsonl", "saved.jsonl", "alias.jsonl"].map((name) =>
+			canonicalSessionPath(join(agentDir, name)),
+		) as [string, string, string];
+		for (const path of [original, saved, alias])
+			writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
 		mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
-		writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile: original }));
-		// On a case-sensitive volume this names no file, and the original is found in the same way.
-		const lease = acquireSessionLease(join(agentDir, "copy.jsonl"), agentDir, enabledEnvironment("alias"));
+		const enroll = (sessionFile: string) =>
+			writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile }));
+		const check = (path: string, root?: string) => assertOnlySessionFile(path, agentDir, root, () => undefined);
+		const lease = acquireSessionLease(alias, agentDir, enabledEnvironment("alias"));
+		// Stands in for two letter cases of one file, so that this also runs on a case-sensitive volume.
+		const native = vi
+			.spyOn(realpathSync, "native")
+			.mockImplementation((path) => (String(path) === alias ? saved : String(path)));
 		try {
-			expect(findLiveSessionCopy(copy, agentDir, () => undefined)).toBeUndefined();
-			expect(() => assertOnlySessionFile(copy, agentDir, meshRoot, () => undefined)).toThrow(
+			expect(findLiveSessionCopy(saved, agentDir, () => undefined)).toBeUndefined();
+			expect(() => check(saved)).not.toThrow();
+			enroll(original);
+			expect(() => check(saved, meshRoot)).toThrow(
 				`Another file already holds this session: ${original}. Open that file`,
 			);
-			expect(() => assertOnlySessionFile(copy, agentDir, undefined, () => undefined)).not.toThrow();
+			enroll(saved);
+			expect(() => check(alias, meshRoot)).not.toThrow();
 		} finally {
+			native.mockRestore();
 			lease?.release();
 		}
 	});

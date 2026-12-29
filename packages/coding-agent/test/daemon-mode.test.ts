@@ -697,18 +697,6 @@ describe("daemon mode helpers", () => {
 				await f.expectOpened({ sessionPath: reason === "is the same file behind a link" ? link : f.copy });
 			},
 		);
-
-		it("opens the enrolled file under another letter case", async (context) => {
-			const f = await copiedSession();
-			await f.close();
-			f.enroll(canonicalSessionPath(f.copy));
-			const alias = join(f.sessionDir, "copy.jsonl");
-			// test-policy: allow conditional-or-disabled-test -- On a case-sensitive volume the second spelling names no file.
-			context.skip(!existsSync(alias), "this volume is case-sensitive");
-			await expect(f.other.createRuntime({ type: "create", sessionPath: alias })).rejects.toThrow(
-				`runtime reached ${f.id}`,
-			);
-		});
 	});
 
 	it.each(["by path", "as the most recent session"])(
