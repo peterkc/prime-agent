@@ -145,6 +145,7 @@ describe("OSC 7501 program status", () => {
 const failed = (errorMessage = "overloaded_error") => fauxAssistantMessage("", { stopReason: "error", errorMessage });
 const overflow = () => failed("prompt is too long");
 const ok = () => fauxAssistantMessage("ok");
+const callBig = () => fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 const retry = (maxRetries = 3, baseDelayMs = 1) => ({ retry: { enabled: maxRetries > 0, maxRetries, baseDelayMs } });
 const compacting = { ...retry(0), compaction: { enabled: true, keepRecentTokens: 1 } };
 
@@ -393,6 +394,68 @@ describe("run status of a real session", () => {
 		},
 	);
 
+	const big = {
+		name: "big",
+		label: "big",
+		description: "returns big text",
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [{ type: "text" as const, text: "x".repeat(40_000) }], details: {} }),
+	};
+	test.each([
+		["an error", failed, "cancelled", 0],
+		["an overflow", overflow, "cancelled", 1],
+		["a tool loop over the threshold", callBig, "cancelled", 1],
+		["a finished answer over the threshold", () => fauxAssistantMessage("x".repeat(22_000)), undefined, 1],
+	])(
+		"starts no work when a stop arrives after %s, until the next prompt (peterkc/prime-agent#823)",
+		async (_name, reply, outcome, compactions) => {
+			for (const stops of [false, true]) {
+				let stop = async () => {};
+				const { harness, session, run, seed } = await realRun({
+					settings: { ...retry(), compaction: { enabled: true, reserveTokens: 500, keepRecentTokens: 1 } },
+					models: [{ id: "faux-1", contextWindow: 6_000 }],
+					tools: [big],
+					extensionFactories: [summarize, (pi) => void pi.on("agent_end", () => stop())],
+				});
+				await seed();
+				stop = async () => {
+					stop = async () => {};
+					await session.agent.waitForIdle();
+					if (stops) session.requestAbort({ userStop: true });
+				};
+				const before = harness.faux.state.callCount;
+				await run([reply(), ok()]);
+				const work = () => harness.events.filter((e) => /^(compaction|auto_retry)_start$/.test(e.type)).length;
+				if (!stops) {
+					expect(work()).toBe(1);
+					continue;
+				}
+				expect([harness.faux.state.callCount - before, work()]).toEqual([1, 0]);
+				expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe(outcome);
+				// The next prompt compacts first if it must, and does not go on with the stopped work.
+				await run([ok(), ok()]);
+				expect([harness.faux.state.callCount - before, work()]).toEqual([2, compactions]);
+			}
+		},
+	);
+
+	test.each([
+		["compaction_start", overflow, "compaction_end", { aborted: true }],
+		["auto_retry_start", failed, "auto_retry_end", { cancelled: true }],
+	] as const)("a listener can stop the work at %s (peterkc/prime-agent#823)", async (start, reply, end, event) => {
+		const { harness, session, current, on, run, seed } = await realRun({
+			settings: { ...retry(3, 60_000), compaction: compacting.compaction },
+			extensionFactories: [summarize],
+		});
+		await seed();
+		on(start, () => session.requestAbort({ userStop: true }));
+		const before = harness.faux.state.callCount;
+		await run([reply(), ok()]);
+		expect(harness.faux.state.callCount - before).toBe(1);
+		expect(harness.eventsOfType(end)).toMatchObject([event]);
+		expect(current.reports().at(-1)).toBe("idle");
+	});
+
 	test.each(["session_compact", "compaction_end"])(
 		"keeps the compaction but starts no recovery after a stop from %s (peterkc/prime-agent#824)",
 		async (where) => {
@@ -413,6 +476,9 @@ describe("run status of a real session", () => {
 				[false, true],
 				[true, false],
 			]);
+			expect(session.agent.state.messages.filter((m) => m.role === "assistant" && m.stopReason === "error")).toEqual(
+				[],
+			);
 			expect(current.reports().at(-1)).toBe("idle");
 		},
 	);
