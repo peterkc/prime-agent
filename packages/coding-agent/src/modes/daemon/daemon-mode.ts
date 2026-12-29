@@ -2351,14 +2351,18 @@ export class AgentDaemon {
 			return "held";
 		}
 		const state = await this.getOrCreateCronJobSession(dueJob, requirePersistedJob);
+		// The lookup can open or replace the session. A stop of the one it returns counts, besides one seen before.
+		if (state) {
+			const before = claim.stopArrived;
+			const returned = this.watchUserStop(state.runtime.session);
+			claim.stopArrived = () => before?.() || returned();
+		}
 		const runnableJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : dueJob;
 		if (!state || !runnableJob || !this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
 			return claim.stopArrived?.() || this.isCronJobHeld(dueJob) ? "held" : "skipped";
 		}
 		const session = state.runtime.session;
-		// A session that the lookup opened is watched from here.
-		claim.stopArrived ??= this.watchUserStop(session);
-		const stopArrived = claim.stopArrived;
+		const stopArrived = claim.stopArrived!;
 		if (stopArrived()) {
 			return "held";
 		}

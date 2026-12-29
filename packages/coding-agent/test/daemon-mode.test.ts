@@ -11157,6 +11157,60 @@ describe("mesh worker persistence", () => {
 			},
 		);
 
+		it.each(["during the lookup", "during the admission wait", "never"] as const)(
+			"watches the session that replaced the one open before the lookup, stopped %s",
+			async (when) => {
+				const f = await jobsFixture();
+				const next = await createHarness({ persistSession: true });
+				try {
+					next.setResponses([fauxAssistantMessage("saved history")]);
+					await next.session.prompt("keep this session");
+					next.setResponses([fauxAssistantMessage("ok")]);
+					const job = await f.due("moved work", 30);
+					const stop = () => next.session.requestAbort({ userStop: true });
+					const internals = f.daemon as unknown as {
+						rebindCronJobsToState(state: ActiveSessionState): Promise<void>;
+					};
+					vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async () => {
+						Object.assign(f.state.runtime, { session: next.session });
+						// As a session switch does it: register the new jobs file, then move the jobs and claims there.
+						const folder = next.sessionManager.getSessionArtifactDir()!;
+						f.daemon.cronStore.registerSessionArtifact(next.session.sessionId, folder);
+						await internals.rebindCronJobsToState(f.state);
+						if (when === "during the lookup") stop();
+						return f.state;
+					});
+					if (when === "during the admission wait") {
+						const original = next.session.promptUntilAccepted.bind(next.session);
+						vi.spyOn(next.session, "promptUntilAccepted").mockImplementationOnce((...args) => {
+							const admission = original(...args);
+							stop();
+							return admission;
+						});
+					}
+					const ran = await f.daemon.cronScheduler.runDue();
+					await next.session.waitForSessionInputIdle();
+
+					const stopped = when !== "never";
+					expect(ran).toBe(stopped ? 0 : 1);
+					expect(f.job("moved work")).toMatchObject(
+						stopped
+							? { status: "active", runCount: 0, nextRunAt: job.nextRunAt }
+							: { status: "completed", runCount: 1 },
+					);
+					expect(next.session.isUserStopped).toBe(stopped);
+					expect(existsSync(join(next.sessionManager.getSessionArtifactDir()!, "user-stop"))).toBe(stopped);
+					const delivered = next.session.messages.filter(
+						(message) => message.role !== "assistant" && getMessageText(message).includes("moved work"),
+					);
+					expect(delivered).toHaveLength(stopped ? 0 : 1);
+				} finally {
+					await f.close();
+					next.cleanup();
+				}
+			},
+		);
+
 		it("resume_queue counts a claim that the session has not taken yet", async () => {
 			const f = await jobsFixture();
 			try {
