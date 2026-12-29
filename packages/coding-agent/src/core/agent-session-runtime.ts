@@ -763,10 +763,12 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
 		const copy = !isSameFile(inputPath, destinationPath);
 		// The current session can still write to its path, so only its own file may be opened there, in place.
+		// Resolve links, because the session folder can have two spellings before the file exists.
 		// Ignore case, because the file system may: refusing a free name only costs a rename.
 		const current = this.session.sessionFile;
 		const isCurrentPath =
-			current !== undefined && resolve(current).toLowerCase() === resolve(destinationPath).toLowerCase();
+			current !== undefined &&
+			leaseSessionPath(current).toLowerCase() === leaseSessionPath(destinationPath).toLowerCase();
 		// A broken link also holds the name.
 		if (copy && (isCurrentPath || lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined))
 			throw importTargetExists(inputPath, destinationPath);

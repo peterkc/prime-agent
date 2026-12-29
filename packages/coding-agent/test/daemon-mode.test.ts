@@ -9620,7 +9620,7 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it("preserves an import error when mesh finish fails", async () => {
+	it("preserves a session switch error when mesh finish fails", async () => {
 		const live = await createHarness({ persistSession: true });
 		const runtime = new AgentSessionRuntime(
 			live.session,

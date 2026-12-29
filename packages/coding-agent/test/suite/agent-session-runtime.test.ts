@@ -1685,6 +1685,38 @@ describe("AgentSessionRuntime characterization", () => {
 			},
 		);
 
+		it.each(["another folder", "the session folder"])(
+			"refuses another session under the unwritten current name through a linked session folder: from %s",
+			async (from) => {
+				const { runtime, tempDir } = await createRuntimeForTest(() => {});
+				const reserved = runtime.session.sessionFile!;
+				const sessions = dirname(reserved);
+				const link = join(tempDir, "linked");
+				symlinkSync(sessions, link, "junction");
+				vi.spyOn(runtime.session.sessionManager, "getSessionDir").mockReturnValue(link);
+				const folder = from === "the session folder" ? sessions : join(tempDir, "incoming");
+				const incoming = savedSession(tempDir, folder, "incoming", basename(reserved));
+				const before = readFileSync(incoming, "utf8");
+				const files = readdirSync(sessions);
+
+				await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+				expect(readFileSync(incoming, "utf8")).toBe(before);
+				expect(readdirSync(sessions)).toEqual(files);
+			},
+		);
+
+		it("opens the written file of the current session through a linked session folder", async () => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const link = join(tempDir, "linked");
+			symlinkSync(sessions, link, "junction");
+			vi.spyOn(runtime.session.sessionManager, "getSessionDir").mockReturnValue(link);
+
+			expect(await runtime.importFromJsonl(runtime.session.sessionFile!)).toEqual({ cancelled: false });
+
+			expect(firstText(runtime)).toBe("current");
+		});
+
 		it("refuses a copy of the current session while its own file is missing", async () => {
 			const { runtime, tempDir } = await importFixture();
 			const current = runtime.session.sessionFile!;

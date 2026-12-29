@@ -1,1 +1,1 @@
-- Fixed `/import` replacing a saved session that has the same file name; it now refuses and leaves the current session open.
+- Fixed `/import` replacing a saved session that has the same file name; it now refuses and leaves the current session open ([#834](https://github.com/peterkc/prime-agent/issues/834)).
