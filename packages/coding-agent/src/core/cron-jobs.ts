@@ -793,6 +793,23 @@ export class AgentCronJobStore {
 		);
 	}
 
+	/** A due job, or a claim that no session took. Reads only the session's own jobs file. */
+	hasWaitingJob(sessionId: string, now = new Date()): boolean {
+		const path = this.sessionArtifactMode ? this.sessionArtifactFiles.get(sessionId) : this.requireFilePath();
+		if (!path) return false;
+		const { jobs, dispatches } = this.readState(path);
+		const open = (jobId: string) =>
+			dispatches.some(
+				(dispatch) =>
+					dispatch.jobId === jobId &&
+					this.ownDispatchIds.has(dispatch.id) &&
+					!this.acceptedDispatchIds.has(dispatch.id),
+			);
+		return jobs.some(
+			(job) => job.sessionId === sessionId && job.status === "active" && (isDueJob(job, now) || open(job.id)),
+		);
+	}
+
 	getClaimedJob(id: string): AgentCronJob | undefined {
 		for (const state of this.readStates()) {
 			if (!state.dispatches.some((dispatch) => dispatch.jobId === id)) {
@@ -824,10 +841,9 @@ export class AgentCronJobStore {
 	 * A claim is listed in the same step as its save, so a stopped scheduler adds no more.
 	 */
 	async holdUnacceptedClaims(onError: (error: unknown) => void): Promise<void> {
-		for (const id of [...this.ownDispatchIds.keys()]) {
-			if (this.acceptedDispatchIds.has(id)) continue;
-			await this.recordDispatchResult(id, { outcome: "held" }).catch(onError);
-		}
+		// Together, so that one locked file does not delay the others past the time the process gets to exit.
+		const open = [...this.ownDispatchIds.keys()].filter((id) => !this.acceptedDispatchIds.has(id));
+		await Promise.all(open.map((id) => this.recordDispatchResult(id, { outcome: "held" }).catch(onError)));
 	}
 
 	async recoverInterruptedDispatches(now = new Date()): Promise<AgentCronJob[]> {
@@ -1270,7 +1286,14 @@ export class AgentCronScheduler {
 			.catch(() => undefined)
 			.then(async (): Promise<AgentCronJobRunResult | undefined> => {
 				try {
-					const job = this.store.getClaimedJob(dispatch.job.id);
+					let job: AgentCronJob | undefined;
+					try {
+						job = this.store.getClaimedJob(dispatch.job.id);
+					} catch (error) {
+						// Nobody took the prompt, so the job stays due.
+						await this.recordResult(dispatch.id, { now: this.now(), outcome: "held" });
+						throw error;
+					}
 					if (!job) {
 						await this.recordResult(dispatch.id, { now: this.now(), outcome: "skipped" });
 						return "skipped";
@@ -2053,13 +2076,9 @@ function recordDispatchResultInState(
 			return job;
 		}
 		if (result.outcome === "held") {
-			// A schedule edit owns the next time, and so does any change that set another one, such as a pause and
-			// resume of an interval. A cron resumed before its next time looks unchanged, so the held run is restored.
-			if (
-				JSON.stringify(job.schedule) !== JSON.stringify(claimedSchedule ?? job.schedule) ||
-				advanceSchedule(job, new Date(dispatch.claimedAt)).nextRunAt !== job.nextRunAt
-			)
-				return job;
+			// The run still waits when the job is still active and its schedule is the same as at the claim, also
+			// after it fell due again, was paused and resumed, or got the same schedule set again.
+			if (JSON.stringify(job.schedule) !== JSON.stringify(claimedSchedule ?? job.schedule)) return job;
 			const held = { ...job, nextRunAt: dispatch.scheduledFor, updatedAt: now.toISOString() };
 			updated.push(held);
 			return held;

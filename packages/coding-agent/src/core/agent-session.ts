@@ -9757,8 +9757,11 @@ export class AgentSession {
 	/** Resume the scheduler after requestAbort/abortForUpdateRestart suspended it; owned pause leases are unaffected. */
 	resumeQueuedWork(): boolean;
 	/** `hasWaitingJobs`: scheduled jobs wait for a user stop to lift, which is work to resume too. */
-	resumeQueuedWork(options: { requireQueuedWork: true; hasWaitingJobs?: boolean }): ResumeQueuedWorkResult;
-	resumeQueuedWork(options?: { requireQueuedWork: true; hasWaitingJobs?: boolean }): boolean | ResumeQueuedWorkResult {
+	resumeQueuedWork(options: { requireQueuedWork: true; hasWaitingJobs?: () => boolean }): ResumeQueuedWorkResult;
+	resumeQueuedWork(options?: {
+		requireQueuedWork: true;
+		hasWaitingJobs?: () => boolean;
+	}): boolean | ResumeQueuedWorkResult {
 		const requireQueuedWork = options?.requireQueuedWork === true;
 		const resumeUserStop = requireQueuedWork && this._sessionInputSuspendedForUserStop;
 		const noWork = { ok: false, reason: "No queued work to resume" } as const;
@@ -9772,9 +9775,10 @@ export class AgentSession {
 					ok: false,
 					reason: "Cannot resume queued work while the session is preparing for an update restart.",
 				};
-			if (!options.hasWaitingJobs && !this._hasSelectableSessionInput()) {
-				if (!this._hasDeferredRlmTerminalNotices()) return noWork;
-				if (this._queuedWorkPauses.size > 0)
+			if (!this._hasSelectableSessionInput()) {
+				if (!this._hasDeferredRlmTerminalNotices()) {
+					if (!options.hasWaitingJobs?.()) return noWork;
+				} else if (this._queuedWorkPauses.size > 0)
 					return { ok: false, reason: "Cannot resume deferred queued work while queued work is paused." };
 			}
 		}

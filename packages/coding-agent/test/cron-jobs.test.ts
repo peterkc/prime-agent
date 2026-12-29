@@ -1452,8 +1452,8 @@ describe("AgentCronScheduler", () => {
 		},
 	);
 
-	it.each(["a schedule edit", "a pause and resume", "a label edit"] as const)(
-		"#673 restores a held run's due time only while the claim owns the schedule (%s)",
+	it.each(["a schedule edit", "the same schedule again", "a pause and resume", "a label edit"] as const)(
+		"#673 restores a held run's due time unless the schedule changed (%s)",
 		async (change) => {
 			const store = new AgentCronJobStore(makeStorePath(tempDirs));
 			const job = await store.createRlmHeartbeat({
@@ -1470,6 +1470,7 @@ describe("AgentCronScheduler", () => {
 			const update = (changes: { scheduleText?: string; label?: string; status?: "pause" | "resume" }) =>
 				store.updateRlmHeartbeat("active-1", job.id, { ...changes, now });
 			if (change === "a schedule edit") await update({ scheduleText: "every 5m" });
+			if (change === "the same schedule again") await update({ scheduleText: "every 1m" });
 			if (change === "a label edit") await update({ label: "renamed" });
 			if (change === "a pause and resume") {
 				await update({ status: "pause" });
@@ -1477,7 +1478,7 @@ describe("AgentCronScheduler", () => {
 			}
 			const changed = store.list()[0]!.nextRunAt;
 			await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
-			expect(store.list()[0]!.nextRunAt).toBe(change === "a label edit" ? job.nextRunAt : changed);
+			expect(store.list()[0]!.nextRunAt).toBe(change === "a schedule edit" ? changed : job.nextRunAt);
 		},
 	);
 
@@ -1485,7 +1486,6 @@ describe("AgentCronScheduler", () => {
 		["a schedule edit", "the newer time"],
 		["a label edit", "the held time"],
 		["a prompt edit", "the held time"],
-		// A cron next time does not depend on when the job was resumed, so this looks like no change at all.
 		["a pause and resume", "the held time"],
 	] as const)("#673 handles a held run of a cron schedule after %s with %s", async (change, result) => {
 		const store = new AgentCronJobStore(makeStorePath(tempDirs));
@@ -1516,6 +1516,110 @@ describe("AgentCronScheduler", () => {
 		const changed = store.list()[0]!.nextRunAt;
 		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
 		expect(store.list()[0]!.nextRunAt).toBe(result === "the held time" ? job.nextRunAt : changed);
+	});
+
+	it("#673 restores a held run whose job fell due again while it waited", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await createSessionJob(store, "held heartbeat", "every 1m");
+		const [dispatch] = await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		await store.claimDue(new Date("2026-01-01T12:38:00.000Z"));
+		expect(store.list()[0]!.lastSkippedAt).toBeDefined();
+		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+		expect(store.list()[0]!.nextRunAt).toBe(job.nextRunAt);
+	});
+
+	it("#673 keeps a claimed job due when its claim cannot be read back", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await createSessionJob(store, "unread", "in 1m");
+		const due = new Date("2026-01-01T12:36:00.000Z");
+		vi.spyOn(store, "getClaimedJob").mockImplementationOnce(() => {
+			throw new Error("unreadable jobs file");
+		});
+		const runJob = vi.fn(async () => undefined);
+		const scheduler = new AgentCronScheduler(store, { now: () => due, runJob });
+		await expect(scheduler.runDue(due)).rejects.toThrow("unreadable jobs file");
+		expect(runJob).not.toHaveBeenCalled();
+		expect(store.list()[0]).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+		expect(await scheduler.runDue(due)).toBe(1);
+		expect(runJob).toHaveBeenCalledOnce();
+	});
+
+	/** One due claim per session, each in its own jobs file. */
+	async function claimInSessionArtifacts(sessionIds: string[]) {
+		const root = makeTempDir(tempDirs);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		const paths = [];
+		for (const sessionId of sessionIds) {
+			const folder = join(root, sessionId);
+			store.registerSessionArtifact(sessionId, folder);
+			paths.push(join(folder, SESSION_SCHEDULED_JOBS_FILENAME));
+			await store.create({
+				activeSessionId: sessionId,
+				sessionId,
+				sessionFile: join(root, `${sessionId}.jsonl`),
+				cwd: root,
+				prompt: sessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		return { store, paths };
+	}
+
+	it("#673 holds a claim at exit without waiting for another claim's locked file", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["locked", "open"]);
+		const release = await lock(paths[0]!, { realpath: false, lockfilePath: `${paths[0]}.lock`, stale: 30_000 });
+		const events: string[] = [];
+		const save = store.recordDispatchResult.bind(store);
+		vi.spyOn(store, "recordDispatchResult").mockImplementation(async (...args) => {
+			const saved = await save(...args);
+			events.push("saved");
+			return saved;
+		});
+		try {
+			await store.holdUnacceptedClaims(() => events.push("failed"));
+		} finally {
+			await release();
+		}
+		expect(events).toEqual(["saved", "failed"]);
+	});
+
+	it("#673 holds several claims of one jobs file at exit", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		for (const activeSessionId of ["one", "two", "three", "four"]) {
+			await store.create({
+				activeSessionId,
+				sessionId: activeSessionId,
+				sessionFile: "/tmp/session.jsonl",
+				cwd: "/tmp/project",
+				prompt: activeSessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		const onError = vi.fn();
+		await store.holdUnacceptedClaims(onError);
+		expect(onError).not.toHaveBeenCalled();
+		expect(store.list().filter((job) => job.nextRunAt !== undefined)).toHaveLength(4);
+		expect(store.listClaimed()).toEqual([]);
+	});
+
+	it("#673 counts a session's own unaccepted claim as a waiting job, and nothing else", async () => {
+		const path = makeStorePath(tempDirs);
+		const store = new AgentCronJobStore(path);
+		const job = await createSessionJob(store, "claimed once", "in 1m");
+		const due = new Date("2026-01-01T12:36:00.000Z");
+		expect(store.hasWaitingJob("session-1", start)).toBe(false);
+		await store.claimDue(due);
+		expect(store.hasWaitingJob("session-1", due)).toBe(true);
+		expect(store.hasWaitingJob("session-2", due)).toBe(false);
+		// A claim that another process left is not this store's to run.
+		expect(new AgentCronJobStore(path).hasWaitingJob("session-1", due)).toBe(false);
+		await store.cancel(job.id);
+		expect(store.hasWaitingJob("session-1", due)).toBe(false);
+		expect(AgentCronJobStore.forSessionArtifacts().hasWaitingJob("unknown")).toBe(false);
 	});
 
 	it.each(["after the claim", "after a saved result"] as const)(

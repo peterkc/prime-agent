@@ -11130,6 +11130,138 @@ describe("mesh worker persistence", () => {
 			}
 		});
 
+		it.each(["fails", "finds no session", "succeeds"] as const)(
+			"keeps a job due when a stop and a lift pass during a session lookup that %s",
+			async (ending) => {
+				const f = await jobsFixture();
+				try {
+					const job = await f.due("lookup work", 30);
+					const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+					vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async (...args) => {
+						const state = await lookup(...args);
+						f.stop();
+						f.live.session.resumeQueuedWork();
+						if (ending === "fails") throw new Error("lookup failed");
+						return ending === "succeeds" ? state : undefined;
+					});
+					f.answer();
+					expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+					expect(f.job("lookup work")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+					expect(f.job("lookup work").lastError).toBeUndefined();
+					expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+					await f.live.session.waitForSessionInputIdle();
+					expect(f.delivered("lookup work")).toBe(1);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("resume_queue counts a claim that the session has not taken yet", async () => {
+			const f = await jobsFixture();
+			try {
+				await f.due("claimed work", 30);
+				const found = createDeferred<void>();
+				const looking = createDeferred<void>();
+				const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+				vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async (...args) => {
+					looking.resolve();
+					await found.promise;
+					return lookup(...args);
+				});
+				const run = f.daemon.cronScheduler.runDue();
+				await looking.promise;
+				f.stop();
+				f.answer();
+				await f.h.internals.handleLine(
+					f.h.client,
+					JSON.stringify({ type: "resume_queue", activeSessionId: f.state.activeSessionId }),
+				);
+				expect(f.h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
+				expect(f.marker()).toBe(false);
+				found.resolve();
+				await run;
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("resume_queue reads only this session's jobs file", async () => {
+			const f = await jobsFixture();
+			try {
+				f.stop();
+				await f.due("waiting work", 30);
+				const sibling = join(f.live.tempDir, "session-artifacts", "broken-sibling");
+				mkdirSync(sibling, { recursive: true });
+				writeFileSync(join(sibling, "scheduled-jobs.json"), "{");
+				f.daemon.cronStore.registerSessionArtifact("broken-sibling", sibling);
+				f.answer();
+				await f.h.internals.handleLine(
+					f.h.client,
+					JSON.stringify({ type: "resume_queue", activeSessionId: f.state.activeSessionId }),
+				);
+				expect(f.h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
+				expect(f.marker()).toBe(false);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("resume_queue does not count a claim that the session has already taken", async () => {
+			const f = await jobsFixture();
+			try {
+				await f.due("taken heartbeat", 30, "steer");
+				const saving = createDeferred<void>();
+				const save = createDeferred<void>();
+				const record = f.daemon.cronStore.recordDispatchResult.bind(f.daemon.cronStore);
+				vi.spyOn(f.daemon.cronStore, "recordDispatchResult").mockImplementationOnce(async (...args) => {
+					saving.resolve();
+					await save.promise;
+					return record(...args);
+				});
+				f.answer();
+				const run = f.daemon.cronScheduler.runDue();
+				await saving.promise;
+				await f.live.session.waitForSessionInputIdle();
+				f.stop();
+				await f.h.internals.handleLine(
+					f.h.client,
+					JSON.stringify({ type: "resume_queue", activeSessionId: f.state.activeSessionId }),
+				);
+				expect(f.h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: false }));
+				save.resolve();
+				await run;
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["no stop", "a stop and queued work"] as const)(
+			"resume_queue reads no jobs file with %s",
+			async (condition) => {
+				const f = await jobsFixture();
+				try {
+					if (condition === "no stop") f.live.session.requestAbort();
+					else f.stop();
+					await f.live.session.followUp("queued message");
+					const unreadable = () => {
+						throw new SyntaxError("unreadable jobs file");
+					};
+					vi.spyOn(f.daemon.cronStore, "hasWaitingJob").mockImplementation(unreadable);
+					f.answer();
+					await f.h.internals.handleLine(
+						f.h.client,
+						JSON.stringify({ type: "resume_queue", activeSessionId: f.state.activeSessionId }),
+					);
+					expect(f.h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
+					await f.live.session.waitForSessionInputIdle();
+					expect(f.delivered("queued message")).toBe(1);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
 		it.each(["a due job", "only a future job"] as const)(
 			"resume_queue with %s waiting on a user stop",
 			async (waiting) => {
