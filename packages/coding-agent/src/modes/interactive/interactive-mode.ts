@@ -1487,6 +1487,8 @@ export class InteractiveMode {
 
 	/** OSC 7501: the run's status, open dialogs, and the report the terminal holds. */
 	private runStatus: RunStatus = { state: "idle" };
+	/** Set once the only connection of this window has closed for good. */
+	private connectionClosedMessage: string | undefined;
 	private openDialogs: { readonly title: string }[] = [];
 	private reportedProgramStatus: string | undefined;
 	/** Set while a compaction outside a run is running: the status it returns to when it ends without failing. */
@@ -4687,8 +4689,11 @@ export class InteractiveMode {
 		if (!state.isCompacting || state.isStreaming) this.statusBeforeCompaction = undefined;
 		// A compaction first seen in a snapshot, or in a new session, started from an unknown status, so it ends idle.
 		else if (!messages || !fromCompaction) this.statusBeforeCompaction = { state: "idle" };
-		if (state.isStreaming || state.isCompacting) {
-			this.setRunStatus({ state: "working" });
+		// A retry keeps a working run working. It starts none: a recovered snapshot can be older than the retry's end.
+		const retrying = messages && state.retryAttempt > 0 && this.runStatus.state === "working";
+		if (state.isStreaming || state.isCompacting || retrying) {
+			if (this.connectionClosedMessage === undefined) this.setRunStatus({ state: "working" });
+			else this.settleClosedRun();
 			return;
 		}
 		const stopped = this.runAbortRequested;
@@ -4698,6 +4703,12 @@ export class InteractiveMode {
 			// A run this client stopped, or a compaction, did not produce the snapshot's last result.
 			this.setRunStatus(stopped || fromCompaction ? { state: "idle" } : settledRunStatus(messages));
 		}
+	}
+
+	/** No later event can settle a run on a closed connection. A window that is being left keeps its status. */
+	private settleClosedRun(): void {
+		if (this.isShuttingDown || this.isReturningToAgentsView) return;
+		this.setRunStatus({ state: "error", msg: this.connectionClosedMessage });
 	}
 
 	/** Reports waiting on the user until the dialog's answer settles. */
@@ -6136,7 +6147,12 @@ export class InteractiveMode {
 				} else if (event.type === "heartbeats_changed") {
 					await this.refreshHeartbeatCatalog();
 				} else if (event.type === "closed") {
-					this.showError(event.error ?? "Agent connection closed");
+					this.connectionClosedMessage = event.error ?? "Agent connection closed";
+					this.showError(this.connectionClosedMessage);
+					// Behind the events already received.
+					void this.sessionEventQueue.then(() => {
+						if (this.runStatus.state === "working") this.settleClosedRun();
+					});
 				}
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));
@@ -6660,15 +6676,19 @@ export class InteractiveMode {
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(false);
 				}
-				this.setRunStatus(this.runAbortRequested ? { state: "idle" } : settledRunStatus(event.messages));
-				if (this.runStatus.state === "done") this.sendRunNotification("completion");
-				else if (this.runStatus.state === "error") {
-					// A custom-trigger action can settle before its retry chain ends.
-					if (this.connectionState?.sessionActions.active?.kind === "turn" || this.getRetryAttempt() > 0)
-						this.pendingErrorNotification = true;
-					else this.sendRunNotification("error");
+				// A retry settles the status itself, by its next run or by auto_retry_end.
+				if (event.outcome !== "retrying") {
+					const cancelled = this.runAbortRequested || event.outcome === "cancelled";
+					this.setRunStatus(cancelled ? { state: "idle" } : settledRunStatus(event.messages));
+					if (this.runStatus.state === "done") this.sendRunNotification("completion");
+					else if (this.runStatus.state === "error") {
+						// A custom-trigger action can settle before its retry chain ends.
+						if (this.connectionState?.sessionActions.active?.kind === "turn" || this.getRetryAttempt() > 0)
+							this.pendingErrorNotification = true;
+						else this.sendRunNotification("error");
+					}
+					this.runAbortRequested = false;
 				}
-				this.runAbortRequested = false;
 				this.turnStartedAt = undefined;
 				this.refreshTopBarCost();
 				// Drops the loader; background subagents are shown by the tree, not the loader.
@@ -6781,7 +6801,7 @@ export class InteractiveMode {
 
 			case "auto_retry_end": {
 				this.pendingErrorNotification = false;
-				if (!event.success) this.sendRunNotification("error");
+				if (!event.success && !event.cancelled) this.sendRunNotification("error");
 				if (this.retryCountdown) {
 					this.retryCountdown.dispose();
 					this.retryCountdown = undefined;
@@ -6798,7 +6818,9 @@ export class InteractiveMode {
 					// A cancelled or failed retry starts no run, so no agent_end will settle the status.
 					if (!this.isAgentStreaming()) {
 						this.setRunStatus(
-							this.runAbortRequested ? { state: "idle" } : { state: "error", msg: event.finalError },
+							this.runAbortRequested || event.cancelled
+								? { state: "idle" }
+								: { state: "error", msg: event.finalError },
 						);
 						this.runAbortRequested = false;
 					}

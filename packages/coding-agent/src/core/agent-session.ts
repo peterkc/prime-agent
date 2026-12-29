@@ -518,7 +518,9 @@ type NestedToolEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | Too
 const NESTED_TOOL_AUDIT = "extension.nested-tool";
 
 export type AgentSessionEvent =
-	| AgentEvent
+	| Exclude<AgentEvent, { type: "agent_end" }>
+	/** `outcome` is absent when the messages alone tell how the run ended. */
+	| (Extract<AgentEvent, { type: "agent_end" }> & { outcome?: "cancelled" | "retrying" })
 	| NestedToolEvent
 	| {
 			type: "ipython_sent_agent_message";
@@ -560,6 +562,8 @@ export type AgentSessionEvent =
 			success: boolean;
 			attempt: number;
 			finalError?: string;
+			/** The retry was cancelled; it did not fail. */
+			cancelled?: true;
 			/** "provider/model-id" restored after a backup-model retry succeeded. */
 			restoredModel?: string;
 	  }
@@ -5120,7 +5124,7 @@ export class AgentSession {
 		}
 	}
 
-	private _handleAgentEvent = (event: AgentEvent): void => {
+	private _handleAgentEvent = (event: AgentEvent, signal?: AbortSignal): void => {
 		if (event.type === "turn_start") {
 			this._startGoalTurn();
 		} else if (
@@ -5214,7 +5218,9 @@ export class AgentSession {
 		}
 		// Agent-core stores event.message itself, so this also protects synchronous state snapshots.
 		this._maskAgentEventOutput(event);
-		this._enqueueAgentEvent(() => this._processAgentEvent(event));
+		// Read now: a stop that arrives after the run ended does not cancel its answer.
+		const aborted = signal?.aborted === true;
+		this._enqueueAgentEvent(() => this._processAgentEvent(event, aborted));
 	};
 
 	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
@@ -5350,7 +5356,7 @@ export class AgentSession {
 		}
 	}
 
-	private async _processAgentEvent(event: AgentEvent): Promise<void> {
+	private async _processAgentEvent(event: AgentEvent, aborted = false): Promise<void> {
 		if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 		let clearedDispatchEnded = false;
 		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
@@ -5408,7 +5414,15 @@ export class AgentSession {
 		// Mask again: message_end handlers may have rewritten the result.
 		this._maskAgentEventOutput(event);
 
-		this._emit(event);
+		const endedRun =
+			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
+		const retrying = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
+		const startsRetries = retrying && this._retryAttempt === 0;
+		if (event.type === "agent_end") {
+			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : aborted ? { outcome: "cancelled" } : {}) });
+		} else {
+			this._emit(event);
+		}
 
 		if (event.type === "message_end") {
 			if (event.message.role === "custom") {
@@ -5487,26 +5501,46 @@ export class AgentSession {
 		}
 
 		if (event.type === "agent_end") {
-			const msg =
-				this._lastAssistantMessage ??
-				(this._retryPromise ? this._findLastAssistantInMessages(event.messages) : undefined);
-			this._lastAssistantMessage = undefined;
-			if (!msg) {
+			if (!endedRun) {
 				this._resolveRetry();
 				return;
 			}
 
-			const concreteAuthFailure = this._isConcreteProviderAuthFailure(msg);
-			const retryConcreteAuthFailure =
-				concreteAuthFailure && !this._isStructuredPermanentProviderRetryExhausted(msg);
-			if (this._isRetryableError(msg) || retryConcreteAuthFailure) {
+			const { msg, retryable, retryConcreteAuthFailure } = endedRun;
+			if (retryable) {
 				if (retryConcreteAuthFailure) {
 					this._captureRetryAuthFailureSource(msg);
 				}
-				const didRetry = await this._handleRetryableError(msg, {
-					markAuthStaleOnFailure: retryConcreteAuthFailure,
-					authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
-				});
+				let didRetry: boolean;
+				try {
+					didRetry = await this._handleRetryableError(msg, {
+						startsRetries,
+						markAuthStaleOnFailure: retryConcreteAuthFailure,
+						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
+					});
+				} catch (error) {
+					// agent_end announced a retry, so clients wait for its end.
+					if (this._retryPromise) {
+						const attempt = this._retryAttempt;
+						this._retryAttempt = 0;
+						this._providerWait = undefined;
+						this._retryAuthFailureSources = [];
+						let restoredModel: string | undefined;
+						try {
+							restoredModel = this._restorePrimaryModelAfterBackup();
+						} finally {
+							this._emit({
+								type: "auto_retry_end",
+								success: false,
+								attempt,
+								finalError: this._asError(error).message,
+								...(restoredModel ? { restoredModel } : {}),
+							});
+							this._resolveRetry();
+						}
+					}
+					throw error;
+				}
 				if (didRetry) return; // Retry was initiated, don't proceed to compaction
 			}
 
@@ -5541,6 +5575,17 @@ export class AgentSession {
 				}
 			}
 		}
+	}
+
+	/** The reply that ended the run, and whether _handleRetryableError() decides what follows. */
+	private _takeEndedRun(messages: AgentMessage[]) {
+		const msg =
+			this._lastAssistantMessage ?? (this._retryPromise ? this._findLastAssistantInMessages(messages) : undefined);
+		this._lastAssistantMessage = undefined;
+		if (!msg) return undefined;
+		const retryConcreteAuthFailure =
+			this._isConcreteProviderAuthFailure(msg) && !this._isStructuredPermanentProviderRetryExhausted(msg);
+		return { msg, retryable: this._isRetryableError(msg) || retryConcreteAuthFailure, retryConcreteAuthFailure };
 	}
 
 	private _resolveRetry(): void {
@@ -9898,7 +9943,12 @@ export class AgentSession {
 				!this._durableRlmTerminalNoticeActionIds.has(action.id),
 			new Error("Prompt aborted before delivery."),
 		);
+		const dropsOverflowRetry = this._postCompactionContinuationScheduled && this._overflowRecovery === "attempted";
 		this._cancelPostCompactionContinue();
+		if (dropsOverflowRetry) {
+			// The compaction reported willRetry, but the stop dropped that retry: tell every client.
+			this._emit({ type: "compaction_end", reason: "overflow", result: undefined, aborted: true, willRetry: false });
+		}
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
@@ -15840,6 +15890,7 @@ export class AgentSession {
 	private async _handleRetryableError(
 		message: AssistantMessage,
 		options?: {
+			startsRetries?: boolean;
 			markAuthStaleOnFailure?: boolean;
 			authSourceTokens?: readonly AuthSourceToken[];
 		},
@@ -15847,6 +15898,11 @@ export class AgentSession {
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled) {
 			this._markProviderAuthStaleForRetryFailure(message, options);
+			if (options?.startsRetries) {
+				// An agent_end listener turned retries off, but clients already wait for this retry.
+				// _finishActiveRetryWithFailure() ends a later one.
+				this._emit({ type: "auto_retry_end", success: false, attempt: 0, finalError: message.errorMessage });
+			}
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
@@ -15992,6 +16048,7 @@ export class AgentSession {
 				success: false,
 				attempt,
 				finalError: "Retry cancelled",
+				cancelled: true,
 				...(restoredModel ? { restoredModel } : {}),
 			});
 			this._resolveRetry();
@@ -16686,6 +16743,7 @@ export class AgentSession {
 				success: false,
 				attempt: this._retryAttempt,
 				finalError: "Retry cancelled",
+				cancelled: true,
 				...(restoredModel ? { restoredModel } : {}),
 			});
 			this._retryAttempt = 0;

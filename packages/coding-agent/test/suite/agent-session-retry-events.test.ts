@@ -1456,6 +1456,40 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.session.model?.id).toBe("faux-1");
 	});
 
+	it("returns to the primary when a retry after the backup cannot be prepared (peterkc/prime-agent#278)", async () => {
+		const harness = await createHarness({
+			models: [{ id: "faux-1" }, { id: "faux-backup" }],
+			settings: {
+				providerBackupModel: "faux/faux-backup",
+				retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 },
+			},
+		});
+		harnesses.push(harness);
+		vi.spyOn(harness.session.settingsManager, "getProviderRetrySettings").mockImplementation(() => {
+			throw new Error("no space left");
+		});
+		// A stop from a listener must not end the retry a second time.
+		harness.session.subscribe((event) => {
+			if (event.type === "auto_retry_end") harness.session.requestAbort();
+		});
+		const overloaded = fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+		harness.setResponses([quotaFailure(), overloaded]);
+
+		const run = harness.session.prompt("test").then(() => harness.session.waitForIdle());
+		await expect(run).rejects.toThrow("no space left");
+
+		expect(harness.eventsOfType("auto_retry_end")).toEqual([
+			{
+				type: "auto_retry_end",
+				success: false,
+				attempt: 2,
+				finalError: "no space left",
+				restoredModel: "faux/faux-1",
+			},
+		]);
+		expect(harness.session.model?.id).toBe("faux-1");
+	});
+
 	it("probes the primary again on the next turn after a backup success", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1" }, { id: "faux-backup" }],

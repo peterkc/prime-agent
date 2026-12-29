@@ -16,15 +16,18 @@ Events are defined in [`AgentSessionEvent`](../src/core/agent-session.ts):
 
 ```typescript
 type AgentSessionEvent =
-  | AgentEvent
+  | Exclude<AgentEvent, { type: "agent_end" }>
+  | { type: "agent_end"; messages: AgentMessage[]; outcome?: "cancelled" | "retrying" }
   | { type: "session_action_update"; actions: SessionActionSnapshot }
   | { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
   | { type: "compaction_end"; reason: "manual" | "threshold" | "overflow"; result: CompactionResult | undefined; aborted: boolean; willRetry: boolean; errorMessage?: string }
   | { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
-  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string };
+  | { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string; cancelled?: true };
 ```
 
 `session_action_update` emits literal queued actions separately from active scheduler work whenever either projection changes. `compaction_start` and `compaction_end` cover both manual and automatic compaction.
+
+`agent_end` has `outcome: "retrying"` when automatic retry takes over; `auto_retry_start` or a failed `auto_retry_end` follows. It has `outcome: "cancelled"` when the run was stopped. Without `outcome`, the last assistant message tells how the run ended. `cancelled: true` on `auto_retry_end` means that the retry was stopped, not that it failed. A stop that cancels the already scheduled retry of a `compaction_end` with `willRetry: true` sends a second `compaction_end` with `aborted: true`.
 
 Base events from [`AgentEvent`](../../agent/src/types.ts):
 

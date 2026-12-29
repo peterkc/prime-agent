@@ -1,0 +1,3 @@
+- Fixed the terminal run status and notifications reporting an error while Prime was about to retry, and a wrong result after a reconnect during a retry ([#278](https://github.com/peterkc/prime-agent/issues/278)).
+- Fixed a run or retry stopped from another client not being reported as idle ([#279](https://github.com/peterkc/prime-agent/issues/279)).
+- Added an optional `outcome` to `agent_end` and `cancelled` to `auto_retry_end` in JSON, RPC and SDK events.

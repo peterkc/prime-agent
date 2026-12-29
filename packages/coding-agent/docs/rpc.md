@@ -840,6 +840,8 @@ Emitted when the agent completes. Contains all messages generated during this ru
 }
 ```
 
+`outcome` is optional. `"retrying"` means that automatic retry takes over: `auto_retry_start` or a failed `auto_retry_end` follows. `"cancelled"` means that the run was stopped. Without it, the last assistant message tells how the run ended.
+
 ### turn_start / turn_end
 
 A turn consists of one assistant response plus any resulting tool calls and results.
@@ -999,6 +1001,8 @@ If compaction was aborted, `result` is `null` and `aborted` is `true`.
 
 If compaction failed (e.g., API quota exceeded), `result` is `null`, `aborted` is `false`, and `errorMessage` contains the error description.
 
+After a `compaction_end` with `willRetry: true`, a stop that cancels the already scheduled retry sends a second `compaction_end` with `aborted: true` and `willRetry: false`.
+
 ### auto_retry_start / auto_retry_end
 
 Emitted when automatic retry is triggered after a transient error (overloaded, rate limit, 5xx).
@@ -1030,6 +1034,8 @@ On final failure (max retries exceeded):
   "finalError": "529 overloaded_error: Overloaded"
 }
 ```
+
+A stopped retry also has `success: false`, with `cancelled: true`.
 
 ### extension_error
 
