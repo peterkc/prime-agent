@@ -186,7 +186,7 @@ async function realRun(options: HarnessOptions = {}) {
 	};
 	const run = async (responses: Parameters<typeof harness.setResponses>[0]) => {
 		harness.setResponses(responses);
-		await session.prompt("test");
+		await session.prompt("test", { liftUserStop: true });
 		await session.waitForIdle();
 		await (session as unknown as { _agentEventQueue: Promise<void> })._agentEventQueue;
 		await handled;

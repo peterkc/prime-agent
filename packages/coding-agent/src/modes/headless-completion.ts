@@ -110,7 +110,7 @@ export async function waitForHeadlessCompletion(
 		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence(undefined, oneShot);
 		else await session.waitForHeadlessIdle();
 		const status = session.getAutonomousStatus();
-		if (!shouldContinueAutonomousGates(status) || !status.lastGateFailure) {
+		if (session.isUserStopped || !shouldContinueAutonomousGates(status) || !status.lastGateFailure) {
 			return status;
 		}
 		const progressKey = autonomousProgressKey(status);

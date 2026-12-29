@@ -5199,6 +5199,7 @@ export class AgentDaemon {
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,
+					liftUserStop: (command.source ?? "interactive") === "interactive",
 					priority: command.type === "prompt" && command.recoveryContinuation === true ? "pinned" : undefined,
 					...(admission?.controller
 						? {
@@ -5280,6 +5281,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
+						liftUserStop: true,
 					});
 				}
 				this.recordWorkerRecoveryState(state, "steer_queued", true);
@@ -5305,6 +5307,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
+						liftUserStop: true,
 					});
 					admitted = queued;
 				}

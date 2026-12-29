@@ -7652,6 +7652,75 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each([
+		["prompt", { streamingBehavior: "followUp" }, true],
+		["prompt", { streamingBehavior: "followUp", source: "rpc" }, false],
+		["steer", {}, true],
+		["follow_up", {}, true],
+	] as const)("#673 %s %o on a stopped session lifts the stop: %s", async (type, extra, lifts) => {
+		const fixture = await liveFixture();
+		const { live, h } = fixture;
+		try {
+			await stopThrough(fixture, "abort");
+			live.setResponses([fauxAssistantMessage("reply handled")]);
+			const answered = createDeferred();
+			const write = h.socket.write;
+			h.socket.write = (data) => {
+				const written = write(data);
+				if (h.frames().at(-1)?.id === "input") answered.resolve();
+				return written;
+			};
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({ id: "input", type, activeSessionId: "target", message: "reply", ...extra }),
+			);
+			await answered.promise;
+			await live.session.waitForSessionInputIdle();
+
+			expect(live.session.isUserStopped).toBe(!lifts);
+		} finally {
+			live.cleanup();
+		}
+	});
+
+	it("#673 queues an RPC prompt that a stop catches in an input handler", async () => {
+		const reached = createDeferred();
+		const gate = createDeferred();
+		const { live, h } = await liveFixture({
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", async () => {
+						reached.resolve();
+						await gate.promise;
+					}),
+			],
+		});
+		try {
+			const answered = createDeferred();
+			const write = h.socket.write;
+			h.socket.write = (data) => {
+				const written = write(data);
+				if (h.frames().at(-1)?.id === "input") answered.resolve();
+				return written;
+			};
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({ id: "input", type: "prompt", activeSessionId: "target", message: "x", source: "rpc" }),
+			);
+			await reached.promise;
+			live.session.requestAbort({ userStop: true });
+			gate.resolve();
+			await answered.promise;
+
+			expect(h.frames().find((frame) => frame.id === "input")).toMatchObject({ success: true });
+			expect(live.session.queuedActionCount).toBe(1);
+			expect(live.session.isUserStopped).toBe(true);
+		} finally {
+			gate.resolve();
+			live.cleanup();
+		}
+	});
+
+	it.each([
 		["prompt", "interactive", true],
 		["prompt", undefined, false],
 		["steer", undefined, true],
@@ -7874,7 +7943,7 @@ describe("mesh worker persistence", () => {
 						return fauxAssistantMessage("", { stopReason: "aborted" });
 					},
 				]);
-				const running = live.session.prompt(`work ${index}`);
+				const running = live.session.prompt(`work ${index}`, { liftUserStop: true });
 				await entered.promise;
 				await live.session.abort({ userStop: true });
 				await running;
@@ -7982,10 +8051,11 @@ describe("mesh worker persistence", () => {
 							: []),
 						fauxAssistantMessage("FYI handled"),
 					]);
-					if (input === "prompt") await live.session.prompt("next ordinary user prompt");
-					else if (input === "steer") await live.session.steer("user steering", undefined, { resumeIfIdle: true });
+					if (input === "prompt") await live.session.prompt("next ordinary user prompt", { liftUserStop: true });
+					else if (input === "steer")
+						await live.session.steer("user steering", undefined, { resumeIfIdle: true, liftUserStop: true });
 					else if (input === "follow-up")
-						await live.session.followUp("user follow-up", undefined, { resumeIfIdle: true });
+						await live.session.followUp("user follow-up", undefined, { resumeIfIdle: true, liftUserStop: true });
 					else if (input === "resume_queue") {
 						await h.internals.handleLine(
 							h.client,
@@ -8581,7 +8651,7 @@ describe("mesh worker persistence", () => {
 					);
 					expect(h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
 				} else {
-					await expect(reopened.session.prompt("new user input")).resolves.toBeUndefined();
+					await expect(reopened.session.prompt("new user input", { liftUserStop: true })).resolves.toBeUndefined();
 				}
 				await reopened.session.waitForSessionInputIdle();
 				expect(reopened.eventsOfType("agent_start")).toHaveLength(input === "prompt" ? 2 : 1);
@@ -8645,7 +8715,7 @@ describe("mesh worker persistence", () => {
 		};
 		try {
 			live.setResponses([fauxAssistantMessage("ordinary prompt complete")]);
-			await live.session.prompt("resume ordinary work");
+			await live.session.prompt("resume ordinary work", { liftUserStop: true });
 			await live.session.abort({ userStop: false });
 			for (let index = 0; index < gates.length; index++) {
 				const id = `multi-${index}`;
@@ -10834,7 +10904,7 @@ describe("mesh worker persistence", () => {
 						fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
 						...Array.from({ length: 8 }, () => fauxAssistantMessage("ok")),
 					]);
-					const prompt = f.live.session.prompt("user resumes");
+					const prompt = f.live.session.prompt("user resumes", { liftUserStop: true });
 					// All three are handed over while the user's turn still runs.
 					await results;
 					expect(f.live.session.isStreaming).toBe(true);
@@ -10874,14 +10944,14 @@ describe("mesh worker persistence", () => {
 				const results = f.saved(2);
 				f.daemon.cronScheduler.start();
 				f.live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
-				const prompt = f.live.session.prompt("user resumes");
+				const prompt = f.live.session.prompt("user resumes", { liftUserStop: true });
 				await results;
 				f.stop();
 				f.release.resolve();
 				await prompt;
 				expect(f.delivered("heartbeat")).toBe(0);
 				f.answer();
-				await f.live.session.prompt("user resumes again");
+				await f.live.session.prompt("user resumes again", { liftUserStop: true });
 				await f.live.session.waitForSessionInputIdle();
 				expect([f.delivered("first heartbeat"), f.delivered("second heartbeat")]).toEqual([1, 1]);
 				expect([f.job("first heartbeat").runCount, f.job("second heartbeat").runCount]).toEqual([1, 1]);
@@ -12001,7 +12071,7 @@ describe("mesh worker persistence", () => {
 					const results = reopened.saved(2);
 					reopened.daemon.cronScheduler.start();
 					reopened.answer();
-					await reopened.live.session.prompt("user resumes");
+					await reopened.live.session.prompt("user resumes", { liftUserStop: true });
 					await results;
 					await reopened.live.session.waitForSessionInputIdle();
 					expect([reopened.delivered("first work"), reopened.delivered("second work")]).toEqual([1, 1]);

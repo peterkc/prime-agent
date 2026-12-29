@@ -963,6 +963,20 @@ describe("AgentSession retry and event characterization", () => {
 			.filter((entry) => entry.type === "message" && entry.message.role === "user")
 			.at(-1)!.id;
 
+	it("#673 keeps the durable wake and starts no turn when a user stop holds the parked session", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		harness.setResponses([farReset(), fauxAssistantMessage("unused")]);
+		await promptParked(harness, "do the work");
+		const jobId = quotaPark(harness)?.jobId;
+		harness.session.requestAbort({ userStop: true });
+
+		await fireQuotaWake(harness);
+		await harness.session.waitForSessionInputIdle();
+
+		expect([harness.faux.state.callCount, harness.session.isUserStopped]).toEqual([1, true]);
+		expect(readQuotaWakeJob(harness, jobId)?.status).toBe("active");
+	});
+
 	it("parks a quota-blocked session until the provider reset and resumes automatically", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
 		harness.setResponses([farReset(), farReset(), fauxAssistantMessage("recovered")]);

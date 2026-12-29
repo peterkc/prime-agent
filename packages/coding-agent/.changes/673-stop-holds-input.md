@@ -1,0 +1,2 @@
+- Fixed background notices, quota-park resume, and extension messages lifting a user stop; they now wait in the queue until you resume ([#673](https://github.com/peterkc/prime-agent/issues/673)).
+- Changed SDK `prompt()` to refuse a session the user stopped unless `liftUserStop: true` is passed ([#673](https://github.com/peterkc/prime-agent/issues/673)).

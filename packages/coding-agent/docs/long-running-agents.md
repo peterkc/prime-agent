@@ -107,18 +107,22 @@ await agent_message.send(
 
 Messages use steering delivery by default. With Cotal, `can_wait=True` can defer an uncorrelated message to a separate follow-up run after the target becomes idle. Messages to parents or children and correlated replies still steer. Native messaging or an older peer falls back to steering.
 
-An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until an input lifts the stop. Inputs that can lift the stop while the session runs include:
+An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Only your own action lifts it:
 
-- Your prompts, steering, and follow-ups outside RPC mode.
+- Your prompts, typed commands, steering, and follow-ups outside RPC mode, including `prime-agent daemon steer` and `follow-up`.
 - Queue edits that resume work, and explicit queue resume.
-- Background-command completion notices and quota-park resume.
-- Extension messages that trigger a turn.
+
+`prime-agent daemon prompt` cannot resume a stopped session.
+
+Everything else waits until then: held messages, background-command completion notices, quota-park resume, and extension messages that would start a turn. Held messages, notices and extension messages show in the queue and are delivered after you resume. An extension cannot compact a stopped session; `/compact` still works.
+
+Waiting input is kept in memory only. It is carried over an update relaunch, but closing or reopening the session, a daemon restart, or a crash can lose it.
 
 Scheduled jobs and heartbeats do not lift an interactive stop. They stay due while it is in effect, and each waiting job runs once after it is lifted. A heartbeat that was queued behind your prompt after the lift is lost for that one time if you stop again and the session closes before it runs. A worker crash can still end a job that was picked up but not started: a one-time job ends with an error, and a recurring job moves to its next time.
 
 [RPC](rpc.md#prompting) prompts, steering, and follow-ups do not lift an interactive stop. An RPC `abort` cancels work without saving a stop or clearing an earlier one.
 
-Closing or cancelling a session from an ACP client saves an interactive stop. Held messages wait until an input lifts it. To resume it yourself after closing the ACP session, disconnect the ACP client, then use another client. For a live session, run `prime-agent attach <agent>` and send a prompt.
+Closing or cancelling a session from an ACP client saves an interactive stop. Held messages wait until you lift it. To resume it yourself after closing the ACP session, disconnect the ACP client, then use another client. For a live session, run `prime-agent attach <agent>` and send a prompt.
 
 Closing with `kill` does not save a stop. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. When the session reopens, held messages run as before unless a user stop was already in effect.
 

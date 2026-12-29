@@ -12,6 +12,7 @@ import {
 	createAgentSessionMessage,
 	createAgentSessionMessagePrompt,
 } from "../../src/core/agent-messages.js";
+import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import { type AgentCronJob, shouldDeferHeartbeatCronJob } from "../../src/core/cron-jobs.js";
 import type { HostRequestHandlers, KernelSentAgentMessage } from "../../src/core/kernel/index.js";
 import {
@@ -25,6 +26,8 @@ import { getLocalHarnessStateDir, loadHarnessState, type RefinementResult } from
 import type { ActionStore, SessionAction } from "../../src/core/session-action-store.js";
 import { parseSessionSlashCommand } from "../../src/core/slash-commands.js";
 import type { BashOperations } from "../../src/core/tools/bash.js";
+import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
+import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import {
 	conversationMessages,
 	createHarness,
@@ -770,7 +773,7 @@ describe("AgentSession queue characterization", () => {
 	});
 
 	it.each([
-		["prompt", (session: Harness["session"]) => session.prompt("blocked prompt")],
+		["prompt", (session: Harness["session"]) => session.prompt("blocked prompt", { liftUserStop: true })],
 		["heartbeat", (session: Harness["session"]) => session.promptHeartbeat(heartbeatJob())],
 		[
 			"extension turn",
@@ -799,7 +802,8 @@ describe("AgentSession queue characterization", () => {
 	it.each([
 		[
 			"cancelled prompt",
-			(session: Harness["session"]) => session.prompt("cancelled", { signal: AbortSignal.abort() }),
+			(session: Harness["session"]) =>
+				session.prompt("cancelled", { signal: AbortSignal.abort(), liftUserStop: true }),
 			"cancelled",
 		],
 		[
@@ -833,7 +837,7 @@ describe("AgentSession queue characterization", () => {
 			try {
 				const submission =
 					input === "prompt"
-						? session.prompt("waiting prompt")
+						? session.prompt("waiting prompt", { liftUserStop: true })
 						: session.sendCustomMessage(
 								{ customType: "trigger", content: "waiting trigger", display: false },
 								{ triggerTurn: true },
@@ -885,7 +889,7 @@ describe("AgentSession queue characterization", () => {
 	});
 
 	it.each(["prompt", "extension turn"] as const)(
-		"#376 refuses a waiting %s when a new user stop arrives",
+		"#376 and #673 handle a waiting %s when a new user stop arrives",
 		async (input) => {
 			const harness = await createHarness({ persistSession: true });
 			harnesses.push(harness);
@@ -896,7 +900,7 @@ describe("AgentSession queue characterization", () => {
 			const pause = session.acquireQueuedWorkPause();
 			const submission =
 				input === "prompt"
-					? session.prompt("waiting prompt")
+					? session.prompt("waiting prompt", { liftUserStop: true })
 					: session.sendCustomMessage(
 							{ customType: "trigger", content: "waiting trigger", display: false },
 							{ triggerTurn: true },
@@ -909,12 +913,16 @@ describe("AgentSession queue characterization", () => {
 				pause.release();
 				await settled;
 			}
+			// A user's prompt is refused. Automatic input waits for the resume instead.
 			expect(await settled).toEqual([
-				{
-					status: "rejected",
-					reason: expect.objectContaining({ message: "Session input was invalidated before admission" }),
-				},
+				input === "prompt"
+					? {
+							status: "rejected",
+							reason: expect.objectContaining({ message: "Session input was invalidated before admission" }),
+						}
+					: { status: "fulfilled", value: undefined },
 			]);
+			expect(session.queuedActionCount).toBe(input === "prompt" ? 0 : 1);
 			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
 			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 		},
@@ -1002,7 +1010,11 @@ describe("AgentSession queue characterization", () => {
 			if (event.type === "session_action_update") pause ??= session.acquireQueuedWorkPause();
 		});
 		try {
-			await session.promptUntilAccepted("candidate", { queueIfBusy: true, streamingBehavior: "followUp" });
+			await session.promptUntilAccepted("candidate", {
+				liftUserStop: true,
+				queueIfBusy: true,
+				streamingBehavior: "followUp",
+			});
 			expect(existsSync(marker)).toBe(false);
 			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 		} finally {
@@ -1035,7 +1047,7 @@ describe("AgentSession queue characterization", () => {
 		expect(session.hasQueuedAgentMessage(payload.id)).toBe(true);
 		expect(reopened.eventsOfType("agent_start")).toHaveLength(0);
 		reopened.setResponses([fauxAssistantMessage("user resumed"), fauxAssistantMessage("steer delivered")]);
-		await session.prompt("resume");
+		await session.prompt("resume", { liftUserStop: true });
 		await session.waitForSessionInputIdle();
 		expect(session.hasQueuedAgentMessage(payload.id)).toBe(false);
 		expect(reopened.eventsOfType("agent_start")).toHaveLength(2);
@@ -1049,7 +1061,7 @@ describe("AgentSession queue characterization", () => {
 		session.requestAbort({ userStop: true });
 		expect(readFileSync(marker, "utf8")).toBe("stopped\n");
 		harness.setResponses([fauxAssistantMessage("resumed")]);
-		await session.prompt("allowed prompt");
+		await session.prompt("allowed prompt", { liftUserStop: true });
 		expect(session.isQueuedWorkSuspended).toBe(false);
 		expect(existsSync(marker)).toBe(false);
 		expect(getUserTexts(harness)).toEqual(["allowed prompt"]);
@@ -2664,7 +2676,10 @@ describe("AgentSession queue regressions", () => {
 		]);
 		pause.release();
 		expect(await results).toEqual(Array.from({ length: 2 }, () => ({ status: "fulfilled", value: undefined })));
-		await session.waitForIdle();
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		harness.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("ok")));
+		await session.prompt("user resumes", { liftUserStop: true });
+		await session.waitForSessionInputIdle();
 		expect(
 			session.messages
 				.filter((message) => message.role === "custom" && message.customType === HEARTBEAT_PROMPT_CUSTOM_TYPE)
@@ -2688,7 +2703,7 @@ describe("AgentSession queue regressions", () => {
 		const { session } = harness;
 		session.requestAbort({ userStop: true });
 		harness.setResponses([fauxAssistantMessage("prompt done"), fauxAssistantMessage("notice handled")]);
-		const prompt = session.prompt("ordinary first");
+		const prompt = session.prompt("ordinary first", { liftUserStop: true });
 		try {
 			await Promise.race([inputReached.promise, prompt]);
 			const notice = completeShell(harness);
@@ -3279,5 +3294,285 @@ describe("AgentSession queue regressions", () => {
 
 		expect(getUserTexts(harness)).toEqual(["recover stale routing"]);
 		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+	});
+});
+
+type StoppedInput = {
+	name: string;
+	submit(harness: Harness): Promise<unknown>;
+	delivered(harness: Harness): number;
+};
+
+const countText = (harness: Harness, text: string): number =>
+	harness.session.messages.filter((message) => message.role !== "assistant" && getMessageText(message).includes(text))
+		.length;
+
+const stoppedInputs: StoppedInput[] = [
+	{ name: "bash notice", submit: completeShell, delivered: (harness) => shellMessages(harness).length },
+	{
+		name: "extension user message",
+		submit: (harness) => harness.session.sendUserMessage("held user message"),
+		delivered: (harness) => countText(harness, "held user message"),
+	},
+	{
+		name: "extension turn",
+		submit: (harness) =>
+			harness.session.sendCustomMessage(
+				{ customType: "trigger", content: "held trigger", display: false },
+				{ triggerTurn: true },
+			),
+		delivered: (harness) => countText(harness, "held trigger"),
+	},
+];
+
+describe("#673 automatic input while the user has stopped the session", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	const create = async (options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> => {
+		const harness = await createHarness({ persistSession: true, ...options });
+		harnesses.push(harness);
+		harness.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("ok")));
+		return harness;
+	};
+	const marker = (harness: Harness): string => join(harness.sessionManager.getSessionArtifactDir()!, "user-stop");
+	const resume = async (harness: Harness): Promise<void> => {
+		await harness.session.prompt("user resumes", { liftUserStop: true });
+		await harness.session.waitForSessionInputIdle();
+	};
+
+	it.each(stoppedInputs)("holds a $name until the user resumes", async ({ submit, delivered }) => {
+		const harness = await create();
+		const { session } = harness;
+		session.requestAbort({ userStop: true });
+
+		await submit(harness);
+		await session.waitForSessionInputIdle();
+
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+		expect(existsSync(marker(harness))).toBe(true);
+		expect(session.queuedActionCount).toBe(1);
+		await resume(harness);
+		expect(delivered(harness)).toBe(1);
+	});
+
+	it.each(stoppedInputs)("keeps a $name that a user stop catches before delivery", async ({ submit, delivered }) => {
+		const gate = gatedHook();
+		const harness = await create({ extensionFactories: [gate.factory] });
+		const { session } = harness;
+		const submitted = submit(harness);
+		await gate.reached;
+
+		session.requestAbort({ userStop: true });
+		gate.release();
+		await submitted;
+		await session.waitForSessionInputIdle();
+
+		expect(getAssistantTexts(harness)).toEqual([]);
+		expect(session.queuedActionCount).toBe(1);
+		await resume(harness);
+		expect(delivered(harness)).toBe(1);
+	});
+
+	const prompts: Array<[string, (session: Harness["session"]) => Promise<void>]> = [
+		["prompt()", (session) => session.prompt("plain")],
+		["an interactive prompt()", (session) => session.prompt("plain", { source: "interactive" })],
+		["promptUntilAccepted()", (session) => session.promptUntilAccepted("plain")],
+		["promptAndWait()", (session) => session.promptAndWait("plain")],
+	];
+
+	it.each(prompts)("refuses %s without liftUserStop and keeps the stop", async (_name, submit) => {
+		const harness = await create();
+		harness.session.requestAbort({ userStop: true });
+
+		await expect(submit(harness.session)).rejects.toThrow("Pass liftUserStop: true");
+
+		expect(harness.session.queuedActionCount).toBe(0);
+		expect(existsSync(marker(harness))).toBe(true);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(0);
+	});
+
+	const automatic: Array<[string, (session: Harness["session"]) => Promise<unknown>]> = [
+		["extension message", (session) => session.sendUserMessage("in flight")],
+		["RPC prompt", (session) => session.prompt("in flight", { source: "rpc" })],
+		["host continuation", (session) => session.prompt("in flight", { internalPrompt: true })],
+	];
+
+	it.each(automatic)("queues an %s that a stop catches in an input handler", async (name, submit) => {
+		const reached = createDeferred();
+		const gate = createDeferred();
+		const harness = await create({
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", async () => {
+						reached.resolve();
+						await gate.promise;
+					}),
+				(pi) =>
+					pi.on("before_agent_start", async () => {
+						reached.resolve();
+						await gate.promise;
+					}),
+			],
+		});
+		const submitted = submit(harness.session);
+		await reached.promise;
+
+		harness.session.requestAbort({ userStop: true });
+		gate.resolve();
+		// A host continuation skips the input handlers, so it was already admitted and is cancelled.
+		if (name === "host continuation") await expect(submitted).rejects.toThrow("aborted before delivery");
+		else await submitted;
+
+		expect(harness.session.queuedActionCount).toBe(name === "host continuation" ? 0 : 1);
+		expect(getAssistantTexts(harness)).toEqual([]);
+	});
+
+	it.each(stoppedInputs)("queues a $name that waits for admission when the stop arrives", async ({ submit }) => {
+		const harness = await create();
+		const pause = harness.session.acquireQueuedWorkPause();
+		const submitted = submit(harness);
+		try {
+			expect(harness.session.hasPendingAdmissionWaiters).toBe(true);
+			harness.session.requestAbort({ userStop: true });
+		} finally {
+			pause.release();
+		}
+
+		await submitted;
+
+		expect(harness.session.queuedActionCount).toBe(1);
+		expect(getAssistantTexts(harness)).toEqual([]);
+	});
+
+	it.each(stoppedInputs)("queues a $name that arrives while the stopped run unwinds", async ({ submit }) => {
+		const started = createDeferred();
+		const finish = createDeferred();
+		const harness = await create();
+		harness.setResponses([
+			async () => {
+				started.resolve();
+				await finish.promise;
+				return fauxAssistantMessage("interrupted");
+			},
+		]);
+		const running = harness.session.prompt("start");
+		try {
+			await started.promise;
+			harness.session.requestAbort({ userStop: true });
+			expect(harness.session.isStreaming).toBe(true);
+
+			await submit(harness);
+		} finally {
+			finish.resolve();
+			await running;
+		}
+		await harness.session.waitForSessionInputIdle();
+
+		expect(harness.session.isUserStopped).toBe(true);
+		expect(harness.session.queuedActionCount).toBe(1);
+		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+	});
+
+	it.each(["an extension command", "an input handler"])(
+		"delivers what waited after %s takes the typed input",
+		async (by) => {
+			const harness = await create({
+				extensionFactories: [
+					(pi) => {
+						if (by === "an extension command") pi.registerCommand("noop", { handler: async () => {} });
+						else pi.on("input", async (event) => (event.text === "/noop" ? { action: "handled" } : undefined));
+					},
+				],
+			});
+			harness.session.requestAbort({ userStop: true });
+			await completeShell(harness);
+
+			await harness.session.prompt("/noop", { liftUserStop: true });
+			await harness.session.waitForSessionInputIdle();
+
+			expect(harness.session.isUserStopped).toBe(false);
+			expect(shellMessages(harness)).toHaveLength(1);
+		},
+	);
+
+	it("returns for a session command that an extension sends while stopped", async () => {
+		const harness = await create();
+		harness.session.requestAbort({ userStop: true });
+
+		await harness.session.sendUserMessage("/autonomous status");
+
+		expect(harness.session.queuedActionCount).toBe(1);
+		expect(harness.session.isUserStopped).toBe(true);
+	});
+
+	it("does not keep a user's own prompt that a stop catches before delivery", async () => {
+		const gate = gatedHook();
+		const harness = await create({ extensionFactories: [gate.factory] });
+		const submitted = harness.session.prompt("typed by the user");
+		await gate.reached;
+
+		harness.session.requestAbort({ userStop: true });
+		gate.release();
+
+		await expect(submitted).rejects.toThrow("aborted before delivery");
+		expect(harness.session.queuedActionCount).toBe(0);
+	});
+
+	it("refuses an extension compaction while stopped and keeps the typed /compact", async () => {
+		const harness = await create({
+			settings: { compaction: { keepRecentTokens: 1 } },
+		});
+		await harness.session.prompt("history");
+		await harness.session.prompt("more history");
+		harness.session.requestAbort({ userStop: true });
+
+		await expect(harness.session.compact(undefined, { source: "extension" })).rejects.toThrow(
+			"the user has stopped the session",
+		);
+		await harness.session.compact();
+
+		expect(harness.session.isUserStopped).toBe(true);
+	});
+
+	it("starts no autonomous gate continuation for a stopped session", async () => {
+		const harness = await create();
+		harness.session.requestAbort({ userStop: true });
+		const status = harness.session.getAutonomousStatus();
+		vi.spyOn(harness.session, "getAutonomousStatus").mockReturnValue({
+			...status,
+			enabled: true,
+			gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
+			lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
+		});
+		const prompt = vi.spyOn(harness.session, "prompt").mockRejectedValue(new Error("must not prompt"));
+
+		await waitForHeadlessCompletion(harness.session);
+
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("lets every user call of the in-process connection lift the stop", async () => {
+		const harness = await create();
+		const connection = new InProcessAgentConnection({
+			session: harness.session,
+			setRebindSession: () => {},
+		} as unknown as AgentSessionRuntime);
+		const calls = [
+			() => connection.prompt("one"),
+			() => connection.promptAndWait("two"),
+			() => connection.steer("three"),
+			() => connection.followUp("four"),
+		];
+
+		for (const call of calls) {
+			await harness.session.waitForSessionInputIdle();
+			harness.session.requestAbort({ userStop: true });
+			await call();
+			expect(harness.session.isUserStopped).toBe(false);
+		}
 	});
 });
