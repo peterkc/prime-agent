@@ -294,7 +294,8 @@ is reopened, and to a direct `-p`, `--mode json` or `--mode rpc` run. Open the f
 archive files. Without them it fails and changes nothing.
 
 If the first line of the enrolled file is damaged or unreadable, the error says that the file cannot be verified.
-Prime also refuses to open that file and leaves it unchanged. Repair its first line, or use `--fork <copy>`.
+Prime opens that file only if it can recover the header. Otherwise it refuses the file and leaves it unchanged.
+Repair its first line, or use `--fork <copy>`.
 
 - A switch to another file inside a running session is not checked.
 - With native messaging, nothing records which closed file is the original, so either one can open.

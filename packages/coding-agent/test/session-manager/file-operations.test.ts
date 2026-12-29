@@ -563,6 +563,15 @@ describe("SessionManager.setSessionFile with corrupted files", () => {
 		expect(SessionManager.open(file, tempDir).getSessionId()).toBe(sm.getSessionId());
 	});
 
+	const sessionHeader = (extra: object = {}) =>
+		JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "zero-header",
+			timestamp: "2026-01-01T00:00:00Z",
+			cwd: "/tmp",
+			...extra,
+		});
 	const message = (id: string) =>
 		`${JSON.stringify({ type: "message", id, parentId: null, message: { role: "user", content: id, timestamp: 1 } })}\n`;
 	it.each<[string, string]>([
@@ -584,10 +593,35 @@ describe("SessionManager.setSessionFile with corrupted files", () => {
 		expect(readFileSync(file, "utf-8")).toBe(content);
 	});
 
+	it.each<[string, Buffer, string]>([
+		[
+			"an object before the header once its zeros are removed",
+			Buffer.from(`\0{}\n${sessionHeader()}\n${message("m1").trimEnd()}`),
+			"Session file has no valid session header",
+		],
+		[
+			"a zero-prefixed header with invalid rotation data and a torn last line",
+			Buffer.from(`\0${sessionHeader({ rotation: {} })}\n${message("m1")}{"type":"message","id":"torn`),
+			"Unsafe rotated session identity",
+		],
+		[
+			"an invalid byte that Latin-1 reads as a blank",
+			Buffer.from([0x00, 0xa0, 0x0a]),
+			"Session file has no valid session header",
+		],
+	])("does not repair or replace a file with %s (peterkc/prime-agent#816)", async (_label, content, refusal) => {
+		const file = join(tempDir, "unrepairable.jsonl");
+		writeFileSync(file, content);
+
+		expect(() => SessionManager.open(file, tempDir)).toThrow(refusal);
+		await expect(SessionManager.openAsync(file, tempDir)).rejects.toThrow(refusal);
+		expect(() => appendSessionInfoToExistingFile(file, "renamed", tempDir)).toThrow(refusal);
+		expect(readFileSync(file).equals(content)).toBe(true);
+	});
+
 	it("still recovers a zero-filled header (peterkc/prime-agent#816)", () => {
 		const file = join(tempDir, "zero-header.jsonl");
-		const header = { type: "session", version: 3, id: "zero-header", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" };
-		writeFileSync(file, `\0\0\0\0${JSON.stringify(header)}\n${message("m1")}`);
+		writeFileSync(file, `\0\0\0\0${sessionHeader()}\n${message("m1")}`);
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
 		try {
