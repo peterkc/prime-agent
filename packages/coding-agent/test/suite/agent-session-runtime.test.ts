@@ -1490,6 +1490,19 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(runtime.session).toBe(current);
 		});
 
+		it("keeps a file that appears when the copy then fails for another reason", async () => {
+			let source = "";
+			const { runtime, sessions, incoming } = await importFixture((folder) => {
+				writeFileSync(join(folder, "same.jsonl"), "someone else");
+				rmSync(source);
+			});
+			source = incoming;
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toHaveProperty("code", "ENOENT");
+
+			expect(readFileSync(join(sessions, "same.jsonl"), "utf8")).toBe("someone else");
+		});
+
 		it("refuses a file with the name of the current session", async () => {
 			const { runtime, incoming, tempDir } = await importFixture();
 			const currentFile = runtime.session.sessionFile!;

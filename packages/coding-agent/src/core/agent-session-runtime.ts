@@ -125,7 +125,7 @@ function copyNewFile(inputPath: string, destinationPath: string): void {
 		copyFileSync(inputPath, destinationPath, constants.COPYFILE_EXCL);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw importTargetExists(inputPath, destinationPath);
-		rmSync(destinationPath, { force: true });
+		// Keep whatever is there: a failed copy does not show who wrote it.
 		throw error;
 	}
 }
