@@ -13,7 +13,7 @@ import type { ReplacedSessionContext, SessionShutdownEvent, SessionStartEvent } 
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
 import type { CreateRlmSubagentRuntimeOptions, RlmSubagentRuntime, SubagentRuntimeHost } from "./rlm-runtime.js";
 import type { CreateAgentSessionResult } from "./sdk.js";
-import { assertSessionCwdExists } from "./session-cwd.js";
+import { assertSessionCwdExists, MissingSessionCwdError } from "./session-cwd.js";
 import { SessionImportFileNotFoundError, SessionImportRefusedError } from "./session-import-errors.js";
 import { acquireSessionLease, bindSessionWriterLease, leaseSessionPath, type SessionLease } from "./session-lease.js";
 import { SessionManager } from "./session-manager.js";
@@ -743,7 +743,7 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	 *
 	 * @returns `{ cancelled: true }` when cancelled by `session_before_switch`, otherwise `{ cancelled: false }`.
 	 * @throws {SessionImportFileNotFoundError} When the input path does not exist.
-	 * @throws {SessionImportRefusedError} When another file already has the destination path.
+	 * @throws {SessionImportRefusedError} When another file or the current session already uses the destination path.
 	 * @throws {MissingSessionCwdError} When the imported session cwd cannot be resolved and no override is provided.
 	 */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
@@ -762,15 +762,19 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	private checkImport(inputPath: string, destinationPath: string, cwdOverride: string | undefined): boolean {
 		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
 		const copy = !isSameFile(inputPath, destinationPath);
-		// A broken link also holds the name, and so does the current session before its first write.
+		// A broken link also holds the name.
+		if (copy && lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined)
+			throw importTargetExists(inputPath, destinationPath);
+		const saved = SessionManager.readImportHeader(inputPath);
+		// The current session can still write to its path, so only its own file may be opened there, in place.
+		// Ignore case, because the file system may: refusing a free name only costs a rename.
 		const current = this.session.sessionFile;
-		const taken =
-			lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined ||
-			(current !== undefined && resolve(current) === resolve(destinationPath));
-		if (copy && taken) throw importTargetExists(inputPath, destinationPath);
-		const savedCwd = SessionManager.readImportCwd(inputPath);
+		const isCurrentPath =
+			current !== undefined && resolve(current).toLowerCase() === resolve(destinationPath).toLowerCase();
+		if (isCurrentPath && (copy || saved?.id !== this.session.sessionId))
+			throw importTargetExists(inputPath, destinationPath);
 		SessionManager.assertImportEvidence(inputPath, destinationPath);
-		const source = { getCwd: () => cwdOverride ?? savedCwd ?? "", getSessionFile: () => inputPath };
+		const source = { getCwd: () => cwdOverride ?? saved?.cwd ?? "", getSessionFile: () => inputPath };
 		assertSessionCwdExists(source, this.cwd);
 		return copy;
 	}
@@ -844,8 +848,13 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			} catch (finishError) {
 				if (!(error instanceof Error))
 					throw new AggregateError([error, finishError], "Session replacement failed", { cause: error });
-				// A missing-file error carries only its path to the window, so it cannot carry this warning.
-				if (error instanceof SessionImportRefusedError || error instanceof SessionImportFileNotFoundError)
+				// The other two errors reach the window without their message, so they cannot carry this warning.
+				if (
+					!started &&
+					(error instanceof SessionImportRefusedError ||
+						error instanceof SessionImportFileNotFoundError ||
+						error instanceof MissingSessionCwdError)
+				)
 					throw new SessionImportRefusedError(
 						`${error.message} (This session may not receive agent messages now. Reopen it to restore delivery.)`,
 						{ cause: new AggregateError([error, finishError], "Import refused and mesh endpoint not restored") },

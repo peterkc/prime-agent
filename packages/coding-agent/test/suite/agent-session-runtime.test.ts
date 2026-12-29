@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1614,12 +1614,18 @@ describe("AgentSessionRuntime characterization", () => {
 			["name taken", "works"],
 			["name taken", "fails"],
 			["input gone", "fails"],
+			["folder gone", "fails"],
 		])("cancels the mesh barrier after a late refusal: %s, restart %s", async (reason, restart) => {
 			let source = "";
-			const { runtime, incoming } = await importFixture((folder) => {
+			let project = "";
+			const { runtime, tempDir } = await importFixture((folder) => {
 				if (reason === "input gone") rmSync(source);
-				else writeFileSync(join(folder, "same.jsonl"), "someone else");
+				else if (reason === "folder gone") rmSync(project, { recursive: true });
+				else writeFileSync(join(folder, "late.jsonl"), "someone else");
 			});
+			project = join(tempDir, "project");
+			mkdirSync(project);
+			const incoming = savedSession(project, join(tempDir, "incoming"), "incoming", "late.jsonl");
 			source = incoming;
 			const finish = vi.fn(async () => {
 				if (restart === "fails") throw new Error("restart failed");
@@ -1656,15 +1662,47 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(existsSync(missing)).toBe(false);
 		});
 
-		it("refuses the name of the current session before its first write", async () => {
-			const { runtime, tempDir } = await createRuntimeForTest(() => {});
-			const reserved = runtime.session.sessionFile!;
-			const incoming = savedSession(tempDir, join(tempDir, "incoming"), "incoming", basename(reserved));
-			expect(existsSync(reserved)).toBe(false);
+		it.each(["another folder", "another folder, other case", "the session folder"])(
+			"refuses another session under the unwritten name of the current one: from %s",
+			async (from) => {
+				const { runtime, tempDir } = await createRuntimeForTest(() => {});
+				const reserved = runtime.session.sessionFile!;
+				const folder = from === "the session folder" ? dirname(reserved) : join(tempDir, "incoming");
+				const name = from.endsWith("other case")
+					? basename(reserved, ".jsonl").concat(".JSONL")
+					: basename(reserved);
+				expect(existsSync(reserved)).toBe(false);
+				const incoming = savedSession(tempDir, folder, "incoming", name);
+				const before = readFileSync(incoming, "utf8");
+				const files = readdirSync(dirname(reserved));
+
+				await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+				expect(readFileSync(incoming, "utf8")).toBe(before);
+				expect(readdirSync(dirname(reserved))).toEqual(files);
+			},
+		);
+
+		it("refuses a copy of the current session while its own file is missing", async () => {
+			const { runtime, tempDir } = await importFixture();
+			const current = runtime.session.sessionFile!;
+			const incoming = join(tempDir, basename(current));
+			copyFileSync(current, incoming);
+			rmSync(current);
 
 			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
 
-			expect(existsSync(reserved)).toBe(false);
+			expect(existsSync(current)).toBe(false);
+		});
+
+		it("opens the written file of the current session in place", async () => {
+			const { runtime } = await importFixture();
+			const current = runtime.session.sessionFile!;
+
+			expect(await runtime.importFromJsonl(current)).toEqual({ cancelled: false });
+
+			expect(runtime.session.sessionFile).toBe(current);
+			expect(firstText(runtime)).toBe("current");
 		});
 
 		it("keeps a file that appears right before the copy and keeps message delivery", async () => {
