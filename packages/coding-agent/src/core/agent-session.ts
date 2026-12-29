@@ -1977,6 +1977,8 @@ export class AgentSession {
 	private _retryAttempt = 0;
 	/** Bumped by every retry resolution; stale scheduled-continue callbacks check it before touching retry state. */
 	private _retryGeneration = 0;
+	/** Counts abortRetry() calls, because the retry generation also changes for other reasons. */
+	private _retryAbortCount = 0;
 	private _retryPromise: Promise<void> | undefined = undefined;
 	private _retryResolve: (() => void) | undefined = undefined;
 	private _retryAuthFailureSources: AuthSourceToken[] = [];
@@ -5233,7 +5235,8 @@ export class AgentSession {
 		// Read now: a stop that arrives after the run ended does not cancel its answer.
 		const aborted = signal?.aborted === true;
 		const abortEpoch = this._sessionInputAbortEpoch;
-		this._enqueueAgentEvent(() => this._processAgentEvent(event, aborted, abortEpoch));
+		const retryAbortCount = this._retryAbortCount;
+		this._enqueueAgentEvent(() => this._processAgentEvent(event, aborted, abortEpoch, retryAbortCount));
 	};
 
 	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
@@ -5373,6 +5376,7 @@ export class AgentSession {
 		event: AgentEvent,
 		aborted = false,
 		abortEpoch = this._sessionInputAbortEpoch,
+		retryAbortCount = this._retryAbortCount,
 	): Promise<void> {
 		if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 		let clearedDispatchEnded = false;
@@ -5434,7 +5438,11 @@ export class AgentSession {
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
 		// After any stop, also one that arrives while the ended run waits here, no retry, compaction or continuation starts.
-		const isStopped = () => aborted || abortEpoch !== this._sessionInputAbortEpoch;
+		// abortRetry() alone stops only a run that would be retried.
+		const isStopped = () =>
+			aborted ||
+			abortEpoch !== this._sessionInputAbortEpoch ||
+			(endedRun?.retryable === true && retryAbortCount !== this._retryAbortCount);
 		const stopped = isStopped();
 		// A finished answer stays finished. A failed or interrupted run was cancelled.
 		const unfinished = endedRun?.msg.stopReason === "error" || endedRun?.msg.stopReason === "toolUse";
@@ -12344,7 +12352,10 @@ export class AgentSession {
 		// Overflow stays excluded: a failed overflow recovery must not re-issue the overflowing request.
 		// A stop during the compaction ends the loop too.
 		const resumeAfterFailure = () => {
-			if (this._autoCompactionAbortController?.signal.aborted) return;
+			if (this._autoCompactionAbortController?.signal.aborted) {
+				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+				return;
+			}
 			if (
 				(reason === "requested" || reason === "threshold") &&
 				(shouldContinueAfterCompaction || this.agent.hasQueuedMessages() || this.hasPendingSessionWork)
@@ -16803,6 +16814,7 @@ export class AgentSession {
 	}
 
 	abortRetry(): void {
+		this._retryAbortCount++;
 		if (this._retryAbortController) {
 			this._retryAbortController.abort();
 			return;

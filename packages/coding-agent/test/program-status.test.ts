@@ -377,13 +377,20 @@ describe("run status of a real session", () => {
 		expect(current.notified()).toEqual([]);
 	});
 
-	test.each([1, 2])(
-		"cancels retry %s when an agent_end listener stops the run (peterkc/prime-agent#823)",
-		async (failures) => {
+	test.each([
+		[1, "requestAbort"],
+		[2, "requestAbort"],
+		[1, "abortRetry"],
+		[2, "abortRetry"],
+	] as const)(
+		"cancels retry %s when an agent_end listener calls %s (peterkc/prime-agent#823)",
+		async (failures, stop) => {
 			const { harness, session, current, run } = await realRun({ settings: retry() });
 			let ends = 0;
 			session.subscribe((event) => {
-				if (event.type === "agent_end" && ++ends === failures) session.requestAbort({ userStop: true });
+				if (event.type !== "agent_end" || ++ends !== failures) return;
+				if (stop === "abortRetry") session.abortRetry();
+				else session.requestAbort({ userStop: true });
 			});
 			await run([...Array.from({ length: failures }, () => failed()), ok()]);
 			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
@@ -393,6 +400,49 @@ describe("run status of a real session", () => {
 			expect(current.notified()).toEqual([]);
 		},
 	);
+
+	test.each([1, 2])(
+		"starts no retry %s after abortRetry in an agent_end extension handler (peterkc/prime-agent#823)",
+		async (failures) => {
+			let ends = 0;
+			const { harness, session, current, run } = await realRun({
+				settings: retry(),
+				extensionFactories: [
+					(pi) =>
+						void pi.on("agent_end", () => {
+							if (++ends === failures) session.abortRetry();
+						}),
+				],
+			});
+			await run([...Array.from({ length: failures }, () => failed()), ok()]);
+			expect(harness.faux.state.callCount).toBe(failures);
+			expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("cancelled");
+			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+			// The first retry was never announced, so it has no end to report.
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject(
+				failures === 1 ? [] : [{ attempt: 1, cancelled: true }],
+			);
+			expect(harness.eventsOfType("auto_retry_end")).toHaveLength(failures - 1);
+			expect(current.reports()).toEqual(["working", "idle"]);
+			expect(current.notified()).toEqual([]);
+		},
+	);
+
+	test("keeps a finished answer done after abortRetry in an agent_end extension handler (peterkc/prime-agent#823)", async () => {
+		let act = () => {};
+		const { harness, session, current, run, seed } = await realRun({
+			settings: { ...retry(), compaction: { enabled: true, reserveTokens: 500, keepRecentTokens: 1 } },
+			models: [{ id: "faux-1", contextWindow: 6_000 }],
+			extensionFactories: [summarize, (pi) => void pi.on("agent_end", () => act())],
+		});
+		await seed();
+		act = () => session.abortRetry();
+		await run([fauxAssistantMessage("x".repeat(22_000))]);
+		await session.waitForIdle();
+		expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBeUndefined();
+		expect(harness.eventsOfType("compaction_end")).toMatchObject([{ reason: "threshold", aborted: false }]);
+		expect(current.reports().slice(0, 2)).toEqual(["working", "done"]);
+	});
 
 	const big = {
 		name: "big",

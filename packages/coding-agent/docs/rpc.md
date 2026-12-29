@@ -840,7 +840,7 @@ Emitted when the agent completes. Contains all messages generated during this ru
 }
 ```
 
-`outcome` is optional. `"retrying"` means that automatic retry takes over: `auto_retry_start` or a failed `auto_retry_end` follows. `"cancelled"` means that the run was stopped. Without it, the last assistant message tells how the run ended.
+`outcome` is optional. `"retrying"` means that automatic retry takes over: `auto_retry_start` or a failed or cancelled `auto_retry_end` follows. `"cancelled"` means that the run was stopped. Without it, the last assistant message tells how the run ended.
 
 ### turn_start / turn_end
 
