@@ -12029,8 +12029,8 @@ export class AgentSession {
 		this._refineInFlight = applySettled;
 		try {
 			// Wait for the session to become quiescent before applying. Planning is
-			// allowed to overlap active user work, but application must not disconnect
-			// event handling until that work and its queued events have completed.
+			// allowed to overlap active user work, but application must not start
+			// until that work and its queued events have completed.
 			await this.agent.waitForIdle();
 			while (true) {
 				const eventQueue = this._agentEventQueue;
@@ -12070,8 +12070,8 @@ export class AgentSession {
 
 	/**
 	 * Block a new agent turn until any in-flight refine application phase has
-	 * reattached event handling; otherwise the turn's messages are never
-	 * persisted or rendered.
+	 * settled: the refinement is applied and its `refine_complete` extensions
+	 * have finished.
 	 *
 	 * The idle-wait and application phase (`_refineInFlight`) block here. The
 	 * background planning phase (`_refinePlanInFlight`) does NOT block turns.
@@ -12222,7 +12222,8 @@ export class AgentSession {
 		if (this._disposed) {
 			throw new Error("Cannot refine a disposed session.");
 		}
-		// The caller has already set _refineInFlight and waited for agent idle or a turn boundary.
+		// The caller has already set _refineInFlight. It waited for agent idle or a turn boundary,
+		// except when disposal applies a finished background plan.
 		// Stay connected: a stop can end the run while refine_complete extensions run.
 		try {
 			const globalHarnessStateDir = getGlobalHarnessStateDir();
