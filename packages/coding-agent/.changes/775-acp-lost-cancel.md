@@ -1,0 +1,1 @@
+- Fixed an ACP `session/cancel` being lost when it arrived just as a turn ended, so that a waiting prompt still ran. A cancel now ends every prompt that was waiting when it arrived ([#775](https://github.com/peterkc/prime-agent/issues/775)).

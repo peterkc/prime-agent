@@ -756,7 +756,7 @@ describe("ACP mode end to end", () => {
 			const { sessionId } = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
 			const prompt = () => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
 
-			// A cancel does not apply to a prompt sent after it.
+			// A cancel sent while the session is idle does not affect a later prompt.
 			await client.notify("session/cancel", { sessionId });
 			await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
 
