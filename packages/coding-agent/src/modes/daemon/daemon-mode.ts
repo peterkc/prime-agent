@@ -730,7 +730,7 @@ export class AgentDaemon {
 			this.recoveryJournal = new WorkerRecoveryJournal(recoveryJournalPath);
 		}
 		this.cronScheduler = new AgentCronScheduler(this.cronStore, {
-			runJob: (job, scheduledFor) => this.runCronJob(job, scheduledFor),
+			runJob: (job, scheduledFor, accept) => this.runCronJob(job, scheduledFor, accept),
 			isHeld: (job) => this.isCronJobHeld(job),
 			beginDispatch: () => {
 				this.mutationDrain.begin();
@@ -2293,13 +2293,41 @@ export class AgentDaemon {
 	}
 
 	private wakeForLiftedUserStop(session: AgentSession): void {
-		const liftedAt = session.userStopLiftedAt;
-		if (liftedAt === undefined || this.seenUserStopLifts.get(session) === liftedAt) return;
-		this.seenUserStopLifts.set(session, liftedAt);
+		if (session.isUserStopped || session.userStopLiftedAt === undefined) return;
+		if (this.seenUserStopLifts.get(session) === session.userStopEpoch) return;
+		this.seenUserStopLifts.set(session, session.userStopEpoch);
 		this.cronScheduler.wake();
 	}
 
-	private async runCronJob(job: AgentCronJob, scheduledFor: string): Promise<"skipped" | "held" | undefined> {
+	/**
+	 * A claimed job that no session took stays due when its session is stopped or the worker shuts down.
+	 * Shutdown saves that itself for a run that has not returned yet.
+	 */
+	private async runCronJob(
+		job: AgentCronJob,
+		scheduledFor: string,
+		accept?: () => void,
+	): Promise<"skipped" | "held" | undefined> {
+		/** `admitted`: it passed the last check before the session takes it. `accepted`: the session took it. */
+		const claim = { admitted: false, accepted: false };
+		try {
+			const outcome = await this.runClaimedCronJob(job, scheduledFor, claim, () => {
+				claim.accepted = true;
+				accept?.();
+			});
+			return !claim.accepted && this.shuttingDown ? "held" : outcome;
+		} catch (error) {
+			if (!claim.accepted && (this.shuttingDown || (!claim.admitted && this.isCronJobHeld(job)))) return "held";
+			throw error;
+		}
+	}
+
+	private async runClaimedCronJob(
+		job: AgentCronJob,
+		scheduledFor: string,
+		claim: { admitted: boolean },
+		accept: () => void,
+	): Promise<"skipped" | "held" | undefined> {
 		const requirePersistedJob = this.cronStore.list().some((candidate) => candidate.id === job.id);
 		const dueJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : job;
 		if (!dueJob) {
@@ -2319,8 +2347,9 @@ export class AgentDaemon {
 			return "held";
 		}
 		const liftedAt = session.userStopLiftedAt;
+		const stopEpoch = session.userStopEpoch;
 		// A job that waited for a user stop to lift runs now, while the user's own prompt keeps the session busy.
-		const released = liftedAt !== undefined && Date.parse(scheduledFor) < liftedAt;
+		const released = liftedAt !== undefined && Date.parse(scheduledFor) <= liftedAt;
 		if (!released && shouldDeferHeartbeatCronJob(runnableJob, session)) {
 			return "skipped";
 		}
@@ -2331,6 +2360,7 @@ export class AgentDaemon {
 			session.isBashRunning ||
 			session.unfinishedActionCount > 0;
 		if (!isHeartbeatCronJob(runnableJob) && shouldQueueCronPrompt) {
+			if (this.shuttingDown) return "held";
 			if (!this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
 				return "skipped";
 			}
@@ -2340,6 +2370,7 @@ export class AgentDaemon {
 				// A scheduled prompt is machine-triggered, so it must not outrank live human input.
 				priority: "background",
 			});
+			accept();
 			return;
 		}
 		const getRunnableJob = (): AgentCronJob | undefined => {
@@ -2352,13 +2383,13 @@ export class AgentDaemon {
 		}
 		// Re-check after the session admission fence wait: the job may have been cancelled, completed, or updated meanwhile.
 		const unrunnableAtAdmission = new Error("Cron job became unrunnable before admission");
-		const stopArrived = () => session.isUserStopped || session.userStopLiftedAt !== liftedAt;
-		let admitted = false;
+		const stopArrived = () => session.isUserStopped || session.userStopEpoch !== stopEpoch;
 		const admissionCommitted = () => {
 			// Input handlers can run between two calls, so only the last call counts.
-			admitted = false;
+			claim.admitted = false;
 			const refreshed = getRunnableJob();
 			if (
+				this.shuttingDown ||
 				stopArrived() ||
 				!refreshed ||
 				refreshed.prompt !== current.prompt ||
@@ -2366,7 +2397,10 @@ export class AgentDaemon {
 			) {
 				throw unrunnableAtAdmission;
 			}
-			admitted = true;
+			claim.admitted = true;
+		};
+		const preflightResult = (accepted: boolean) => {
+			if (accepted) accept();
 		};
 		try {
 			if (isHeartbeatCronJob(current)) {
@@ -2375,6 +2409,7 @@ export class AgentDaemon {
 					followUpQueueKey: `heartbeat:${current.id}`,
 					source: "rpc",
 					admissionCommitted,
+					preflightResult,
 					// A released heartbeat must not interrupt the user's prompt or wait for its own turn.
 					...(released
 						? { streamingBehavior: "followUp" as const, queueIfBusy: true, returnAfterAccepted: true }
@@ -2388,10 +2423,11 @@ export class AgentDaemon {
 				// A scheduled prompt is machine-triggered, so it must not outrank live human input.
 				priority: "background",
 				admissionCommitted,
+				preflightResult,
 			});
 		} catch (error) {
 			// A prompt that was admitted and then cancelled by a stop counts as run.
-			if (!admitted && stopArrived()) {
+			if (!claim.admitted && stopArrived()) {
 				return "held";
 			}
 			if (error === unrunnableAtAdmission) {
@@ -5277,7 +5313,9 @@ export class AgentDaemon {
 
 			case "resume_queue": {
 				const state = this.getSessionState(command.activeSessionId);
-				const resumed = state.runtime.session.resumeQueuedWork({ requireQueuedWork: true });
+				const session = state.runtime.session;
+				const hasWaitingJobs = this.cronStore.due().some((job) => job.sessionId === session.sessionId);
+				const resumed = session.resumeQueuedWork({ requireQueuedWork: true, hasWaitingJobs });
 				if (!resumed.ok) {
 					return failure(command.id, "resume_queue", resumed.reason);
 				}
@@ -9313,6 +9351,8 @@ export class AgentDaemon {
 			}
 			this.server.close(() => resolveClose());
 		});
+		// The sessions are closed, so a claim that none of them took cannot run any more.
+		await this.cronStore.holdUnacceptedClaims((error) => this.log(`could not hold a scheduled job: ${error}`));
 		// Last, so no await separates it from the exit: an exit inside a lock acquisition leaves the lock behind.
 		await waitForCronJobsStateLocks();
 		this.cleanupSocketPath();

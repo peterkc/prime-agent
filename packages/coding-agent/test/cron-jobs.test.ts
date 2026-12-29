@@ -1452,6 +1452,159 @@ describe("AgentCronScheduler", () => {
 		},
 	);
 
+	it.each(["a schedule edit", "a pause and resume", "a label edit"] as const)(
+		"#673 restores a held run's due time only while the claim owns the schedule (%s)",
+		async (change) => {
+			const store = new AgentCronJobStore(makeStorePath(tempDirs));
+			const job = await store.createRlmHeartbeat({
+				activeSessionId: "active-1",
+				sessionId: "session-1",
+				sessionFile: "/tmp/session.jsonl",
+				cwd: "/tmp/project",
+				prompt: "held heartbeat",
+				scheduleText: "every 1m",
+				now: start,
+			});
+			const [dispatch] = await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+			const now = new Date("2026-01-01T12:36:10.000Z");
+			const update = (changes: { scheduleText?: string; label?: string; status?: "pause" | "resume" }) =>
+				store.updateRlmHeartbeat("active-1", job.id, { ...changes, now });
+			if (change === "a schedule edit") await update({ scheduleText: "every 5m" });
+			if (change === "a label edit") await update({ label: "renamed" });
+			if (change === "a pause and resume") {
+				await update({ status: "pause" });
+				await update({ status: "resume" });
+			}
+			const changed = store.list()[0]!.nextRunAt;
+			await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+			expect(store.list()[0]!.nextRunAt).toBe(change === "a label edit" ? job.nextRunAt : changed);
+		},
+	);
+
+	it.each([
+		["a schedule edit", "the newer time"],
+		["a label edit", "the held time"],
+		["a prompt edit", "the held time"],
+		// A cron next time does not depend on when the job was resumed, so this looks like no change at all.
+		["a pause and resume", "the held time"],
+	] as const)("#673 handles a held run of a cron schedule after %s with %s", async (change, result) => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await store.createRlmHeartbeat({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/session.jsonl",
+			cwd: "/tmp/project",
+			prompt: "held heartbeat",
+			scheduleText: "0 9 * * *",
+			now: new Date(2026, 0, 1, 8, 0, 0),
+		});
+		const [dispatch] = await store.claimDue(new Date(2026, 0, 1, 9, 0, 1));
+		const now = new Date(2026, 0, 1, 9, 0, 5);
+		const update = (changes: {
+			scheduleText?: string;
+			label?: string;
+			prompt?: string;
+			status?: "pause" | "resume";
+		}) => store.updateRlmHeartbeat("active-1", job.id, { ...changes, now });
+		if (change === "a schedule edit") await update({ scheduleText: "0 10 * * *" });
+		if (change === "a label edit") await update({ label: "renamed" });
+		if (change === "a prompt edit") await update({ prompt: "new instruction" });
+		if (change === "a pause and resume") {
+			await update({ status: "pause" });
+			await update({ status: "resume" });
+		}
+		const changed = store.list()[0]!.nextRunAt;
+		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+		expect(store.list()[0]!.nextRunAt).toBe(result === "the held time" ? job.nextRunAt : changed);
+	});
+
+	it.each(["after the claim", "after a saved result"] as const)(
+		"#673 still runs a claimed job when the timer read fails %s",
+		async (when) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const store = new AgentCronJobStore(makeStorePath(tempDirs));
+			await createSessionJob(store, "claimed", "every 1m");
+			const due = new Date("2026-01-01T12:36:00.000Z");
+			const fail = () => {
+				vi.spyOn(store, "nextActiveRunAt").mockImplementation(() => {
+					throw new Error("unreadable jobs file");
+				});
+			};
+			const boundary = when === "after the claim" ? "claimDue" : "recordDispatchResult";
+			const original = store[boundary].bind(store) as (...args: unknown[]) => Promise<never>;
+			vi.spyOn(store, boundary).mockImplementation(async (...args: unknown[]) => {
+				const result = await original(...args);
+				fail();
+				return result;
+			});
+			const runJob = vi.fn(async () => undefined);
+			const onRunDueError = vi.fn();
+			const scheduler = new AgentCronScheduler(store, { now: () => due, runJob, onRunDueError });
+			try {
+				scheduler.start();
+				await expect(scheduler.runDue(due)).resolves.toBe(1);
+				expect(runJob).toHaveBeenCalledOnce();
+				expect(store.list()[0]).toMatchObject({ runCount: 1 });
+				expect(onRunDueError).toHaveBeenCalled();
+				expect(vi.getTimerCount()).toBe(1);
+			} finally {
+				scheduler.stop();
+				await waitForCronJobsStateLocks();
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("#673 claims no second job of a session while the first result is not saved", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		await createSessionJob(store, "first", "in 1m");
+		await createSessionJob(store, "second", "in 2m");
+		const due = new Date("2026-01-01T12:40:00.000Z");
+		const busy = new Error("store busy");
+		// The save fails twice while the claim's own save works, as with a passing lock or disk error.
+		const save = vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+		const ran: string[] = [];
+		const scheduler = new AgentCronScheduler(store, {
+			now: () => due,
+			runJob: async (job) => {
+				ran.push(job.prompt);
+				return "held" as const;
+			},
+		});
+		try {
+			await expect(scheduler.runDue(due)).rejects.toThrow("store busy");
+			await scheduler.runDue(due);
+			expect(save).toHaveBeenCalledTimes(2);
+			expect(ran).toEqual(["first"]);
+		} finally {
+			scheduler.stop();
+			await waitForCronJobsStateLocks();
+			vi.useRealTimers();
+		}
+	});
+
+	it("#673 holds the other claims when one cannot be saved at exit", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		for (const activeSessionId of ["one", "two"]) {
+			await store.create({
+				activeSessionId,
+				sessionId: activeSessionId,
+				sessionFile: "/tmp/session.jsonl",
+				cwd: "/tmp/project",
+				prompt: activeSessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(new Error("store busy"));
+		const onError = vi.fn();
+		await store.holdUnacceptedClaims(onError);
+		expect(onError).toHaveBeenCalledOnce();
+		expect(store.list().filter((job) => job.nextRunAt !== undefined)).toHaveLength(1);
+	});
+
 	it("#673 keeps a job cancelled when its claimed run is reported as held", async () => {
 		const store = new AgentCronJobStore(makeStorePath(tempDirs));
 		const job = await createSessionJob(store, "cancelled", "in 1m");

@@ -62,7 +62,7 @@ import {
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
-import { persistUserStop } from "../src/core/session-input-stop.js";
+import { persistUserStop, readUserStopLift } from "../src/core/session-input-stop.js";
 import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
@@ -110,8 +110,8 @@ import {
 	SnapshotTranscriptCache,
 	type SnapshotTranscriptChunkSource,
 } from "../src/modes/daemon/snapshot-transcript-cache.js";
-
 import { type PrivateFrame, PrivateFrameDecoder } from "../src/modes/session-worker/private-framing.js";
+import * as atomicFile from "../src/utils/atomic-file.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
 import { createHarness, getMessageText, type Harness, readSavedSessionBranch } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -10739,6 +10739,7 @@ describe("mesh worker persistence", () => {
 				input: { id: string; instruction: string },
 			): Promise<unknown>;
 			manageHeartbeat(activeSessionId: string, jobId: string, action: "pause"): Promise<unknown>;
+			shutdown(exitCode: number): Promise<never>;
 		};
 		type Mode = "steer" | "follow_up";
 
@@ -10958,6 +10959,411 @@ describe("mesh worker persistence", () => {
 				expect(await f.daemon.cronScheduler.runDue()).toBe(0);
 				expect(f.job("handled work")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
 			} finally {
+				await f.close();
+			}
+		});
+
+		/** Runs `daemon.shutdown` without ending the test process, and returns the jobs as the exit would leave them. */
+		async function shutDown(f: Awaited<ReturnType<typeof jobsFixture>>) {
+			let left: AgentCronJob[] = [];
+			const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+				left = f.daemon.cronStore.list();
+				throw new Error("exit");
+			}) as never);
+			try {
+				await expect(f.daemon.shutdown(0)).rejects.toThrow("exit");
+			} finally {
+				exit.mockRestore();
+			}
+			return left;
+		}
+
+		it.each(["once", "heartbeat", "busy"] as const)(
+			"holds a claim whose session lookup still runs at shutdown, and does not run it afterwards (%s)",
+			async (kind) => {
+				const f = await jobsFixture();
+				try {
+					const job = await f.due("lookup work", 30, kind === "heartbeat" ? "steer" : undefined);
+					const found = createDeferred<void>();
+					const looking = createDeferred<void>();
+					vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementation(async () => {
+						looking.resolve();
+						await found.promise;
+						return f.state;
+					});
+					// The lookup can hand over a session that shutdown did not close.
+					f.daemon.sessions.delete(f.state.activeSessionId);
+					if (kind === "busy") vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+					f.answer();
+					const before = f.turns();
+					const run = f.daemon.cronScheduler.runDue();
+					await looking.promise;
+					const left = await shutDown(f);
+					expect(left).toMatchObject([{ status: "active", runCount: 0, nextRunAt: job.nextRunAt }]);
+					f.daemon.sessions.set(f.state.activeSessionId, f.state);
+					found.resolve();
+					await run;
+					await f.live.session.waitForSessionInputIdle();
+					expect(f.turns()).toBe(before);
+					expect(f.live.session.getSessionActionSnapshot().queuedCount).toBe(0);
+					expect(f.job("lookup work")).toEqual(left[0]);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("holds a claim whose input handler still runs at shutdown", async () => {
+			const handling = createDeferred<void>();
+			const handled = createDeferred<void>();
+			const f = await jobsFixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", async (event) => {
+							if (event.text !== "handled work") return;
+							handling.resolve();
+							await handled.promise;
+						});
+					},
+				],
+			});
+			try {
+				const job = await f.due("handled work", 30);
+				const run = f.daemon.cronScheduler.runDue();
+				await handling.promise;
+				const left = await shutDown(f);
+				expect(left).toMatchObject([{ status: "active", runCount: 0, nextRunAt: job.nextRunAt }]);
+				handled.resolve();
+				await run;
+				expect(f.delivered("handled work")).toBe(0);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("counts a claim that the session accepted before shutdown as run", async () => {
+			const f = await jobsFixture();
+			try {
+				f.stop();
+				await f.due("accepted heartbeat", 30, "steer");
+				f.live.session.resumeQueuedWork();
+				vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+				const saving = createDeferred<void>();
+				const save = createDeferred<void>();
+				const record = f.daemon.cronStore.recordDispatchResult.bind(f.daemon.cronStore);
+				const spy = vi.spyOn(f.daemon.cronStore, "recordDispatchResult").mockImplementationOnce(async (...args) => {
+					saving.resolve();
+					await save.promise;
+					return record(...args);
+				});
+				const run = f.daemon.cronScheduler.runDue();
+				await saving.promise;
+				await shutDown(f);
+				expect(spy).toHaveBeenCalledOnce();
+				save.resolve();
+				await run;
+				expect(f.job("accepted heartbeat").runCount).toBe(1);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["a stop", "no stop"] as const)("handles a failed session lookup with %s", async (condition) => {
+			const f = await jobsFixture();
+			try {
+				const job = await f.due("lookup work", 30);
+				vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementation(async () => {
+					if (condition === "a stop") f.stop();
+					throw new Error("lookup failed");
+				});
+				await f.daemon.cronScheduler.runDue();
+				expect(f.job("lookup work")).toMatchObject(
+					condition === "a stop"
+						? { status: "active", runCount: 0, nextRunAt: job.nextRunAt }
+						: { status: "completed", runCount: 1, lastError: "lookup failed" },
+				);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each([
+			"fails",
+			"finds no session",
+			"fails after the session took the prompt",
+			"returns after the session took the prompt",
+			"returns after it queued a follow-up",
+		] as const)("saves the right result for a run that %s while the worker shuts down", async (ending) => {
+			const f = await jobsFixture();
+			try {
+				const job = await f.due("ending work", 30);
+				const queued = ending === "returns after it queued a follow-up";
+				const taken = queued || ending.endsWith("the session took the prompt");
+				const internals = f.daemon as unknown as { shuttingDown: boolean };
+				if (queued) {
+					vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+					vi.spyOn(f.live.session, "followUp").mockImplementationOnce(async () => {
+						internals.shuttingDown = true;
+						return true;
+					});
+				} else if (taken) {
+					vi.spyOn(f.live.session, "promptUntilAccepted").mockImplementationOnce(async (_text, options) => {
+						internals.shuttingDown = true;
+						options?.preflightResult?.(true);
+						if (ending.startsWith("fails")) throw new Error("run failed");
+					});
+				} else {
+					vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementation(async () => {
+						internals.shuttingDown = true;
+						if (ending === "fails") throw new Error("run failed");
+						return undefined;
+					});
+				}
+				await f.daemon.cronScheduler.runDue();
+				expect(f.job("ending work")).toMatchObject(
+					taken
+						? { status: "completed", runCount: 1 }
+						: { status: "active", runCount: 0, nextRunAt: job.nextRunAt },
+				);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["a due job", "only a future job"] as const)(
+			"resume_queue with %s waiting on a user stop",
+			async (waiting) => {
+				const f = await jobsFixture();
+				try {
+					f.stop();
+					if (waiting === "a due job") await f.due("waiting work", 30);
+					else await f.daemon.cronStore.create({ ...f.target(), prompt: "waiting work", scheduleText: "in 1h" });
+					f.answer();
+					const wake = vi.spyOn(f.daemon.cronScheduler, "wake");
+					await f.h.internals.handleLine(
+						f.h.client,
+						JSON.stringify({ type: "resume_queue", activeSessionId: f.state.activeSessionId }),
+					);
+					const due = waiting === "a due job";
+					expect(f.h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: due }));
+					expect([f.marker(), wake.mock.calls.length]).toEqual(due ? [false, 1] : [true, 0]);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("releases a heartbeat that was due in the same millisecond as the lift", async () => {
+			const f = await jobsFixture();
+			try {
+				f.stop();
+				const job = await f.due("edge heartbeat", 30, "steer");
+				f.live.session.resumeQueuedWork();
+				vi.spyOn(f.live.session, "userStopLiftedAt", "get").mockReturnValue(Date.parse(job.nextRunAt!));
+				vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+				await f.daemon.cronScheduler.runDue();
+				expect(f.job("edge heartbeat").runCount).toBe(1);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("wakes for each of two lifts in the same millisecond", async () => {
+			const f = await jobsFixture();
+			try {
+				const wake = vi.spyOn(f.daemon.cronScheduler, "wake");
+				vi.spyOn(Date, "now").mockReturnValue(Date.now());
+				for (let lift = 0; lift < 2; lift++) {
+					f.stop();
+					// A change of a stopped session's input state must not use up the wake of the next lift.
+					f.live.session.acquireSessionInputPause().release();
+					expect(wake).toHaveBeenCalledTimes(lift);
+					f.live.session.resumeQueuedWork();
+				}
+				expect(wake).toHaveBeenCalledTimes(2);
+			} finally {
+				vi.mocked(Date.now).mockRestore();
+				await f.close();
+			}
+		});
+
+		it("holds a job when a stop and a lift in one millisecond pass during the admission wait", async () => {
+			const f = await jobsFixture();
+			try {
+				vi.spyOn(Date, "now").mockReturnValue(Date.now());
+				f.stop();
+				f.live.session.resumeQueuedWork();
+				const job = await f.due("raced job", 30);
+				const original = f.live.session.promptUntilAccepted.bind(f.live.session);
+				vi.spyOn(f.live.session, "promptUntilAccepted").mockImplementationOnce((...args) => {
+					const admission = original(...args);
+					f.stop();
+					f.live.session.resumeQueuedWork();
+					return admission;
+				});
+				f.answer();
+				await f.daemon.cronScheduler.runDue();
+				expect(f.job("raced job")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+			} finally {
+				vi.mocked(Date.now).mockRestore();
+				await f.close();
+			}
+		});
+
+		/** Stops, holds a follow_up heartbeat, lifts the stop, then reopens the session from disk before any claim. */
+		async function reopenAfterLift(options: Parameters<typeof createHarness>[0] = {}) {
+			const f = await jobsFixture();
+			f.stop();
+			await f.due("waiting heartbeat", 30, "follow_up");
+			f.live.session.resumeQueuedWork();
+			await f.daemon.closeSession(f.state, "shutdown");
+			const reopened = await jobsFixture({
+				...options,
+				existingSessionFile: f.live.sessionManager.getSessionFile()!,
+			});
+			const close = async () => {
+				await reopened.close();
+				await f.close();
+			};
+			return { ...reopened, close };
+		}
+
+		it.each(["streaming", "compacting"] as const)(
+			"queues a waiting heartbeat once when the session reopened after the lift is %s",
+			async (busy) => {
+				const compacting = createDeferred<void>();
+				const compacted = createDeferred<void>();
+				const f = await reopenAfterLift({
+					extensionFactories: [
+						(pi) => {
+							pi.on("session_before_compact", async () => {
+								compacting.resolve();
+								await compacted.promise;
+								return { cancel: true };
+							});
+						},
+					],
+					settings: { compaction: { keepRecentTokens: 1 } },
+				});
+				try {
+					let running: Promise<unknown>;
+					if (busy === "streaming") {
+						f.live.setResponses([
+							fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+							...Array.from({ length: 4 }, () => fauxAssistantMessage("ok")),
+						]);
+						running = f.live.session.prompt("busy work");
+						await f.started.promise;
+					} else {
+						f.answer();
+						running = f.live.session.compact().catch(() => undefined);
+						await compacting.promise;
+					}
+					expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+					expect(f.job("waiting heartbeat").runCount).toBe(1);
+					expect(f.job("waiting heartbeat").lastSkippedAt).toBeUndefined();
+					// The next occurrence is due after the lift, so the busy session defers it.
+					await f.daemon.cronScheduler.runDue(new Date(Date.now() + 120_000));
+					expect(f.job("waiting heartbeat").runCount).toBe(1);
+					expect(f.job("waiting heartbeat").lastSkippedAt).toBeDefined();
+					f.release.resolve();
+					compacted.resolve();
+					await running;
+					await f.live.session.waitForSessionInputIdle();
+					expect(f.delivered("waiting heartbeat")).toBe(1);
+				} finally {
+					f.release.resolve();
+					compacted.resolve();
+					await f.close();
+				}
+			},
+		);
+
+		it("saves the lift time while the stop record exists, and keeps the last one", async () => {
+			const f = await jobsFixture();
+			const dir = f.live.sessionManager.getSessionArtifactDir()!;
+			const write = atomicFile.writeFileAtomicSync;
+			const stoppedAtWrite: boolean[] = [];
+			const spy = vi.spyOn(atomicFile, "writeFileAtomicSync").mockImplementation((path, data, options) => {
+				if (path === join(dir, "user-stop-lifted")) stoppedAtWrite.push(f.marker());
+				write(path, data, options);
+			});
+			const now = vi.spyOn(Date, "now");
+			try {
+				for (const time of [1000, 2000]) {
+					f.stop();
+					now.mockReturnValue(time);
+					f.live.session.resumeQueuedWork();
+				}
+				// An exit after the save and before the removal leaves the session stopped.
+				expect(stoppedAtWrite).toEqual([true, true]);
+				expect(readUserStopLift(dir)).toBe(2000);
+				f.stop();
+				expect(f.marker()).toBe(true);
+				now.mockRestore();
+				const reopened = await jobsFixture({ existingSessionFile: f.live.sessionManager.getSessionFile()! });
+				try {
+					expect(reopened.live.session.isUserStopped).toBe(true);
+					expect(reopened.live.session.userStopLiftedAt).toBe(2000);
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				now.mockRestore();
+				spy.mockRestore();
+				await f.close();
+			}
+		});
+
+		it.each(["missing", "invalid", "unreadable"] as const)("opens with a %s lift record", async (record) => {
+			const f = await jobsFixture();
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const dir = f.live.sessionManager.getSessionArtifactDir()!;
+				mkdirSync(dir, { recursive: true });
+				if (record === "invalid") writeFileSync(join(dir, "user-stop-lifted"), "12");
+				if (record === "unreadable") mkdirSync(join(dir, "user-stop-lifted"));
+				const reopened = await jobsFixture({ existingSessionFile: f.live.sessionManager.getSessionFile()! });
+				try {
+					expect(reopened.live.session.isUserStopped).toBe(false);
+					expect(reopened.live.session.userStopLiftedAt).toBeUndefined();
+					const warnings = warn.mock.calls.filter(([text]) => String(text).includes("stop lift record"));
+					expect(warnings).toHaveLength(record === "missing" ? 0 : 1);
+				} finally {
+					await reopened.close();
+				}
+			} finally {
+				warn.mockRestore();
+				await f.close();
+			}
+		});
+
+		it("saves the lift time of a stop whose session has no artifact folder", async () => {
+			const f = await jobsFixture();
+			try {
+				const dir = f.live.sessionManager.getSessionArtifactDir()!;
+				f.live.session.requestAbort({ userStop: true, persistUserStop: false });
+				rmSync(dir, { recursive: true, force: true });
+				f.live.session.resumeQueuedWork();
+				expect(readUserStopLift(dir)).toBe(f.live.session.userStopLiftedAt);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("lifts the stop when the lift time cannot be saved", async () => {
+			const f = await jobsFixture();
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				f.stop();
+				mkdirSync(join(f.live.sessionManager.getSessionArtifactDir()!, "user-stop-lifted", "child"), {
+					recursive: true,
+				});
+				f.live.session.resumeQueuedWork();
+				expect([f.live.session.isUserStopped, f.marker()]).toEqual([false, false]);
+				expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not save the stop lift time"));
+			} finally {
+				warn.mockRestore();
 				await f.close();
 			}
 		});

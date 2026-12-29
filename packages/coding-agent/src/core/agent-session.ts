@@ -378,7 +378,7 @@ import {
 	transitionSessionAction,
 	type WakePolicy,
 } from "./session-action-store.js";
-import { clearUserStop, persistUserStop, readUserStop } from "./session-input-stop.js";
+import { clearUserStop, persistUserStop, readUserStop, readUserStopLift } from "./session-input-stop.js";
 import type {
 	BranchSummaryEntry,
 	ChildUsageAttributionEntry,
@@ -2200,6 +2200,7 @@ export class AgentSession {
 				`Warning: Could not read user stop record: ${this._asError(savedStop.error).message}. Session remains stopped.`,
 			);
 		}
+		this._userStopLiftedAt = readUserStopLift(this.sessionManager.getSessionArtifactDir());
 		this.settingsManager = config.settingsManager;
 		this._serviceTierPreference = config.serviceTierPreference ?? config.agent.state.serviceTier;
 		this._scopedModels = config.scopedModels ?? [];
@@ -9351,7 +9352,12 @@ export class AgentSession {
 		return this._sessionInputSuspendedForUserStop;
 	}
 
-	/** When a user stop was last lifted in this process. */
+	/** Counts the user's stops. It changes when another one arrives, also within one millisecond. */
+	get userStopEpoch(): number {
+		return this._userStopEpoch;
+	}
+
+	/** When a user stop was last lifted. */
 	get userStopLiftedAt(): number | undefined {
 		return this._userStopLiftedAt;
 	}
@@ -9733,13 +9739,13 @@ export class AgentSession {
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
-			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir());
+			this._userStopLiftedAt = Date.now();
+			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), this._userStopLiftedAt);
 			if (failure) {
 				console.warn(
 					`Warning: Could not clear user stop record at ${failure.path}. A later reopen may start stopped. ${this._asError(failure.error).message}`,
 				);
 			}
-			this._userStopLiftedAt = Date.now();
 		}
 		this._sessionInputPumpSuspended = false;
 		this._sessionInputSuspendedForUserStop = false;
@@ -9750,8 +9756,9 @@ export class AgentSession {
 	}
 	/** Resume the scheduler after requestAbort/abortForUpdateRestart suspended it; owned pause leases are unaffected. */
 	resumeQueuedWork(): boolean;
-	resumeQueuedWork(options: { requireQueuedWork: true }): ResumeQueuedWorkResult;
-	resumeQueuedWork(options?: { requireQueuedWork: true }): boolean | ResumeQueuedWorkResult {
+	/** `hasWaitingJobs`: scheduled jobs wait for a user stop to lift, which is work to resume too. */
+	resumeQueuedWork(options: { requireQueuedWork: true; hasWaitingJobs?: boolean }): ResumeQueuedWorkResult;
+	resumeQueuedWork(options?: { requireQueuedWork: true; hasWaitingJobs?: boolean }): boolean | ResumeQueuedWorkResult {
 		const requireQueuedWork = options?.requireQueuedWork === true;
 		const resumeUserStop = requireQueuedWork && this._sessionInputSuspendedForUserStop;
 		const noWork = { ok: false, reason: "No queued work to resume" } as const;
@@ -9765,7 +9772,7 @@ export class AgentSession {
 					ok: false,
 					reason: "Cannot resume queued work while the session is preparing for an update restart.",
 				};
-			if (!this._hasSelectableSessionInput()) {
+			if (!options.hasWaitingJobs && !this._hasSelectableSessionInput()) {
 				if (!this._hasDeferredRlmTerminalNotices()) return noWork;
 				if (this._queuedWorkPauses.size > 0)
 					return { ok: false, reason: "Cannot resume deferred queued work while queued work is paused." };
