@@ -762,17 +762,16 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	private checkImport(inputPath: string, destinationPath: string, cwdOverride: string | undefined): boolean {
 		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
 		const copy = !isSameFile(inputPath, destinationPath);
-		// A broken link also holds the name.
-		if (copy && lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined)
-			throw importTargetExists(inputPath, destinationPath);
-		const saved = SessionManager.readImportHeader(inputPath);
 		// The current session can still write to its path, so only its own file may be opened there, in place.
 		// Ignore case, because the file system may: refusing a free name only costs a rename.
 		const current = this.session.sessionFile;
 		const isCurrentPath =
 			current !== undefined && resolve(current).toLowerCase() === resolve(destinationPath).toLowerCase();
-		if (isCurrentPath && (copy || saved?.id !== this.session.sessionId))
+		// A broken link also holds the name.
+		if (copy && (isCurrentPath || lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined))
 			throw importTargetExists(inputPath, destinationPath);
+		const saved = SessionManager.readImportHeader(inputPath);
+		if (isCurrentPath && saved?.id !== this.session.sessionId) throw importTargetExists(inputPath, destinationPath);
 		SessionManager.assertImportEvidence(inputPath, destinationPath);
 		const source = { getCwd: () => cwdOverride ?? saved?.cwd ?? "", getSessionFile: () => inputPath };
 		assertSessionCwdExists(source, this.cwd);

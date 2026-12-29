@@ -1662,7 +1662,7 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(existsSync(missing)).toBe(false);
 		});
 
-		it.each(["another folder", "another folder, other case", "the session folder"])(
+		it.each(["another folder, damaged", "another folder, other case", "the session folder"])(
 			"refuses another session under the unwritten name of the current one: from %s",
 			async (from) => {
 				const { runtime, tempDir } = await createRuntimeForTest(() => {});
@@ -1673,6 +1673,8 @@ describe("AgentSessionRuntime characterization", () => {
 					: basename(reserved);
 				expect(existsSync(reserved)).toBe(false);
 				const incoming = savedSession(tempDir, folder, "incoming", name);
+				// A damage error would close the window; the name is refused first.
+				if (from.endsWith("damaged")) writeFileSync(incoming, "{broken\n");
 				const before = readFileSync(incoming, "utf8");
 				const files = readdirSync(dirname(reserved));
 
