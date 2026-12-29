@@ -91,8 +91,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 48 adds capability-gated RPC source markers for steer, follow_up, and abort.
 // Revision 49 adds optional worker availability details to the global heartbeat list.
 // Revision 51 adds optional run outcomes to agent_end and auto_retry_end session events.
-export const DAEMON_SCHEMA_REVISION = 51;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-51-run-outcome";
+// Revision 52 adds the optional session_import_refused failure info. Older clients show the message and close the window.
+export const DAEMON_SCHEMA_REVISION = 52;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-52-import-refused";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
@@ -1256,6 +1257,7 @@ export type DaemonResponse =
 export type DaemonErrorInfo =
 	| { code: "missing_session_cwd"; issue: SessionCwdIssue }
 	| { code: "session_import_file_not_found"; filePath: string }
+	| { code: "session_import_refused" }
 	| { code: "session_already_active"; sessionPath: string; activeSessionId?: string }
 	| { code: "session_recovering"; activeSessionId: string }
 	| { code: "update_restarting" }

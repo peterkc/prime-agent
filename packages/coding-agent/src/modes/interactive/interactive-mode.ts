@@ -170,7 +170,7 @@ import { PRIME_INFERENCE_PROVIDER_ID, resolvePrimeAgentTracesBaseUrl } from "../
 import { resolvePrimeInferencePostLoginModelAction } from "../../core/prime-inference-model-selection.js";
 import { parseCommandArgs } from "../../core/prompt-templates.js";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
-import { SessionImportFileNotFoundError } from "../../core/session-import-errors.js";
+import { SessionImportFileNotFoundError, SessionImportRefusedError } from "../../core/session-import-errors.js";
 import { resolveSessionPath, SessionSelectorError, SessionSelectorNotFoundError } from "../../core/session-resolver.js";
 import type { ChatDetail, McpServerConfig } from "../../core/settings-manager.js";
 import { parseSkillBlock } from "../../core/skill-blocks.js";
@@ -12124,7 +12124,7 @@ export class InteractiveMode {
 				this.showStatus(`Session imported from: ${inputPath}`);
 				return;
 			}
-			if (error instanceof SessionImportFileNotFoundError) {
+			if (error instanceof SessionImportFileNotFoundError || error instanceof SessionImportRefusedError) {
 				this.showError(`Failed to import session: ${error.message}`);
 				return;
 			}

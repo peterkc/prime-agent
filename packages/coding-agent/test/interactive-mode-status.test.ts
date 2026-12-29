@@ -11,6 +11,7 @@ import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provide
 import { emptyGoalState, GOAL_INTAKE_REQUIRED_REASON } from "../src/core/goals.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type { ModelRegistry } from "../src/core/model-registry.js";
+import { SessionImportRefusedError } from "../src/core/session-import-errors.js";
 import {
 	createQuestionnaireToolDefinition,
 	type QuestionnaireForm,
@@ -2822,5 +2823,28 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(visible(context)).toBe(questionnaire);
 		context.terminal.sendInput("\x1b");
 		await expect(answer).resolves.toEqual({ status: "cancelled", answers: {} });
+	});
+});
+
+describe("InteractiveMode /import refusal (#834)", () => {
+	test("shows the refusal and keeps the window open", async () => {
+		const showError = vi.fn();
+		const handleFatalRuntimeError = vi.fn();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			showExtensionConfirm: async () => true,
+			stopWorkingLoader: vi.fn(),
+			agentConnection: {
+				importFromJsonl: async () => {
+					throw new SessionImportRefusedError("Cannot import /tmp/a.jsonl");
+				},
+			},
+			showError,
+			handleFatalRuntimeError,
+		}) as { handleImportCommand(text: string): Promise<void> };
+
+		await mode.handleImportCommand("/import /tmp/a.jsonl");
+
+		expect(showError).toHaveBeenCalledWith("Failed to import session: Cannot import /tmp/a.jsonl");
+		expect(handleFatalRuntimeError).not.toHaveBeenCalled();
 	});
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { SessionImportRefusedError } from "../src/core/session-import-errors.js";
 import { SessionAlreadyActiveError } from "../src/core/session-lease.js";
 import {
 	DaemonSessionCreateError,
@@ -31,6 +32,23 @@ describe("deserializeDaemonCreateError", () => {
 			errorInfo: { code: "session_already_active", sessionPath: "/tmp/session.jsonl" },
 		});
 		expect(error).toBeInstanceOf(SessionAlreadyActiveError);
+	});
+});
+
+describe("session_import_refused wire round-trip", () => {
+	it("keeps the message for old clients and the type for new ones", () => {
+		const error = new SessionImportRefusedError("Cannot import /tmp/a.jsonl");
+		const errorInfo = serializeDaemonError(error);
+		expect(errorInfo).toEqual({ code: "session_import_refused" });
+		const response = { type: "response", command: "import_jsonl", success: false, error: error.message } as const;
+		// Old client / new daemon: an unknown code falls back to the response message.
+		const oldClient = deserializeDaemonError({ ...response, errorInfo: { code: "unknown" } as never });
+		expect(oldClient).toMatchObject({ name: "Error", message: error.message });
+		const newClient = deserializeDaemonError({ ...response, errorInfo });
+		expect(newClient).toBeInstanceOf(SessionImportRefusedError);
+		expect(newClient.message).toBe(error.message);
+		// New client / old daemon: a failure without details stays a plain error.
+		expect(deserializeDaemonError(response)).not.toBeInstanceOf(SessionImportRefusedError);
 	});
 });
 

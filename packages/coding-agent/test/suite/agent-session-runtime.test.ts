@@ -1,4 +1,15 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
@@ -23,6 +34,8 @@ import {
 	readSemanticEdgeLedger,
 	SEMANTIC_EDGES_LEDGER_FILENAME,
 } from "../../src/core/semantic-edges.js";
+import { MissingSessionCwdError } from "../../src/core/session-cwd.js";
+import { SessionImportRefusedError } from "../../src/core/session-import-errors.js";
 import { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SessionManager } from "../../src/core/session-manager.js";
 import { readSessionHeaderLineSync } from "../../src/core/session-rotation-state.js";
@@ -1421,6 +1434,122 @@ describe("AgentSessionRuntime characterization", () => {
 		runtime.setBeforeSessionInvalidate(undefined);
 		const leaseRoot = join(runtime.services.agentDir, "session-leases");
 		expect(readdirSync(leaseRoot).filter((entry) => entry.endsWith(".lock"))).toHaveLength(1);
+	});
+
+	describe("importFromJsonl and the session folder (#834)", () => {
+		function savedSession(cwd: string, folder: string, text: string, fileName: string): string {
+			const saved = SessionManager.create(cwd, folder);
+			saved.appendMessage(userMsg(text));
+			saved.appendMessage(assistantMsg("reply"));
+			const path = join(folder, fileName);
+			copyFileSync(saved.getSessionFile()!, path);
+			rmSync(saved.getSessionFile()!);
+			return path;
+		}
+
+		async function importFixture(onSwitch: (sessions: string) => void = () => {}) {
+			const created = await createRuntimeForTest((pi: ExtensionAPI) => {
+				pi.on("session_before_switch", () => onSwitch(sessions));
+			});
+			const { runtime, tempDir } = created;
+			const sessions = runtime.session.sessionManager.getSessionDir();
+			const incoming = savedSession(tempDir, join(tempDir, "incoming"), "incoming", "same.jsonl");
+			await runtime.session.prompt("current");
+			return { runtime, tempDir, sessions, incoming };
+		}
+
+		function firstText(runtime: AgentSessionRuntime): string {
+			return getMessageText(conversationMessages(runtime.session)[0]);
+		}
+
+		it("refuses an existing file name and leaves both files and the current session alone", async () => {
+			const switches = vi.fn();
+			const { runtime, tempDir, sessions, incoming } = await importFixture(switches);
+			const target = savedSession(tempDir, sessions, "saved", "same.jsonl");
+			const before = [target, incoming].map((path) => readFileSync(path, "utf8"));
+			const current = runtime.session;
+
+			const importing = runtime.importFromJsonl(incoming);
+			await expect(importing).rejects.toBeInstanceOf(SessionImportRefusedError);
+			await expect(importing).rejects.toThrow(target);
+
+			expect([target, incoming].map((path) => readFileSync(path, "utf8"))).toEqual(before);
+			expect(runtime.session).toBe(current);
+			expect(switches).not.toHaveBeenCalled();
+		});
+
+		it("refuses a file that appears while an extension decides about the switch", async () => {
+			const { runtime, sessions, incoming } = await importFixture((folder) =>
+				writeFileSync(join(folder, "same.jsonl"), "someone else"),
+			);
+			const current = runtime.session;
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(join(sessions, "same.jsonl"), "utf8")).toBe("someone else");
+			expect(runtime.session).toBe(current);
+		});
+
+		it("refuses a file with the name of the current session", async () => {
+			const { runtime, incoming, tempDir } = await importFixture();
+			const currentFile = runtime.session.sessionFile!;
+			const renamed = join(tempDir, basename(currentFile));
+			copyFileSync(incoming, renamed);
+			const before = readFileSync(currentFile, "utf8");
+
+			await expect(runtime.importFromJsonl(renamed)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(currentFile, "utf8")).toBe(before);
+		});
+
+		it("copies to a free name and keeps the source", async () => {
+			const { runtime, sessions, incoming } = await importFixture();
+			const before = readFileSync(incoming, "utf8");
+
+			expect(await runtime.importFromJsonl(incoming)).toEqual({ cancelled: false });
+
+			expect(runtime.session.sessionFile).toBe(join(sessions, "same.jsonl"));
+			expect(firstText(runtime)).toBe("incoming");
+			expect(readFileSync(incoming, "utf8")).toBe(before);
+		});
+
+		it.each(["direct", "linked folder"])("opens a file already in the session folder: %s", async (way) => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const target = savedSession(tempDir, sessions, "saved", "same.jsonl");
+			const link = join(tempDir, "linked");
+			symlinkSync(sessions, link, "junction");
+
+			await runtime.importFromJsonl(way === "direct" ? target : join(link, "same.jsonl"));
+
+			expect(runtime.session.sessionFile).toBe(target);
+			expect(firstText(runtime)).toBe("saved");
+		});
+
+		it("refuses an input without a session header and leaves no copy", async () => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const damaged = join(tempDir, "damaged.jsonl");
+			writeFileSync(damaged, '{"type":"message","id":"a"}\n{"type":"message","id":"b"}\n');
+			const before = readFileSync(damaged, "utf8");
+			const current = runtime.session;
+
+			await expect(runtime.importFromJsonl(damaged)).rejects.toThrow("damaged.jsonl");
+
+			expect(existsSync(join(sessions, "damaged.jsonl"))).toBe(false);
+			expect(readFileSync(damaged, "utf8")).toBe(before);
+			expect(runtime.session).toBe(current);
+		});
+
+		it("imports again with a chosen folder after the saved one was missing", async () => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const moved = savedSession(join(tempDir, "gone"), join(tempDir, "incoming"), "moved", "moved.jsonl");
+
+			await expect(runtime.importFromJsonl(moved)).rejects.toBeInstanceOf(MissingSessionCwdError);
+			expect(existsSync(join(sessions, "moved.jsonl"))).toBe(false);
+			await runtime.importFromJsonl(moved, tempDir);
+
+			expect(runtime.session.sessionFile).toBe(join(sessions, "moved.jsonl"));
+			expect(firstText(runtime)).toBe("moved");
+		});
 	});
 
 	/**

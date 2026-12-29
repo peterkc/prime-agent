@@ -1,0 +1,1 @@
+- Fixed `/import` replacing a saved session that has the same file name; it now refuses and leaves the current session open.
