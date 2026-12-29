@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
+import type * as crypto from "crypto";
+import { describe, expect, it, vi } from "vitest";
 import { type FileEntry, migrateSessionEntries } from "../../src/core/session-manager.ts";
+
+const nextUuids = vi.hoisted((): string[] => []);
+vi.mock("crypto", async (importOriginal) => {
+	const actual = await importOriginal<typeof crypto>();
+	return { ...actual, randomUUID: () => nextUuids.shift() ?? actual.randomUUID() };
+});
 
 describe("migrateSessionEntries", () => {
 	it("should add id/parentId to v1 entries", () => {
@@ -38,6 +45,27 @@ describe("migrateSessionEntries", () => {
 		expect(msg2.id).toBeDefined();
 		expect(msg2.id.length).toBe(8);
 		expect(msg2.parentId).toBe(msg1.id);
+	});
+
+	it("#811 gives v1 entries unique ids when a random id repeats", () => {
+		nextUuids.push("aaaaaaaa", "bbbbbbbb", "aaaaaaaa", "cccccccc");
+		const entries = [
+			{ type: "session", id: "sess-1", timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
+			...["one", "two", "three"].map((content) => ({
+				type: "message",
+				timestamp: "2025-01-01T00:00:01Z",
+				message: { role: "user", content, timestamp: 1 },
+			})),
+		] as unknown as FileEntry[];
+
+		migrateSessionEntries(entries);
+
+		expect(entries.slice(1)).toMatchObject([
+			{ id: "aaaaaaaa", parentId: null },
+			{ id: "bbbbbbbb", parentId: "aaaaaaaa" },
+			{ id: "cccccccc", parentId: "bbbbbbbb" },
+		]);
+		expect(nextUuids).toEqual([]);
 	});
 
 	it("should be idempotent (skip already migrated)", () => {

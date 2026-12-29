@@ -1,0 +1,1 @@
+- Fixed converting an old (version 1) session file sometimes giving two entries the same ID, after which the session could no longer be opened ([#811](https://github.com/peterkc/prime-agent/issues/811)).
