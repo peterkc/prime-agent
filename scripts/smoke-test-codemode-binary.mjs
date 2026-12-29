@@ -76,7 +76,7 @@ async function smokeDaemon(binary, tempDir, agentDirVariable) {
 		NPM_CONFIG_UPDATE_NOTIFIER: "false",
 	};
 	await writeFile(join(tempDir, "settings.json"), JSON.stringify({ agentMessageTransport: "native", defaultTools: ["codemode"] }));
-	// Bun's embedded root differs by platform and build mode. Capture the exact argument the launcher forks.
+	// Bun's embedded root differs by platform and build mode. Capture the launcher's own path and the role it forks.
 	await writeFile(join(tempDir, "observe-fork.mjs"), `
 import childProcess from "node:child_process";
 import { writeFileSync } from "node:fs";
@@ -84,7 +84,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 const fork = childProcess.fork;
 childProcess.fork = function (entry, ...args) {
-	writeFileSync("role-path", args[0]?.[0] ?? fileURLToPath(entry));
+	const role = args[0]?.[0] ?? fileURLToPath(entry);
+	writeFileSync("launch.json", JSON.stringify({ role, script: process.argv[1] }));
 	// The supervisor publishes a filesystem socket and checks its Unix owner. Windows exercises selection only.
 	if (process.platform === "win32") process.exit(0);
 	return fork.call(this, entry, ...args);
@@ -94,11 +95,17 @@ syncBuiltinESMExports();
 	const run = (args, extraEnv) =>
 		spawnSync(binary, args, { cwd: tempDir, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: TIMEOUT_MS });
 	let firstFailure;
+	let started = "";
 	try {
 		const start = run(["daemon", "start", "--socket", socket], { BUN_OPTIONS: "--preload=./observe-fork.mjs" });
+		started = start.stdout?.trim();
 		if (start.status !== 0 || start.error) throw new Error(`Daemon start failed: ${start.error ?? start.stderr}`);
 		if (process.platform !== "win32" && !existsSync(socket)) throw new Error("Daemon start did not publish its socket");
-		const role = await readFile(join(tempDir, "role-path"), "utf8");
+		const { role, script } = JSON.parse(await readFile(join(tempDir, "launch.json"), "utf8"));
+		// Extensions use this form to start a nested pi-agent. See getPiInvocation() in the subagent example.
+		if (!/^(\/\$bunfs\/root\/|[A-Za-z]:[\\/]~BUN[\\/]root[\\/])/.test(script)) {
+			throw new Error(`Unexpected virtual script path: ${script}`);
+		}
 		const probe = execFileAsync(binary, [role], { cwd: tempDir, env, timeout: TIMEOUT_MS });
 		probe.child.stdin.end();
 		const rejected = await probe.then(
@@ -126,7 +133,7 @@ syncBuiltinESMExports();
 		if (process.platform !== "win32" && existsSync(socket)) {
 			const stop = run(["daemon", "stop", "--socket", socket]);
 			if (stop.status !== 0 || stop.error || existsSync(socket)) {
-				const message = `Daemon stop failed: ${stop.error ?? stop.stderr}`;
+				const message = `Daemon stop failed (started ${started}): ${stop.error ?? stop.stderr}`;
 				if (!firstFailure) throw new Error(message);
 				console.error(message);
 			}
