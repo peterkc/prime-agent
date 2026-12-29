@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { agentDirEnvName } from "./agent-dir-env.mjs";
 
 const WORKER_MARKER = "PI_CODEMODE_WORKER_OK";
 const SUCCESS_MARKER = "PI_CODEMODE_BINARY_SMOKE_OK";
 const FAILURE_MARKER = "PI_CODEMODE_BINARY_SMOKE_FAILED";
 const TIMEOUT_MS = 30_000;
+const execFileAsync = promisify(execFile);
 
 function completionChunk(id, delta, finishReason = null, usage) {
 	return {
@@ -73,7 +75,7 @@ async function smokeDaemon(binary, tempDir, agentDirVariable) {
 		PI_OFFLINE: "1",
 		NPM_CONFIG_UPDATE_NOTIFIER: "false",
 	};
-	await writeFile(join(tempDir, "settings.json"), JSON.stringify({ agentMessageTransport: "native" }));
+	await writeFile(join(tempDir, "settings.json"), JSON.stringify({ agentMessageTransport: "native", defaultTools: ["codemode"] }));
 	// Bun's embedded root differs by platform and build mode. Capture the exact argument the launcher forks.
 	await writeFile(join(tempDir, "observe-fork.mjs"), `
 import childProcess from "node:child_process";
@@ -82,7 +84,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 const fork = childProcess.fork;
 childProcess.fork = function (entry, ...args) {
-	writeFileSync("role-path", fileURLToPath(entry));
+	writeFileSync("role-path", args[0]?.[0] ?? fileURLToPath(entry));
 	// The supervisor publishes a filesystem socket and checks its Unix owner. Windows exercises selection only.
 	if (process.platform === "win32") process.exit(0);
 	return fork.call(this, entry, ...args);
@@ -91,24 +93,47 @@ syncBuiltinESMExports();
 `);
 	const run = (args, extraEnv) =>
 		spawnSync(binary, args, { cwd: tempDir, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: TIMEOUT_MS });
+	let firstFailure;
 	try {
 		const start = run(["daemon", "start", "--socket", socket], { BUN_OPTIONS: "--preload=./observe-fork.mjs" });
 		if (start.status !== 0 || start.error) throw new Error(`Daemon start failed: ${start.error ?? start.stderr}`);
 		if (process.platform !== "win32" && !existsSync(socket)) throw new Error("Daemon start did not publish its socket");
 		const role = await readFile(join(tempDir, "role-path"), "utf8");
-		const rejected = run([role]);
-		if (rejected.error || rejected.status !== 1 || !rejected.stderr.includes("starts only from its parent process")) {
-			throw new Error(`Standalone role did not refuse missing IPC (exit ${rejected.status}): ${rejected.error ?? rejected.stderr}`);
+		const probe = execFileAsync(binary, [role], { cwd: tempDir, env, timeout: TIMEOUT_MS });
+		probe.child.stdin.end();
+		const rejected = await probe.then(
+			({ stderr }) => ({ code: 0, stderr }),
+			(error) => error,
+		);
+		if (rejected.code !== 1 || !rejected.stderr?.includes("starts only from its parent process")) {
+			throw new Error(`Standalone role did not refuse missing IPC (exit ${rejected.code}): ${rejected.stderr || rejected.message || ""}`);
 		}
+		if (process.platform !== "win32") {
+			const daemon = (...args) =>
+				execFileAsync(binary, ["daemon", ...args, "--socket", socket], { cwd: tempDir, env, timeout: TIMEOUT_MS });
+			const { stdout } = await daemon("create", "--model", "codemode-smoke/codemode-smoke");
+			const { activeSessionId, sessionPath } = JSON.parse(stdout);
+			await daemon("prompt", activeSessionId, "Run the hosted codemode binary smoke test.");
+			await daemon("wait", activeSessionId);
+			const transcript = await readFile(sessionPath, "utf8");
+			if (!transcript.includes(SUCCESS_MARKER)) throw new Error(`Hosted codemode smoke failed:\n${transcript}`);
+			console.log("PI_HOSTED_CODEMODE_BINARY_SMOKE_OK");
+		}
+	} catch (error) {
+		firstFailure = error;
+		throw error;
 	} finally {
 		if (process.platform !== "win32" && existsSync(socket)) {
 			const stop = run(["daemon", "stop", "--socket", socket]);
 			if (stop.status !== 0 || stop.error || existsSync(socket)) {
-				throw new Error(`Daemon stop failed: ${stop.error ?? stop.stderr}`);
+				const message = `Daemon stop failed: ${stop.error ?? stop.stderr}`;
+				if (!firstFailure) throw new Error(message);
+				console.error(message);
 			}
 		}
 	}
-	if (process.platform === "win32") console.log("Daemon start/stop skipped on Windows: requires a Unix socket and owner check.");
+	if (process.platform === "win32")
+		console.log("Hosted codemode skipped on Windows: daemon start/stop needs a Unix socket and owner check.");
 	console.log("PI_BINARY_ROLE_SMOKE_OK");
 }
 
@@ -140,7 +165,7 @@ async function main() {
 							type: "function",
 							function: {
 								name: "codemode",
-								arguments: JSON.stringify({ code: `text("${WORKER_MARKER}")` }),
+								arguments: JSON.stringify({ code: 'text("PI_CODEMODE_WORKER_" + "OK")' }),
 							},
 						},
 					],
@@ -162,7 +187,6 @@ async function main() {
 			server.listen(0, "127.0.0.1", resolveListen);
 		});
 		const javaScript = extname(binary) === ".js";
-		if (!javaScript) await smokeDaemon(binary, tempDir, agentDirVariable);
 		const address = server.address();
 		if (!address || typeof address === "string") throw new Error("Smoke-test server did not bind to a TCP port");
 		await writeFile(
@@ -232,6 +256,10 @@ async function main() {
 			);
 		}
 		process.stdout.write(stdout);
+		if (!javaScript) {
+			requestCount = 0; // The hosted worker must execute a fresh tool turn.
+			await smokeDaemon(binary, tempDir, agentDirVariable);
+		}
 	} finally {
 		await new Promise((resolveClose) => server.close(resolveClose));
 		await rm(tempDir, { recursive: true, force: true });

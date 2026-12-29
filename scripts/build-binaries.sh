@@ -10,7 +10,8 @@
 #   --skip-install       Skip npm ci
 #   --skip-build         Skip the package build
 #   --offline-model-data Build with bundled model data instead of refreshing it
-#   --aot                Use Bun's AOT compiler for the host platform only
+#   --aot                Use Bun's AOT compiler for the host platform only.
+#                        With --skip-build, AOT uses the existing built workspace packages.
 #   --platform <name>    Build only for specified platform (host, all, darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64, windows-arm64)
 #   --out <dir>          Output directory (default: packages/coding-agent/binaries)
 #
@@ -160,7 +161,7 @@ for platform in "${PLATFORMS[@]}"; do
     set --
     if [[ "$AOT" == "true" ]]; then
         # The AOT checker uses built JS for the coding agent, with one shared config instance.
-        set -- --aot --aot-allow-code-from-disk --tsconfig-override=../prime/tsconfig.bun-aot.json
+        set -- --aot --aot-allow-code-from-disk --tsconfig-override=../prime/tsconfig.bun-aot.json --define PRIME_BUN_AOT=true
     fi
     bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --compile-autoload-package-json \
         --target="$bun_target" --root=. --define PRIME_BUN_BINARY=true "$@" \

@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { fork } from "node:child_process";
 import { parseArgs } from "node:util";
 import {
 	APP_NAME,
@@ -26,6 +25,7 @@ import { type Command, DaemonError, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
+import { forkDaemonRole } from "./utils/child-process.ts";
 
 export const SUPERVISOR_ENTRY = new URL("./daemon/supervisor.js", import.meta.url);
 
@@ -79,7 +79,7 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
 		// Workers and their shells read a selection from the environment, so hand it down as an absolute path.
 		if (socket !== undefined || env[variable] !== undefined) env[variable] = getDaemonSocket(socket);
-		const child = fork(SUPERVISOR_ENTRY, agentDir === undefined ? [] : [agentDir], {
+		const child = forkDaemonRole(SUPERVISOR_ENTRY, agentDir === undefined ? [] : [agentDir], {
 			env,
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],

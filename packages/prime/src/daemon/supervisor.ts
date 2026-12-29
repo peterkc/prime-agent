@@ -1,4 +1,3 @@
-import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -28,6 +27,7 @@ import {
 	SessionManager,
 	withResolvedLocations,
 } from "@earendil-works/pi-coding-agent";
+import { forkDaemonRole } from "../utils/child-process.ts";
 import { CotalMesh, selectMessageTransport } from "./cotal.ts";
 import { readSessionHeader, withMeshName } from "./cotal-names.ts";
 import {
@@ -124,7 +124,7 @@ async function bounded<T>(
 export const WORKER_ENTRY = new URL("./worker.js", import.meta.url);
 
 function launchWorker() {
-	return fork(WORKER_ENTRY, [], {
+	return forkDaemonRole(WORKER_ENTRY, [], {
 		stdio: ["ignore", "ignore", "inherit", "ipc"],
 		execArgv: [],
 	});

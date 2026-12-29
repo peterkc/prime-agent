@@ -1398,6 +1398,7 @@ still needed, including wiring covered by another entry.
   - `packages/prime/src/daemon/supervisor.ts`
   - `packages/prime/src/daemon/worker.ts`
   - `packages/prime/src/kernel-setup.ts`
+  - `packages/prime/src/utils/child-process.ts`
   - `packages/prime/tsconfig.bun-aot.json`
   - `tsconfig.json`
   - `packages/prime/.changes/standalone-pi-agent.md`
