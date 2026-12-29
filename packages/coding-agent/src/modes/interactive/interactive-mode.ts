@@ -1487,6 +1487,8 @@ export class InteractiveMode {
 
 	/** OSC 7501: the run's status, open dialogs, and the report the terminal holds. */
 	private runStatus: RunStatus = { state: "idle" };
+	/** Set once the only connection of this window has closed for good. */
+	private connectionClosedMessage: string | undefined;
 	private openDialogs: { readonly title: string }[] = [];
 	private reportedProgramStatus: string | undefined;
 	/** Set while a compaction outside a run is running: the status it returns to when it ends without failing. */
@@ -4690,7 +4692,8 @@ export class InteractiveMode {
 		// A retry keeps a working run working. It starts none: a recovered snapshot can be older than the retry's end.
 		const retrying = messages && state.retryAttempt > 0 && this.runStatus.state === "working";
 		if (state.isStreaming || state.isCompacting || retrying) {
-			this.setRunStatus({ state: "working" });
+			if (this.connectionClosedMessage === undefined) this.setRunStatus({ state: "working" });
+			else this.settleClosedRun();
 			return;
 		}
 		const stopped = this.runAbortRequested;
@@ -4700,6 +4703,12 @@ export class InteractiveMode {
 			// A run this client stopped, or a compaction, did not produce the snapshot's last result.
 			this.setRunStatus(stopped || fromCompaction ? { state: "idle" } : settledRunStatus(messages));
 		}
+	}
+
+	/** No later event can settle a run on a closed connection. A window that is being left keeps its status. */
+	private settleClosedRun(): void {
+		if (this.isShuttingDown || this.isReturningToAgentsView) return;
+		this.setRunStatus({ state: "error", msg: this.connectionClosedMessage });
 	}
 
 	/** Reports waiting on the user until the dialog's answer settles. */
@@ -6138,13 +6147,11 @@ export class InteractiveMode {
 				} else if (event.type === "heartbeats_changed") {
 					await this.refreshHeartbeatCatalog();
 				} else if (event.type === "closed") {
-					const msg = event.error ?? "Agent connection closed";
-					this.showError(msg);
-					// Behind the events and the render already received: nothing later can settle a run that shows working.
-					void this.sessionEventQueue.then(async () => {
-						await this.initialRenderPromise?.catch(() => undefined);
-						if (this.isShuttingDown || this.isReturningToAgentsView) return;
-						if (this.runStatus.state === "working") this.setRunStatus({ state: "error", msg });
+					this.connectionClosedMessage = event.error ?? "Agent connection closed";
+					this.showError(this.connectionClosedMessage);
+					// Behind the events already received.
+					void this.sessionEventQueue.then(() => {
+						if (this.runStatus.state === "working") this.settleClosedRun();
 					});
 				}
 			} catch (error) {

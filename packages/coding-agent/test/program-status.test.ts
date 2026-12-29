@@ -428,8 +428,6 @@ describe("run status when the connection closes", () => {
 		const fake = fakeMode();
 		let deliver!: (event: object) => Promise<void>;
 		Object.assign(fake.mode, {
-			isShuttingDown: false,
-			isReturningToAgentsView: false,
 			sessionEventQueue: Promise.resolve(),
 			sessionEventGeneration: 0,
 			agentConnection: {
@@ -463,15 +461,30 @@ describe("run status when the connection closes", () => {
 		},
 	);
 
-	test("waits for an initial render that still shows a run (peterkc/prime-agent#278)", async () => {
-		const { mode, reports, deliver } = connectedMode();
-		const rendered = createDeferred();
-		mode.initialRenderPromise = rendered.promise.then(() => mode.syncRunStatus({ isStreaming: true }));
-		void deliver({ type: "closed", error: "lost" });
+	test.each([
+		["before the render", {}, true, "error"],
+		["during the render", {}, false, "error"],
+		["before the render of a quit", { isShuttingDown: true }, true, undefined],
+		["before the render of a return to the agents view", { isReturningToAgentsView: true }, true, undefined],
+	])("shows no run from a snapshot after a close %s (peterkc/prime-agent#278)", async (_name, exit, before, state) => {
+		const { mode, reports, deliver } = connectedMode({ ...exit, initialRenderPromise: undefined });
+		const snapshot = createDeferred<object>();
+		mode.agentConnection.getInitialSnapshot = () => snapshot.promise;
+		const close = () => deliver({ type: "closed", error: "lost" });
+		if (before) await close();
+		const rendered = proto.renderInitialMessages.call(mode);
+		if (!before) await close();
 		await turn();
-		rendered.resolve();
-		await turn();
-		expect(reports()).toEqual(["working", "error"]);
+		snapshot.resolve({ state: { isStreaming: true }, messages: [] });
+		await rendered;
+		expect(reports()).toEqual(state ? [state] : []);
+	});
+
+	test("shows the run of an initial snapshot while the connection is open (peterkc/prime-agent#278)", async () => {
+		const { mode, reports } = connectedMode({ initialRenderPromise: undefined });
+		mode.agentConnection.getInitialSnapshot = async () => ({ state: { isStreaming: true }, messages: [] });
+		await proto.renderInitialMessages.call(mode);
+		expect(reports()).toEqual(["working"]);
 	});
 });
 
@@ -486,7 +499,7 @@ function fakeMode() {
 		apply: () => ignore,
 	});
 	const own = new Set(
-		"handleEvent setRunStatus reportProgramStatus syncRunStatus whileDialogOpen sendRunNotification updateConnectionStateFromEvent patchConnectionState".split(
+		"handleEvent setRunStatus reportProgramStatus syncRunStatus settleClosedRun whileDialogOpen sendRunNotification updateConnectionStateFromEvent patchConnectionState".split(
 			" ",
 		),
 	);
@@ -500,6 +513,7 @@ function fakeMode() {
 			pendingErrorNotification: false,
 		},
 		...{ isInitialized: true, streaming: false, retryAttempt: 0, statusBeforeCompaction: undefined },
+		...{ connectionClosedMessage: undefined, isShuttingDown: false, isReturningToAgentsView: false },
 		connectionState: undefined,
 		settingsManager: {
 			getProgramStatus: () => fields.enabled !== false,
