@@ -239,6 +239,25 @@ describe("run status of a real session", () => {
 		expect(current.notified()).toEqual(["error"]);
 	});
 
+	test.each([
+		["the first retry", 1, 0],
+		["a later retry", 2, 1],
+	])(
+		"reports an error when an agent_end listener turns off %s (peterkc/prime-agent#278)",
+		async (_name, end, attempt) => {
+			const { harness, session, current, run } = await realRun({ settings: retry() });
+			let ends = 0;
+			session.subscribe((event) => {
+				if (event.type === "agent_end" && ++ends === end) session.setAutoRetryEnabled(false);
+			});
+			await run([failed(), failed(), ok()]);
+			expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("retrying");
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: false, attempt }]);
+			expect(current.reports()).toEqual(["working", "error"]);
+			expect(current.notified()).toEqual(["error"]);
+		},
+	);
+
 	test.each(["wait", "abortRetry", "gap", "stream"])(
 		"reports idle for a cancel from another client during a retry: %s (peterkc/prime-agent#279)",
 		async (when) => {
@@ -326,6 +345,21 @@ describe("run status of a real session", () => {
 		]);
 	});
 
+	test("sends one aborted compaction_end when a listener stops again (peterkc/prime-agent#279)", async () => {
+		const { harness, session, run, seed, on } = await realRun({
+			settings: compacting,
+			extensionFactories: [summarize],
+		});
+		await seed();
+		const stop = () => session.requestAbort({ userStop: true });
+		session.subscribe((event) => {
+			if (event.type === "compaction_end" && event.aborted) stop();
+		});
+		on("compaction_end", () => queueMicrotask(stop));
+		await run([overflow(), ok()]);
+		expect(harness.eventsOfType("compaction_end").map((event) => event.aborted)).toEqual([false, true]);
+	});
+
 	test("changes nothing for a recovery that continues (peterkc/prime-agent#278)", async () => {
 		const { harness, current, old, run, seed } = await realRun({
 			settings: compacting,
@@ -357,17 +391,52 @@ describe("run status of a real session", () => {
 	])("keeps working after a resync during a retry that %s (peterkc/prime-agent#278)", async (how, state) => {
 		const cancel = how === "is cancelled";
 		const { session, current, run, on, harness } = await realRun({ settings: retry(3, cancel ? 60_000 : 1) });
+		let resync = () => {};
 		on("auto_retry_start", () => {
 			const runtime = { session, cwd: harness.tempDir } as unknown as AgentSessionRuntime;
 			queueMicrotask(() => {
+				const snapshot = createAgentConnectionState(runtime);
 				// The failed reply is gone from the messages, so they end with an older, finished answer.
-				current.mode.syncRunStatus(createAgentConnectionState(runtime), [assistant("stop")]);
+				resync = () => current.mode.syncRunStatus(snapshot, [assistant("stop")]);
+				resync();
 				if (cancel) session.abortRetry();
 			});
 		});
 		await run([failed(), ok()]);
 		expect(current.reports()).toEqual(["working", state]);
+		// A recovered snapshot can be delivered after the end of the retry it still shows.
+		resync();
+		expect(current.reports()).toEqual(["working", state]);
 	});
+});
+
+describe("run status when the connection closes", () => {
+	test.each([
+		["an announced retry", { outcome: "retrying", messages: [assistant("error", "overloaded")] }, "error", "lost"],
+		["a finished run", { messages: [assistant("stop")] }, "done", undefined],
+	])(
+		"settles only a window that still shows working: %s (peterkc/prime-agent#278)",
+		async (_name, end, state, msg) => {
+			const { mode, reports, write } = fakeMode();
+			let deliver!: (event: object) => Promise<void>;
+			mode.agentConnection = {
+				subscribe: (listener: typeof deliver) => {
+					deliver = listener;
+				},
+			};
+			mode.sessionEventQueue = Promise.resolve();
+			mode.sessionEventGeneration = 0;
+			proto.subscribeToAgent.call(mode);
+			// Closed arrives while the run's events are still being handled.
+			const handled = [{ type: "agent_start" }, { type: "agent_end", ...end }].map((event) =>
+				deliver({ type: "session_event", event }),
+			);
+			await Promise.all([...handled, deliver({ type: "closed", error: "lost" })]);
+			await mode.sessionEventQueue;
+			expect(reports()).toEqual(["working", state]);
+			expect(decode(parse(write.mock.calls.at(-1)![0]).msg)).toBe(msg ?? "");
+		},
+	);
 });
 
 /** Runs InteractiveMode's own status code on a stand-in; members a test does not set do nothing. */

@@ -993,6 +993,46 @@ console.log(config.invalid ? "bad counts" : JSON.stringify(config.receipt ?? { s
 		expect(daemonClientMock.instances[0]?.requests.map((request) => request.type)).toEqual(["attach", "detach"]);
 	});
 
+	it.each([
+		["with", { outcome: "retrying" }, { cancelled: true }],
+		["without", {}, {}],
+	])("daemon attach, which reads no run outcome, prints the same %s one (peterkc/prime-agent#278)", async (...row) => {
+		const [, outcome, cancelled] = row;
+		const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+		const output = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const activeSessionId = "active-1";
+		const command = handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", "attach", activeSessionId]);
+		try {
+			await flushPromises();
+			const client = daemonClientMock.instances[0];
+			const state = makeSessionSummary(activeSessionId, "saved-1", "my-goal");
+			const attached = { type: "session_attached", activeSessionId, state, messages: [] };
+			client?.emitMessage(attached);
+			output.mockClear();
+			for (const event of [
+				{ type: "agent_start" },
+				{ type: "agent_end", messages: [], ...outcome },
+				{ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled", ...cancelled },
+			]) {
+				client?.emitMessage({ type: "session_event", activeSessionId, event });
+			}
+			const text = stripAnsi(output.mock.calls.map(([chunk]) => String(chunk)).join(""));
+			const lines = text.replaceAll("prime-agent> ", "").trim().split("\n");
+			expect(lines).toEqual(["Agent started.", "Agent idle.", "Retry failed: Retry cancelled"]);
+		} finally {
+			const closed = { type: "session_closed", activeSessionId, reason: "Test complete" };
+			daemonClientMock.instances[0]?.emitMessage(closed);
+			try {
+				await command;
+			} finally {
+				output.mockRestore();
+				if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+				else Reflect.deleteProperty(process.stdin, "isTTY");
+			}
+		}
+	});
+
 	it("ends json attach when the session closes", async () => {
 		const command = handleDaemonCommand([
 			"daemon",

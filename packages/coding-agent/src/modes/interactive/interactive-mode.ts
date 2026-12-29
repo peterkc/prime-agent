@@ -4687,8 +4687,9 @@ export class InteractiveMode {
 		if (!state.isCompacting || state.isStreaming) this.statusBeforeCompaction = undefined;
 		// A compaction first seen in a snapshot, or in a new session, started from an unknown status, so it ends idle.
 		else if (!messages || !fromCompaction) this.statusBeforeCompaction = { state: "idle" };
-		// A resync arrives in order with the events, so the end of its retry is still to come.
-		if (state.isStreaming || state.isCompacting || (messages && state.retryAttempt > 0)) {
+		// A retry keeps a working run working. It starts none: a recovered snapshot can be older than the retry's end.
+		const retrying = messages && state.retryAttempt > 0 && this.runStatus.state === "working";
+		if (state.isStreaming || state.isCompacting || retrying) {
 			this.setRunStatus({ state: "working" });
 			return;
 		}
@@ -6137,7 +6138,12 @@ export class InteractiveMode {
 				} else if (event.type === "heartbeats_changed") {
 					await this.refreshHeartbeatCatalog();
 				} else if (event.type === "closed") {
-					this.showError(event.error ?? "Agent connection closed");
+					const msg = event.error ?? "Agent connection closed";
+					this.showError(msg);
+					// Behind the events already received: no later one can settle a run that still shows working.
+					void this.sessionEventQueue.then(() => {
+						if (this.runStatus.state === "working") this.setRunStatus({ state: "error", msg });
+					});
 				}
 			} catch (error) {
 				this.showError(error instanceof Error ? error.message : String(error));

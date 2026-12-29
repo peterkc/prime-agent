@@ -1001,7 +1001,7 @@ If compaction was aborted, `result` is `null` and `aborted` is `true`.
 
 If compaction failed (e.g., API quota exceeded), `result` is `null`, `aborted` is `false`, and `errorMessage` contains the error description.
 
-After a `compaction_end` with `willRetry: true`, a stop before that retry starts sends a second `compaction_end` with `aborted: true` and `willRetry: false`.
+After a `compaction_end` with `willRetry: true`, a stop that cancels the already scheduled retry sends a second `compaction_end` with `aborted: true` and `willRetry: false`.
 
 ### auto_retry_start / auto_retry_end
 

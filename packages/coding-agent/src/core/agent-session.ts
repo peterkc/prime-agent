@@ -5416,8 +5416,8 @@ export class AgentSession {
 
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
+		const retrying = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
 		if (event.type === "agent_end") {
-			const retrying = endedRun?.retryable && this.settingsManager.getRetrySettings().enabled;
 			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : aborted ? { outcome: "cancelled" } : {}) });
 		} else {
 			this._emit(event);
@@ -5513,6 +5513,7 @@ export class AgentSession {
 				let didRetry: boolean;
 				try {
 					didRetry = await this._handleRetryableError(msg, {
+						announced: retrying,
 						markAuthStaleOnFailure: retryConcreteAuthFailure,
 						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
 					});
@@ -9930,11 +9931,12 @@ export class AgentSession {
 				!this._durableRlmTerminalNoticeActionIds.has(action.id),
 			new Error("Prompt aborted before delivery."),
 		);
-		if (this._postCompactionContinuationScheduled && this._overflowRecovery === "attempted") {
-			// The compaction reported willRetry, but the stop drops that retry: tell every client.
+		const dropsOverflowRetry = this._postCompactionContinuationScheduled && this._overflowRecovery === "attempted";
+		this._cancelPostCompactionContinue();
+		if (dropsOverflowRetry) {
+			// The compaction reported willRetry, but the stop dropped that retry: tell every client.
 			this._emit({ type: "compaction_end", reason: "overflow", result: undefined, aborted: true, willRetry: false });
 		}
-		this._cancelPostCompactionContinue();
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
@@ -15876,6 +15878,7 @@ export class AgentSession {
 	private async _handleRetryableError(
 		message: AssistantMessage,
 		options?: {
+			announced?: boolean;
 			markAuthStaleOnFailure?: boolean;
 			authSourceTokens?: readonly AuthSourceToken[];
 		},
@@ -15883,6 +15886,19 @@ export class AgentSession {
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled) {
 			this._markProviderAuthStaleForRetryFailure(message, options);
+			if (options?.announced) {
+				// An agent_end listener turned retries off, but clients already wait for this retry's end.
+				const restoredModel = this._restorePrimaryModelAfterBackup();
+				this._emit({
+					type: "auto_retry_end",
+					success: false,
+					attempt: this._retryAttempt,
+					finalError: message.errorMessage,
+					...(restoredModel ? { restoredModel } : {}),
+				});
+				this._retryAttempt = 0;
+				this._providerWait = undefined;
+			}
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
