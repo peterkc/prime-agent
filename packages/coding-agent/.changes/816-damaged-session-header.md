@@ -1,0 +1,1 @@
+- Fixed opening a session file without a readable first line erasing its messages. Prime now refuses to open such a file and leaves it unchanged ([#816](https://github.com/peterkc/prime-agent/issues/816)).

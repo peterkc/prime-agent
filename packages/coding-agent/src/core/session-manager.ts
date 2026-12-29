@@ -923,6 +923,16 @@ function tailLooksDamaged(targetPath: string): boolean {
 	}
 }
 
+/** An empty file, or one that a crash left filled with zeros, has nothing to lose when a new session replaces it. */
+function assertNothingToLose(filePath: string): void {
+	// Bytes, not text: decoding would turn some invalid bytes into blanks.
+	const isBlank = (byte: number) => byte === 0 || (byte >= 0x09 && byte <= 0x0d) || byte === 0x20;
+	for (const chunk of readFileChunksSync(filePath)) {
+		if (!chunk.every(isBlank))
+			throw new Error(`Session file has no valid session header: ${filePath}. It was left unchanged.`);
+	}
+}
+
 function repairJsonlDamage(filePath: string): void {
 	requireNormalSessionPath(filePath);
 	const targetPath = realpathIfPresentSync(filePath);
@@ -978,12 +988,15 @@ function repairJsonlDamage(filePath: string): void {
 		start = end + 1;
 	}
 	if (!dirty) return;
-	const metadata = statMetadataIfPresent(targetPath);
-	function* repairedLines(): Generator<Buffer> {
-		for (const kept of keptLines) yield Buffer.from(`${kept.toString("utf8")}\n`);
+	// Load the repaired bytes before writing them: a file that is refused must stay as it is.
+	const repaired = Buffer.concat(keptLines.map((kept) => Buffer.from(`${kept.toString("utf8")}\n`)));
+	if (loadEntriesFromBuffer(repaired).length === 0) {
+		assertNothingToLose(filePath);
+		return;
 	}
+	const metadata = statMetadataIfPresent(targetPath);
 	try {
-		writeFileAtomicSync(targetPath, repairedLines(), {
+		writeFileAtomicSync(targetPath, [repaired], {
 			...(metadata === undefined ? {} : { mode: metadata.mode }),
 			beforeRename: (tempPath) => {
 				if (metadata !== undefined) chownSync(tempPath, metadata.uid, metadata.gid);
@@ -2146,6 +2159,7 @@ export class SessionManager {
 		if (existsSync(resolvedFile)) {
 			if (this.persist && loaded === undefined) repairJsonlDamage(resolvedFile);
 			loaded ??= loadEntriesFromFile(resolvedFile);
+			if (this.persist && loaded.length === 0) assertNothingToLose(resolvedFile);
 			if (loaded[0]?.type === "session") validateRotationEntries(loaded[0], loaded.slice(1) as SessionEntry[]);
 		}
 		this.persistedEntryIds.clear();
@@ -2157,8 +2171,8 @@ export class SessionManager {
 			this.fileEntries = loaded;
 			this._refreshHasAssistantEntry();
 
-			// If file was empty or corrupted (no valid header), truncate and start fresh
-			// to avoid appending messages without a session header (which breaks the session)
+			// Start fresh in a file with no contents, to avoid appending messages
+			// without a session header (which breaks the session)
 			if (this.fileEntries.length === 0) {
 				const explicitPath = this.sessionFile;
 				this.newSession();

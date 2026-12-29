@@ -600,8 +600,8 @@ describe("daemon mode helpers", () => {
 			f.enroll(enrolled);
 			await f.expectRefused({ sessionPath: f.copy });
 			await f.expectRefused({ continueRecent: true });
-			// An unreadable enrolled file is not evidence that another session replaced it. Opening it could erase it.
-			const unverified = `Another file is enrolled for this session, but its header cannot be verified: ${enrolled}. Back up that file before you open it, or use --fork`;
+			// An unreadable enrolled file is not evidence that another session replaced it.
+			const unverified = `Another file is enrolled for this session, but its header cannot be verified: ${enrolled}. Check or repair that file, or use --fork`;
 			writeFileSync(f.original, "damaged\n");
 			await f.expectRefused({ sessionPath: f.copy }, unverified);
 			// Neither is a path that cannot be reached, here because of a link loop.
@@ -2612,6 +2612,58 @@ describe("daemon mode helpers", () => {
 				[...internals.sessions.values()].filter((state) => state.runtime.metadata.kind === "subagent"),
 			).toHaveLength(1);
 		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a passive child whose session file has no readable header and keeps the parent usable (peterkc/prime-agent#816)", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-lazy-rlm-headerless-"));
+		vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+		try {
+			const fixture = makePersistedRlmDaemonFixture(tempDir);
+			const internals = fixture.daemon as unknown as {
+				sessions: Map<string, ActiveSessionState>;
+				createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+				createAgentMessageController(
+					getCurrentState: () => ActiveSessionState | undefined,
+				): AgentSessionMessageController;
+				closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			};
+			const parentState = await internals.createRuntime({
+				type: "create",
+				sessionPath: fixture.parentSessionFile,
+			});
+
+			try {
+				const send = () =>
+					internals
+						.createAgentMessageController(() => parentState)
+						.sendAgentMessage({ target: "renamed-worker", message: "report progress" });
+				const intact = readFileSync(fixture.childSessionFile, "utf8");
+				const damaged = `damaged${intact.slice(10)}`;
+				writeFileSync(fixture.childSessionFile, damaged);
+
+				await expect(send()).rejects.toThrow("Unknown active session: renamed-worker");
+				await expect(
+					internals.createRuntime({ type: "create", sessionPath: fixture.childSessionFile }),
+				).rejects.toThrow(
+					`Session file has no valid session header: ${fixture.childSessionFile}. It was left unchanged.`,
+				);
+				expect(readFileSync(fixture.childSessionFile, "utf8")).toBe(damaged);
+				expect([...internals.sessions.values()]).toEqual([parentState]);
+
+				expect(existsSync(`${fixture.childSessionFile}.lock`)).toBe(false);
+
+				// The repaired file opens through the same parent.
+				writeFileSync(fixture.childSessionFile, intact);
+				await expect(send()).resolves.toMatchObject({ deliveryStatus: "delivered" });
+			} finally {
+				// Closes its child too.
+				await internals.closeSession(parentState, "shutdown");
+			}
+			expect(internals.sessions.size).toBe(0);
+		} finally {
+			vi.unstubAllEnvs();
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});

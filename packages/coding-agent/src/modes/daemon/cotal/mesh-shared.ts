@@ -48,10 +48,9 @@ function enrolledFileRefusal(meshRoot: string, sessionPath: string): string | un
 	if (typeof sessionFile !== "string" || isSameSessionFile(sessionFile, sessionPath)) return undefined;
 	const state = sessionFileState(sessionFile, sessionId);
 	if (state === "gone") return undefined;
-	// Opening a file with a damaged header can replace its contents.
 	return state === "holds"
 		? openHolderText(sessionFile)
-		: `Another file is enrolled for this session, but its header cannot be verified: ${sessionFile}. Back up that file before you open it`;
+		: `Another file is enrolled for this session, but its header cannot be verified: ${sessionFile}. Check or repair that file`;
 }
 
 function openHolderText(holder: string): string {
