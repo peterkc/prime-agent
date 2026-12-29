@@ -350,7 +350,7 @@ it.each([
 	const title = ui.select.mock.calls[1][0];
 	expect(title).toContain(version === "bad" ? "unknown" : version);
 	expect(title).toContain("SDK target: 2.1.347");
-	expect(/older/i.test(title)).toBe(warning);
+	expect(title.includes("older than the SDK target")).toBe(warning);
 	if (version === "bad") expect(title).toMatch(/version.*(could not|did not|unrecognized)/is);
 });
 
