@@ -284,7 +284,14 @@ another live process already holds the lock beside the transcript.
 - Concurrent creates for the same path converge on one worker launch.
 
 This prevents daemon workers and one-shot clients from writing the same transcript concurrently.
-Native agent-message wakes also refuse a saved copy when a lease snapshot finds the same session ID live at another canonical path.
+
+A copied session file keeps the session ID of the original. Before a worker starts, opening or continuing a
+session, and a native agent-message wake, refuse such a copy while another file with the same ID is open in a
+live process that uses the same agent directory. With mesh messaging, opening or continuing also refuses a
+copy while the session's enrolled file still exists, even if that file is closed. Open the file that the error
+names, or use `--fork <copy>` to start a new session from the copy. With native messaging, nothing records
+which closed file is the original, so either one can open. The check is a snapshot: two files opened at the
+same moment can both pass it.
 
 ## Mesh Agent Messaging
 

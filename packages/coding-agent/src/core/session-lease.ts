@@ -14,6 +14,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { execFileSyncHidden, isProcessAlive } from "../utils/child-process.js";
+import { readFileChunksSync, splitBufferLines } from "../utils/file-lines.js";
 import { readSessionHeaderLineSync as readFirstLineSync } from "./session-rotation-state.js";
 import { canonicalStoragePath, isSessionArchivePath } from "./session-storage-paths.js";
 
@@ -413,8 +414,29 @@ function reclaimStaleLease(directory: string): boolean {
 	return true;
 }
 
-function readPersistedSessionId(sessionPath: string): string {
-	const header = JSON.parse(readFirstLineSync(sessionPath) ?? "null") as { type?: unknown; id?: unknown } | null;
+function parseHeaderLine(line: string): unknown {
+	try {
+		return JSON.parse(line);
+	} catch {
+		return undefined;
+	}
+}
+
+/** The first line that opening the session would parse: it strips leading NUL bytes and skips blank and malformed lines. */
+function firstParsedLine(sessionPath: string): unknown {
+	const value = parseHeaderLine(readFirstLineSync(sessionPath) ?? "");
+	if (value !== undefined) return value;
+	for (const { line } of splitBufferLines(readFileChunksSync(sessionPath))) {
+		let start = 0;
+		while (line[start] === 0) start++;
+		const recovered = parseHeaderLine(line.toString("utf8", start));
+		if (recovered !== undefined) return recovered;
+	}
+	return undefined;
+}
+
+export function readPersistedSessionId(sessionPath: string): string {
+	const header = firstParsedLine(sessionPath) as { type?: unknown; id?: unknown } | null | undefined;
 	if (header?.type !== "session" || typeof header.id !== "string" || header.id.length === 0) {
 		throw new Error(`Invalid session header: ${sessionPath}`);
 	}

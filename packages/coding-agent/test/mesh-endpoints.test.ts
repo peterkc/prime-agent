@@ -353,6 +353,43 @@ describe("mesh endpoints", () => {
 		expect(enrollment.deprovisionEnrollment).not.toHaveBeenCalled();
 	});
 
+	it("#275 moves an enrollment to a second file only when the enrolled file is gone", async () => {
+		const { mesh, root } = await fixture();
+		const enrolled = join(root, "enrolled.json");
+		const second = join(root, "second.json");
+		writeFileSync(enrolled, "{}");
+		writeFileSync(second, "{}");
+		writeFileSync(join(root, "directory", "c.json"), "{}");
+		directories.set("c", { sessionId: "c", name: "c", principal: "local.c", homeSocket: "home" });
+		const record = enrollment.ensureEnrollmentRecord(root, "c", enrolled);
+		vi.spyOn(enrollment, "ensureEnrollmentRecord").mockReturnValue(record);
+		const update = vi.spyOn(enrollment, "updateEnrollmentPath").mockResolvedValue({ ...record, sessionFile: second });
+
+		await expect(mesh.enroll("c", second)).rejects.toThrow(
+			`Session c: enrolled at another file that still exists: ${enrolled}`,
+		);
+		expect(update).not.toHaveBeenCalled();
+		expect(Endpoint.instances).toHaveLength(2);
+
+		rmSync(enrolled);
+		await mesh.enroll("c", second);
+		expect(update).toHaveBeenCalledWith(root, "c", second);
+		expect(Endpoint.instances).toHaveLength(3);
+	});
+
+	it("#275 names an enrolled file only while it exists", async () => {
+		const { mesh, root } = await fixture();
+		const enrolled = join(root, "enrolled.json");
+		writeFileSync(enrolled, "{}");
+		vi.spyOn(enrollment, "readEnrollment").mockReturnValue(
+			enrollment.ensureEnrollmentRecord(root, "a", enrolled) as enrollment.EnrollmentRecord,
+		);
+		expect(mesh.enrolledFile("a")).toBe(enrolled);
+		expect(mesh.enrolledFile("not-enrolled")).toBeUndefined();
+		rmSync(enrolled);
+		expect(mesh.enrolledFile("a")).toBeUndefined();
+	});
+
 	it("pi-dkwcu enrolls again once another daemon releases the claim, logging the refusal once", async () => {
 		const { mesh, root, log } = await fixture();
 		const file = join(root, "c.json");

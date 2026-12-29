@@ -3905,6 +3905,76 @@ describe("mesh supervisor compatibility", () => {
 			holder.client.close();
 		}
 	});
+	// test-policy: allow explicit-test-timeout -- This order of opens needs three supervisor starts and real workers, so the 30 s default expires under the machine load of parallel test files. The timer only bounds failure; every wait awaits a concrete event.
+	it("keeps messages in the enrolled file when a copy is opened (peterkc/prime-agent#275)", {
+		timeout: 60_000,
+	}, async () => {
+		const f = await meshFixture();
+		const socket = join(f.root, "holder.sock");
+		let holder = await f.start(socket);
+		const target = await f.create(holder, "target");
+		const id = target.sessionId;
+		const original = target.sessionFile!;
+		const copy = join(f.root, "copy", basename(original));
+		const recordPath = join(f.agentDir, "mesh", "enrollments", `${id}.json`);
+		const restart = async () => {
+			await f.request(holder.client, { type: "shutdown" });
+			holder.client.close();
+			await waitForExit(holder.child);
+			holder = await f.start(socket);
+		};
+		const open = async (sessionPath: string) => {
+			const summary = requireSummary(await f.request(holder.client, { type: "create", sessionPath }));
+			if (summary.workerPid) workerPids.add(summary.workerPid);
+			return summary;
+		};
+		const expectRefusal = async () => {
+			const record = readFileSync(recordPath, "utf8");
+			const saved = readFileSync(copy);
+			const workers = countWorkerDescriptors(f.agentDir);
+			expect(await holder.client.request({ type: "create", sessionPath: copy })).toMatchObject({
+				success: false,
+				error: expect.stringContaining(
+					`Another file already holds this session: ${canonicalSessionPath(original)}. Open that file, or use --fork`,
+				),
+			});
+			expect(readFileSync(recordPath, "utf8")).toBe(record);
+			expect(readFileSync(copy)).toEqual(saved);
+			expect(countWorkerDescriptors(f.agentDir)).toBe(workers);
+		};
+		try {
+			await restart();
+			mkdirSync(dirname(copy));
+			copyFileSync(original, copy);
+			await expectRefusal();
+
+			// The message reaches the original, which is still closed when it is sent.
+			const sender = await f.create(holder, "sender");
+			const stored = (await f.request(holder.client, {
+				type: "mesh_send",
+				fromActiveSessionId: sender.activeSessionId!,
+				targetSessionId: id,
+				message: "for the original",
+			})) as { cotalId: string };
+			await meshSignal(holder.child, "ack", stored.cotalId);
+			expect(readFileSync(original, "utf8")).toContain(stored.cotalId);
+			expect(readFileSync(copy, "utf8")).not.toContain(stored.cotalId);
+			await expectRefusal();
+
+			const fork = SessionManager.forkFrom(copy, f.root, join(f.root, "forks"));
+			fork.flushNow();
+			expect((await open(fork.getSessionFile()!)).sessionId).not.toBe(id);
+
+			await restart();
+			renameSync(original, `${original}.gone`);
+			expect(await open(copy)).toMatchObject({ sessionId: id });
+			await meshSignal(holder.child, "endpoint", id);
+			expect(JSON.parse(readFileSync(recordPath, "utf8")).sessionFile).toBe(canonicalSessionPath(copy));
+		} finally {
+			holder.client.close();
+		}
+	});
+
 	it("AC-37 names a foreign claim before changing files or runtime", async () => {
 		const f = await meshFixture();
 		const holder = await f.start(join(f.root, "holder.sock"));

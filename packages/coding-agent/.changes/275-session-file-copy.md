@@ -1,0 +1,1 @@
+- Fixed a copied session file splitting the session's history or taking its messages. Opening or continuing the copy is now refused while another file with the same session ID is open or, with mesh messaging, while the session's enrolled file still exists. The error names the file to open ([#275](https://github.com/peterkc/prime-agent/issues/275)).

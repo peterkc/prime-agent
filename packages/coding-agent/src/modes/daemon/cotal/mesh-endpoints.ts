@@ -325,8 +325,14 @@ export class MeshEndpoints {
 					throw new Error(`Session ${sessionId}: RLM child was deliberately deleted`);
 				return ensureEnrollmentRecord(this.options.meshRoot, sessionId, sessionFile);
 			});
-			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile))
+			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile)) {
+				// A second file with this ID must not take the enrollment from a file that still exists.
+				if (existsSync(record.sessionFile))
+					throw new Error(
+						`Session ${sessionId}: enrolled at another file that still exists: ${record.sessionFile}`,
+					);
 				record = await updateEnrollmentPath(this.options.meshRoot, sessionId, sessionFile);
+			}
 			await provisionEnrollment(this.options.meshRoot, config, record);
 			if (this.closing) throw new Error(`Session ${sessionId}: mesh is shutting down`);
 			const directory = await publishDirectory(this.options.meshRoot, record, this.options.homeSocket);
@@ -680,6 +686,13 @@ export class MeshEndpoints {
 			throw error;
 		});
 		return session.close;
+	}
+
+	/** The transcript that holds this session's enrollment, if that file still exists. */
+	enrolledFile(sessionId: string): string | undefined {
+		if (!existsSync(enrollmentPath(this.options.meshRoot, sessionId))) return undefined;
+		const { sessionFile } = readEnrollment(this.options.meshRoot, sessionId);
+		return existsSync(sessionFile) ? sessionFile : undefined;
 	}
 
 	/** Sessions enrolled with a transcript path below this canonical directory, which may be gone. */
