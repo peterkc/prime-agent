@@ -5425,17 +5425,18 @@ export class AgentSession {
 
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
+		const canRetry = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
 		// After any stop, also one that arrives while the ended run waits here, no retry, compaction or continuation starts.
 		// abortRetry() alone stops only a run that would be retried.
 		const isStopped = () =>
 			aborted ||
 			abortEpoch !== this._sessionInputAbortEpoch ||
-			(endedRun?.retryable === true && retryAbortCount !== this._retryAbortCount);
+			(canRetry && retryAbortCount !== this._retryAbortCount);
 		const stopped = isStopped();
 		// A finished answer stays finished. A failed or interrupted run was cancelled.
 		const unfinished = endedRun?.msg.stopReason === "error" || endedRun?.msg.stopReason === "toolUse";
 		const cancelled = aborted || (stopped && unfinished);
-		const retrying = !stopped && endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
+		const retrying = !stopped && canRetry;
 		const startsRetries = retrying && this._retryAttempt === 0;
 		if (event.type === "agent_end") {
 			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : cancelled ? { outcome: "cancelled" } : {}) });

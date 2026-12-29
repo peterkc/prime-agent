@@ -428,6 +428,31 @@ describe("run status of a real session", () => {
 		},
 	);
 
+	test.each([
+		["abortRetry", undefined, "error"],
+		["requestAbort", "cancelled", "idle"],
+	] as const)(
+		"with retries off, a failure after %s in an agent_end extension handler has the outcome %s (peterkc/prime-agent#823)",
+		async (stop, outcome, state) => {
+			const { harness, session, current, run } = await realRun({
+				settings: retry(0),
+				extensionFactories: [
+					(pi) =>
+						void pi.on("agent_end", () => {
+							if (stop === "abortRetry") session.abortRetry();
+							else session.requestAbort({ userStop: true });
+						}),
+				],
+			});
+			await run([failed(), ok()]);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.eventsOfType("agent_end").map((event) => event.outcome)).toEqual([outcome]);
+			expect(harness.eventsOfType("auto_retry_start")).toEqual([]);
+			expect(harness.eventsOfType("auto_retry_end")).toEqual([]);
+			expect(current.reports()).toEqual(["working", state]);
+		},
+	);
+
 	test("keeps a finished answer done after abortRetry in an agent_end extension handler (peterkc/prime-agent#823)", async () => {
 		let act = () => {};
 		const { harness, session, current, run, seed } = await realRun({
