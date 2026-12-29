@@ -1452,42 +1452,30 @@ describe("AgentCronScheduler", () => {
 		},
 	);
 
-	it.each(["a schedule edit", "the same schedule again", "a pause and resume", "a label edit"] as const)(
-		"#673 restores a held run's due time unless the schedule changed (%s)",
-		async (change) => {
-			const store = new AgentCronJobStore(makeStorePath(tempDirs));
-			const job = await store.createRlmHeartbeat({
-				activeSessionId: "active-1",
-				sessionId: "session-1",
-				sessionFile: "/tmp/session.jsonl",
-				cwd: "/tmp/project",
-				prompt: "held heartbeat",
-				scheduleText: "every 1m",
-				now: start,
-			});
-			const [dispatch] = await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
-			const now = new Date("2026-01-01T12:36:10.000Z");
-			const update = (changes: { scheduleText?: string; label?: string; status?: "pause" | "resume" }) =>
-				store.updateRlmHeartbeat("active-1", job.id, { ...changes, now });
-			if (change === "a schedule edit") await update({ scheduleText: "every 5m" });
-			if (change === "the same schedule again") await update({ scheduleText: "every 1m" });
-			if (change === "a label edit") await update({ label: "renamed" });
-			if (change === "a pause and resume") {
-				await update({ status: "pause" });
-				await update({ status: "resume" });
-			}
-			const changed = store.list()[0]!.nextRunAt;
-			await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
-			expect(store.list()[0]!.nextRunAt).toBe(change === "a schedule edit" ? changed : job.nextRunAt);
-		},
-	);
-
+	const everyMinute = {
+		scheduleText: "every 1m",
+		edited: "every 5m",
+		created: start,
+		claimed: new Date("2026-01-01T12:36:00.000Z"),
+		changedAt: new Date("2026-01-01T12:36:10.000Z"),
+	};
+	const dailyCron = {
+		scheduleText: "0 9 * * *",
+		edited: "0 10 * * *",
+		created: new Date(2026, 0, 1, 8, 0, 0),
+		claimed: new Date(2026, 0, 1, 9, 0, 1),
+		changedAt: new Date(2026, 0, 1, 9, 0, 5),
+	};
 	it.each([
-		["a schedule edit", "the newer time"],
-		["a label edit", "the held time"],
-		["a prompt edit", "the held time"],
-		["a pause and resume", "the held time"],
-	] as const)("#673 handles a held run of a cron schedule after %s with %s", async (change, result) => {
+		["an interval", "a schedule edit", "the newer time", everyMinute],
+		["an interval", "the same schedule again", "the held time", everyMinute],
+		["an interval", "a pause and resume", "the held time", everyMinute],
+		["an interval", "a label edit", "the held time", everyMinute],
+		["a cron schedule", "a schedule edit", "the newer time", dailyCron],
+		["a cron schedule", "a label edit", "the held time", dailyCron],
+		["a cron schedule", "a prompt edit", "the held time", dailyCron],
+		["a cron schedule", "a pause and resume", "the held time", dailyCron],
+	] as const)("#673 handles a held run of %s after %s with %s", async (_kind, change, result, times) => {
 		const store = new AgentCronJobStore(makeStorePath(tempDirs));
 		const job = await store.createRlmHeartbeat({
 			activeSessionId: "active-1",
@@ -1495,18 +1483,14 @@ describe("AgentCronScheduler", () => {
 			sessionFile: "/tmp/session.jsonl",
 			cwd: "/tmp/project",
 			prompt: "held heartbeat",
-			scheduleText: "0 9 * * *",
-			now: new Date(2026, 0, 1, 8, 0, 0),
+			scheduleText: times.scheduleText,
+			now: times.created,
 		});
-		const [dispatch] = await store.claimDue(new Date(2026, 0, 1, 9, 0, 1));
-		const now = new Date(2026, 0, 1, 9, 0, 5);
-		const update = (changes: {
-			scheduleText?: string;
-			label?: string;
-			prompt?: string;
-			status?: "pause" | "resume";
-		}) => store.updateRlmHeartbeat("active-1", job.id, { ...changes, now });
-		if (change === "a schedule edit") await update({ scheduleText: "0 10 * * *" });
+		const [dispatch] = await store.claimDue(times.claimed);
+		const update = (changes: Partial<Parameters<typeof store.updateRlmHeartbeat>[2]>) =>
+			store.updateRlmHeartbeat("active-1", job.id, { ...changes, now: times.changedAt });
+		if (change === "a schedule edit") await update({ scheduleText: times.edited });
+		if (change === "the same schedule again") await update({ scheduleText: times.scheduleText });
 		if (change === "a label edit") await update({ label: "renamed" });
 		if (change === "a prompt edit") await update({ prompt: "new instruction" });
 		if (change === "a pause and resume") {
