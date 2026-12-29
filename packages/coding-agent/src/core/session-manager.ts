@@ -923,6 +923,22 @@ function tailLooksDamaged(targetPath: string): boolean {
 	}
 }
 
+/** Whether the first line that parses is a session header, as the loader requires. */
+function startsWithSessionHeader(lines: readonly Buffer[]): boolean {
+	const first = lines.find(parsesAsJson);
+	if (!first) return false;
+	const entry = JSON.parse(first.toString("utf8")) as { type?: unknown; id?: unknown } | null;
+	return entry?.type === "session" && typeof entry.id === "string";
+}
+
+/** An empty file, or one that a crash left filled with zeros, has nothing to lose when a new session replaces it. */
+function assertNothingToLose(filePath: string): void {
+	for (const chunk of readFileChunksSync(filePath)) {
+		if (chunk.toString("latin1").replaceAll("\0", "").trim())
+			throw new Error(`Session file has no valid session header: ${filePath}. It was left unchanged.`);
+	}
+}
+
 function repairJsonlDamage(filePath: string): void {
 	requireNormalSessionPath(filePath);
 	const targetPath = realpathIfPresentSync(filePath);
@@ -977,7 +993,8 @@ function repairJsonlDamage(filePath: string): void {
 		}
 		start = end + 1;
 	}
-	if (!dirty) return;
+	// Without a header the open is refused, so the file must stay as it is.
+	if (!dirty || !startsWithSessionHeader(keptLines)) return;
 	const metadata = statMetadataIfPresent(targetPath);
 	function* repairedLines(): Generator<Buffer> {
 		for (const kept of keptLines) yield Buffer.from(`${kept.toString("utf8")}\n`);
@@ -2146,6 +2163,7 @@ export class SessionManager {
 		if (existsSync(resolvedFile)) {
 			if (this.persist && loaded === undefined) repairJsonlDamage(resolvedFile);
 			loaded ??= loadEntriesFromFile(resolvedFile);
+			if (this.persist && loaded.length === 0) assertNothingToLose(resolvedFile);
 			if (loaded[0]?.type === "session") validateRotationEntries(loaded[0], loaded.slice(1) as SessionEntry[]);
 		}
 		this.persistedEntryIds.clear();
@@ -2157,8 +2175,8 @@ export class SessionManager {
 			this.fileEntries = loaded;
 			this._refreshHasAssistantEntry();
 
-			// If file was empty or corrupted (no valid header), truncate and start fresh
-			// to avoid appending messages without a session header (which breaks the session)
+			// Start fresh in a file with no contents, to avoid appending messages
+			// without a session header (which breaks the session)
 			if (this.fileEntries.length === 0) {
 				const explicitPath = this.sessionFile;
 				this.newSession();

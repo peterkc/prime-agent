@@ -105,6 +105,8 @@ To move back to the original repository, first close all session writers. If the
 
 An invalid ID exits with the closest unambiguous session ID when one is available. To open the picker and send an initial prompt after selecting a session, separate the prompt with `--`: `prime-agent --resume -- "continue this work"`.
 
+A session file without a valid session header, for example because its first line is damaged, is refused and left unchanged. An empty file becomes a new session.
+
 In the picker you can:
 
 - search by typing
