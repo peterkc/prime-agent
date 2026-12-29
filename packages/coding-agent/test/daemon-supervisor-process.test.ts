@@ -959,6 +959,45 @@ export default function(pi) {
 		},
 	);
 
+	it("never opens a session file and its copy together (peterkc/prime-agent#275)", async () => {
+		const root = tempDir();
+		const agentDir = join(root, "agent");
+		const socketPath = join(tmpdir(), `prime-supervisor-copy-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const manager = SessionManager.create(root, join(root, "original"));
+		manager.appendMessage({ role: "user", content: "saved", timestamp: 1 });
+		manager.flushNow();
+		const original = manager.getSessionFile()!;
+		const copy = join(root, "copy", basename(original));
+		mkdirSync(dirname(copy));
+		copyFileSync(original, copy);
+		const supervisor = spawnSupervisor(agentDir, socketPath, root);
+		const client = await connectEventually(socketPath, supervisor);
+		const open = (sessionPath: string) =>
+			client.request({
+				type: "create",
+				sessionPath,
+				config: { cwd: root, agentDir, noTools: true, noExtensions: true },
+			});
+
+		const responses = await Promise.all([open(original), open(copy)]);
+		const opened = responses.filter((response) => response.success);
+		expect(opened.length).toBeLessThanOrEqual(1);
+		expect(responses.filter((response) => !response.success)).toEqual(
+			responses
+				.filter((response) => !response.success)
+				.map(() =>
+					expect.objectContaining({ error: expect.stringContaining("Another file already holds this session: ") }),
+				),
+		);
+		expect(countWorkerDescriptors(agentDir)).toBe(opened.length);
+
+		// A later open of either file still works or names the file that is open.
+		const later = await open(original);
+		const other = await open(copy);
+		expect([later.success, other.success].filter(Boolean)).toHaveLength(1);
+		expect(countWorkerDescriptors(agentDir)).toBe(1);
+	});
+
 	it("delivers native sibling messages but refuses a copy held by another live owner", async () => {
 		const root = tempDir();
 		const agentDir = join(root, "agent");
@@ -3905,6 +3944,78 @@ describe("mesh supervisor compatibility", () => {
 			holder.client.close();
 		}
 	});
+	// test-policy: allow explicit-test-timeout -- This order of opens needs three supervisor starts and real workers, so the 30 s default expires under the machine load of parallel test files. The timer only bounds failure; every wait awaits a concrete event.
+	it("keeps messages in the enrolled file when a copy is opened (peterkc/prime-agent#275)", {
+		timeout: 60_000,
+	}, async () => {
+		const f = await meshFixture();
+		const socket = join(f.root, "holder.sock");
+		let holder = await f.start(socket);
+		const target = await f.create(holder, "target");
+		const id = target.sessionId;
+		const original = target.sessionFile!;
+		const copy = join(f.root, "copy", basename(original));
+		const recordPath = join(f.agentDir, "mesh", "enrollments", `${id}.json`);
+		const restart = async (whileStopped?: () => void) => {
+			await f.request(holder.client, { type: "shutdown" });
+			holder.client.close();
+			await waitForExit(holder.child);
+			whileStopped?.();
+			holder = await f.start(socket);
+		};
+		const open = async (sessionPath: string) => {
+			const summary = requireSummary(await f.request(holder.client, { type: "create", sessionPath }));
+			if (summary.workerPid) workerPids.add(summary.workerPid);
+			return summary;
+		};
+		const expectRefusal = async (config?: { agentDir: string }) => {
+			const record = readFileSync(recordPath, "utf8");
+			const saved = readFileSync(copy);
+			const workers = countWorkerDescriptors(f.agentDir);
+			expect(await holder.client.request({ type: "create", sessionPath: copy, config })).toMatchObject({
+				success: false,
+				error: expect.stringContaining(
+					`Another file already holds this session: ${canonicalSessionPath(original)}. Open that file, or use --fork`,
+				),
+			});
+			expect(readFileSync(recordPath, "utf8")).toBe(record);
+			expect(readFileSync(copy)).toEqual(saved);
+			expect(countWorkerDescriptors(f.agentDir)).toBe(workers);
+		};
+		try {
+			await restart();
+			mkdirSync(dirname(copy));
+			copyFileSync(original, copy);
+			await expectRefusal();
+			// The enrollment stays in the supervisor's folder when a worker uses another agent folder.
+			await expectRefusal({ agentDir: join(f.root, "other-agent") });
+
+			// The message reaches the original, which is still closed when it is sent.
+			const sender = await f.create(holder, "sender");
+			const stored = (await f.request(holder.client, {
+				type: "mesh_send",
+				fromActiveSessionId: sender.activeSessionId!,
+				targetSessionId: id,
+				message: "for the original",
+			})) as { cotalId: string };
+			await meshSignal(holder.child, "ack", stored.cotalId);
+			expect(readFileSync(original, "utf8")).toContain(stored.cotalId);
+			expect(readFileSync(copy, "utf8")).not.toContain(stored.cotalId);
+			await expectRefusal();
+
+			const fork = SessionManager.forkFrom(copy, f.root, join(f.root, "forks"));
+			fork.flushNow();
+			expect((await open(fork.getSessionFile()!)).sessionId).not.toBe(id);
+
+			await restart(() => renameSync(original, `${original}.gone`));
+			expect(await open(copy)).toMatchObject({ sessionId: id });
+			await meshSignal(holder.child, "endpoint", id);
+			expect(JSON.parse(readFileSync(recordPath, "utf8")).sessionFile).toBe(canonicalSessionPath(copy));
+		} finally {
+			holder.client.close();
+		}
+	});
+
 	it("AC-37 names a foreign claim before changing files or runtime", async () => {
 		const f = await meshFixture();
 		const holder = await f.start(join(f.root, "holder.sock"));

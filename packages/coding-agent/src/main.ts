@@ -5,6 +5,7 @@
  * createAgentSession() options. The SDK does the heavy lifting.
  */
 
+import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { type Api, type ImageContent, type Model, modelsAreEqual } from "@earendil-works/pi-ai";
@@ -97,6 +98,7 @@ import { SettingsManager } from "./core/settings-manager.js";
 import { isTelemetryEnabled } from "./core/telemetry.js";
 import { printTimings, resetTimings, time } from "./core/timings.js";
 import { runMigrations, showDeprecationWarnings } from "./migrations.js";
+import { assertOnlySessionFile, SessionCopyError } from "./modes/daemon/cotal/mesh-shared.js";
 import { isDaemonCatalogProcess, runDaemonCatalogProcess } from "./modes/daemon/daemon-catalog-process.js";
 import {
 	DaemonSessionCreateError,
@@ -466,8 +468,14 @@ export async function createSessionManager(
 	cwd: string,
 	sessionDir: string | undefined,
 	readOnly = false,
+	meshRoot?: string,
 ): Promise<SessionManager> {
 	const explicitCwdOverride = parsed.cwd ? cwd : undefined;
+	// The lease is taken later, so two direct runs that start at once can still open a file and its copy.
+	const openOnly = (path: string, dir: string | undefined, cwdOverride: string | undefined) => {
+		if (existsSync(path)) assertOnlySessionFile(path, getAgentDir(), meshRoot, () => undefined);
+		return SessionManager.open(path, dir, cwdOverride);
+	};
 
 	if (parsed.noSession) {
 		return SessionManager.inMemory();
@@ -493,7 +501,7 @@ export async function createSessionManager(
 			case "local":
 				return readOnly
 					? readSessionManager(resolved.path, sessionDir, explicitCwdOverride)
-					: SessionManager.open(resolved.path, sessionDir, explicitCwdOverride);
+					: openOnly(resolved.path, sessionDir, explicitCwdOverride);
 
 			case "global": {
 				if (!process.stdin.isTTY) {
@@ -517,12 +525,11 @@ export async function createSessionManager(
 	}
 
 	if (parsed.continue) {
-		if (readOnly) {
-			const dir = sessionDir ?? getDefaultSessionDir(cwd);
-			const path = findMostRecentSessionForCwd(dir, cwd);
-			return path ? readSessionManager(path, dir, cwd) : SessionManager.inMemory(cwd, dir);
-		}
-		return SessionManager.continueRecent(cwd, sessionDir);
+		const dir = sessionDir ?? getDefaultSessionDir(cwd);
+		const path = findMostRecentSessionForCwd(dir, cwd);
+		if (readOnly) return path ? readSessionManager(path, dir, cwd) : SessionManager.inMemory(cwd, dir);
+		// Opens the checked file: a second scan could find another one.
+		return path ? openOnly(path, dir, cwd) : SessionManager.create(cwd, dir);
 	}
 
 	return readOnly ? SessionManager.inMemory(cwd, sessionDir) : SessionManager.create(cwd, sessionDir);
@@ -1444,8 +1451,18 @@ export async function main(args: string[], options?: MainOptions) {
 		sessionManager = SessionManager.inMemory(cwd);
 	} else {
 		try {
-			sessionManager = await createSessionManager(parsed, cwd, sessionDir, useDaemonClient);
+			sessionManager = await createSessionManager(
+				parsed,
+				cwd,
+				sessionDir,
+				useDaemonClient,
+				startupSettingsManager.getAgentMessageTransport() === "cotal" ? join(agentDir, "mesh") : undefined,
+			);
 		} catch (error) {
+			if (error instanceof SessionCopyError) {
+				console.error(chalk.red(`Error: ${error.message}`));
+				process.exit(1);
+			}
 			if (!(error instanceof SessionSelectorError)) {
 				throw error;
 			}

@@ -413,12 +413,22 @@ function reclaimStaleLease(directory: string): boolean {
 	return true;
 }
 
-function readPersistedSessionId(sessionPath: string): string {
+export function readPersistedSessionId(sessionPath: string): string {
 	const header = JSON.parse(readFirstLineSync(sessionPath) ?? "null") as { type?: unknown; id?: unknown } | null;
 	if (header?.type !== "session" || typeof header.id !== "string" || header.id.length === 0) {
 		throw new Error(`Invalid session header: ${sessionPath}`);
 	}
 	return header.id;
+}
+
+/** Whether two paths name one reachable file, also when only their letter case differs on a case-insensitive volume. */
+export function isSameSessionFile(left: string, right: string): boolean {
+	if (canonicalSessionPath(left) === canonicalSessionPath(right)) return true;
+	try {
+		return realpathSync.native(left) === realpathSync.native(right);
+	} catch {
+		return false;
+	}
 }
 
 /** A snapshot check, not a reservation: another owner can start after this returns. */
@@ -456,7 +466,7 @@ export function findLiveSessionCopy(
 				continue;
 			}
 			const ownerPath = canonicalSessionPath(owner.sessionPath);
-			if (ownerPath === targetPath) continue;
+			if (isSameSessionFile(ownerPath, targetPath)) continue;
 			if (readPersistedSessionId(ownerPath) !== sessionId) continue;
 			if (isLeaseOwnerAlive(owner)) return ownerPath;
 		} catch (error) {

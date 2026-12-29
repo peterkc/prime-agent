@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -37,6 +38,7 @@ import {
 	appendSessionStateToExistingFile,
 	SessionManager,
 } from "../src/core/session-manager.js";
+import { assertOnlySessionFile } from "../src/modes/daemon/cotal/mesh-shared.js";
 import { spawnHidden } from "../src/utils/child-process.js";
 
 const tempDirs: string[] = [];
@@ -118,6 +120,66 @@ describe("session leases", () => {
 		);
 		expect(skipped).toEqual(kind === "owner" || kind === "header" ? [directory] : []);
 		expect(existsSync(directory)).toBe(true);
+	});
+
+	it("treats two paths with one native path as the same file (peterkc/prime-agent#275)", () => {
+		const agentDir = createTempDir();
+		const meshRoot = join(agentDir, "mesh");
+		const [original, saved, alias] = ["original.jsonl", "saved.jsonl", "alias.jsonl"].map((name) =>
+			canonicalSessionPath(join(agentDir, name)),
+		) as [string, string, string];
+		for (const path of [original, saved, alias])
+			writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
+		mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+		const enroll = (sessionFile: string) =>
+			writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile }));
+		const check = (path: string, root?: string) => assertOnlySessionFile(path, agentDir, root, () => undefined);
+		const lease = acquireSessionLease(alias, agentDir, enabledEnvironment("alias"));
+		// Stands in for two letter cases of one file, so that this also runs on a case-sensitive volume.
+		const native = vi
+			.spyOn(realpathSync, "native")
+			.mockImplementation((path) => (String(path) === alias ? saved : String(path)));
+		try {
+			expect(findLiveSessionCopy(saved, agentDir, () => undefined)).toBeUndefined();
+			expect(() => check(saved)).not.toThrow();
+			enroll(original);
+			expect(() => check(saved, meshRoot)).toThrow(
+				`Another file already holds this session: ${original}. Open that file`,
+			);
+			enroll(saved);
+			expect(() => check(alias, meshRoot)).not.toThrow();
+		} finally {
+			native.mockRestore();
+			lease?.release();
+		}
+	});
+
+	it("recognizes its own file when the native path lookup fails (peterkc/prime-agent#275)", () => {
+		const agentDir = createTempDir();
+		const meshRoot = join(agentDir, "mesh");
+		const [own, copy] = ["own.jsonl", "session copy.jsonl"].map((name) =>
+			canonicalSessionPath(join(agentDir, name)),
+		) as [string, string];
+		for (const path of [own, copy]) writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
+		mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+		writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile: own }));
+		const lease = acquireSessionLease(own, agentDir, enabledEnvironment("own"));
+		const native = vi.spyOn(realpathSync, "native").mockImplementation(() => {
+			throw new Error("native lookup failed");
+		});
+		const check = (path: string) => assertOnlySessionFile(path, agentDir, meshRoot, () => undefined);
+		const refusal = `Open that file, or use --fork "${copy}" to start`;
+		try {
+			expect(() => check(own)).not.toThrow();
+			expect(() => check(copy)).toThrow(refusal);
+			lease?.release();
+			// Now only the enrollment names the original.
+			expect(() => check(own)).not.toThrow();
+			expect(() => check(copy)).toThrow(refusal);
+		} finally {
+			native.mockRestore();
+			lease?.release();
+		}
 	});
 
 	it("reads an invariant process start identity on Windows", () => {

@@ -174,7 +174,7 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
-import { scanMeshDirectory } from "./cotal/mesh-shared.js";
+import { assertOnlySessionFile, scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
@@ -650,6 +650,7 @@ export class AgentDaemon {
 	private readonly supervisorClaims = new Map<DaemonSocketClient, BoundSupervisorGenerationClaim>();
 	// Keep the last authenticated mode while disconnected; never fall back from Cotal to native.
 	private agentMessageTransport: "native" | "cotal" = "native";
+	private meshRoot?: string;
 	private readonly peerGrants = new Map<string, DaemonWorkerPeerGrant>();
 	private readonly peerClaims = new Map<DaemonSocketClient, DaemonWorkerPeerGrant>();
 	private peerAdmissionsFenced = false;
@@ -2015,6 +2016,10 @@ export class AgentDaemon {
 		}
 	}
 
+	private assertOnlySessionFile(sessionPath: string, agentDir: string): void {
+		assertOnlySessionFile(sessionPath, agentDir, this.meshRoot, (message) => this.log(message));
+	}
+
 	private async createRuntime(
 		command: Extract<DaemonCommand, { type: "create" }>,
 		runtimeOpenGuard?: RuntimeOpenGuard,
@@ -2153,6 +2158,7 @@ export class AgentDaemon {
 		let sessionManager: SessionManager;
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir, process.env, "create-folder");
+			if (sessionPath && existsSync(sessionPath)) this.assertOnlySessionFile(sessionPath, agentDir);
 			const openSessionDir = sessionDirectoryOverrideForOpen(config.sessionDir, command.runtimeMetadata);
 			sessionManager = sessionPath
 				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
@@ -3394,6 +3400,10 @@ export class AgentDaemon {
 		if (!isResident(rootParent)) {
 			return restartAfterParentChange(rootParent);
 		}
+		// A refusal must leave the closed parents in the chain closed. Each open checks again under its lease.
+		for (const { sessionFile } of passive.chain) {
+			if (existsSync(sessionFile)) this.assertOnlySessionFile(sessionFile, rootParent.runtime.services.agentDir);
+		}
 		let parentState = rootParent;
 		for (const entry of passive.chain) {
 			await this.waitForPassivation(entry.sessionFile);
@@ -3502,6 +3512,8 @@ export class AgentDaemon {
 				process.env,
 				"create-folder",
 			);
+			if (existsSync(entry.sessionFile))
+				this.assertOnlySessionFile(entry.sessionFile, parentState.runtime.services.agentDir);
 			const sessionManager = await SessionManager.openAsync(entry.sessionFile, entry.sessionDir);
 			const modelRegistry = parentState.runtime.services.modelRegistry;
 			let rehydratedModel: Model<Api> | undefined;
@@ -3968,6 +3980,7 @@ export class AgentDaemon {
 				supervisorProcessStartId?: unknown;
 				supervisorSocketPath?: unknown;
 				agentMessageTransport?: unknown;
+				meshRoot?: unknown;
 				activeSessionId?: unknown;
 				admissionId?: unknown;
 				capabilities?: unknown;
@@ -4061,6 +4074,7 @@ export class AgentDaemon {
 						: {}),
 					supervisorSocketPath: parsed.supervisorSocketPath,
 					agentMessageTransport: parsed.agentMessageTransport === "cotal" ? "cotal" : "native",
+					...(typeof parsed.meshRoot === "string" ? { meshRoot: parsed.meshRoot } : {}),
 				};
 				let ownerFingerprint: string;
 				try {
@@ -4080,6 +4094,7 @@ export class AgentDaemon {
 				client.authenticationRole = "supervisor";
 				this.supervisorClaims.set(client, { claim, ownerFingerprint });
 				this.agentMessageTransport = claim.agentMessageTransport ?? "native";
+				this.meshRoot = claim.meshRoot;
 				this.meshReplacementOffered =
 					Array.isArray(parsed.capabilities) &&
 					parsed.capabilities.includes(DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY);

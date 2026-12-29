@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import * as core from "@cotal-ai/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
@@ -351,6 +351,64 @@ describe("mesh endpoints", () => {
 		expect(enrollment.provisionEnrollment).not.toHaveBeenCalled();
 		expect(Endpoint.instances).toHaveLength(2);
 		expect(enrollment.deprovisionEnrollment).not.toHaveBeenCalled();
+	});
+
+	it("#275 moves an enrollment to a second file only when the enrolled file is gone", async () => {
+		const { mesh, root } = await fixture();
+		const enrolled = join(root, "enrolled.json");
+		const second = join(root, "second.json");
+		writeFileSync(enrolled, "{}");
+		writeFileSync(second, "{}");
+		writeFileSync(join(root, "directory", "c.json"), "{}");
+		directories.set("c", { sessionId: "c", name: "c", principal: "local.c", homeSocket: "home" });
+		const record = enrollment.ensureEnrollmentRecord(root, "c", enrolled);
+		vi.spyOn(enrollment, "ensureEnrollmentRecord").mockReturnValue(record);
+		const update = vi.spyOn(enrollment, "updateEnrollmentPath").mockResolvedValue({ ...record, sessionFile: second });
+
+		await expect(mesh.enroll("c", second)).rejects.toThrow(
+			`Session c: enrolled at another file that still exists: ${enrolled}`,
+		);
+		expect(update).not.toHaveBeenCalled();
+		expect(Endpoint.instances).toHaveLength(2);
+
+		rmSync(enrolled);
+		await mesh.enroll("c", second);
+		expect(update).toHaveBeenCalledWith(root, "c", second);
+		expect(Endpoint.instances).toHaveLength(3);
+	});
+
+	it("#275 moves a running endpoint to a second file only when the enrolled file is gone", async () => {
+		const { mesh, root } = await fixture();
+		const enrolled = join(root, "enrolled.jsonl");
+		const second = join(root, "second.jsonl");
+		for (const path of [enrolled, second, join(root, "c.json"), join(root, "directory", "c.json")])
+			writeFileSync(path, "{}");
+		directories.set("c", { sessionId: "c", name: "c", principal: "local.c", homeSocket: "home" });
+		await mesh.enroll("c", enrolled);
+		const record = enrollment.ensureEnrollmentRecord(root, "c", enrolled);
+		vi.spyOn(enrollment, "readEnrollment").mockReturnValue(record);
+		const update = vi.spyOn(enrollment, "updateEnrollmentPath").mockResolvedValue({ ...record, sessionFile: second });
+
+		await expect(mesh.enroll("c", second)).rejects.toThrow(
+			`Session c: enrolled at another file that still exists: ${enrolled}`,
+		);
+		expect(update).not.toHaveBeenCalled();
+		expect(Endpoint.instances).toHaveLength(3);
+
+		rmSync(enrolled);
+		await mesh.enroll("c", second);
+		expect(update).toHaveBeenCalledWith(root, "c", second);
+		expect(Endpoint.instances).toHaveLength(4);
+	});
+
+	it("#275 names an absolute mesh folder to workers when the agent folder is relative", async () => {
+		const { mesh, root } = await fixture();
+		const supervisor = new DaemonSupervisor(join(root, "supervisor.sock"), {
+			defaultSessionConfig: { agentDir: relative(process.cwd(), root), cwd: root },
+		});
+		Object.assign(supervisor, { mesh, ownership: { record: { pid: 1, socketPath: "unused" } } });
+		const internals = supervisor as unknown as { supervisorAuthenticationClaim(): { meshRoot?: string } };
+		expect(internals.supervisorAuthenticationClaim().meshRoot).toBe(join(root, "mesh"));
 	});
 
 	it("pi-dkwcu enrolls again once another daemon releases the claim, logging the refusal once", async () => {

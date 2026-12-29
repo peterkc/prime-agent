@@ -130,6 +130,8 @@ export type DaemonWorkerCommand =
 			supervisorProcessStartId?: string;
 			supervisorSocketPath: string;
 			agentMessageTransport?: "native" | "cotal";
+			/** The supervisor's mesh folder. A worker can run with another agent folder. */
+			meshRoot?: string;
 			capabilities?: readonly string[];
 	  }
 	| {

@@ -14,7 +14,12 @@ import {
 	normalizeAgentSessionMessage,
 	parseAgentMessageScheduling,
 } from "../../../core/agent-messages.js";
-import { canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "../../../core/session-lease.js";
+import {
+	canonicalSessionPath,
+	isSameSessionFile,
+	SessionAlreadyActiveError,
+	type SessionLease,
+} from "../../../core/session-lease.js";
 import type { SessionMoveMeshWrites } from "../../../core/session-move.js";
 import { readDeletedRlmChildPaths } from "../rlm-ledger.js";
 import { resolveDirectoryAddress } from "./address.js";
@@ -47,6 +52,7 @@ import {
 import {
 	CLAIMED_BY_ANOTHER_DAEMON,
 	type GateWatcherRecord,
+	holdsSession,
 	InvalidMeshPayloadError,
 	MeshNotStoredError,
 	MeshStorageUnknownError,
@@ -160,6 +166,12 @@ function syncTransferRecord(path: string): void {
 	}
 }
 
+/** A second file with this ID must not take the enrollment from a file that still holds the session. */
+function assertEnrollmentCanMove(record: EnrollmentRecord, sessionFile: string): void {
+	if (holdsSession(record.sessionFile, record.sessionId) && !isSameSessionFile(record.sessionFile, sessionFile))
+		throw new Error(`Session ${record.sessionId}: enrolled at another file that still exists: ${record.sessionFile}`);
+}
+
 export class MeshEndpoints {
 	private readonly config?: MeshConfiguration;
 	private readonly refusal?: string;
@@ -267,6 +279,11 @@ export class MeshEndpoints {
 		if (session?.state === "closed")
 			return Promise.reject(new Error(`Session ${sessionId}: mesh endpoint is closed`));
 		if (session && canonicalSessionPath(sessionFile) !== canonicalSessionPath(session.record.sessionFile)) {
+			try {
+				assertEnrollmentCanMove(session.record, sessionFile);
+			} catch (error) {
+				return Promise.reject(error);
+			}
 			return this.rebindSession(session, sessionFile);
 		}
 		if (session) return Promise.resolve();
@@ -325,8 +342,10 @@ export class MeshEndpoints {
 					throw new Error(`Session ${sessionId}: RLM child was deliberately deleted`);
 				return ensureEnrollmentRecord(this.options.meshRoot, sessionId, sessionFile);
 			});
-			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile))
+			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile)) {
+				assertEnrollmentCanMove(record, sessionFile);
 				record = await updateEnrollmentPath(this.options.meshRoot, sessionId, sessionFile);
+			}
 			await provisionEnrollment(this.options.meshRoot, config, record);
 			if (this.closing) throw new Error(`Session ${sessionId}: mesh is shutting down`);
 			const directory = await publishDirectory(this.options.meshRoot, record, this.options.homeSocket);

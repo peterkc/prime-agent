@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
+import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { DaemonSessionCreateError, deserializeDaemonCreateError } from "../src/modes/daemon/daemon-errors.js";
 import {
@@ -269,6 +270,7 @@ describe("daemon supervisor prompt admission ownership", () => {
 		Object.assign(supervisor, {
 			roster: () => ({ values: () => [][Symbol.iterator](), byActiveSessionId: () => undefined }),
 			createOrReuseWorker: async () => worker,
+			findWorkerBySessionFile: () => worker,
 			findSummaryInWorker: () => summary,
 			publishMeshFollowUpState: () => undefined,
 		});
@@ -302,6 +304,52 @@ describe("daemon supervisor prompt admission ownership", () => {
 			]);
 			if (!marked) expect(requestWorker.mock.calls[0]![0]).not.toHaveProperty("canWait");
 		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("starts no worker for a mesh message while a copy of the closed target is open (peterkc/prime-agent#275)", async () => {
+		const root = mkdtempSync(join(tmpdir(), "prime-mesh-copy-handoff-"));
+		const file = join(root, "target.jsonl");
+		const copy = join(root, "copy.jsonl");
+		for (const path of [file, copy]) writeFileSync(path, `${JSON.stringify({ type: "session", id: "receiver" })}\n`);
+		const createOrReuseWorker = vi.fn(async () => {
+			throw new Error("worker requested");
+		});
+		let resident = false;
+		const openingWorkers = new Map<string, object>();
+		const supervisor = Object.assign(canWaitHarness(root), {
+			createOrReuseWorker,
+			openingWorkers,
+			findWorkerBySessionFile: () => (resident ? {} : undefined),
+		}) as unknown as { handoffMeshMessage(...args: unknown[]): Promise<unknown> };
+		const handoff = () =>
+			supervisor.handoffMeshMessage(
+				{ sessionId: "receiver", sessionFile: file },
+				markedMessage,
+				1,
+				() => undefined,
+				() => true,
+				"attempt",
+				false,
+			);
+		vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+		const lease = acquireSessionLease(copy, root);
+		try {
+			await expect(handoff()).rejects.toThrow(`another file with this ID is open: ${canonicalSessionPath(copy)}`);
+			expect(createOrReuseWorker).not.toHaveBeenCalled();
+			resident = true;
+			await expect(handoff()).rejects.toThrow("worker requested");
+			resident = false;
+			// The message joins a worker that is still opening the target.
+			openingWorkers.set(canonicalSessionPath(file), {});
+			await expect(handoff()).rejects.toThrow("worker requested");
+			openingWorkers.clear();
+			lease?.release();
+			await expect(handoff()).rejects.toThrow("worker requested");
+		} finally {
+			lease?.release();
+			vi.unstubAllEnvs();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
