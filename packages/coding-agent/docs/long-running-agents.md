@@ -111,9 +111,10 @@ An interactive stop is an abort or stop you give inside the session. It survives
 
 - Your prompts, steering, and follow-ups outside RPC mode.
 - Queue edits that resume work, and explicit queue resume.
-- Scheduled jobs and heartbeats.
 - Background-command completion notices and quota-park resume.
 - Extension messages that trigger a turn.
+
+Scheduled jobs and heartbeats do not lift an interactive stop. They stay due while it is in effect, and each waiting job runs once after it is lifted. If the session's process restarts before a waiting heartbeat has run and the session is then busy, that heartbeat can move to its next interval.
 
 [RPC](rpc.md#prompting) prompts, steering, and follow-ups do not lift an interactive stop. An RPC `abort` cancels work without saving a stop or clearing an earlier one.
 

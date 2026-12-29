@@ -47,7 +47,12 @@ import {
 } from "../src/core/agent-session-runtime.js";
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
-import { type AgentCronJob, AgentCronJobStore, type AgentCronScheduler } from "../src/core/cron-jobs.js";
+import {
+	type AgentCronJob,
+	AgentCronJobStore,
+	type AgentCronScheduler,
+	waitForCronJobsStateLocks,
+} from "../src/core/cron-jobs.js";
 import { GOAL_STATE_CUSTOM_TYPE, GOAL_USER_STOP_PAUSE_REASON, restoreGoalState } from "../src/core/goals.js";
 import {
 	convertToLlm,
@@ -57,6 +62,7 @@ import {
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
+import { persistUserStop } from "../src/core/session-input-stop.js";
 import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
@@ -10713,5 +10719,452 @@ describe("mesh worker persistence", () => {
 		expect(h.frames()).toHaveLength(count);
 		for (const dispose of disposeCallbacks) await dispose();
 		expect((manager as unknown as { persistListeners: Set<unknown> }).persistListeners.size).toBe(0);
+	});
+	describe("#673 scheduled jobs of a user-stopped session", () => {
+		type JobsDaemon = {
+			sessions: Map<string, ActiveSessionState>;
+			cronStore: AgentCronJobStore;
+			cronScheduler: AgentCronScheduler;
+			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+			closeSession(state: ActiveSessionState, reason: "shutdown" | "killed"): Promise<void>;
+			getOrCreateCronJobSession(job: AgentCronJob, persisted: boolean): Promise<ActiveSessionState | undefined>;
+			runCronJob(job: AgentCronJob, scheduledFor: string): Promise<unknown>;
+			sampleRestartReadiness(dueBefore: number): Array<{ dueJobs: unknown[] }>;
+			createRlmHeartbeatForState(
+				state: ActiveSessionState,
+				input: { instruction: string; interval?: string },
+			): Promise<AgentCronJob>;
+			updateRlmHeartbeatForState(
+				state: ActiveSessionState,
+				input: { id: string; instruction: string },
+			): Promise<unknown>;
+			manageHeartbeat(activeSessionId: string, jobId: string, action: "pause"): Promise<unknown>;
+		};
+		type Mode = "steer" | "follow_up";
+
+		/** A resident session bound by the daemon itself, so that its signals reach the scheduler. */
+		async function jobsFixture(options: Parameters<typeof createHarness>[0] = {}) {
+			const fixture = await liveFixture(options, true);
+			const { live, h } = fixture;
+			h.internals.sessions.delete("target");
+			const daemon = h.internals as unknown as JobsDaemon;
+			// The fixture's runtime has no hooks for mesh session replacement.
+			h.internals.agentMessageTransport = "native";
+			if (!options.existingSessionFile) {
+				live.setResponses([fauxAssistantMessage("saved history")]);
+				await live.session.prompt("keep this session");
+			}
+			const state = await daemon.addRuntime({
+				session: live.session,
+				metadata: { kind: "top-level", createdAt: 1 },
+				cwd: live.tempDir,
+				diagnostics: [],
+				setRebindSession: () => {},
+				setRuntimeEnvScope: () => {},
+				setSubagentRuntimeHost: () => {},
+				dispose: () => live.session.disposeAsync({ kernelSnapshot: false }),
+			} as unknown as AgentSessionRuntime);
+			const target = () => ({
+				activeSessionId: state.activeSessionId,
+				sessionId: live.session.sessionId,
+				sessionFile: live.session.sessionFile!,
+				cwd: live.tempDir,
+			});
+			/** A job that became due `secondsAgo` seconds ago. */
+			const due = (prompt: string, secondsAgo: number, mode?: Mode) => {
+				const input = { ...target(), prompt, now: new Date(Date.now() - (secondsAgo + 60) * 1000) };
+				return mode
+					? daemon.cronStore.createRlmHeartbeat({ ...input, scheduleText: "every 1m", deliveryMode: mode })
+					: daemon.cronStore.create({ ...input, scheduleText: "in 1m" });
+			};
+			const job = (prompt: string) => daemon.cronStore.list().find((candidate) => candidate.prompt === prompt)!;
+			const turns = () => live.eventsOfType("agent_start").length;
+			const delivered = (text: string) =>
+				live.session.messages.filter(
+					(message) => message.role !== "assistant" && getMessageText(message).includes(text),
+				).length;
+			const stop = () => live.session.requestAbort({ userStop: true });
+			const marker = () => existsSync(join(live.sessionManager.getSessionArtifactDir()!, "user-stop"));
+			const answer = () => live.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("ok")));
+			/** Resolves when the scheduler has saved `count` results. */
+			const saved = (count: number) => {
+				const done = createDeferred<void>();
+				const save = daemon.cronStore.recordDispatchResult.bind(daemon.cronStore);
+				let results = 0;
+				vi.spyOn(daemon.cronStore, "recordDispatchResult").mockImplementation(async (...args) => {
+					const result = await save(...args);
+					if (++results === count) done.resolve();
+					return result;
+				});
+				return done.promise;
+			};
+			const close = async () => {
+				daemon.cronScheduler.stop();
+				// A check that was already running can still hold a job file's lock.
+				await waitForCronJobsStateLocks();
+				fixture.release.resolve();
+				live.cleanup();
+			};
+			return { ...fixture, daemon, state, target, due, job, turns, delivered, stop, marker, answer, saved, close };
+		}
+
+		it.each(["steer", "follow_up"] as const)(
+			"keeps due jobs while stopped and runs each once after the user's prompt (%s heartbeats)",
+			async (mode) => {
+				const f = await jobsFixture();
+				try {
+					f.stop();
+					await f.due("one time work", 90);
+					await f.due("first heartbeat", 60, mode);
+					await f.due("second heartbeat", 30, mode);
+					const before = f.turns();
+					for (let fired = 0; fired < 3; fired++) expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+					expect(f.turns()).toBe(before);
+					expect(f.marker()).toBe(true);
+					for (const job of f.daemon.cronStore.list())
+						expect(job).toMatchObject({ status: "active", runCount: 0 });
+					expect(f.daemon.sampleRestartReadiness(Date.now()).flatMap(({ dueJobs }) => dueJobs)).toEqual([]);
+
+					const results = f.saved(3);
+					f.daemon.cronScheduler.start();
+					const wake = vi.spyOn(f.daemon.cronScheduler, "wake");
+					f.live.setResponses([
+						fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+						...Array.from({ length: 8 }, () => fauxAssistantMessage("ok")),
+					]);
+					const prompt = f.live.session.prompt("user resumes");
+					// All three are handed over while the user's turn still runs.
+					await results;
+					expect(f.live.session.isStreaming).toBe(true);
+					// They wait behind the user's prompt instead of interrupting it.
+					const queue = f.live.session.getSessionActionSnapshot();
+					expect([queue.steering.length, queue.followUps.length]).toEqual([0, 3]);
+					f.release.resolve();
+					await prompt;
+					await f.live.session.waitForSessionInputIdle();
+
+					// Only the lift wakes the scheduler, not each later change of the session's queue.
+					expect(wake).toHaveBeenCalledOnce();
+					expect(f.marker()).toBe(false);
+					for (const text of ["one time work", "first heartbeat", "second heartbeat"]) {
+						expect(f.delivered(text)).toBe(1);
+						expect(f.job(text).runCount).toBe(1);
+					}
+					const texts = f.live.session.messages.map((message) =>
+						message.role === "assistant" ? "assistant" : getMessageText(message),
+					);
+					const first = texts.findIndex((text) => text.includes("first heartbeat"));
+					const second = texts.findIndex((text) => text.includes("second heartbeat"));
+					expect(first).toBeLessThan(second);
+					expect(texts.slice(first, second)).toContain("assistant");
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("keeps released jobs waiting through a second stop, and counts them once", async () => {
+			const f = await jobsFixture();
+			try {
+				f.stop();
+				await f.due("first heartbeat", 60, "steer");
+				await f.due("second heartbeat", 30, "steer");
+				const results = f.saved(2);
+				f.daemon.cronScheduler.start();
+				f.live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
+				const prompt = f.live.session.prompt("user resumes");
+				await results;
+				f.stop();
+				f.release.resolve();
+				await prompt;
+				expect(f.delivered("heartbeat")).toBe(0);
+				f.answer();
+				await f.live.session.prompt("user resumes again");
+				await f.live.session.waitForSessionInputIdle();
+				expect([f.delivered("first heartbeat"), f.delivered("second heartbeat")]).toEqual([1, 1]);
+				expect([f.job("first heartbeat").runCount, f.job("second heartbeat").runCount]).toEqual([1, 1]);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(
+			(["once", "heartbeat"] as const).flatMap((kind) =>
+				(["before admission", "during the admission wait", "and is lifted during the wait"] as const).map(
+					(when) => [kind, when] as const,
+				),
+			),
+		)("holds a %s job when a stop arrives %s", async (kind, when) => {
+			const f = await jobsFixture();
+			try {
+				const job = await f.due("raced job", 30, kind === "once" ? undefined : "steer");
+				const method = kind === "once" ? "promptUntilAccepted" : "promptHeartbeat";
+				const original = (f.live.session[method] as (...args: unknown[]) => Promise<void>).bind(f.live.session);
+				vi.spyOn(f.live.session, method).mockImplementationOnce((...args: unknown[]) => {
+					if (when === "before admission") f.stop();
+					const admission = original(...args);
+					if (when !== "before admission") f.stop();
+					if (when === "and is lifted during the wait") f.live.session.resumeQueuedWork();
+					return admission;
+				});
+				f.answer();
+				const before = f.turns();
+				expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+				expect(f.turns()).toBe(before);
+				expect(f.job("raced job")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+				expect(f.job("raced job").lastError).toBeUndefined();
+
+				f.live.session.resumeQueuedWork();
+				await f.daemon.cronScheduler.runDue();
+				await f.live.session.waitForSessionInputIdle();
+				expect([f.delivered("raced job"), f.job("raced job").runCount]).toEqual([1, 1]);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["starts at once", "waits behind a busy session"] as const)(
+			"hands a released heartbeat over without waiting for its turn when it %s",
+			async (condition) => {
+				const f = await jobsFixture();
+				try {
+					f.stop();
+					await f.due("released heartbeat", 30, "steer");
+					f.live.session.resumeQueuedWork();
+					const busy = condition === "waits behind a busy session";
+					if (busy) vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+					f.live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
+					expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+					expect(f.job("released heartbeat").runCount).toBe(1);
+					expect(f.live.session.getSessionActionSnapshot().followUps).toHaveLength(busy ? 1 : 0);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("holds a one-time job when a stop arrives while an input handler runs", async () => {
+			let stop = () => {};
+			const f = await jobsFixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", async () => stop());
+					},
+				],
+			});
+			try {
+				const job = await f.due("handled work", 30);
+				stop = f.stop;
+				expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+				expect(f.job("handled work")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+			} finally {
+				await f.close();
+			}
+		});
+
+		it("counts a prompt as run when a stop cancels it after its admission", async () => {
+			const f = await jobsFixture();
+			try {
+				await f.due("admitted work", 30);
+				const original = f.live.session.promptUntilAccepted.bind(f.live.session);
+				vi.spyOn(f.live.session, "promptUntilAccepted").mockImplementationOnce((text, options) =>
+					original(text, {
+						...options,
+						admissionCommitted: () => {
+							options?.admissionCommitted?.();
+							queueMicrotask(f.stop);
+						},
+					}),
+				);
+				await f.daemon.cronScheduler.runDue();
+				expect(f.job("admitted work")).toMatchObject({ status: "completed", runCount: 1 });
+				expect(f.delivered("admitted work")).toBe(0);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["before the session lookup", "while the session opens", "while the session fails to open"] as const)(
+			"holds a job when a stop arrives %s",
+			async (when) => {
+				const f = await jobsFixture();
+				try {
+					const job = await f.due("raced job", 30);
+					// A busy session takes a scheduled job through followUp, which would lift the stop.
+					vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+					const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+					const spy = vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementation(async (...args) => {
+						const state = await lookup(...args);
+						if (when !== "before the session lookup") f.stop();
+						return when === "while the session fails to open" ? undefined : state;
+					});
+					if (when === "before the session lookup") {
+						const claim = f.daemon.cronStore.claimDue.bind(f.daemon.cronStore);
+						vi.spyOn(f.daemon.cronStore, "claimDue").mockImplementationOnce(async (...args) => {
+							const claimed = await claim(...args);
+							f.stop();
+							return claimed;
+						});
+					}
+					await f.daemon.cronScheduler.runDue();
+					expect(f.marker()).toBe(true);
+					expect(f.live.session.getSessionActionSnapshot().queuedCount).toBe(0);
+					expect(f.job("raced job")).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+					if (when === "before the session lookup") expect(spy).not.toHaveBeenCalled();
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("holds new and updated heartbeats, and leaves paused and cancelled jobs off", async () => {
+			const f = await jobsFixture();
+			try {
+				f.stop();
+				const paused = await f.due("paused heartbeat", 90, "steer");
+				const cancelled = await f.due("cancelled work", 60);
+				const created = await f.daemon.createRlmHeartbeatForState(f.state, {
+					instruction: "new heartbeat",
+					interval: "1m",
+				});
+				await f.daemon.updateRlmHeartbeatForState(f.state, { id: created.id, instruction: "updated heartbeat" });
+				await f.daemon.manageHeartbeat(f.state.activeSessionId, paused.id, "pause");
+				await f.daemon.cronStore.cancel(cancelled.id);
+				const later = new Date(Date.now() + 120_000);
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(0);
+				f.answer();
+				f.live.session.resumeQueuedWork();
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(1);
+				await f.live.session.waitForSessionInputIdle();
+				expect(f.delivered("updated heartbeat")).toBe(1);
+				expect(f.delivered("paused heartbeat") + f.delivered("cancelled work")).toBe(0);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["became due after the stop was lifted", "waited through a stop that is not the user's"] as const)(
+			"skips a busy session's heartbeat that %s",
+			async (condition) => {
+				const f = await jobsFixture();
+				try {
+					const later = condition === "became due after the stop was lifted";
+					if (later) f.stop();
+					else {
+						await f.due("busy heartbeat", 30, "steer");
+						f.live.session.requestAbort();
+					}
+					f.live.session.resumeQueuedWork();
+					if (later) {
+						await f.daemon.cronStore.createRlmHeartbeat({
+							...f.target(),
+							prompt: "busy heartbeat",
+							scheduleText: "every 1m",
+						});
+					}
+					vi.spyOn(f.live.session, "isBashRunning", "get").mockReturnValue(true);
+					await f.daemon.cronScheduler.runDue(new Date(Date.now() + 120_000));
+					expect(f.job("busy heartbeat").lastSkippedAt).toBeDefined();
+					expect(f.job("busy heartbeat").runCount).toBe(0);
+				} finally {
+					await f.close();
+				}
+			},
+		);
+
+		it("does not claim the job of a session whose stop is not saved", async () => {
+			const f = await jobsFixture();
+			try {
+				f.live.session.requestAbort({ userStop: true, persistUserStop: false });
+				await f.due("unsaved stop work", 30);
+				const run = vi.spyOn(f.daemon, "runCronJob");
+				await f.daemon.cronScheduler.runDue();
+				expect(f.marker()).toBe(false);
+				expect(run).not.toHaveBeenCalled();
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["idle", "after a stop that is not the user's"] as const)("runs a due job %s", async (condition) => {
+			const f = await jobsFixture();
+			try {
+				if (condition !== "idle") f.live.session.requestAbort();
+				await f.due("ordinary work", 30);
+				f.answer();
+				expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+				await f.live.session.waitForSessionInputIdle();
+				expect([f.delivered("ordinary work"), f.job("ordinary work").runCount]).toEqual([1, 1]);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each(["stopped", "unreadable", "missing"] as const)(
+			"reads the saved stop of a session that is not open: %s",
+			async (record) => {
+				const h = harness();
+				const daemon = h.internals as unknown as JobsDaemon;
+				const sessionFile = join(h.root, "sessions", "closed.jsonl");
+				const artifactDir = getSessionArtifactPathForFile(sessionFile, "closed");
+				daemon.cronStore.registerSessionArtifact("closed", artifactDir);
+				await daemon.cronStore.create({
+					activeSessionId: "gone",
+					sessionId: "closed",
+					sessionFile,
+					cwd: h.root,
+					prompt: "closed work",
+					scheduleText: "in 1m",
+					now: new Date(Date.now() - 120_000),
+				});
+				if (record === "stopped") persistUserStop(artifactDir);
+				if (record === "unreadable") writeFileSync(join(artifactDir, "user-stop"), "stop");
+				const run = vi.spyOn(daemon, "runCronJob").mockResolvedValue(undefined);
+				await daemon.cronScheduler.runDue();
+				expect(run).toHaveBeenCalledTimes(record === "missing" ? 1 : 0);
+				expect(daemon.sampleRestartReadiness(Date.now()).flatMap(({ dueJobs }) => dueJobs)).toEqual([]);
+			},
+		);
+
+		it.each(["shutdown", "killed"] as const)(
+			"keeps the jobs of a session that closes (%s) while a stop is being saved",
+			async (reason) => {
+				const f = await jobsFixture();
+				let reopened: Awaited<ReturnType<typeof jobsFixture>> | undefined;
+				try {
+					const jobs = [await f.due("first work", 60), await f.due("second work", 30)];
+					let closing: Promise<void> | undefined;
+					const original = f.live.session.promptUntilAccepted.bind(f.live.session);
+					vi.spyOn(f.live.session, "promptUntilAccepted").mockImplementationOnce((...args) => {
+						f.stop();
+						const admission = original(...args);
+						closing = f.daemon.closeSession(f.state, reason);
+						return admission;
+					});
+					await f.daemon.cronScheduler.runDue();
+					await closing;
+					const cancelled = reason === "killed";
+					for (const job of jobs) {
+						expect(f.job(job.prompt)).toMatchObject({ status: cancelled ? "cancelled" : "active", runCount: 0 });
+						expect(f.job(job.prompt).nextRunAt).toBe(cancelled ? undefined : job.nextRunAt);
+					}
+					if (cancelled) return;
+
+					reopened = await jobsFixture({ existingSessionFile: f.live.sessionManager.getSessionFile()! });
+					expect(reopened.live.session.isUserStopped).toBe(true);
+					expect(await reopened.daemon.cronScheduler.runDue()).toBe(0);
+					const results = reopened.saved(2);
+					reopened.daemon.cronScheduler.start();
+					reopened.answer();
+					await reopened.live.session.prompt("user resumes");
+					await results;
+					await reopened.live.session.waitForSessionInputIdle();
+					expect([reopened.delivered("first work"), reopened.delivered("second work")]).toEqual([1, 1]);
+				} finally {
+					await reopened?.close();
+					await f.close();
+				}
+			},
+		);
 	});
 });

@@ -69,6 +69,7 @@ import {
 	type WorkerEvictionSnapshot,
 } from "../../core/session-action-store.js";
 import { acquireSessionDeleteLeases } from "../../core/session-file-actions.js";
+import { readUserStop } from "../../core/session-input-stop.js";
 import {
 	canonicalSessionPath,
 	findLiveSessionCopy,
@@ -468,6 +469,11 @@ interface PassiveScheduledJob {
 /** Catalog rows keep the same status filter a fresh scan applies. */
 function activeScheduledJobs(rows: PassiveScheduledJob[]): PassiveScheduledJob[] {
 	return rows.filter((row) => row.job.status === "active" || row.job.status === "paused");
+}
+
+/** A closed session with a saved user stop keeps its due jobs; opening a worker for them would do nothing. */
+function isUserStoppedRow({ info }: PassiveScheduledJob): boolean {
+	return readUserStop(getSessionArtifactPathForFile(resolve(info.path), info.id)).status !== "missing";
 }
 
 interface WorkerAttachData {
@@ -1547,8 +1553,9 @@ export class DaemonSupervisor {
 	/** Wake-timer candidates: serve the snapshot whenever present; only invalidating events force a rescan. */
 	private async scheduledWakeCandidates(): Promise<PassiveScheduledJob[]> {
 		const cached = this.passiveScheduledJobs;
-		if (cached && !this.ephemeralCancelIntentsPending) return activeScheduledJobs(cached.rows);
-		return activeScheduledJobs(await this.collectPassiveScheduledJobs());
+		const rows =
+			cached && !this.ephemeralCancelIntentsPending ? cached.rows : await this.collectPassiveScheduledJobs();
+		return activeScheduledJobs(rows).filter((row) => !isUserStoppedRow(row));
 	}
 
 	/**
@@ -4116,7 +4123,9 @@ export class DaemonSupervisor {
 		const visibleRows = rows.filter((row) => !isPrivateRow(row));
 		const sessions = new Map(visibleRows.map((row) => [row.sessionId, row]));
 		if (passive) {
-			for (const { job, info } of passive) addDueRestartJob(sessions, job, dueBefore, info.name);
+			for (const row of passive) {
+				if (!isUserStoppedRow(row)) addDueRestartJob(sessions, row.job, dueBefore, row.info.name);
+			}
 		} else {
 			unknown.push("passive schedules unavailable");
 		}

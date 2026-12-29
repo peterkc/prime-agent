@@ -627,6 +627,7 @@ export class AgentDaemon {
 	private readonly cronStore: AgentCronJobStore;
 	private readonly agentDir: string;
 	private readonly cronScheduler: AgentCronScheduler;
+	private readonly seenUserStopLifts = new WeakMap<AgentSession, number>();
 	private readonly autoReloadScheduler: DaemonAutoReloadScheduler;
 	private readonly agentMessageRateLimiter = new AgentSessionMessageRateLimiter();
 	// Sessions inserted into `sessions` but still awaiting extension binding;
@@ -729,7 +730,8 @@ export class AgentDaemon {
 			this.recoveryJournal = new WorkerRecoveryJournal(recoveryJournalPath);
 		}
 		this.cronScheduler = new AgentCronScheduler(this.cronStore, {
-			runJob: (job) => this.runCronJob(job),
+			runJob: (job, scheduledFor) => this.runCronJob(job, scheduledFor),
+			isHeld: (job) => this.isCronJobHeld(job),
 			beginDispatch: () => {
 				this.mutationDrain.begin();
 				return () => this.mutationDrain.end();
@@ -1912,7 +1914,10 @@ export class AgentDaemon {
 				broadcast: (targetSessionState, message) => this.broadcastToSession(targetSessionState, message),
 				createConnectionState: (targetSessionState) => this.createConnectionState(targetSessionState),
 				sessionReplaced: (targetSessionState) => this.refreshReplacedSessionState(targetSessionState),
-				sessionInputCheckpointChanged: (targetSessionState) => this.scheduleRosterFlush(targetSessionState),
+				sessionInputCheckpointChanged: (targetSessionState) => {
+					this.scheduleRosterFlush(targetSessionState);
+					this.wakeForLiftedUserStop(targetSessionState.runtime.session);
+				},
 				sessionApplied: (targetSessionState) => {
 					if (this.agentMessageTransport === "cotal") targetSessionState.runtime.session.sessionManager.flushNow();
 				},
@@ -2278,19 +2283,45 @@ export class AgentDaemon {
 		}
 	}
 
-	private async runCronJob(job: AgentCronJob): Promise<"skipped" | undefined> {
+	/** A user-stopped session's jobs stay due. An unreadable stop record counts as stopped. */
+	private isCronJobHeld(job: AgentCronJob): boolean {
+		for (const { runtime } of this.sessions.values()) {
+			if (runtime.session.sessionId === job.sessionId) return runtime.session.isUserStopped;
+		}
+		const artifactDir = getSessionArtifactPathForFile(resolve(job.sessionFile), job.sessionId);
+		return readUserStop(artifactDir).status !== "missing";
+	}
+
+	private wakeForLiftedUserStop(session: AgentSession): void {
+		const liftedAt = session.userStopLiftedAt;
+		if (liftedAt === undefined || this.seenUserStopLifts.get(session) === liftedAt) return;
+		this.seenUserStopLifts.set(session, liftedAt);
+		this.cronScheduler.wake();
+	}
+
+	private async runCronJob(job: AgentCronJob, scheduledFor: string): Promise<"skipped" | "held" | undefined> {
 		const requirePersistedJob = this.cronStore.list().some((candidate) => candidate.id === job.id);
 		const dueJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : job;
 		if (!dueJob) {
 			return "skipped";
 		}
+		// Do not open a session only to hold its job.
+		if (this.isCronJobHeld(dueJob)) {
+			return "held";
+		}
 		const state = await this.getOrCreateCronJobSession(dueJob, requirePersistedJob);
 		const runnableJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : dueJob;
 		if (!state || !runnableJob || !this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
-			return "skipped";
+			return this.isCronJobHeld(dueJob) ? "held" : "skipped";
 		}
 		const session = state.runtime.session;
-		if (shouldDeferHeartbeatCronJob(runnableJob, session)) {
+		if (session.isUserStopped) {
+			return "held";
+		}
+		const liftedAt = session.userStopLiftedAt;
+		// A job that waited for a user stop to lift runs now, while the user's own prompt keeps the session busy.
+		const released = liftedAt !== undefined && Date.parse(scheduledFor) < liftedAt;
+		if (!released && shouldDeferHeartbeatCronJob(runnableJob, session)) {
 			return "skipped";
 		}
 		const shouldQueueCronPrompt =
@@ -2321,11 +2352,21 @@ export class AgentDaemon {
 		}
 		// Re-check after the session admission fence wait: the job may have been cancelled, completed, or updated meanwhile.
 		const unrunnableAtAdmission = new Error("Cron job became unrunnable before admission");
+		const stopArrived = () => session.isUserStopped || session.userStopLiftedAt !== liftedAt;
+		let admitted = false;
 		const admissionCommitted = () => {
+			// Input handlers can run between two calls, so only the last call counts.
+			admitted = false;
 			const refreshed = getRunnableJob();
-			if (!refreshed || refreshed.prompt !== current.prompt || refreshed.deliveryMode !== current.deliveryMode) {
+			if (
+				stopArrived() ||
+				!refreshed ||
+				refreshed.prompt !== current.prompt ||
+				refreshed.deliveryMode !== current.deliveryMode
+			) {
 				throw unrunnableAtAdmission;
 			}
+			admitted = true;
 		};
 		try {
 			if (isHeartbeatCronJob(current)) {
@@ -2334,6 +2375,10 @@ export class AgentDaemon {
 					followUpQueueKey: `heartbeat:${current.id}`,
 					source: "rpc",
 					admissionCommitted,
+					// A released heartbeat must not interrupt the user's prompt or wait for its own turn.
+					...(released
+						? { streamingBehavior: "followUp" as const, queueIfBusy: true, returnAfterAccepted: true }
+						: {}),
 				});
 				return;
 			}
@@ -2345,6 +2390,10 @@ export class AgentDaemon {
 				admissionCommitted,
 			});
 		} catch (error) {
+			// A prompt that was admitted and then cancelled by a stop counts as run.
+			if (!admitted && stopArrived()) {
+				return "held";
+			}
 			if (error === unrunnableAtAdmission) {
 				return "skipped";
 			}
@@ -4331,7 +4380,9 @@ export class AgentDaemon {
 			sessions.set(summary.sessionId, session);
 		}
 		try {
-			for (const job of this.cronStore.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			for (const job of this.cronStore.listForRestartReadiness()) {
+				if (!this.isCronJobHeld(job)) addDueRestartJob(sessions, job, dueBefore);
+			}
 			for (const { sessionId } of this.cronStore.listClaimed()) {
 				const session = sessions.get(sessionId) ?? emptyRestartReadinessSession(sessionId);
 				if (session.busyReasons.length === 0) session.busyReasons.push("scheduled job in progress");

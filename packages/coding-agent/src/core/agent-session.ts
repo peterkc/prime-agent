@@ -1860,6 +1860,7 @@ export class AgentSession {
 	// Persists abort/restart suspension after the initiating call returns.
 	private _sessionInputPumpSuspended = false;
 	private _sessionInputSuspendedForUserStop = false;
+	private _userStopLiftedAt: number | undefined;
 	private _sessionInputSuspendedForUpdateRestart = false;
 	// Branch mutation pause leases can overlap and must all release before dispatch resumes.
 	private readonly _queuedWorkPauses = new Set<symbol>();
@@ -7047,7 +7048,10 @@ export class AgentSession {
 		return queued;
 	}
 
-	async promptHeartbeat(job: AgentCronJob, options?: PromptOptions): Promise<void> {
+	async promptHeartbeat(
+		job: AgentCronJob,
+		options?: PromptOptions & { returnAfterAccepted?: boolean },
+	): Promise<void> {
 		const message = createHeartbeatPromptMessage(job);
 		if (job.source === "rlm_heartbeat" && message.details) rlmHeartbeatPrompts.set(message.details, job.prompt);
 		await this._promptInjectedMessage(message.content, message, {
@@ -9347,6 +9351,11 @@ export class AgentSession {
 		return this._sessionInputSuspendedForUserStop;
 	}
 
+	/** When a user stop was last lifted in this process. */
+	get userStopLiftedAt(): number | undefined {
+		return this._userStopLiftedAt;
+	}
+
 	get isSessionActive(): boolean {
 		return this._hasLiveBackgroundBashHandles() || this._hasActivityBesidesBackgroundBash();
 	}
@@ -9730,6 +9739,7 @@ export class AgentSession {
 					`Warning: Could not clear user stop record at ${failure.path}. A later reopen may start stopped. ${this._asError(failure.error).message}`,
 				);
 			}
+			this._userStopLiftedAt = Date.now();
 		}
 		this._sessionInputPumpSuspended = false;
 		this._sessionInputSuspendedForUserStop = false;
