@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { describe, expect, it, vi } from "vitest";
 import { repositoryRootForSocket } from "../src/cli/repository-daemon.js";
+import { createDeferred } from "../src/core/kernel/shared.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
 import {
 	acquireDaemonSocketPathLease,
@@ -636,6 +637,53 @@ describe.skipIf(process.platform === "win32")("#175 Unix socket path budget", ()
 				await lease?.release();
 			}
 		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["a missing folder", "ENOENT", 0o700, 0o600, "missing/daemon.sock"],
+		["a file as the folder", "ENOTDIR", 0o700, 0o600, "file/daemon.sock"],
+		["an executable file as the folder", "ENOTDIR", 0o700, 0o700, "file/daemon.sock"],
+		["a folder that is not writable", "EACCES", 0o500, 0o600, "daemon.sock"],
+	])("peterkc/prime-agent#271 reports %s without waiting", async (_title, code, rootMode, fileMode, name) => {
+		const root = mkdtempSync("/tmp/pa271-");
+		try {
+			fs.writeFileSync(join(root, "file"), "");
+			chmodSync(join(root, "file"), fileMode);
+			chmodSync(root, rootMode);
+			const wait = vi.spyOn(globalThis, "setTimeout");
+			await expect(acquireDaemonSocketPathLease(join(root, name))).rejects.toMatchObject({ code });
+			expect(wait).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+			chmodSync(root, 0o700);
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("peterkc/prime-agent#271 still waits for a held lock and takes it after its release", async () => {
+		const root = mkdtempSync("/tmp/pa271-");
+		const socketPath = join(root, "daemon.sock");
+		const retry = createDeferred<string>();
+		const timer = globalThis.setTimeout;
+		let holder: DaemonSocketPathLease | undefined;
+		let next: Promise<DaemonSocketPathLease | undefined> | undefined;
+		try {
+			holder = await acquireDaemonSocketPathLease(socketPath);
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+				// The holder also renews its lock with a 1000 ms timer.
+				if (ms === 25) retry.resolve("waits");
+				return timer(run, ms);
+			}) as typeof setTimeout);
+			next = acquireDaemonSocketPathLease(socketPath);
+			expect(await Promise.race([retry.promise, next])).toBe("waits");
+			await holder?.release();
+			expect(await next).toBeInstanceOf(DaemonSocketPathLease);
+		} finally {
+			vi.restoreAllMocks();
+			await holder?.release();
+			await (await next?.catch(() => undefined))?.release();
 			rmSync(root, { recursive: true, force: true });
 		}
 	});

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, type Stats, statSync, unlinkSync } from "node:fs";
+import { chmodSync, constants, existsSync, lstatSync, mkdirSync, type Stats, statSync, unlinkSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -82,6 +83,8 @@ export async function acquireDaemonSocketPathLease(socketPath: string): Promise<
 	if (process.platform === "win32") {
 		return undefined;
 	}
+	// The lock below retries every error, so report a folder that cannot hold it first. "/." makes a file fail too.
+	await access(`${dirname(socketPath)}/.`, constants.W_OK | constants.X_OK);
 	let lease: DaemonSocketPathLease | undefined;
 	let pendingCompromise: Error | undefined;
 	const releaseLock = await lockfile.lock(socketPath, {
