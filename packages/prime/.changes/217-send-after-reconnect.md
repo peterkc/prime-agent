@@ -1,0 +1,1 @@
+- Fixed mesh sends failing after Cotal reconnected the same connection, such as on a credential renewal. A returned connection now counts only while the session is still bound, and a drop during start-up is no longer ignored, so a send does not publish early ([#217](https://github.com/peterkc/prime-agent/issues/217)).
