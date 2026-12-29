@@ -2,6 +2,7 @@ import { type ChildProcess, fork } from "node:child_process";
 import { once } from "node:events";
 import fs, {
 	closeSync,
+	existsSync,
 	globSync,
 	mkdirSync,
 	mkdtempSync,
@@ -438,7 +439,7 @@ it("admits both co-due steer jobs during an outside turn", async () => {
 	expect(prompts(host.path)).toMatchObject(ids.map((jobId) => ({ details: { jobId } })));
 });
 
-it("advances cron strictly past the repeated DST hour without an immediate refire", async () => {
+it("advances cron into the repeated DST hour without an immediate refire", async () => {
 	const host = await open();
 	const originalTz = process.env.TZ;
 	process.env.TZ = "America/Los_Angeles";
@@ -451,7 +452,7 @@ it("advances cron strictly past the repeated DST hour without an immediate refir
 		});
 		now = Date.parse("2026-11-01T09:05:00Z");
 		await host.heartbeats.runDue();
-		expect(disk(host.path).jobs).toMatchObject([{ nextRunAt: "2026-11-01T10:00:00.000Z", runCount: 1 }]);
+		expect(disk(host.path).jobs).toMatchObject([{ nextRunAt: "2026-11-01T09:06:00.000Z", runCount: 1 }]);
 		const writes = vi.spyOn(storage, "writeAtomic");
 		await vi.advanceTimersByTimeAsync(1);
 		expect(writes).not.toHaveBeenCalled();
@@ -767,5 +768,321 @@ describe("worker interruption", () => {
 		await host.heartbeats.runDue();
 		await host.inputController.waitForIdle();
 		expect(prompts(path)).toMatchObject([{ content: "[heartbeat: every 10s run#0]\n\nafter the crash" }]);
+	});
+});
+
+function tamper(path: string, change: (state: ReturnType<typeof disk>) => void) {
+	const state = disk(path);
+	change(state);
+	writeFileSync(scheduledJobsPath(path), JSON.stringify(state));
+}
+
+async function createCron(host: Fixture, expression: string) {
+	const reply = await host.request("create", { instruction: expression, interval: expression });
+	return (reply.heartbeat as { id: string }).id;
+}
+
+/** A saved job that no request can create: there is no weekday 9. */
+async function createBroken(host: Fixture) {
+	const id = await createCron(host, "* * * * *");
+	tamper(host.path, (state) => {
+		state.jobs.at(-1).schedule.expression = "* * * * 9";
+	});
+	return id;
+}
+
+const openClaim = (jobId: string) => ({
+	id: "earlier-claim",
+	jobId,
+	claimedAt: "2026-01-01T12:34:00.000Z",
+	scheduledFor: "2026-01-01T12:34:00.000Z",
+});
+
+const scheduleError = "Cron number out of range: 9";
+const earlierError = "An older failed run";
+const timeError = `Missing or invalid next run time. Earlier error: ${earlierError}`;
+
+describe("broken saved jobs", () => {
+	it.each(["ran", "skipped"] as const)(
+		"#281 claims each due run once when one job has no next run (%s)",
+		async (outcome) => {
+			const input = new InputProbe();
+			const host = await open("root", true, input);
+			const bad = await createBroken(host);
+			const good = await createCron(host, "*/5 * * * *");
+			if (outcome === "skipped") {
+				input.suspend("user-stop");
+				input.preflightBusy = true;
+			}
+			host.faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("checked")));
+			const writes = vi.spyOn(storage, "writeAtomic");
+			for (const time of ["12:35", "12:40"]) {
+				now = Date.parse(`2026-01-01T${time}:00Z`);
+				await expect(host.heartbeats.runDue()).resolves.toBeUndefined();
+				await input.waitForIdle();
+			}
+			const claims = new Map(
+				writes.mock.calls.flatMap(([, json]) =>
+					(
+						JSON.parse(json) as { dispatches: { id: string; jobId: string; scheduledFor: string }[] }
+					).dispatches.map((claim) => [claim.id, [claim.jobId, claim.scheduledFor]] as const),
+				),
+			);
+			expect([...claims.values()]).toEqual([
+				[bad, "2026-01-01T12:35:00.000Z"],
+				[good, "2026-01-01T12:35:00.000Z"],
+				[good, "2026-01-01T12:40:00.000Z"],
+			]);
+			const result = (runs: number, time: string) =>
+				outcome === "ran" ? { runCount: runs } : { runCount: 0, lastSkippedAt: `2026-01-01T${time}:00.000Z` };
+			const state = disk(host.path);
+			expect(state).toMatchObject({
+				dispatches: [],
+				jobs: [
+					{ id: bad, ...result(1, "12:35") },
+					{ id: good, nextRunAt: "2026-01-01T12:45:00.000Z", ...result(2, "12:40") },
+				],
+			});
+			expect(state.jobs[0].nextRunAt).toBeUndefined();
+		},
+	);
+
+	it("#281 keeps the open claim of a broken job as its only one and runs the other job", async () => {
+		const host = await open();
+		const bad = await createBroken(host);
+		const good = await createCron(host, "*/5 * * * *");
+		tamper(host.path, (state) => {
+			state.dispatches = [openClaim(bad)];
+		});
+		host.inputController.suspend("user-stop");
+		now = Date.parse("2026-01-01T12:35:00Z");
+		await expect(host.heartbeats.runDue()).resolves.toBeUndefined();
+		const state = disk(host.path);
+		expect(state.dispatches).toEqual([openClaim(bad)]);
+		expect(state.jobs).toMatchObject([
+			{ id: bad, runCount: 0 },
+			{ id: good, runCount: 1, nextRunAt: "2026-01-01T12:40:00.000Z" },
+		]);
+		expect(state.jobs[0].nextRunAt).toBeUndefined();
+	});
+
+	it("#281 lists a broken job with its schedule error and does not save it", async () => {
+		const host = await open();
+		const id = await createBroken(host);
+		host.faux.setResponses([fauxAssistantMessage("checked")]);
+		now = Date.parse("2026-01-01T12:35:00Z");
+		await host.heartbeats.runDue();
+		await host.inputController.waitForIdle();
+		expect(await host.request("list")).toMatchObject({
+			heartbeats: [{ id, status: "active", next_run_at: null, last_error: scheduleError, run_count: 1 }],
+		});
+		expect(readFileSync(scheduledJobsPath(host.path), "utf8")).not.toContain("out of range");
+	});
+
+	it.each(["failed", "interrupted"] as const)(
+		"#281 lists the schedule error before the error of the last run (%s)",
+		async (outcome) => {
+			let host = await open();
+			const id = await createBroken(host);
+			const error = outcome === "failed" ? earlierError : "Interrupted before scheduled operation completion";
+			if (outcome === "failed") {
+				vi.spyOn(host.inputController, "admitHeartbeat").mockRejectedValueOnce(new Error(error));
+				now = Date.parse("2026-01-01T12:35:00Z");
+				await host.heartbeats.runDue();
+			} else {
+				await host.close("restart");
+				tamper(host.path, (state) => {
+					delete state.jobs[0].nextRunAt;
+					state.dispatches = [openClaim(id)];
+				});
+				host = await open("root", false);
+			}
+			expect(await host.request("list")).toMatchObject({
+				heartbeats: [{ id, last_error: `${scheduleError}. Earlier error: ${error}` }],
+			});
+			expect(disk(host.path).jobs).toMatchObject([{ id, lastError: error }]);
+		},
+	);
+
+	it("#281 shows no schedule error while a broken job has an open claim", async () => {
+		const host = await open();
+		const id = await createBroken(host);
+		tamper(host.path, (state) => {
+			delete state.jobs[0].nextRunAt;
+			state.dispatches = [openClaim(id)];
+		});
+		expect(await host.request("list")).toMatchObject({ heartbeats: [{ id, next_run_at: null, last_error: null }] });
+	});
+
+	it("#281 the timer starts a valid job beside jobs with a missing or unreadable next run", async () => {
+		const first = await open();
+		await createJob(first);
+		await createJob(first);
+		const id = await createJob(first);
+		await first.close("restart");
+		tamper(first.path, (state) => {
+			delete state.jobs[0].nextRunAt;
+			state.jobs[1].nextRunAt = "not a date";
+		});
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const host = await open("root", false);
+			host.faux.setResponses([fauxAssistantMessage("heartbeat handled")]);
+			now = start + 10_000;
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(disk(host.path).jobs[2]).toMatchObject({ id, nextRunAt: "2026-01-01T12:34:20.000Z" });
+			await host.inputController.waitForIdle();
+			expect(prompts(host.path)).toMatchObject([{ details: { jobId: id } }]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("#281 saves the last result of a broken job on a retry that edits do not delay, without a second run", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const host = await open();
+			const id = await createBroken(host);
+			const paused = await createJob(host);
+			await host.request("update", { id: paused, status: "pause" });
+			host.faux.setResponses([fauxAssistantMessage("checked")]);
+			const write = storage.writeAtomic;
+			let failed = false;
+			vi.spyOn(storage, "writeAtomic").mockImplementation((path, data, ...rest) => {
+				if (!failed && path === scheduledJobsPath(host.path) && JSON.parse(String(data)).jobs[0].runCount === 1) {
+					failed = true;
+					throw new Error("disk full");
+				}
+				return write(path, data, ...rest);
+			});
+			now = Date.parse("2026-01-01T12:35:00Z");
+			await host.heartbeats.runDue();
+			await host.inputController.waitForIdle();
+			expect(disk(host.path)).toMatchObject({ dispatches: [{ jobId: id }], jobs: [{ id, runCount: 0 }, {}] });
+			for (const label of ["one", "two", "three"]) {
+				await host.request("update", { id: paused, label });
+				now += 10_000;
+				await vi.advanceTimersByTimeAsync(10_000);
+			}
+			expect(await host.request("list")).toMatchObject({
+				heartbeats: [{ id, run_count: 1, last_error: scheduleError }, { id: paused }],
+			});
+			expect(prompts(host.path)).toHaveLength(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		["pause", { status: "pause" }, null],
+		["resume", { status: "resume" }, "2026-01-01T12:34:10.000Z"],
+		["a new interval", { interval: "20s" }, "2026-01-01T12:34:20.000Z"],
+	] as const)("#281 drops the next run time error on %s", async (_name, change, nextRunAt) => {
+		const host = await open();
+		const id = await createJob(host);
+		tamper(host.path, (state) => {
+			Object.assign(state.jobs[0], { nextRunAt: "not a date", lastError: earlierError });
+		});
+		expect(await host.request("list")).toMatchObject({
+			heartbeats: [{ id, next_run_at: null, last_error: timeError }],
+		});
+		const expected = { id, next_run_at: nextRunAt, last_error: earlierError };
+		expect(await host.request("update", { id, ...change })).toMatchObject({ heartbeat: expected });
+		expect(await host.request("list")).toMatchObject({ heartbeats: [expected] });
+		expect(disk(host.path).jobs).toMatchObject([{ id, lastError: earlierError }]);
+	});
+
+	it("#281 a label update keeps showing why a job cannot run", async () => {
+		const host = await open();
+		const id = await createJob(host);
+		tamper(host.path, (state) => {
+			Object.assign(state.jobs[0], { nextRunAt: "not a date", lastError: earlierError });
+		});
+		expect(await host.request("update", { id, label: "new" })).toMatchObject({
+			heartbeat: { id, label: "new", next_run_at: null, last_error: timeError },
+		});
+		expect(disk(host.path).jobs).toMatchObject([{ id, label: "new", lastError: earlierError }]);
+	});
+});
+
+/** The next runs of a cron job. Each one is computed when the run before it is claimed, and only once for each time. */
+async function cronRuns(expression: string, after: string, count: number, timeZone: string) {
+	vi.stubEnv("TZ", timeZone);
+	cleanup.push(() => void vi.unstubAllEnvs());
+	const host = await open();
+	host.inputController.suspend("user-stop");
+	now = Date.parse(after);
+	await createCron(host, expression);
+	const runs: string[] = [disk(host.path).jobs[0].nextRunAt];
+	const writes = vi.spyOn(storage, "writeAtomic");
+	while (runs.length < count) {
+		now = Date.parse(runs.at(-1)!);
+		await host.heartbeats.runDue();
+		await host.heartbeats.runDue();
+		runs.push(disk(host.path).jobs[0].nextRunAt);
+	}
+	const claims = writes.mock.calls.flatMap(([, json]) => JSON.parse(String(json)).dispatches);
+	expect(claims.map(({ scheduledFor }) => scheduledFor)).toEqual(runs.slice(0, -1));
+	return runs;
+}
+
+describe("cron rules", () => {
+	it.each([
+		["either day field", "0 0 1 * 1", "06-23", ["06-29", "07-01", "07-06"]],
+		["the weekday only", "0 0 * * 1", "06-30", ["07-06"]],
+		["the day of the month only", "0 0 1 * *", "06-23", ["07-01"]],
+		["both days when one starts with a star", "0 0 */2 * 1", "06-23", ["06-29", "07-13"]],
+	])("#281 matches %s (%s)", async (_name, expression, after, runs) => {
+		expect(await cronRuns(expression, `2026-${after}T00:00:00Z`, runs.length, "UTC")).toEqual(
+			runs.map((run) => `2026-${run}T00:00:00.000Z`),
+		);
+	});
+
+	it.each([
+		["2026-01-01", "2028-02-29"],
+		["2096-03-01", "2104-02-29"],
+	])("#281 finds the leap day after %s", async (after, run) => {
+		expect(await cronRuns("0 0 29 2 *", `${after}T00:00:00Z`, 1, "UTC")).toEqual([`${run}T00:00:00.000Z`]);
+	});
+
+	it("#281 refuses a date that never occurs and saves no job", async () => {
+		const host = await open();
+		await expect(createCron(host, "0 0 31 2 *")).rejects.toThrow("Cron schedule did not match");
+		expect(existsSync(scheduledJobsPath(host.path))).toBe(false);
+	});
+
+	it.each(["*/5/2", "1-5-9", "10/15"])("#281 refuses the minute field %s", async (field) => {
+		const host = await open();
+		const id = await createJob(host);
+		const saved = readFileSync(scheduledJobsPath(host.path), "utf8");
+		await expect(createCron(host, `${field} * * * *`)).rejects.toThrow("Invalid cron");
+		await expect(host.request("update", { id, interval: `${field} * * * *` })).rejects.toThrow("Invalid cron");
+		expect(readFileSync(scheduledJobsPath(host.path), "utf8")).toBe(saved);
+	});
+
+	it.each([
+		// 1:00 to 1:59 happens twice, at 08:00Z and at 09:00Z.
+		["0 * * * *", ["11-01T08:00", "11-01T09:00", "11-01T10:00"]],
+		["0 0-23 * * *", ["11-01T08:00", "11-01T09:00", "11-01T10:00"]],
+		["0 1-23/2 * * *", ["11-01T08:00", "11-01T11:00"]],
+		["30 1 * * *", ["11-01T08:30", "11-02T09:30"]],
+	])("#281 runs %s as it should when the clock goes back", async (expression, runs) => {
+		expect(await cronRuns(expression, "2026-11-01T07:30:00Z", runs.length, "America/Los_Angeles")).toEqual(
+			runs.map((run) => `2026-${run}:00.000Z`),
+		);
+	});
+
+	it.each([
+		// Los Angeles has no 2:00 to 2:59 on March 8. Nuuk has no 23:00 to 23:59 on March 28.
+		["America/Los_Angeles", "30 * * * *", "03-08T09:00", ["03-08T09:30", "03-08T10:30"]],
+		["America/Los_Angeles", "0 */2 * * *", "03-08T07:00", ["03-08T08:00", "03-08T10:00", "03-08T11:00"]],
+		["America/Los_Angeles", "30 2 * * *", "03-08T07:00", ["03-08T10:00", "03-09T09:30"]],
+		["America/Los_Angeles", "0 2,3 * * *", "03-08T07:00", ["03-08T10:00", "03-09T09:00"]],
+		["America/Nuuk", "30 23 * * *", "03-28T12:00", ["03-29T01:00", "03-30T00:30"]],
+		["America/Nuuk", "30 23 28 3 *", "03-28T12:00", ["03-29T01:00"]],
+	])("#281 in %s runs %s as it should when the clock goes forward", async (zone, expression, after, runs) => {
+		expect(await cronRuns(expression, `2026-${after}:00Z`, runs.length, zone)).toEqual(
+			runs.map((run) => `2026-${run}:00.000Z`),
+		);
 	});
 });

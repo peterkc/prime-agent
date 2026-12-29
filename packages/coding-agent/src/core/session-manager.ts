@@ -346,7 +346,7 @@ function migrateV1ToV2(entries: FileEntry[], createEntryId?: (ids: Set<string>) 
 		}
 
 		entry.id = createEntryId ? createEntryId(ids) : generateId(ids);
-		if (createEntryId) ids.add(entry.id);
+		ids.add(entry.id);
 		entry.parentId = prevId;
 		prevId = entry.id;
 

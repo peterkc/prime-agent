@@ -81,6 +81,19 @@ A daemon session gets one completion notice when a background `bash()` command e
 
 If a child ledger is quarantined, fix the `.rejected` file (or its suffixed copy) and rename it back to `<transcript>.rlm-children.json`. To start with an empty roster, write `{"version":1,"children":[]}` to that path instead. An empty roster leaves the old child directories on disk but removes their link to the parent.
 
+### Recurring checks
+
+`rlm_heartbeat` runs a prompt on a recurring schedule in a daemon session. A schedule is an interval such as `every 5m` (at least 10 seconds), a cron expression, or `@hourly`, `@daily`, `@weekly` or `@monthly`. Cron expressions use five numeric fields and the local time zone:
+
+- When both the day of the month and the weekday are set, the job runs on either one. A field that starts with `*`, such as `*/2`, does not count as set.
+- The next run is searched nine years ahead, which covers every leap day. A date that does not occur in that time, such as February 31, is refused.
+- A step follows only `*` or a range. A second `/` in a part or a second `-` in a range is refused.
+- When the clock goes back, a job for every hour also runs in the repeated hour. Other jobs run once.
+- When the clock goes forward, a job for every hour has no extra run. Other jobs with one or more runs in the skipped hour run once right after it.
+- If the next run of a job cannot be computed, a run that is already due can still start. Then the job stops, and other jobs continue. A job with a missing or unreadable saved next time also does not run. A jobs file that does not match its format is still moved aside as a whole.
+
+`rlm_heartbeat.list` shows such a stopped job as active, with no next run time and the reason in `last_error`, followed by any earlier error. The reason appears when the job has no claimed run in the jobs file. Saving the result of a run clears its claim, which can happen before the model finishes. The reply to an update shows the reason too if the job is still active and cannot run. It is not saved, and nothing announces it.
+
 ### Agent message transport
 
 The daemon defaults to Cotal. Prime pins `@cotal-ai/core` to `0.202.8` and tests it with the matching `cotal-ai` CLI package. Install that version of `cotal` on `PATH` and configure an existing local mesh under `mesh/` in the agent folder. Set `"agentMessageTransport": "native"` in the agent folder's `settings.json` to use same-daemon family delivery without opening a broker connection. Native mode refuses name-only and cross-daemon sends.

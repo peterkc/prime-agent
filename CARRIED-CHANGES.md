@@ -1413,3 +1413,15 @@ still needed, including wiring covered by another entry.
 - **Kind:** required integration (the `packages/prime` files are fork-only).
 - **Removal condition:** Remove when the fork no longer ships standalone
   pi-agent or a shared build ships the same daemon, workers and Python setup.
+
+## Unique entry IDs when converting version 1 sessions (peterkc/prime-agent#811)
+
+- **Files:**
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/test/session-manager/migration.test.ts`
+- **Reason:** Without a storage backend, the version 1 conversion checked each new
+  short ID against an empty set, so two entries could get the same ID. It now
+  records every assigned ID, as fork `main` does.
+- **Kind:** upstream backport
+- **Removal condition:** Remove when pi adds each converted ID to the set itself,
+  also without a storage backend.

@@ -150,7 +150,13 @@ class Store {
 			if (job.status !== "active" || job.nextRunAt === undefined || !(Date.parse(job.nextRunAt) <= now.getTime()))
 				return job;
 			advanced = true;
-			const nextRunAt = nextRunAtForSchedule(job.schedule, now).toISOString();
+			// A schedule without a next run stops only this job, not the claim of the others.
+			let nextRunAt: string | undefined;
+			try {
+				nextRunAt = nextRunAtForSchedule(job.schedule, now).toISOString();
+			} catch {
+				// withScheduleError shows the reason.
+			}
 			if (claimedJobIds.has(job.id)) return { ...job, nextRunAt, updatedAt: iso, lastSkippedAt: iso };
 			claimed.push({ id: randomUUID(), jobId: job.id, claimedAt: iso, scheduledFor: job.nextRunAt });
 			return { ...job, nextRunAt, updatedAt: iso };
@@ -193,6 +199,8 @@ class Store {
 	}
 }
 
+const RETRY_MS = 30_000;
+
 /** A hosted session owns its timer and dispatch lane, including when it shares a worker with its parent. */
 export class SessionHeartbeats {
 	readonly handlers: HostRequestHandlers;
@@ -201,6 +209,7 @@ export class SessionHeartbeats {
 	private readonly activity: HeartbeatActivity;
 	private readonly now: () => number;
 	private timer?: ReturnType<typeof setTimeout>;
+	private retryTimer?: ReturnType<typeof setTimeout>;
 	private lane = Promise.resolve();
 	private readonly unrecorded = new Map<Dispatch, Parameters<Store["record"]>[1]>();
 	private stopped = true;
@@ -217,19 +226,23 @@ export class SessionHeartbeats {
 		this.activity = activity;
 		this.now = now;
 		this.handlers = {
-			"rlm_heartbeat.list": async (payload) => ({
-				heartbeats: this.store
-					.read()
-					.jobs.filter(
-						(job) =>
-							payload.include_inactive === true ||
-							payload.includeInactive === true ||
-							job.status === "active" ||
-							job.status === "paused",
-					)
-					.sort((a, b) => (a.nextRunAt ?? "\uffff").localeCompare(b.nextRunAt ?? "\uffff"))
-					.map(hostResponse),
-			}),
+			"rlm_heartbeat.list": async (payload) => {
+				const { jobs, dispatches } = this.store.read();
+				const now = new Date(this.now());
+				return {
+					heartbeats: jobs
+						.filter(
+							(job) =>
+								payload.include_inactive === true ||
+								payload.includeInactive === true ||
+								job.status === "active" ||
+								job.status === "paused",
+						)
+						.map((job) => withScheduleError(job, dispatches, now))
+						.sort((a, b) => (a.nextRunAt ?? "\uffff").localeCompare(b.nextRunAt ?? "\uffff"))
+						.map(hostResponse),
+				};
+			},
 			"rlm_heartbeat.create": async (payload) => {
 				this.assertOpen();
 				const job = this.store.create(
@@ -302,6 +315,8 @@ export class SessionHeartbeats {
 	stop() {
 		this.stopped = true;
 		clearTimeout(this.timer);
+		clearTimeout(this.retryTimer);
+		this.retryTimer = undefined;
 		this.input.retractHeartbeats();
 		return this.lane;
 	}
@@ -309,10 +324,7 @@ export class SessionHeartbeats {
 	async runDue() {
 		if (this.stopped) return;
 		const now = new Date(this.now());
-		for (const [dispatch, result] of this.unrecorded) {
-			this.store.record(dispatch, result, now);
-			this.unrecorded.delete(dispatch);
-		}
+		this.saveUnrecorded(now);
 		const defer = this.input.heartbeatDeferral(this.activity);
 		const claimed = this.store.claimDue(now);
 		const run = this.lane.then(async () => {
@@ -322,6 +334,27 @@ export class SessionHeartbeats {
 		this.lane = run.catch((error: unknown) => console.error(`Heartbeat dispatch failed: ${String(error)}`));
 		this.scheduleNext();
 		await run;
+	}
+
+	private saveUnrecorded(now: Date) {
+		for (const [dispatch, result] of this.unrecorded) {
+			this.store.record(dispatch, result, now);
+			this.unrecorded.delete(dispatch);
+		}
+	}
+
+	/** A job without a next run has no timer that would save its result later. Edits and due jobs do not move this one. */
+	private retryUnrecorded() {
+		if (this.stopped) return;
+		this.retryTimer ??= setTimeout(() => {
+			this.retryTimer = undefined;
+			try {
+				this.saveUnrecorded(new Date(this.now()));
+			} catch (error) {
+				console.error(`Could not record heartbeat results: ${String(error)}`);
+				this.retryUnrecorded();
+			}
+		}, RETRY_MS);
 	}
 
 	private assertOpen() {
@@ -334,7 +367,8 @@ export class SessionHeartbeats {
 		if (!job) return { heartbeat: null };
 		this.input.retractHeartbeats(`heartbeat:${id}`);
 		this.scheduleNext();
-		return { heartbeat: hostResponse(job) };
+		// The edit dropped any claim of this job. A new label or prompt must not hide why it cannot run.
+		return { heartbeat: hostResponse(withScheduleError(job, [], new Date(this.now()))) };
 	}
 
 	private async dispatch(dispatch: Dispatch, defer: ReturnType<DaemonInput["heartbeatDeferral"]>) {
@@ -355,6 +389,7 @@ export class SessionHeartbeats {
 			this.store.record(dispatch, result, new Date(this.now()));
 		} catch (error) {
 			this.unrecorded.set(dispatch, result);
+			this.retryUnrecorded();
 			console.error(`Could not record heartbeat ${dispatch.jobId}: ${String(error)}`);
 		}
 	}
@@ -367,7 +402,7 @@ export class SessionHeartbeats {
 				.read()
 				.jobs.reduce(
 					(earliest, job) =>
-						job.status === "active" && job.nextRunAt ? Math.min(earliest, Date.parse(job.nextRunAt)) : earliest,
+						job.status === "active" ? Math.min(earliest, nextRunTime(job) ?? Infinity) : earliest,
 					Infinity,
 				);
 			if (!Number.isFinite(next)) return;
@@ -377,12 +412,35 @@ export class SessionHeartbeats {
 			() => {
 				void this.runDue().catch((error: unknown) => {
 					console.error(`Heartbeat timer failed: ${String(error)}`);
-					if (!this.stopped) this.scheduleNext(30_000);
+					if (!this.stopped) this.scheduleNext(RETRY_MS);
 				});
 			},
 			Math.min(delay, 2_147_483_647),
 		);
 	}
+}
+
+/** The saved next time in milliseconds. A saved file can hold a missing or unreadable one. */
+function nextRunTime(job: Job): number | undefined {
+	const time = job.nextRunAt === undefined ? Number.NaN : Date.parse(job.nextRunAt);
+	return Number.isFinite(time) ? time : undefined;
+}
+
+/**
+ * The job as readers see it. An active job without a usable next time never runs, so its error says why.
+ * This error is never saved, so it ends with its cause. A running job may have no next time.
+ */
+function withScheduleError(job: Job, dispatches: readonly Dispatch[], now: Date): Job {
+	if (job.status !== "active" || nextRunTime(job) !== undefined || dispatches.some(({ jobId }) => jobId === job.id))
+		return job;
+	let lastError = "Missing or invalid next run time";
+	try {
+		nextRunAtForSchedule(job.schedule, now);
+	} catch (error) {
+		lastError = error instanceof Error ? error.message : String(error);
+	}
+	if (job.lastError) lastError += `. Earlier error: ${job.lastError}`;
+	return { ...job, nextRunAt: undefined, lastError };
 }
 
 function heartbeatInput(job: Job): Extract<SessionInput, { type: "custom" }> {
@@ -492,21 +550,30 @@ function normalizeHeartbeatSchedule(input: string | undefined): string {
 	return text;
 }
 
+/** Long enough for every leap day: 2096 is followed by 2104. */
+const CRON_SEARCH_YEARS = 9;
+
 function nextCronRunAfter(expression: string, after: Date): Date {
 	const fields = parseCronExpression(expression);
-	const candidate = new Date(after.getTime());
-	candidate.setSeconds(0, 0);
-	candidate.setMinutes(candidate.getMinutes() + 1);
-
-	const deadline = candidate.getTime() + 366 * 24 * 60 * ONE_MINUTE_MS;
-	while (candidate.getTime() <= deadline) {
-		// Local setters can move back into the first copy of a repeated DST hour.
-		if (candidate.getTime() > after.getTime() && matchesCronFields(candidate, fields)) {
+	const deadline = new Date(after);
+	deadline.setFullYear(deadline.getFullYear() + CRON_SEARCH_YEARS);
+	// Steps in absolute time, so that a repeated local hour is visited twice.
+	let candidate = new Date((Math.floor(after.getTime() / ONE_MINUTE_MS) + 1) * ONE_MINUTE_MS);
+	// A job for every hour runs in a repeated hour too and makes up no run. Other jobs run once.
+	const everyHour = fields.hour.size === 24;
+	while (candidate <= deadline) {
+		const wall = localWallTime(candidate);
+		if (!everyHour && matchesSkippedTime(candidate, wall, fields)) return candidate;
+		if (!matchesCronDay(wall, fields)) {
+			candidate = new Date(candidate.getFullYear(), candidate.getMonth(), candidate.getDate() + 1);
+			continue;
+		}
+		if (matchesCronTime(wall, fields) && (everyHour || !isRepeatedLocalTime(candidate))) {
 			return candidate;
 		}
-		candidate.setMinutes(candidate.getMinutes() + 1);
+		candidate = new Date(candidate.getTime() + ONE_MINUTE_MS);
 	}
-	throw new Error(`Cron schedule did not match within one year: ${expression}`);
+	throw new Error(`Cron schedule did not match within ${CRON_SEARCH_YEARS} years: ${expression}`);
 }
 
 function parseCronExpression(expression: string): CronFields {
@@ -522,6 +589,7 @@ function parseCronExpression(expression: string): CronFields {
 		dayOfMonth: parseCronField(parts[2]!, 1, 31),
 		month: parseCronField(parts[3]!, 1, 12),
 		dayOfWeek: parseCronField(parts[4]!, 0, 7),
+		eitherDay: !parts[2]!.startsWith("*") && !parts[4]!.startsWith("*"),
 	};
 }
 
@@ -531,6 +599,8 @@ interface CronFields {
 	dayOfMonth: Set<number>;
 	month: Set<number>;
 	dayOfWeek: Set<number>;
+	/** Both day fields are restricted, so a match of either one is enough. */
+	eitherDay: boolean;
 }
 
 function parseCronField(field: string, min: number, max: number): Set<number> {
@@ -539,7 +609,10 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
 		if (!part) {
 			throw new Error(`Invalid cron field: ${field}`);
 		}
-		const [rangeText, stepText] = part.split("/");
+		const [rangeText, stepText, ...extraSteps] = part.split("/");
+		if (extraSteps.length > 0 || (stepText !== undefined && rangeText !== "*" && !rangeText?.includes("-"))) {
+			throw new Error(`Invalid cron step: ${part}`);
+		}
 		const step = stepText === undefined ? 1 : parseCronNumber(stepText, 1, max);
 		let start: number;
 		let end: number;
@@ -547,7 +620,10 @@ function parseCronField(field: string, min: number, max: number): Set<number> {
 			start = min;
 			end = max;
 		} else if (rangeText?.includes("-")) {
-			const [startText, endText] = rangeText.split("-");
+			const [startText, endText, ...extraEnds] = rangeText.split("-");
+			if (extraEnds.length > 0) {
+				throw new Error(`Invalid cron range: ${rangeText}`);
+			}
 			start = parseCronNumber(startText, min, max);
 			end = parseCronNumber(endText, min, max);
 			if (start > end) {
@@ -575,16 +651,39 @@ function parseCronNumber(value: string | undefined, min: number, max: number): n
 	return parsed;
 }
 
-function matchesCronFields(date: Date, fields: CronFields): boolean {
-	const day = date.getDay();
-	const dayMatches = fields.dayOfWeek.has(day) || (day === 0 && fields.dayOfWeek.has(7));
+/** The local time of a moment, readable with the UTC getters, so that a skipped local time keeps its own date. */
+function localWallTime(date: Date): Date {
+	return new Date(date.getTime() - date.getTimezoneOffset() * ONE_MINUTE_MS);
+}
+
+function matchesCronDay(wall: Date, fields: CronFields): boolean {
+	const day = wall.getUTCDay();
+	const weekdayMatches = fields.dayOfWeek.has(day) || (day === 0 && fields.dayOfWeek.has(7));
+	const monthDayMatches = fields.dayOfMonth.has(wall.getUTCDate());
 	return (
-		fields.minute.has(date.getMinutes()) &&
-		fields.hour.has(date.getHours()) &&
-		fields.dayOfMonth.has(date.getDate()) &&
-		fields.month.has(date.getMonth() + 1) &&
-		dayMatches
+		fields.month.has(wall.getUTCMonth() + 1) &&
+		(fields.eitherDay ? weekdayMatches || monthDayMatches : weekdayMatches && monthDayMatches)
 	);
+}
+
+function matchesCronTime(wall: Date, fields: CronFields): boolean {
+	return fields.hour.has(wall.getUTCHours()) && fields.minute.has(wall.getUTCMinutes());
+}
+
+/** True right after a skipped hour in which the job had a run. */
+function matchesSkippedTime(date: Date, wall: Date, fields: CronFields): boolean {
+	const skippedMinutes = new Date(date.getTime() - ONE_MINUTE_MS).getTimezoneOffset() - date.getTimezoneOffset();
+	for (let minute = skippedMinutes; minute > 0; minute--) {
+		const skipped = new Date(wall.getTime() - minute * ONE_MINUTE_MS);
+		if (matchesCronDay(skipped, fields) && matchesCronTime(skipped, fields)) return true;
+	}
+	return false;
+}
+
+function isRepeatedLocalTime(date: Date): boolean {
+	// The Date constructor takes the first of two equal local times.
+	const first = new Date(date.getFullYear(), date.getMonth(), date.getDate(), date.getHours(), date.getMinutes());
+	return first.getTime() < date.getTime();
 }
 
 function normalizeCronAlias(text: string): string {
