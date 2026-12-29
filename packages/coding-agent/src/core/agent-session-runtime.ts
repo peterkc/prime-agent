@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "./agent-session.js";
@@ -13,13 +13,13 @@ import type { ReplacedSessionContext, SessionShutdownEvent, SessionStartEvent } 
 import { emitSessionShutdownEvent } from "./extensions/runner.js";
 import type { CreateRlmSubagentRuntimeOptions, RlmSubagentRuntime, SubagentRuntimeHost } from "./rlm-runtime.js";
 import type { CreateAgentSessionResult } from "./sdk.js";
-import { assertSessionCwdExists } from "./session-cwd.js";
-import { SessionImportFileNotFoundError } from "./session-import-errors.js";
+import { assertSessionCwdExists, MissingSessionCwdError } from "./session-cwd.js";
+import { SessionImportFileNotFoundError, SessionImportRefusedError } from "./session-import-errors.js";
 import { acquireSessionLease, bindSessionWriterLease, leaseSessionPath, type SessionLease } from "./session-lease.js";
 import { SessionManager } from "./session-manager.js";
 import { requireActiveSessionPath } from "./session-storage-paths.js";
 
-export { SessionImportFileNotFoundError } from "./session-import-errors.js";
+export { SessionImportFileNotFoundError, SessionImportRefusedError } from "./session-import-errors.js";
 
 export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResult {
 	services: AgentSessionServices;
@@ -104,6 +104,30 @@ export function rlmSubagentRuntimeSpec(options: CreateRlmSubagentRuntimeOptions)
 			sessionDir: options.sessionDir,
 		},
 	};
+}
+
+function isSameFile(left: string, right: string): boolean {
+	if (resolve(left) === resolve(right)) return true;
+	const [leftStat, rightStat] = [left, right].map((path) => statSync(path, { bigint: true, throwIfNoEntry: false }));
+	if (!leftStat || !rightStat || leftStat.ino === 0n) return false;
+	return leftStat.dev === rightStat.dev && leftStat.ino === rightStat.ino;
+}
+
+function importTargetExists(inputPath: string, destinationPath: string): SessionImportRefusedError {
+	return new SessionImportRefusedError(
+		`Cannot import ${inputPath}: the session folder already uses this file name: ${destinationPath}. ` +
+			"Rename the file and import it again, or resume the session that has this name.",
+	);
+}
+
+function copyNewFile(inputPath: string, destinationPath: string): void {
+	try {
+		copyFileSync(inputPath, destinationPath, constants.COPYFILE_EXCL);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw importTargetExists(inputPath, destinationPath);
+		// Keep whatever is there: a failed copy does not show who wrote it.
+		throw error;
+	}
 }
 
 function extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string {
@@ -715,31 +739,45 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 
 	/**
 	 * Import a session JSONL file and switch runtime state to the imported session.
+	 * It never replaces another saved session. A file already in the session folder opens in place.
 	 *
 	 * @returns `{ cancelled: true }` when cancelled by `session_before_switch`, otherwise `{ cancelled: false }`.
 	 * @throws {SessionImportFileNotFoundError} When the input path does not exist.
+	 * @throws {SessionImportRefusedError} When another file or the current session already uses the destination path.
 	 * @throws {MissingSessionCwdError} When the imported session cwd cannot be resolved and no override is provided.
 	 */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
 		requireActiveSessionPath(inputPath);
 		const resolvedPath = resolve(inputPath);
-		if (!existsSync(resolvedPath)) {
-			throw new SessionImportFileNotFoundError(resolvedPath);
-		}
-
 		const sessionDir = this.session.sessionManager.getSessionDir();
 		const destinationPath = join(sessionDir, basename(resolvedPath));
 		requireActiveSessionPath(destinationPath);
-		SessionManager.assertImportEvidence(resolvedPath, destinationPath);
-		if (!existsSync(sessionDir)) {
-			mkdirSync(sessionDir, { recursive: true });
-		}
-		return this.withReplacementBarrier(
-			resolvedPath,
-			destinationPath,
-			resolve(destinationPath) !== resolvedPath,
-			(start) => this.copyReplacementSession(resolvedPath, destinationPath, sessionDir, cwdOverride, start),
+		const copy = this.checkImport(resolvedPath, destinationPath, cwdOverride);
+		return this.withReplacementBarrier(resolvedPath, destinationPath, copy, (start) =>
+			this.copyReplacementSession(resolvedPath, destinationPath, sessionDir, cwdOverride, start),
 		);
+	}
+
+	/** Refuses an unusable import before anything is written. Returns whether the input must be copied. */
+	private checkImport(inputPath: string, destinationPath: string, cwdOverride: string | undefined): boolean {
+		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
+		const copy = !isSameFile(inputPath, destinationPath);
+		// The current session can still write to its path, so only its own file may be opened there, in place.
+		// Resolve links, because the session folder can have two spellings before the file exists.
+		// Ignore case, because the file system may: refusing a free name only costs a rename.
+		const current = this.session.sessionFile;
+		const isCurrentPath =
+			current !== undefined &&
+			leaseSessionPath(current).toLowerCase() === leaseSessionPath(destinationPath).toLowerCase();
+		// A broken link also holds the name.
+		if (copy && (isCurrentPath || lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined))
+			throw importTargetExists(inputPath, destinationPath);
+		const saved = SessionManager.readImportHeader(inputPath);
+		if (isCurrentPath && saved?.id !== this.session.sessionId) throw importTargetExists(inputPath, destinationPath);
+		SessionManager.assertImportEvidence(inputPath, destinationPath);
+		const source = { getCwd: () => cwdOverride ?? saved?.cwd ?? "", getSessionFile: () => inputPath };
+		assertSessionCwdExists(source, this.cwd);
+		return copy;
 	}
 
 	private async copyReplacementSession(
@@ -755,16 +793,17 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
+		// The files can have changed while the barrier and the extensions ran. Nothing waits from here to the teardown.
+		const copy = this.checkImport(resolvedPath, destinationPath, cwdOverride);
+		mkdirSync(sessionDir, { recursive: true });
 		const lease = this.acquireReplacementLease(destinationPath);
 		let sessionManager: SessionManager;
 		try {
-			start();
-			if (resolve(destinationPath) !== resolvedPath) {
-				copyFileSync(resolvedPath, destinationPath);
-			}
-
+			if (copy) copyNewFile(resolvedPath, destinationPath);
 			sessionManager = SessionManager.open(destinationPath, sessionDir, cwdOverride);
 			assertSessionCwdExists(sessionManager, this.cwd);
+			// The current session is untouched until here, so an earlier failure keeps its message delivery.
+			start();
 		} catch (error) {
 			this.releaseUncommittedLease(lease);
 			throw error;
@@ -810,6 +849,17 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			} catch (finishError) {
 				if (!(error instanceof Error))
 					throw new AggregateError([error, finishError], "Session replacement failed", { cause: error });
+				// The other two errors reach the window without their message, so they cannot carry this warning.
+				if (
+					!started &&
+					(error instanceof SessionImportRefusedError ||
+						error instanceof SessionImportFileNotFoundError ||
+						error instanceof MissingSessionCwdError)
+				)
+					throw new SessionImportRefusedError(
+						`${error.message} (This session may not receive agent messages now. Reopen it to restore delivery.)`,
+						{ cause: new AggregateError([error, finishError], "Import refused and mesh endpoint not restored") },
+					);
 				error.cause =
 					error.cause === undefined
 						? finishError

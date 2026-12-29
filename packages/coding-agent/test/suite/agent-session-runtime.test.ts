@@ -1,9 +1,21 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../src/core/agent-session-config.js";
 import {
@@ -23,6 +35,8 @@ import {
 	readSemanticEdgeLedger,
 	SEMANTIC_EDGES_LEDGER_FILENAME,
 } from "../../src/core/semantic-edges.js";
+import { MissingSessionCwdError } from "../../src/core/session-cwd.js";
+import { SessionImportFileNotFoundError, SessionImportRefusedError } from "../../src/core/session-import-errors.js";
 import { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../../src/core/session-lease.js";
 import { SessionManager } from "../../src/core/session-manager.js";
 import { readSessionHeaderLineSync } from "../../src/core/session-rotation-state.js";
@@ -37,6 +51,7 @@ import type {
 	SessionStartEvent,
 } from "../../src/index.js";
 import { createDefaultRuntimeFactory } from "../../src/main.js";
+import { deserializeDaemonError, serializeDaemonError } from "../../src/modes/daemon/daemon-errors.js";
 import { assistantMsg, createTestResourceLoader, userMsg } from "../utilities.js";
 import { conversationMessages, createHarness, getMessageText, type Harness } from "./harness.js";
 
@@ -1421,6 +1436,337 @@ describe("AgentSessionRuntime characterization", () => {
 		runtime.setBeforeSessionInvalidate(undefined);
 		const leaseRoot = join(runtime.services.agentDir, "session-leases");
 		expect(readdirSync(leaseRoot).filter((entry) => entry.endsWith(".lock"))).toHaveLength(1);
+	});
+
+	describe("importFromJsonl and the session folder (#834)", () => {
+		function savedSession(cwd: string, folder: string, text: string, fileName: string): string {
+			const saved = SessionManager.create(cwd, folder);
+			saved.appendMessage(userMsg(text));
+			saved.appendMessage(assistantMsg("reply"));
+			const path = join(folder, fileName);
+			copyFileSync(saved.getSessionFile()!, path);
+			rmSync(saved.getSessionFile()!);
+			return path;
+		}
+
+		async function importFixture(onSwitch: (sessions: string) => void = () => {}) {
+			const created = await createRuntimeForTest((pi: ExtensionAPI) => {
+				pi.on("session_before_switch", () => onSwitch(sessions));
+			});
+			const { runtime, tempDir } = created;
+			const sessions = runtime.session.sessionManager.getSessionDir();
+			const incoming = savedSession(tempDir, join(tempDir, "incoming"), "incoming", "same.jsonl");
+			await runtime.session.prompt("current");
+			return { runtime, tempDir, sessions, incoming };
+		}
+
+		function firstText(runtime: AgentSessionRuntime): string {
+			return getMessageText(conversationMessages(runtime.session)[0]);
+		}
+
+		it("refuses an existing file name and leaves both files and the current session alone", async () => {
+			const switches = vi.fn();
+			const { runtime, tempDir, sessions, incoming } = await importFixture(switches);
+			const target = savedSession(tempDir, sessions, "saved", "same.jsonl");
+			const before = [target, incoming].map((path) => readFileSync(path, "utf8"));
+			const current = runtime.session;
+
+			const importing = runtime.importFromJsonl(incoming);
+			await expect(importing).rejects.toBeInstanceOf(SessionImportRefusedError);
+			await expect(importing).rejects.toThrow(target);
+
+			expect([target, incoming].map((path) => readFileSync(path, "utf8"))).toEqual(before);
+			expect(runtime.session).toBe(current);
+			expect(switches).not.toHaveBeenCalled();
+		});
+
+		it("refuses a file that appears while an extension decides about the switch", async () => {
+			const { runtime, sessions, incoming } = await importFixture((folder) =>
+				writeFileSync(join(folder, "same.jsonl"), "someone else"),
+			);
+			const current = runtime.session;
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(join(sessions, "same.jsonl"), "utf8")).toBe("someone else");
+			expect(runtime.session).toBe(current);
+		});
+
+		it("keeps a file that appears when the input then goes away", async () => {
+			let source = "";
+			const { runtime, sessions, incoming } = await importFixture((folder) => {
+				writeFileSync(join(folder, "same.jsonl"), "someone else");
+				rmSync(source);
+			});
+			source = incoming;
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportFileNotFoundError);
+
+			expect(readFileSync(join(sessions, "same.jsonl"), "utf8")).toBe("someone else");
+		});
+
+		it("refuses a file with the name of the current session", async () => {
+			const { runtime, incoming, tempDir } = await importFixture();
+			const currentFile = runtime.session.sessionFile!;
+			const renamed = join(tempDir, basename(currentFile));
+			copyFileSync(incoming, renamed);
+			const before = readFileSync(currentFile, "utf8");
+
+			await expect(runtime.importFromJsonl(renamed)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(currentFile, "utf8")).toBe(before);
+		});
+
+		it("copies to a free name and keeps the source", async () => {
+			const { runtime, sessions, incoming } = await importFixture();
+			const before = readFileSync(incoming, "utf8");
+
+			expect(await runtime.importFromJsonl(incoming)).toEqual({ cancelled: false });
+
+			expect(runtime.session.sessionFile).toBe(join(sessions, "same.jsonl"));
+			expect(firstText(runtime)).toBe("incoming");
+			expect(readFileSync(incoming, "utf8")).toBe(before);
+		});
+
+		it.each(["direct", "linked folder"])("opens a file already in the session folder: %s", async (way) => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const target = savedSession(tempDir, sessions, "saved", "same.jsonl");
+			const link = join(tempDir, "linked");
+			symlinkSync(sessions, link, "junction");
+
+			await runtime.importFromJsonl(way === "direct" ? target : join(link, "same.jsonl"));
+
+			expect(runtime.session.sessionFile).toBe(target);
+			expect(firstText(runtime)).toBe("saved");
+		});
+
+		it.each([
+			["no session header", () => '{"type":"message","id":"a"}\n{"type":"message","id":"b"}\n', "damaged.jsonl"],
+			[
+				"a header that cannot be opened",
+				(valid: string) => {
+					const [header, ...rest] = valid.split("\n");
+					return [JSON.stringify({ ...JSON.parse(header), parentSession: 5, rlmDepth: undefined }), ...rest].join(
+						"\n",
+					);
+				},
+				"must be of type string",
+			],
+		])("refuses an input with %s before the switch starts", async (_, damage, message) => {
+			const switches = vi.fn();
+			const { runtime, tempDir, sessions, incoming } = await importFixture(switches);
+			const files = readdirSync(sessions);
+			const damaged = join(tempDir, "damaged.jsonl");
+			writeFileSync(damaged, damage(readFileSync(incoming, "utf8")));
+			const before = readFileSync(damaged, "utf8");
+			const current = runtime.session;
+
+			await expect(runtime.importFromJsonl(damaged)).rejects.toThrow(message);
+
+			// Nothing runs between this check and the first write, so a call here would mean that a copy can appear.
+			expect(switches).not.toHaveBeenCalled();
+			expect(readdirSync(sessions)).toEqual(files);
+			expect(readFileSync(damaged, "utf8")).toBe(before);
+			expect(runtime.session).toBe(current);
+		});
+
+		it("refuses an input that is damaged while an extension decides, without a copy", async () => {
+			let source = "";
+			const { runtime, sessions, incoming } = await importFixture(() => writeFileSync(source, "{broken\n"));
+			source = incoming;
+			const files = readdirSync(sessions);
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toThrow("same.jsonl");
+
+			expect(readdirSync(sessions)).toEqual(files);
+		});
+
+		it("imports an input that Prime can repair and leaves the source as it was", async () => {
+			const { runtime, incoming } = await importFixture();
+			const damaged = `\0\0${readFileSync(incoming, "utf8")}{"type":"mess`;
+			writeFileSync(incoming, damaged);
+
+			await runtime.importFromJsonl(incoming);
+
+			expect(firstText(runtime)).toBe("incoming");
+			expect(readFileSync(incoming, "utf8")).toBe(damaged);
+		});
+
+		it("does not open another file that takes the name of a linked input", async () => {
+			let target = "";
+			const { runtime, tempDir, sessions } = await importFixture(() => {
+				rmSync(target);
+				writeFileSync(target, "someone else");
+			});
+			const saved = savedSession(tempDir, sessions, "saved", "same.jsonl");
+			const linked = join(tempDir, "same.jsonl");
+			linkSync(saved, linked);
+			target = saved;
+			const current = runtime.session;
+
+			await expect(runtime.importFromJsonl(linked)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(saved, "utf8")).toBe("someone else");
+			expect(runtime.session).toBe(current);
+		});
+
+		it.each([
+			["name taken", "works"],
+			["name taken", "fails"],
+			["input gone", "fails"],
+			["folder gone", "fails"],
+		])("cancels the mesh barrier after a late refusal: %s, restart %s", async (reason, restart) => {
+			let source = "";
+			let project = "";
+			const { runtime, tempDir } = await importFixture((folder) => {
+				if (reason === "input gone") rmSync(source);
+				else if (reason === "folder gone") rmSync(project, { recursive: true });
+				else writeFileSync(join(folder, "late.jsonl"), "someone else");
+			});
+			project = join(tempDir, "project");
+			mkdirSync(project);
+			const incoming = savedSession(project, join(tempDir, "incoming"), "incoming", "late.jsonl");
+			source = incoming;
+			const finish = vi.fn(async () => {
+				if (restart === "fails") throw new Error("restart failed");
+			});
+			runtime.setReplacementBarrier(async () => ({ finish }));
+
+			const thrown = await runtime.importFromJsonl(incoming).catch((failure: unknown) => failure as Error);
+			if (!(thrown instanceof Error)) throw new Error("The import was not refused");
+			// The window sees the error after its way through the daemon response.
+			const error = deserializeDaemonError({
+				type: "response",
+				command: "import_jsonl",
+				success: false,
+				error: thrown.message,
+				errorInfo: serializeDaemonError(thrown),
+			});
+
+			expect(error).toBeInstanceOf(SessionImportRefusedError);
+			expect(finish.mock.calls).toEqual([["cancelled"]]);
+			const warning = "Reopen it to restore delivery.";
+			if (restart === "fails") expect(error).toHaveProperty("message", expect.stringContaining(warning));
+			else expect(error).not.toHaveProperty("message", expect.stringContaining(warning));
+		});
+
+		it("refuses a broken link that holds the file name and creates nothing at its target", async () => {
+			vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+			vi.stubEnv(SESSION_LEASE_OWNER_ID_ENV, "import");
+			const { runtime, tempDir, sessions, incoming } = await importFixture();
+			const missing = join(tempDir, "missing");
+			symlinkSync(join(missing, "same.jsonl"), join(sessions, "same.jsonl"), "junction");
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(existsSync(missing)).toBe(false);
+		});
+
+		it.each(["another folder, damaged", "another folder, other case", "the session folder"])(
+			"refuses another session under the unwritten name of the current one: from %s",
+			async (from) => {
+				const { runtime, tempDir } = await createRuntimeForTest(() => {});
+				const reserved = runtime.session.sessionFile!;
+				const folder = from === "the session folder" ? dirname(reserved) : join(tempDir, "incoming");
+				const name = from.endsWith("other case")
+					? basename(reserved, ".jsonl").concat(".JSONL")
+					: basename(reserved);
+				expect(existsSync(reserved)).toBe(false);
+				const incoming = savedSession(tempDir, folder, "incoming", name);
+				// A damage error would close the window; the name is refused first.
+				if (from.endsWith("damaged")) writeFileSync(incoming, "{broken\n");
+				const before = readFileSync(incoming, "utf8");
+				const files = readdirSync(dirname(reserved));
+
+				await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+				expect(readFileSync(incoming, "utf8")).toBe(before);
+				expect(readdirSync(dirname(reserved))).toEqual(files);
+			},
+		);
+
+		it.each(["another folder", "the session folder"])(
+			"refuses another session under the unwritten current name through a linked session folder: from %s",
+			async (from) => {
+				const { runtime, tempDir } = await createRuntimeForTest(() => {});
+				const reserved = runtime.session.sessionFile!;
+				const sessions = dirname(reserved);
+				const link = join(tempDir, "linked");
+				symlinkSync(sessions, link, "junction");
+				vi.spyOn(runtime.session.sessionManager, "getSessionDir").mockReturnValue(link);
+				const folder = from === "the session folder" ? sessions : join(tempDir, "incoming");
+				const incoming = savedSession(tempDir, folder, "incoming", basename(reserved));
+				const before = readFileSync(incoming, "utf8");
+				const files = readdirSync(sessions);
+
+				await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+				expect(readFileSync(incoming, "utf8")).toBe(before);
+				expect(readdirSync(sessions)).toEqual(files);
+			},
+		);
+
+		it("opens the written file of the current session through a linked session folder", async () => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const link = join(tempDir, "linked");
+			symlinkSync(sessions, link, "junction");
+			vi.spyOn(runtime.session.sessionManager, "getSessionDir").mockReturnValue(link);
+
+			expect(await runtime.importFromJsonl(runtime.session.sessionFile!)).toEqual({ cancelled: false });
+
+			expect(firstText(runtime)).toBe("current");
+		});
+
+		it("refuses a copy of the current session while its own file is missing", async () => {
+			const { runtime, tempDir } = await importFixture();
+			const current = runtime.session.sessionFile!;
+			const incoming = join(tempDir, basename(current));
+			copyFileSync(current, incoming);
+			rmSync(current);
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(existsSync(current)).toBe(false);
+		});
+
+		it("opens the written file of the current session in place", async () => {
+			const { runtime } = await importFixture();
+			const current = runtime.session.sessionFile!;
+
+			expect(await runtime.importFromJsonl(current)).toEqual({ cancelled: false });
+
+			expect(runtime.session.sessionFile).toBe(current);
+			expect(firstText(runtime)).toBe("current");
+		});
+
+		it("keeps a file that appears right before the copy and keeps message delivery", async () => {
+			const { runtime, sessions, incoming } = await importFixture();
+			const target = join(sessions, "same.jsonl");
+			const evidence = vi
+				.spyOn(SessionManager, "assertImportEvidence")
+				.mockImplementationOnce(() => {})
+				.mockImplementationOnce(() => writeFileSync(target, "someone else"));
+			onTestFinished(() => evidence.mockRestore());
+			const finish = vi.fn(async () => {});
+			runtime.setReplacementBarrier(async () => ({ finish }));
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(readFileSync(target, "utf8")).toBe("someone else");
+			expect(finish.mock.calls).toEqual([["cancelled"]]);
+		});
+
+		it("imports again with a chosen folder after the saved one was missing", async () => {
+			const { runtime, tempDir, sessions } = await importFixture();
+			const moved = savedSession(join(tempDir, "gone"), join(tempDir, "incoming"), "moved", "moved.jsonl");
+
+			await expect(runtime.importFromJsonl(moved)).rejects.toBeInstanceOf(MissingSessionCwdError);
+			expect(existsSync(join(sessions, "moved.jsonl"))).toBe(false);
+			await runtime.importFromJsonl(moved, tempDir);
+
+			expect(runtime.session.sessionFile).toBe(join(sessions, "moved.jsonl"));
+			expect(firstText(runtime)).toBe("moved");
+		});
 	});
 
 	/**

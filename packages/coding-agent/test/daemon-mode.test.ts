@@ -9593,7 +9593,7 @@ describe("mesh worker persistence", () => {
 		);
 		const incomingDir = join(live.tempDir, "incoming");
 		mkdirSync(incomingDir);
-		const incoming = join(incomingDir, basename(live.session.sessionFile!));
+		const incoming = join(incomingDir, "incoming.jsonl");
 		copyFileSync(live.session.sessionFile!, incoming);
 		const before = readFileSync(live.session.sessionFile!, "utf8");
 		try {
@@ -9620,7 +9620,7 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it("preserves an import error when mesh finish fails", async () => {
+	it("preserves a session switch error when mesh finish fails", async () => {
 		const live = await createHarness({ persistSession: true });
 		const runtime = new AgentSessionRuntime(
 			live.session,
@@ -9638,13 +9638,13 @@ describe("mesh worker persistence", () => {
 			live.session.sessionManager.flushNow();
 			const incomingDir = join(live.tempDir, "incoming");
 			mkdirSync(incomingDir);
-			const incoming = join(incomingDir, basename(live.session.sessionFile!));
+			const incoming = join(incomingDir, "incoming.jsonl");
 			const [header, ...entries] = readFileSync(live.session.sessionFile!, "utf8").split("\n");
 			writeFileSync(
 				incoming,
 				[JSON.stringify({ ...JSON.parse(header!), cwd: join(live.tempDir, "missing") }), ...entries].join("\n"),
 			);
-			const replacing = runtime.importFromJsonl(incoming);
+			const replacing = runtime.switchSession(incoming);
 			await expect(replacing).rejects.toBeInstanceOf(MissingSessionCwdError);
 			await expect(replacing).rejects.toHaveProperty("cause", finishError);
 			expect(finish).toHaveBeenCalledTimes(1);

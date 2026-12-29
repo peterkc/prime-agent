@@ -933,7 +933,8 @@ function assertNothingToLose(filePath: string): void {
 	}
 }
 
-function repairJsonlDamage(filePath: string): void {
+/** With `write: false`, changes nothing and returns the entries that the repair would leave, if one is needed. */
+function repairJsonlDamage(filePath: string, options: { write: boolean } = { write: true }): FileEntry[] | undefined {
 	requireNormalSessionPath(filePath);
 	const targetPath = realpathIfPresentSync(filePath);
 	if (!tailLooksDamaged(targetPath)) return;
@@ -990,10 +991,12 @@ function repairJsonlDamage(filePath: string): void {
 	if (!dirty) return;
 	// Load the repaired bytes before writing them: a file that is refused must stay as it is.
 	const repaired = Buffer.concat(keptLines.map((kept) => Buffer.from(`${kept.toString("utf8")}\n`)));
-	if (loadEntriesFromBuffer(repaired).length === 0) {
+	const entries = loadEntriesFromBuffer(repaired);
+	if (entries.length === 0) {
 		assertNothingToLose(filePath);
 		return;
 	}
+	if (!options.write) return entries;
 	const metadata = statMetadataIfPresent(targetPath);
 	try {
 		writeFileAtomicSync(targetPath, [repaired], {
@@ -3904,6 +3907,19 @@ export class SessionManager {
 			targetPath,
 			refs.map((ref) => join(archiveDir, `${ref.segment}.jsonl`)),
 		);
+	}
+
+	/** Refuses what open() would refuse and returns the saved ID and working directory. Writes nothing. */
+	static readImportHeader(path: string): Pick<SessionHeader, "id" | "cwd"> | undefined {
+		const entries = repairJsonlDamage(path, { write: false }) ?? loadEntriesFromFile(path);
+		if (entries.length === 0) {
+			assertNothingToLose(path);
+			return undefined;
+		}
+		const { id, cwd } = entries[0] as SessionHeader;
+		// Load the entries as open() does: a valid first line does not mean that the rest can be opened.
+		new SessionManager(cwd, dirname(path), path, false, entries);
+		return { id, cwd };
 	}
 
 	static assertImportEvidence(sourcePath: string, destinationPath: string): void {
