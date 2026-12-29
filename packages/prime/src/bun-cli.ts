@@ -6,18 +6,15 @@ import { run, SUPERVISOR_ENTRY } from "./cli.ts";
 import { runSupervisor, WORKER_ENTRY } from "./daemon/supervisor.ts";
 import { runWorker } from "./daemon/worker.ts";
 
-// Bun fork() re-enters this executable with the requested module path and an IPC channel.
-// Only the CLI's supervisor and the supervisor's worker use this channel.
-if (!process.connected) {
+// Bun fork() re-enters this executable with the requested module path as the first argument.
+// That path is never a prompt: a role path started without an IPC channel must stop, not start the CLI.
+const role = [SUPERVISOR_ENTRY, WORKER_ENTRY].find((entry) => process.argv[2] === fileURLToPath(entry));
+if (!role) {
 	await run(process.argv.slice(2), main);
-} else if (process.argv[2] === fileURLToPath(SUPERVISOR_ENTRY)) {
-	process.argv.splice(2, 1);
-	await runSupervisor();
-} else if (process.argv[2] === fileURLToPath(WORKER_ENTRY)) {
-	process.argv.splice(2, 1);
-	await runWorker();
-} else {
-	console.error("Unknown pi-agent IPC entry.");
+} else if (!process.connected) {
+	console.error("This pi-agent process starts only from its parent process.");
 	process.exitCode = 1;
-	process.disconnect?.();
+} else {
+	process.argv.splice(2, 1);
+	await (role === SUPERVISOR_ENTRY ? runSupervisor() : runWorker());
 }
