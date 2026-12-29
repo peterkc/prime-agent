@@ -17,6 +17,7 @@ import { syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
 	CotalEndpoint,
@@ -2618,6 +2619,149 @@ process.disconnect();`,
 			await pending;
 			vi.useRealTimers();
 		}
+	});
+
+	describe("sends after a reconnect (#217)", () => {
+		const owner = {};
+
+		function captureEndpoint(name: string) {
+			const start = CotalEndpoint.prototype.start;
+			let endpoint: CotalEndpoint | undefined;
+			vi.spyOn(CotalEndpoint.prototype, "start").mockImplementation(function (this: CotalEndpoint) {
+				if (this.card.name === name) endpoint = this;
+				return start.call(this);
+			});
+			return () => {
+				if (!endpoint) throw new Error(`No endpoint for ${name}`);
+				return endpoint;
+			};
+		}
+
+		async function residentPair(deliver: () => Promise<void> = async () => {}) {
+			const mesh = createMesh("reconnect");
+			const captured = captureEndpoint("a");
+			await mesh.register(session("a"), owner, receiveNothing);
+			await mesh.register(session("b"), owner, deliver);
+			const sender = captured();
+			return {
+				sender,
+				publish: vi.spyOn(sender, "unicastAttributed"),
+				send: () => mesh.send("a", owner, "b", "hello", {}),
+			};
+		}
+
+		it("#217 sends once after a credential refresh reconnects the bound connection in place", async () => {
+			const delivered = Promise.withResolvers<void>();
+			const deliver = vi.fn(async () => delivered.resolve());
+			const { sender, publish, send } = await residentPair(deliver);
+			const events: string[] = [];
+			const returned = Promise.withResolvers<void>();
+			sender.on("connection", ({ connected }) => events.push(`connection ${connected}`));
+			sender.on("transport", ({ connected }) => {
+				events.push(`transport ${connected}`);
+				if (connected) returned.resolve();
+			});
+			await sender.refreshCredsRequestSafe();
+			await returned.promise;
+			await expect(send()).resolves.toMatchObject({ deliveryStatus: "stored" });
+			await delivered.promise;
+			expect(events).toEqual(["transport false", "transport true"]);
+			expect(publish).toHaveBeenCalledTimes(1);
+			expect(deliver).toHaveBeenCalledTimes(1);
+		});
+
+		it("#217 holds a waiting send until the lost bind returns, not just the transport", async () => {
+			const { sender, publish, send } = await residentPair();
+			sender.emit("connection", { connected: false });
+			const pending = send();
+			try {
+				sender.emit("transport", { connected: true });
+				await nextTurn();
+				expect(publish, "published before the bind").not.toHaveBeenCalled();
+				sender.emit("connection", { connected: true });
+				await expect(pending).resolves.toMatchObject({ deliveryStatus: "stored" });
+				expect(publish).toHaveBeenCalledTimes(1);
+			} finally {
+				sender.emit("connection", { connected: true });
+				await pending.catch(() => {});
+			}
+		});
+
+		it("#217 fails a waiting send as not stored when only the transport returns for 30 seconds", async () => {
+			const { sender, publish, send } = await residentPair();
+			publish.mockRejectedValue(new Error("fixture publish"));
+			const failed = vi.fn();
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+			sender.emit("connection", { connected: false });
+			const pending = send().catch(failed);
+			try {
+				sender.emit("transport", { connected: true });
+				await vi.advanceTimersByTimeAsync(29_999);
+				expect(publish, "published before the bind").not.toHaveBeenCalled();
+				expect(failed).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: "mesh_not_stored" }));
+				expect(publish).not.toHaveBeenCalled();
+			} finally {
+				await vi.advanceTimersByTimeAsync(30_000);
+				await pending;
+				vi.useRealTimers();
+			}
+		});
+
+		it("#217 sends a waiting message once when the dropped transport of a bound endpoint returns", async () => {
+			const { sender, publish, send } = await residentPair();
+			sender.emit("transport", { connected: false });
+			const pending = send();
+			try {
+				await nextTurn();
+				expect(publish).not.toHaveBeenCalled();
+				sender.emit("transport", { connected: true });
+				await nextTurn();
+				expect(publish, "still waiting after the transport returned").toHaveBeenCalledTimes(1);
+				await expect(pending).resolves.toMatchObject({ deliveryStatus: "stored" });
+			} finally {
+				sender.emit("connection", { connected: true });
+				await pending.catch(() => {});
+			}
+		});
+
+		it("#217 keeps a transport drop during start-up when the start-up ends", async () => {
+			const mesh = createMesh("startup-drop");
+			await mesh.register(session("b"), owner, async () => {});
+			const captured = captureEndpoint("a");
+			const blocked = Promise.withResolvers<void>();
+			const schedule = globalThis.setTimeout;
+			const lock = acquireSessionLease(join(meshRoot, "names"));
+			const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation((run, ms, ...args) => {
+				if (ms === 10) blocked.resolve();
+				return schedule(run, ms, ...args);
+			});
+			const registered = mesh.register(session("a"), owner, receiveNothing);
+			try {
+				expect(
+					await Promise.race([registered.then(() => "registered"), blocked.promise.then(() => "blocked")]),
+				).toBe("blocked");
+				captured().emit("transport", { connected: false });
+			} finally {
+				lock.release();
+				timer.mockRestore();
+				await registered;
+			}
+			const sender = captured();
+			const publish = vi.spyOn(sender, "unicastAttributed");
+			const pending = mesh.send("a", owner, "b", "hello", {});
+			try {
+				await nextTurn();
+				expect(publish, "publish tried while the transport is down").not.toHaveBeenCalled();
+				sender.emit("transport", { connected: true });
+				await expect(pending).resolves.toMatchObject({ deliveryStatus: "stored" });
+				expect(publish).toHaveBeenCalledTimes(1);
+			} finally {
+				sender.emit("connection", { connected: true });
+				await pending.catch(() => {});
+			}
+		});
 	});
 
 	it("aborts a parked enrollment before removing only the deleted child's inbox", async () => {

@@ -300,11 +300,14 @@ export class CotalMesh {
 			row.endpoint = endpoint;
 			endpoint.on("error", (error: unknown) => console.error(meshError(error)));
 			endpoint.on("warning", (error: unknown) => console.error(meshError(error)));
+			let bound = false;
 			endpoint.on("connection", ({ connected }) => {
+				bound = connected;
 				row.connected = connected;
 			});
+			// An in-place reconnect reports only the transport; it keeps the bind.
 			endpoint.on("transport", ({ connected }) => {
-				if (!connected) row.connected = false;
+				row.connected = connected && bound;
 			});
 			endpoint.on("message", (message: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
 				if (meta.kind === "dm" && delivery.durable) void this.receive(row, header, message, delivery);
@@ -312,7 +315,6 @@ export class CotalMesh {
 			await endpoint.start();
 			row.abort.signal.throwIfAborted();
 			await this.publishName(row, endpoint, header);
-			row.connected = true;
 			row.failure = undefined;
 		} catch (error) {
 			await this.stop(row);
@@ -785,11 +787,9 @@ async function within<T>(promise: Promise<T>, deadline: number): Promise<T> {
 
 async function untilConnected(row: Resident, endpoint: CotalEndpoint, deadline: number) {
 	const ready = Promise.withResolvers<void>();
-	function changed({ connected }: { connected: boolean }) {
-		if (connected) {
-			row.connected = true;
-			ready.resolve();
-		}
+	// The endpoint's own listeners registered first, so row.connected is already current.
+	function changed() {
+		if (row.connected) ready.resolve();
 	}
 	function closed() {
 		ready.reject(new Error("Mesh endpoint closed"));
