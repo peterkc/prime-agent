@@ -27,9 +27,12 @@ import {
 	dmStream,
 	type MessageMeta,
 	mintCreds,
+	mintLifecycleUid,
+	mkSecretDir,
 	newIdentity,
 	type SpaceAuth,
 	standaloneConnectOpts,
+	writeSecretFileCreateOnly,
 } from "@cotal-ai/core";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import * as compat from "@earendil-works/pi-ai/compat";
@@ -46,7 +49,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CotalMesh, type MeshSession, selectMessageTransport, withMeshName } from "../../src/daemon/cotal.ts";
-import { assertMeshNameAvailable, readSessionHeader } from "../../src/daemon/cotal-names.ts";
+import { assertMeshNameAvailable, directoryPath, readSessionHeader, recordPath } from "../../src/daemon/cotal-names.ts";
 import { DaemonInput } from "../../src/daemon/input.ts";
 import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
@@ -303,6 +306,83 @@ it("refuses owned deletion on native-only transport without closing the session"
 	expect(readFileSync(live.sessionPath, "utf8")).toBe(before);
 	expect(await request({ type: "list" })).toMatchObject({
 		sessions: [{ activeSessionId: live.activeSessionId, workerPid: live.workerPid }],
+	});
+});
+
+// Seed the on-disk records written by enrollment and name publication, without contacting a broker.
+function seedMeshNameClaim({ path, endpoint }: MeshSession, socket: string) {
+	const sessionId = endpoint.sessionId;
+	const identity = newIdentity();
+	mkSecretDir(join(meshRoot, "enrollments"));
+	mkSecretDir(join(meshRoot, "directory"));
+	writeSecretFileCreateOnly(
+		recordPath(meshRoot, sessionId),
+		`${JSON.stringify({ sessionId, sessionFile: path, identity, lifecycleUid: mintLifecycleUid(), allowSubscribe: [] })}\n`,
+	);
+	storage.writeAtomic(
+		directoryPath(meshRoot, sessionId),
+		JSON.stringify({
+			sessionId,
+			name: endpoint.sessionName ?? sessionId,
+			principal: `local.${identity.id}`,
+			homeSocket: join(root, `${socket}.sock`),
+			idOnly: false,
+		}),
+	);
+}
+
+describe("configured mesh without a broker", () => {
+	beforeEach(async () => {
+		configure(await createSpaceAuth("prime"), `nats://127.0.0.1:${await reserveLoopback()}`);
+	});
+
+	it("rejects a transcript header without a newline in the first 64 KiB", async () => {
+		const hosted = session("long-header");
+		const { path } = hosted;
+		const header = readFileSync(path, "utf8").split("\n")[0]!;
+		writeFileSync(path, `${header.padEnd(64 * 1024 - 1)}\n`);
+		expect(readSessionHeader(path, "long-header")).toMatchObject({ sessionId: "long-header" });
+		writeFileSync(path, `${header.padEnd(64 * 1024)}\n`);
+		expect(() => readSessionHeader(path, "long-header")).toThrow("Enrollment transcript identity mismatch");
+		const mesh = createMesh("long-header");
+		await mesh.register(hosted, {}, receiveNothing);
+		expect(mesh.reason).toBe("Enrollment transcript identity mismatch");
+		expect(existsSync(recordPath(meshRoot, "long-header"))).toBe(false);
+	});
+
+	it("refuses to enroll a session if its transcript header has a different ID", async () => {
+		const mesh = createMesh("mismatched-header");
+		const wrong = session("wrong");
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		await mesh.register({ ...wrong, endpoint: { ...wrong.endpoint, sessionId: "claimed" } }, {}, receiveNothing);
+		expect(mesh.reason).toBe("Enrollment transcript identity mismatch");
+		expect(error).toHaveBeenCalledWith("Mesh session claimed: Enrollment transcript identity mismatch");
+		expect(existsSync(join(meshRoot, "enrollments", "claimed.json"))).toBe(false);
+	});
+
+	it.each([
+		["root", 0, true],
+		["child", 1, false],
+	])("scopes the name of a plain fork of a %s by the depth it keeps", (_kind, depth, refused) => {
+		seedMeshNameClaim(session("holder", "shared", join(root, "other-parent.jsonl")), "plain-fork-names");
+		const source = session("source", "source", depth ? join(root, "parent.jsonl") : undefined);
+		const fork = SessionManager.forkFrom(source.path, root, root, { id: "forked" }).getSessionFile()!;
+		const claim = () => assertMeshNameAvailable(meshRoot, readSessionHeader(fork, "forked"), "Shared");
+		if (refused) expect(claim).toThrow("already used");
+		else expect(claim).not.toThrow();
+	});
+
+	it("rejects root and same-parent name conflicts but permits different parents", () => {
+		const one = session("one", "Shared", join(root, "p1.jsonl"));
+		seedMeshNameClaim(one, "names");
+		const writes = vi.fn();
+		expect(() => withMeshName(meshRoot, { sessionId: "root", depth: 0 }, "shared", writes)).toThrow("already used");
+		expect(() =>
+			withMeshName(meshRoot, { sessionId: "child", depth: 1, parent: join(root, "p1.jsonl") }, "SHARED", writes),
+		).toThrow("already used");
+		withMeshName(meshRoot, { sessionId: "child", depth: 1, parent: join(root, "p2.jsonl") }, "shared", writes);
+		expect(writes).toHaveBeenCalledTimes(1);
+		expect(readFileSync(one.path, "utf8")).toContain('"name":"Shared"');
 	});
 });
 
@@ -2816,25 +2896,6 @@ process.disconnect();`,
 		},
 	);
 
-	it("rejects a transcript header without a newline in the first 64 KiB", () => {
-		const { path } = session("long-header");
-		const header = readFileSync(path, "utf8").split("\n")[0]!;
-		writeFileSync(path, `${header.padEnd(64 * 1024 - 1)}\n`);
-		expect(readSessionHeader(path, "long-header")).toMatchObject({ sessionId: "long-header" });
-		writeFileSync(path, `${header.padEnd(64 * 1024)}\n`);
-		expect(() => readSessionHeader(path, "long-header")).toThrow("Enrollment transcript identity mismatch");
-	});
-
-	it("refuses to enroll a session if its transcript header has a different ID", async () => {
-		const mesh = createMesh("mismatched-header");
-		const wrong = session("wrong");
-		const error = vi.spyOn(console, "error").mockImplementation(() => {});
-		await mesh.register({ ...wrong, endpoint: { ...wrong.endpoint, sessionId: "claimed" } }, {}, receiveNothing);
-		expect(mesh.reason).toBe("Enrollment transcript identity mismatch");
-		expect(error).toHaveBeenCalledWith("Mesh session claimed: Enrollment transcript identity mismatch");
-		expect(existsSync(join(meshRoot, "enrollments", "claimed.json"))).toBe(false);
-	});
-
 	it("uses a worker's renamed session on its next Cotal message", async () => {
 		vi.stubEnv(ENV_AGENT_DIR, root);
 		vi.stubEnv("PI_AGENT_HOME", root);
@@ -3423,19 +3484,6 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 		);
 	});
 
-	it.each([
-		["root", 0, true],
-		["child", 1, false],
-	])("scopes the name of a plain fork of a %s by the depth it keeps", async (_kind, depth, refused) => {
-		const mesh = createMesh("plain-fork-names");
-		await mesh.register(session("holder", "shared", join(root, "other-parent.jsonl")), {}, receiveNothing);
-		const source = session("source", "source", depth ? join(root, "parent.jsonl") : undefined);
-		const fork = SessionManager.forkFrom(source.path, root, root, { id: "forked" }).getSessionFile()!;
-		const claim = () => assertMeshNameAvailable(meshRoot, readSessionHeader(fork, "forked"), "Shared");
-		if (refused) expect(claim).toThrow("already used");
-		else expect(claim).not.toThrow();
-	});
-
 	it("retains the failure for an untrusted signer and does not retry enrollment on a send", async () => {
 		configure(await createSpaceAuth("prime"), server);
 		const mesh = createMesh("bad-auth");
@@ -3460,20 +3508,6 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 		await receiver.register(session("b"), {}, async () => delivered.resolve());
 		await expect(mesh.send("a", owner, "b", "stored", {})).resolves.toMatchObject({ deliveryStatus: "stored" });
 		await delivered.promise;
-	});
-
-	it("rejects root and same-parent name conflicts but permits different parents", async () => {
-		const mesh = createMesh("names");
-		const one = session("one", "Shared", join(root, "p1.jsonl"));
-		await mesh.register(one, {}, receiveNothing);
-		const writes = vi.fn();
-		expect(() => withMeshName(meshRoot, { sessionId: "root", depth: 0 }, "shared", writes)).toThrow("already used");
-		expect(() =>
-			withMeshName(meshRoot, { sessionId: "child", depth: 1, parent: join(root, "p1.jsonl") }, "SHARED", writes),
-		).toThrow("already used");
-		withMeshName(meshRoot, { sessionId: "child", depth: 1, parent: join(root, "p2.jsonl") }, "shared", writes);
-		expect(writes).toHaveBeenCalledTimes(1);
-		expect(readFileSync(one.path, "utf8")).toContain('"name":"Shared"');
 	});
 });
 
