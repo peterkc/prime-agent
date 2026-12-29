@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
 import { registerOAuthProvider, unregisterOAuthProvider } from "@earendil-works/pi-ai/oauth";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../src/core/agent-session-config.js";
 import {
@@ -51,6 +51,7 @@ import type {
 	SessionStartEvent,
 } from "../../src/index.js";
 import { createDefaultRuntimeFactory } from "../../src/main.js";
+import { deserializeDaemonError, serializeDaemonError } from "../../src/modes/daemon/daemon-errors.js";
 import { assistantMsg, createTestResourceLoader, userMsg } from "../utilities.js";
 import { conversationMessages, createHarness, getMessageText, type Harness } from "./harness.js";
 
@@ -1539,16 +1540,28 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(firstText(runtime)).toBe("saved");
 		});
 
-		it("refuses an input without a session header before the switch starts", async () => {
+		it.each([
+			["no session header", () => '{"type":"message","id":"a"}\n{"type":"message","id":"b"}\n', "damaged.jsonl"],
+			[
+				"a header that cannot be opened",
+				(valid: string) => {
+					const [header, ...rest] = valid.split("\n");
+					return [JSON.stringify({ ...JSON.parse(header), parentSession: 5, rlmDepth: undefined }), ...rest].join(
+						"\n",
+					);
+				},
+				"must be of type string",
+			],
+		])("refuses an input with %s before the switch starts", async (_, damage, message) => {
 			const switches = vi.fn();
-			const { runtime, tempDir, sessions } = await importFixture(switches);
+			const { runtime, tempDir, sessions, incoming } = await importFixture(switches);
 			const files = readdirSync(sessions);
 			const damaged = join(tempDir, "damaged.jsonl");
-			writeFileSync(damaged, '{"type":"message","id":"a"}\n{"type":"message","id":"b"}\n');
+			writeFileSync(damaged, damage(readFileSync(incoming, "utf8")));
 			const before = readFileSync(damaged, "utf8");
 			const current = runtime.session;
 
-			await expect(runtime.importFromJsonl(damaged)).rejects.toThrow("damaged.jsonl");
+			await expect(runtime.importFromJsonl(damaged)).rejects.toThrow(message);
 
 			// Nothing runs between this check and the first write, so a call here would mean that a copy can appear.
 			expect(switches).not.toHaveBeenCalled();
@@ -1597,16 +1610,32 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(runtime.session).toBe(current);
 		});
 
-		it.each(["works", "fails"])("cancels the mesh barrier after a late refusal: restart %s", async (restart) => {
-			const { runtime, incoming } = await importFixture((folder) =>
-				writeFileSync(join(folder, "same.jsonl"), "someone else"),
-			);
+		it.each([
+			["name taken", "works"],
+			["name taken", "fails"],
+			["input gone", "fails"],
+		])("cancels the mesh barrier after a late refusal: %s, restart %s", async (reason, restart) => {
+			let source = "";
+			const { runtime, incoming } = await importFixture((folder) => {
+				if (reason === "input gone") rmSync(source);
+				else writeFileSync(join(folder, "same.jsonl"), "someone else");
+			});
+			source = incoming;
 			const finish = vi.fn(async () => {
 				if (restart === "fails") throw new Error("restart failed");
 			});
 			runtime.setReplacementBarrier(async () => ({ finish }));
 
-			const error = await runtime.importFromJsonl(incoming).catch((reason: unknown) => reason);
+			const thrown = await runtime.importFromJsonl(incoming).catch((failure: unknown) => failure as Error);
+			if (!(thrown instanceof Error)) throw new Error("The import was not refused");
+			// The window sees the error after its way through the daemon response.
+			const error = deserializeDaemonError({
+				type: "response",
+				command: "import_jsonl",
+				success: false,
+				error: thrown.message,
+				errorInfo: serializeDaemonError(thrown),
+			});
 
 			expect(error).toBeInstanceOf(SessionImportRefusedError);
 			expect(finish.mock.calls).toEqual([["cancelled"]]);
@@ -1615,16 +1644,43 @@ describe("AgentSessionRuntime characterization", () => {
 			else expect(error).not.toHaveProperty("message", expect.stringContaining(warning));
 		});
 
-		it("refuses a broken link that holds the file name and keeps message delivery", async () => {
+		it("refuses a broken link that holds the file name and creates nothing at its target", async () => {
+			vi.stubEnv(SESSION_LEASES_ENABLED_ENV, "1");
+			vi.stubEnv(SESSION_LEASE_OWNER_ID_ENV, "import");
 			const { runtime, tempDir, sessions, incoming } = await importFixture();
 			const missing = join(tempDir, "missing");
-			symlinkSync(missing, join(sessions, "same.jsonl"), "junction");
+			symlinkSync(join(missing, "same.jsonl"), join(sessions, "same.jsonl"), "junction");
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(existsSync(missing)).toBe(false);
+		});
+
+		it("refuses the name of the current session before its first write", async () => {
+			const { runtime, tempDir } = await createRuntimeForTest(() => {});
+			const reserved = runtime.session.sessionFile!;
+			const incoming = savedSession(tempDir, join(tempDir, "incoming"), "incoming", basename(reserved));
+			expect(existsSync(reserved)).toBe(false);
+
+			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
+
+			expect(existsSync(reserved)).toBe(false);
+		});
+
+		it("keeps a file that appears right before the copy and keeps message delivery", async () => {
+			const { runtime, sessions, incoming } = await importFixture();
+			const target = join(sessions, "same.jsonl");
+			const evidence = vi
+				.spyOn(SessionManager, "assertImportEvidence")
+				.mockImplementationOnce(() => {})
+				.mockImplementationOnce(() => writeFileSync(target, "someone else"));
+			onTestFinished(() => evidence.mockRestore());
 			const finish = vi.fn(async () => {});
 			runtime.setReplacementBarrier(async () => ({ finish }));
 
 			await expect(runtime.importFromJsonl(incoming)).rejects.toBeInstanceOf(SessionImportRefusedError);
 
-			expect(existsSync(missing)).toBe(false);
+			expect(readFileSync(target, "utf8")).toBe("someone else");
 			expect(finish.mock.calls).toEqual([["cancelled"]]);
 		});
 

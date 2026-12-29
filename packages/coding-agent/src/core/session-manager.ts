@@ -3912,8 +3912,14 @@ export class SessionManager {
 	/** Refuses what open() would refuse and returns the saved working directory. Writes nothing. */
 	static readImportCwd(path: string): string | undefined {
 		const entries = repairJsonlDamage(path, { write: false }) ?? loadEntriesFromFile(path);
-		if (entries.length === 0) assertNothingToLose(path);
-		return (entries[0] as SessionHeader | undefined)?.cwd;
+		if (entries.length === 0) {
+			assertNothingToLose(path);
+			return undefined;
+		}
+		const { cwd } = entries[0] as SessionHeader;
+		// Load the entries as open() does: a valid first line does not mean that the rest can be opened.
+		new SessionManager(cwd, dirname(path), path, false, entries);
+		return cwd;
 	}
 
 	static assertImportEvidence(sourcePath: string, destinationPath: string): void {

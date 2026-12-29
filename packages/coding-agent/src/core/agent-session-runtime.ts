@@ -1,4 +1,4 @@
-import { constants, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "./agent-session.js";
@@ -115,8 +115,8 @@ function isSameFile(left: string, right: string): boolean {
 
 function importTargetExists(inputPath: string, destinationPath: string): SessionImportRefusedError {
 	return new SessionImportRefusedError(
-		`Cannot import ${inputPath}: the session folder already has a file with this name: ${destinationPath}. ` +
-			"Resume that session instead, or rename the file and import it again.",
+		`Cannot import ${inputPath}: the session folder already uses this file name: ${destinationPath}. ` +
+			"Rename the file and import it again, or resume the session that has this name.",
 	);
 }
 
@@ -762,7 +762,12 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	private checkImport(inputPath: string, destinationPath: string, cwdOverride: string | undefined): boolean {
 		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
 		const copy = !isSameFile(inputPath, destinationPath);
-		if (copy && existsSync(destinationPath)) throw importTargetExists(inputPath, destinationPath);
+		// A broken link also holds the name, and so does the current session before its first write.
+		const current = this.session.sessionFile;
+		const taken =
+			lstatSync(destinationPath, { throwIfNoEntry: false }) !== undefined ||
+			(current !== undefined && resolve(current) === resolve(destinationPath));
+		if (copy && taken) throw importTargetExists(inputPath, destinationPath);
 		const savedCwd = SessionManager.readImportCwd(inputPath);
 		SessionManager.assertImportEvidence(inputPath, destinationPath);
 		const source = { getCwd: () => cwdOverride ?? savedCwd ?? "", getSessionFile: () => inputPath };
@@ -839,8 +844,12 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			} catch (finishError) {
 				if (!(error instanceof Error))
 					throw new AggregateError([error, finishError], "Session replacement failed", { cause: error });
-				if (error instanceof SessionImportRefusedError)
-					error.message += " This session may not receive agent messages now. Reopen it to restore delivery.";
+				// A missing-file error carries only its path to the window, so it cannot carry this warning.
+				if (error instanceof SessionImportRefusedError || error instanceof SessionImportFileNotFoundError)
+					throw new SessionImportRefusedError(
+						`${error.message} (This session may not receive agent messages now. Reopen it to restore delivery.)`,
+						{ cause: new AggregateError([error, finishError], "Import refused and mesh endpoint not restored") },
+					);
 				error.cause =
 					error.cause === undefined
 						? finishError

@@ -3630,8 +3630,9 @@ describe("mesh supervisor compatibility", () => {
 					pi.on("session_before_switch", async () => {
 						const path = join(root, "hold-before-copy");
 						if (existsSync(path)) {
+							const released = new Promise(resolve => { const w = watch(root, () => { if (!existsSync(path)) { w.close(); resolve(); } }); });
 							writeFileSync(join(root, "before-copy-held"), "held");
-							await new Promise(resolve => { const w = watch(root, () => { if (!existsSync(path)) { w.close(); resolve(); } }); });
+							await released;
 						}
 						return existsSync(join(root, "cancel-before-copy")) ? { cancel: true } : undefined;
 					});
