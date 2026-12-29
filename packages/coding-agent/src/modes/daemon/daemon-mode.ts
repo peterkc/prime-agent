@@ -3610,6 +3610,8 @@ export class AgentDaemon {
 		let stateRef: ActiveSessionState | undefined;
 		let runtime: AgentSessionRuntime | undefined;
 		let sessionLease: SessionLease | undefined;
+		// A stronger reason would cancel the child's heartbeats and archive it.
+		const closeReason = (reason: "replaced" | "completed") => (this.shuttingDown ? "shutdown" : reason);
 		try {
 			sessionLease = acquireSessionLease(
 				entry.sessionFile,
@@ -3715,7 +3717,7 @@ export class AgentDaemon {
 					? parent.registerRlmChildSession(entry.childId, runtime.session)
 					: parent.registerRlmChildSession(entry.childId, runtime.session, undefined, "error");
 			if (!registered) {
-				await this.closeSession(state, "replaced");
+				await this.closeSession(state, closeReason("replaced"));
 				throw new RuntimeOpenCancelledError();
 			}
 			if (
@@ -3724,7 +3726,7 @@ export class AgentDaemon {
 			) {
 				const unsubscribeChild = parentState.runtime.session.releaseRlmChildSession(entry.childId, runtime.session);
 				try {
-					await this.closeSession(state, "replaced");
+					await this.closeSession(state, closeReason("replaced"));
 				} finally {
 					if (unsubscribeChild) {
 						unsubscribeChild();
@@ -3735,9 +3737,15 @@ export class AgentDaemon {
 			return state;
 		} catch (error) {
 			if (stateRef && this.sessions.get(stateRef.activeSessionId) === stateRef) {
-				await this.closeSession(stateRef, "completed", true, true, undefined, undefined, "other").catch(
-					() => undefined,
-				);
+				await this.closeSession(
+					stateRef,
+					closeReason("completed"),
+					true,
+					true,
+					undefined,
+					undefined,
+					"other",
+				).catch(() => undefined);
 			} else {
 				await runtime?.dispose().catch(() => undefined);
 			}

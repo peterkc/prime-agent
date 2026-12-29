@@ -3964,6 +3964,7 @@ function makePersistedRlmDaemonFixture(
 			hasRunningRlmChildren: () => false,
 			getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
 			sessionActions: { queuedCount: 0, steering: [], followUps: [] },
+			removeQueuedFollowUp: () => false,
 			acceptAgentMessagePrompt,
 		});
 		return {
@@ -11013,6 +11014,39 @@ describe("mesh worker persistence", () => {
 			},
 		);
 
+		/** A due heartbeat of a closed session, and a daemon that opens sessions without a model. */
+		async function closedJobFixture(
+			owner: "parent" | "child",
+			options: Parameters<typeof makePersistedRlmDaemonFixture>[1] = {},
+		) {
+			const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-jobs-shutdown-"));
+			const fixture = makePersistedRlmDaemonFixture(tempDir, options);
+			const daemon = fixture.daemon as unknown as JobsDaemon & {
+				shuttingDown: boolean;
+				createRuntime(...args: unknown[]): Promise<ActiveSessionState>;
+				findPassiveRlmSubagent(...args: unknown[]): Promise<unknown>;
+			};
+			const sessionFile = owner === "child" ? fixture.childSessionFile : fixture.parentSessionFile;
+			const sessionId = SessionManager.open(sessionFile).getSessionId();
+			daemon.cronStore.registerSessionArtifact(sessionId, getSessionArtifactPathForFile(sessionFile, sessionId));
+			const job = await daemon.cronStore.createRlmHeartbeat({
+				activeSessionId: "closed",
+				sessionId,
+				sessionFile,
+				cwd: tempDir,
+				...(owner === "child" ? { runtimeKind: "subagent" as const } : {}),
+				scheduleText: "every 1m",
+				prompt: "claimed heartbeat",
+				now: new Date(Date.now() - 90_000),
+			});
+			const close = async () => {
+				daemon.cronScheduler.stop();
+				await waitForCronJobsStateLocks();
+				rmSync(tempDir, { recursive: true, force: true });
+			};
+			return { fixture, daemon, job, sessionFile, close };
+		}
+
 		it.each([
 			["parent", "before the run starts"],
 			["parent", "while the lookup opens it"],
@@ -11022,30 +11056,8 @@ describe("mesh worker persistence", () => {
 		] as const)(
 			"opens no session for a claimed job once shutdown started (job of a closed %s, shutdown %s)",
 			async (owner, when) => {
-				const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-jobs-shutdown-"));
-				const fixture = makePersistedRlmDaemonFixture(tempDir);
-				const daemon = fixture.daemon as unknown as JobsDaemon & {
-					shuttingDown: boolean;
-					createRuntime(...args: unknown[]): Promise<ActiveSessionState>;
-					findPassiveRlmSubagent(...args: unknown[]): Promise<unknown>;
-				};
+				const { fixture, daemon, job, close } = await closedJobFixture(owner);
 				try {
-					const sessionFile = owner === "child" ? fixture.childSessionFile : fixture.parentSessionFile;
-					const sessionId = SessionManager.open(sessionFile).getSessionId();
-					daemon.cronStore.registerSessionArtifact(
-						sessionId,
-						getSessionArtifactPathForFile(sessionFile, sessionId),
-					);
-					const job = await daemon.cronStore.createRlmHeartbeat({
-						activeSessionId: "closed",
-						sessionId,
-						sessionFile,
-						cwd: tempDir,
-						...(owner === "child" ? { runtimeKind: "subagent" as const } : {}),
-						scheduleText: "every 1m",
-						prompt: "claimed heartbeat",
-						now: new Date(Date.now() - 90_000),
-					});
 					const promptHeartbeat = vi.fn(async () => {});
 					const getSession = daemon.getOrCreateCronJobSession.bind(daemon);
 					const lookup = vi.spyOn(daemon, "getOrCreateCronJobSession").mockImplementation(async (...args) => {
@@ -11090,9 +11102,62 @@ describe("mesh worker persistence", () => {
 					expect(lookup).toHaveBeenCalledTimes(when === "before the run starts" ? 0 : 1);
 					expect(fixture.createRuntime).toHaveBeenCalledTimes(when.startsWith("after") ? 1 : 0);
 				} finally {
-					daemon.cronScheduler.stop();
-					await waitForCronJobsStateLocks();
-					rmSync(tempDir, { recursive: true, force: true });
+					await close();
+				}
+			},
+		);
+
+		it.each([
+			["the closed parent refuses it", true],
+			["its parent closed", true],
+			["its registration fails", true],
+			["the closed parent refuses it", false],
+			["its parent closed", false],
+			["its registration fails", false],
+		] as const)(
+			"closes a child whose restore for a claimed heartbeat ends because %s (shutdown: %s)",
+			async (cause, shutdown) => {
+				const creating = createDeferred<void>();
+				const created = createDeferred<void>();
+				const { fixture, daemon, job, sessionFile, close } = await closedJobFixture("child", {
+					childRuntimeStarted: () => creating.resolve(),
+					childRuntimeGate: created.promise,
+				});
+				try {
+					const run = daemon.cronScheduler.runDue();
+					await creating.promise;
+					if (shutdown) daemon.shuttingDown = true;
+					const register = vi.spyOn(fixture.runtimeSessions[0]!, "registerRlmChildSession");
+					if (cause === "the closed parent refuses it") register.mockReturnValue(false);
+					if (cause === "its registration fails") {
+						register.mockImplementation(() => {
+							throw new Error("registration failed");
+						});
+					}
+					// Shutdown closes the parent while the child's runtime is still being created.
+					if (cause !== "its registration fails") {
+						for (const state of [...daemon.sessions.values()]) await daemon.closeSession(state, "shutdown");
+					}
+					created.resolve();
+					await run;
+
+					expect(register).toHaveBeenCalledOnce();
+					expect([...daemon.sessions.values()].some((state) => state.runtime.metadata.kind === "subagent")).toBe(
+						false,
+					);
+					const archived = (await readSessionInfo(sessionFile))?.state?.status === "archived";
+					const saved = daemon.cronStore.list()[0]!;
+					if (shutdown) {
+						expect(saved).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+						expect(saved.lastError).toBeUndefined();
+						expect(archived).toBe(false);
+					} else {
+						expect(saved.status).toBe("cancelled");
+						expect(archived).toBe(true);
+					}
+				} finally {
+					created.resolve();
+					await close();
 				}
 			},
 		);
