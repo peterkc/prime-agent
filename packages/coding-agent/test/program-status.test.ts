@@ -240,21 +240,31 @@ describe("run status of a real session", () => {
 	});
 
 	test.each([
-		["the first retry", 1, 0],
-		["a later retry", 2, 1],
-	])(
-		"reports an error when an agent_end listener turns off %s (peterkc/prime-agent#278)",
-		async (_name, end, attempt) => {
-			const { harness, session, current, run } = await realRun({ settings: retry() });
+		["turns off the first retry", 1, "", { attempt: 0, cancelled: undefined }, "error"],
+		[
+			"turns off the first retry, then stops in its end",
+			1,
+			"retry end",
+			{ attempt: 0, cancelled: undefined },
+			"error",
+		],
+		["turns off a later retry and stops", 2, "agent end", { attempt: 1, cancelled: true }, "idle"],
+	] as const)(
+		"ends a retry once when a listener %s (peterkc/prime-agent#278)",
+		async (_name, end, stop, sent, state) => {
+			const { harness, session, current, on, run } = await realRun({ settings: retry() });
 			let ends = 0;
 			session.subscribe((event) => {
-				if (event.type === "agent_end" && ++ends === end) session.setAutoRetryEnabled(false);
+				if (event.type !== "agent_end" || ++ends !== end) return;
+				session.setAutoRetryEnabled(false);
+				if (stop === "agent end") session.requestAbort({ userStop: true });
 			});
+			if (stop === "retry end") on("auto_retry_end", () => session.requestAbort({ userStop: true }));
 			await run([failed(), failed(), ok()]);
-			expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("retrying");
-			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: false, attempt }]);
-			expect(current.reports()).toEqual(["working", "error"]);
-			expect(current.notified()).toEqual(["error"]);
+			expect(harness.eventsOfType("agent_end").map((event) => event.outcome)).toEqual(Array(end).fill("retrying"));
+			const retryEnds = harness.eventsOfType("auto_retry_end");
+			expect(retryEnds.map(({ attempt, cancelled }) => ({ attempt, cancelled }))).toEqual([sent]);
+			expect(current.reports()).toEqual(["working", state]);
 		},
 	);
 
@@ -411,32 +421,58 @@ describe("run status of a real session", () => {
 });
 
 describe("run status when the connection closes", () => {
-	test.each([
-		["an announced retry", { outcome: "retrying", messages: [assistant("error", "overloaded")] }, "error", "lost"],
-		["a finished run", { messages: [assistant("stop")] }, "done", undefined],
-	])(
-		"settles only a window that still shows working: %s (peterkc/prime-agent#278)",
-		async (_name, end, state, msg) => {
-			const { mode, reports, write } = fakeMode();
-			let deliver!: (event: object) => Promise<void>;
-			mode.agentConnection = {
+	const waiting = { outcome: "retrying", messages: [assistant("error", "overloaded")] };
+
+	/** A window that gets its events through the real subscription, as from a connection. */
+	function connectedMode(fields: object = {}) {
+		const fake = fakeMode();
+		let deliver!: (event: object) => Promise<void>;
+		Object.assign(fake.mode, {
+			isShuttingDown: false,
+			isReturningToAgentsView: false,
+			sessionEventQueue: Promise.resolve(),
+			sessionEventGeneration: 0,
+			agentConnection: {
 				subscribe: (listener: typeof deliver) => {
 					deliver = listener;
 				},
-			};
-			mode.sessionEventQueue = Promise.resolve();
-			mode.sessionEventGeneration = 0;
-			proto.subscribeToAgent.call(mode);
+			},
+			...fields,
+		});
+		proto.subscribeToAgent.call(fake.mode);
+		return { ...fake, deliver };
+	}
+	const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+	test.each([
+		["an announced retry", {}, waiting, ["working", "error"]],
+		["a finished run", {}, { messages: [assistant("stop")] }, ["working", "done"]],
+		["a quit", { isShuttingDown: true }, waiting, ["working"]],
+		["a return to the agents view", { isReturningToAgentsView: true }, waiting, ["working"]],
+	])(
+		"settles only an open window that shows working: %s (peterkc/prime-agent#278)",
+		async (_name, exit, end, states) => {
+			const { reports, write, deliver } = connectedMode(exit);
 			// Closed arrives while the run's events are still being handled.
-			const handled = [{ type: "agent_start" }, { type: "agent_end", ...end }].map((event) =>
-				deliver({ type: "session_event", event }),
-			);
-			await Promise.all([...handled, deliver({ type: "closed", error: "lost" })]);
-			await mode.sessionEventQueue;
-			expect(reports()).toEqual(["working", state]);
-			expect(decode(parse(write.mock.calls.at(-1)![0]).msg)).toBe(msg ?? "");
+			void deliver({ type: "session_event", event: { type: "agent_start" } });
+			void deliver({ type: "session_event", event: { type: "agent_end", ...end } });
+			void deliver({ type: "closed", error: "lost" });
+			await turn();
+			expect(reports()).toEqual(states);
+			if (states.includes("error")) expect(decode(parse(write.mock.calls.at(-1)![0]).msg)).toBe("lost");
 		},
 	);
+
+	test("waits for an initial render that still shows a run (peterkc/prime-agent#278)", async () => {
+		const { mode, reports, deliver } = connectedMode();
+		const rendered = createDeferred();
+		mode.initialRenderPromise = rendered.promise.then(() => mode.syncRunStatus({ isStreaming: true }));
+		void deliver({ type: "closed", error: "lost" });
+		await turn();
+		rendered.resolve();
+		await turn();
+		expect(reports()).toEqual(["working", "error"]);
+	});
 });
 
 /** Runs InteractiveMode's own status code on a stand-in; members a test does not set do nothing. */

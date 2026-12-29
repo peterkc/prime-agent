@@ -6140,8 +6140,10 @@ export class InteractiveMode {
 				} else if (event.type === "closed") {
 					const msg = event.error ?? "Agent connection closed";
 					this.showError(msg);
-					// Behind the events already received: no later one can settle a run that still shows working.
-					void this.sessionEventQueue.then(() => {
+					// Behind the events and the render already received: nothing later can settle a run that shows working.
+					void this.sessionEventQueue.then(async () => {
+						await this.initialRenderPromise?.catch(() => undefined);
+						if (this.isShuttingDown || this.isReturningToAgentsView) return;
 						if (this.runStatus.state === "working") this.setRunStatus({ state: "error", msg });
 					});
 				}

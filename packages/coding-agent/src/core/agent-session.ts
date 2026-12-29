@@ -5417,6 +5417,7 @@ export class AgentSession {
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
 		const retrying = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
+		const startsRetries = retrying && this._retryAttempt === 0;
 		if (event.type === "agent_end") {
 			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : aborted ? { outcome: "cancelled" } : {}) });
 		} else {
@@ -5513,19 +5514,30 @@ export class AgentSession {
 				let didRetry: boolean;
 				try {
 					didRetry = await this._handleRetryableError(msg, {
-						announced: retrying,
+						startsRetries,
 						markAuthStaleOnFailure: retryConcreteAuthFailure,
 						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
 					});
 				} catch (error) {
 					// agent_end announced a retry, so clients wait for its end.
 					if (this._retryPromise) {
-						const finalError = this._asError(error).message;
-						this._emit({ type: "auto_retry_end", success: false, attempt: this._retryAttempt, finalError });
+						const attempt = this._retryAttempt;
 						this._retryAttempt = 0;
 						this._providerWait = undefined;
 						this._retryAuthFailureSources = [];
-						this._resolveRetry();
+						let restoredModel: string | undefined;
+						try {
+							restoredModel = this._restorePrimaryModelAfterBackup();
+						} finally {
+							this._emit({
+								type: "auto_retry_end",
+								success: false,
+								attempt,
+								finalError: this._asError(error).message,
+								...(restoredModel ? { restoredModel } : {}),
+							});
+							this._resolveRetry();
+						}
 					}
 					throw error;
 				}
@@ -15878,7 +15890,7 @@ export class AgentSession {
 	private async _handleRetryableError(
 		message: AssistantMessage,
 		options?: {
-			announced?: boolean;
+			startsRetries?: boolean;
 			markAuthStaleOnFailure?: boolean;
 			authSourceTokens?: readonly AuthSourceToken[];
 		},
@@ -15886,18 +15898,10 @@ export class AgentSession {
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled) {
 			this._markProviderAuthStaleForRetryFailure(message, options);
-			if (options?.announced) {
-				// An agent_end listener turned retries off, but clients already wait for this retry's end.
-				const restoredModel = this._restorePrimaryModelAfterBackup();
-				this._emit({
-					type: "auto_retry_end",
-					success: false,
-					attempt: this._retryAttempt,
-					finalError: message.errorMessage,
-					...(restoredModel ? { restoredModel } : {}),
-				});
-				this._retryAttempt = 0;
-				this._providerWait = undefined;
+			if (options?.startsRetries) {
+				// An agent_end listener turned retries off, but clients already wait for this retry.
+				// _finishActiveRetryWithFailure() ends a later one.
+				this._emit({ type: "auto_retry_end", success: false, attempt: 0, finalError: message.errorMessage });
 			}
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
