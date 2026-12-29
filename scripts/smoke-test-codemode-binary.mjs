@@ -82,10 +82,12 @@ import childProcess from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
+delete process.env.BUN_OPTIONS; // Observe only the launcher, not the daemon processes it starts.
 const fork = childProcess.fork;
 childProcess.fork = function (entry, ...args) {
 	const role = args[0]?.[0] ?? fileURLToPath(entry);
-	writeFileSync("launch.json", JSON.stringify({ role, script: process.argv[1] }));
+	const aot = args[0]?.[0] !== undefined;
+	writeFileSync("launch.json", JSON.stringify({ role, aot, script: process.argv[1] }));
 	// The supervisor publishes a filesystem socket and checks its Unix owner. Windows exercises selection only.
 	if (process.platform === "win32") process.exit(0);
 	return fork.call(this, entry, ...args);
@@ -101,19 +103,24 @@ syncBuiltinESMExports();
 		started = start.stdout?.trim();
 		if (start.status !== 0 || start.error) throw new Error(`Daemon start failed: ${start.error ?? start.stderr}`);
 		if (process.platform !== "win32" && !existsSync(socket)) throw new Error("Daemon start did not publish its socket");
-		const { role, script } = JSON.parse(await readFile(join(tempDir, "launch.json"), "utf8"));
+		const { role, aot, script } = JSON.parse(await readFile(join(tempDir, "launch.json"), "utf8"));
 		// Extensions use this form to start a nested pi-agent. See getPiInvocation() in the subagent example.
 		if (!/^(\/\$bunfs\/root\/|[A-Za-z]:[\\/]~BUN[\\/]root[\\/])/.test(script)) {
 			throw new Error(`Unexpected virtual script path: ${script}`);
 		}
-		const probe = execFileAsync(binary, [role], { cwd: tempDir, env, timeout: TIMEOUT_MS });
-		probe.child.stdin.end();
-		const rejected = await probe.then(
-			({ stderr }) => ({ code: 0, stderr }),
-			(error) => error,
-		);
-		if (rejected.code !== 1 || !rejected.stderr?.includes("starts only from its parent process")) {
-			throw new Error(`Standalone role did not refuse missing IPC (exit ${rejected.code}): ${rejected.stderr || rejected.message || ""}`);
+		// Only an AOT build passes the role as an argument. Its embedded role files also have .ts paths.
+		for (const path of aot ? [role, role.replace(/\.js$/, ".ts")] : [role]) {
+			const probe = execFileAsync(binary, [path], { cwd: tempDir, env, timeout: TIMEOUT_MS });
+			probe.child.stdin.end();
+			const rejected = await probe.then(
+				({ stderr }) => ({ code: 0, stderr }),
+				(error) => error,
+			);
+			if (rejected.code !== 1 || !rejected.stderr?.includes("starts only from its parent process")) {
+				throw new Error(
+					`Standalone role ${path} did not refuse missing IPC (exit ${rejected.code}): ${rejected.stderr || rejected.message || ""}`,
+				);
+			}
 		}
 		if (process.platform !== "win32") {
 			const daemon = (...args) =>
