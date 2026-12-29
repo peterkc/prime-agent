@@ -57,7 +57,7 @@ import {
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
-import { canonicalSessionPath } from "../src/core/session-lease.js";
+import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
 	getSessionArtifactPathForFile,
@@ -530,6 +530,8 @@ describe("daemon mode helpers", () => {
 			meshRoot?: string;
 			createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
 			closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+			getOrHydrateBoundSessionState(id: string): Promise<ActiveSessionState>;
+			log(message: string): void;
 		};
 
 		async function copiedSession() {
@@ -545,8 +547,8 @@ describe("daemon mode helpers", () => {
 			const copy = join(sessionDir, "Copy.jsonl");
 			mkdirSync(sessionDir);
 			copyFileSync(original, copy);
-			const reached = vi.fn(async () => {
-				throw new Error("runtime reached");
+			const reached = vi.fn(async (options: { sessionManager: SessionManager }) => {
+				throw new Error(`runtime reached ${options.sessionManager.getSessionId()}`);
 			});
 			const agentDir = (fixture.daemon as unknown as { agentDir: string }).agentDir;
 			const other = new AgentDaemon(join(root, "other.sock"), {
@@ -574,7 +576,7 @@ describe("daemon mode helpers", () => {
 			};
 			const expectOpened = (command: { sessionPath?: string; continueRecent?: boolean; noSession?: boolean }) =>
 				expect(other.createRuntime({ type: "create", ...command })).rejects.toThrow("runtime reached");
-			return { root, id, original, copy, sessionDir, enroll, close, expectRefused, expectOpened };
+			return { root, id, other, original, copy, sessionDir, enroll, close, expectRefused, expectOpened };
 		}
 
 		it("refuses the copy by path and as the most recent session while the original is open", async () => {
@@ -599,6 +601,47 @@ describe("daemon mode helpers", () => {
 			// An unreadable enrolled file is not evidence that another session replaced it.
 			writeFileSync(f.original, "damaged\n");
 			await f.expectRefused({ sessionPath: f.copy });
+			// Neither is a path that cannot be reached, here because of a link loop.
+			rmSync(f.original);
+			symlinkSync(f.original, f.original);
+			await f.expectRefused({ sessionPath: f.copy });
+		});
+
+		it("opens the file without logging the contents of a damaged enrollment", async () => {
+			const f = await copiedSession();
+			await f.close();
+			f.enroll(f.original);
+			writeFileSync(join(f.other.meshRoot!, "enrollments", `${f.id}.json`), "SEEDMARKER");
+			const log = vi.spyOn(f.other, "log");
+			await f.expectOpened({ sessionPath: f.copy });
+			expect(log.mock.calls.flat().join("\n")).toContain("Session copy check skipped the mesh enrollment");
+			expect(log.mock.calls.flat().join("\n")).not.toContain("SEEDMARKER");
+		});
+
+		it("refuses to reopen a finished subagent while a copy of its file is open", async () => {
+			const root = mkdtempSync(join(tmpdir(), "prime-agent-daemon-subagent-copy-"));
+			roots.push(root);
+			const fixture = makePersistedRlmDaemonFixture(root);
+			const daemon = fixture.daemon as unknown as Internals;
+			const parent = await daemon.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const copy = join(root, "Copy.jsonl");
+			copyFileSync(fixture.childSessionFile, copy);
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const lease = acquireSessionLease(copy, (fixture.daemon as unknown as { agentDir: string }).agentDir);
+			const before = readFileSync(fixture.childSessionFile);
+			try {
+				await expect(daemon.getOrHydrateBoundSessionState(fixture.childId)).rejects.toThrow(
+					`Another file already holds this session: ${canonicalSessionPath(copy)}`,
+				);
+				expect(readFileSync(fixture.childSessionFile)).toEqual(before);
+				expect(existsSync(`${fixture.childSessionFile}.lock`)).toBe(false);
+				lease?.release();
+				const child = await daemon.getOrHydrateBoundSessionState(fixture.childId);
+				expect(child.runtime.session.sessionFile).toBe(fixture.childSessionFile);
+			} finally {
+				lease?.release();
+				await daemon.closeSession(parent, "shutdown");
+			}
 		});
 
 		it.each(["is gone", "holds another session", "is the same file behind a link"])(
@@ -620,12 +663,16 @@ describe("daemon mode helpers", () => {
 			},
 		);
 
-		// test-policy: allow conditional-or-disabled-test -- Only macOS volumes are case-insensitive by default; elsewhere the second spelling is another file.
-		it.skipIf(process.platform !== "darwin")("opens the enrolled file under another letter case", async () => {
+		it("opens the enrolled file under another letter case", async (context) => {
 			const f = await copiedSession();
 			await f.close();
 			f.enroll(canonicalSessionPath(f.copy));
-			await f.expectOpened({ sessionPath: join(f.sessionDir, "copy.jsonl") });
+			const alias = join(f.sessionDir, "copy.jsonl");
+			// test-policy: allow conditional-or-disabled-test -- On a case-sensitive volume the second spelling names no file.
+			context.skip(!existsSync(alias), "this volume is case-sensitive");
+			await expect(f.other.createRuntime({ type: "create", sessionPath: alias })).rejects.toThrow(
+				`runtime reached ${f.id}`,
+			);
 		});
 	});
 

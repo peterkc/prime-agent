@@ -125,9 +125,6 @@ import { assertRpcInputAllowed, readUserStop } from "../../core/session-input-st
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
-	findLiveSessionCopy,
-	isSameSessionFile,
-	readPersistedSessionId,
 	SessionAlreadyActiveError,
 	type SessionLease,
 } from "../../core/session-lease.js";
@@ -177,7 +174,7 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
-import { enrolledSessionFile, scanMeshDirectory } from "./cotal/mesh-shared.js";
+import { assertOnlySessionFile, scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
@@ -2019,23 +2016,8 @@ export class AgentDaemon {
 		}
 	}
 
-	/** Refuses a second file with a saved session's ID. This file's lease is already held, so two opens see each other. */
 	private assertOnlySessionFile(sessionPath: string, agentDir: string): void {
-		let holder = findLiveSessionCopy(sessionPath, agentDir, (path) =>
-			this.log(`Session copy check skipped unreadable file: ${path}`),
-		);
-		if (!holder && this.meshRoot) {
-			try {
-				holder = enrolledSessionFile(this.meshRoot, readPersistedSessionId(sessionPath));
-			} catch (error) {
-				this.log(`Session copy check skipped the mesh enrollment: ${String(error)}`);
-			}
-		}
-		if (holder && !isSameSessionFile(holder, sessionPath)) {
-			throw new Error(
-				`Another file already holds this session: ${holder}. Open that file, or use --fork ${sessionPath} to start a new session from this one.`,
-			);
-		}
+		assertOnlySessionFile(sessionPath, agentDir, this.meshRoot, (message) => this.log(message));
 	}
 
 	private async createRuntime(
@@ -3526,6 +3508,8 @@ export class AgentDaemon {
 				process.env,
 				"create-folder",
 			);
+			if (existsSync(entry.sessionFile))
+				this.assertOnlySessionFile(entry.sessionFile, parentState.runtime.services.agentDir);
 			const sessionManager = await SessionManager.openAsync(entry.sessionFile, entry.sessionDir);
 			const modelRegistry = parentState.runtime.services.modelRegistry;
 			let rehydratedModel: Model<Api> | undefined;

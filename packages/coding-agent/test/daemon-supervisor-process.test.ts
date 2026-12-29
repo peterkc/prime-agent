@@ -3956,10 +3956,11 @@ describe("mesh supervisor compatibility", () => {
 		const original = target.sessionFile!;
 		const copy = join(f.root, "copy", basename(original));
 		const recordPath = join(f.agentDir, "mesh", "enrollments", `${id}.json`);
-		const restart = async () => {
+		const restart = async (whileStopped?: () => void) => {
 			await f.request(holder.client, { type: "shutdown" });
 			holder.client.close();
 			await waitForExit(holder.child);
+			whileStopped?.();
 			holder = await f.start(socket);
 		};
 		const open = async (sessionPath: string) => {
@@ -4006,8 +4007,7 @@ describe("mesh supervisor compatibility", () => {
 			fork.flushNow();
 			expect((await open(fork.getSessionFile()!)).sessionId).not.toBe(id);
 
-			await restart();
-			renameSync(original, `${original}.gone`);
+			await restart(() => renameSync(original, `${original}.gone`));
 			expect(await open(copy)).toMatchObject({ sessionId: id });
 			await meshSignal(holder.child, "endpoint", id);
 			expect(JSON.parse(readFileSync(recordPath, "utf8")).sessionFile).toBe(canonicalSessionPath(copy));

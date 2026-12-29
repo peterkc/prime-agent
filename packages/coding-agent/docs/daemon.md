@@ -285,18 +285,26 @@ another live process already holds the lock beside the transcript.
 
 This prevents daemon workers and one-shot clients from writing the same transcript concurrently.
 
-A copied session file keeps the session ID of the original. A worker refuses to open or continue such a copy
+A copied session file keeps the session ID of the original. Prime refuses to open or continue such a copy
 while another file with the same ID is open in a live process that uses the same agent directory. With mesh
 messaging, it also refuses a copy while the session's enrolled file still holds that session, even if that file
-is closed. The same rule applies when a worker or an update restart reopens a session. Open the file that the
-error names, or use `--fork <copy>` to start a new session from the copy.
+is closed. The same rule applies when a worker or an update restart reopens a session, when a finished subagent
+is reopened, and to a direct `-p`, `--mode json` or `--mode rpc` run. Open the file that the error names, or use
+`--fork <copy>` to start a new session from the copy.
 
+- A switch to another file inside a running session is not checked.
 - With native messaging, nothing records which closed file is the original, so either one can open.
-- If both files are opened at the same moment, at most one opens, and both can be refused. Open the one you
-  want again.
+- If a daemon opens both files at the same moment with one agent directory, at most one opens, and both can be
+  refused. Open the one you want again. Two direct runs that start at the same moment can still open both.
 - A copy whose first line is damaged cannot be recognized.
+- A hard link to the enrolled file counts as another file.
 - If an import or switch ends but its mesh endpoint is not confirmed, the enrollment can still name the old
   file. Opening the new file is then refused while the old one exists.
+- If a move stops after it published the new files, a moved subagent can be refused while its old file and
+  enrollment remain. The next start of the daemon that the session moved from finishes the move.
+
+A mesh message to a closed session starts no worker while a copy of its file is open. The message stays
+unacknowledged, so the broker sends it again.
 
 Native agent-message wakes also refuse a saved copy when a lease snapshot finds the same session ID live at another canonical path.
 

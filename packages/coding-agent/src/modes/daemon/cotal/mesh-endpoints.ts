@@ -166,6 +166,12 @@ function syncTransferRecord(path: string): void {
 	}
 }
 
+/** A second file with this ID must not take the enrollment from a file that still holds the session. */
+function assertEnrollmentCanMove(record: EnrollmentRecord, sessionFile: string): void {
+	if (holdsSession(record.sessionFile, record.sessionId) && !isSameSessionFile(record.sessionFile, sessionFile))
+		throw new Error(`Session ${record.sessionId}: enrolled at another file that still exists: ${record.sessionFile}`);
+}
+
 export class MeshEndpoints {
 	private readonly config?: MeshConfiguration;
 	private readonly refusal?: string;
@@ -273,6 +279,11 @@ export class MeshEndpoints {
 		if (session?.state === "closed")
 			return Promise.reject(new Error(`Session ${sessionId}: mesh endpoint is closed`));
 		if (session && canonicalSessionPath(sessionFile) !== canonicalSessionPath(session.record.sessionFile)) {
+			try {
+				assertEnrollmentCanMove(session.record, sessionFile);
+			} catch (error) {
+				return Promise.reject(error);
+			}
 			return this.rebindSession(session, sessionFile);
 		}
 		if (session) return Promise.resolve();
@@ -332,11 +343,7 @@ export class MeshEndpoints {
 				return ensureEnrollmentRecord(this.options.meshRoot, sessionId, sessionFile);
 			});
 			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile)) {
-				// A second file with this ID must not take the enrollment from a file that still exists.
-				if (holdsSession(record.sessionFile, sessionId) && !isSameSessionFile(record.sessionFile, sessionFile))
-					throw new Error(
-						`Session ${sessionId}: enrolled at another file that still exists: ${record.sessionFile}`,
-					);
+				assertEnrollmentCanMove(record, sessionFile);
 				record = await updateEnrollmentPath(this.options.meshRoot, sessionId, sessionFile);
 			}
 			await provisionEnrollment(this.options.meshRoot, config, record);

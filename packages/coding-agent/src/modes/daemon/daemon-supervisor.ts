@@ -73,6 +73,7 @@ import {
 	canonicalSessionPath,
 	findLiveSessionCopy,
 	getProcessStartId,
+	isSameSessionFile,
 	SessionAlreadyActiveError,
 } from "../../core/session-lease.js";
 import {
@@ -2092,7 +2093,7 @@ export class DaemonSupervisor {
 			...(record.processStartId ? { supervisorProcessStartId: record.processStartId } : {}),
 			supervisorSocketPath: record.socketPath,
 			agentMessageTransport: this.agentMessageTransport,
-			...(this.mesh ? { meshRoot: join(this.defaultSessionConfig.agentDir!, "mesh") } : {}),
+			...(this.mesh ? { meshRoot: resolve(this.defaultSessionConfig.agentDir!, "mesh") } : {}),
 			capabilities: [DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY, DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY],
 		};
 	}
@@ -5132,6 +5133,14 @@ export class DaemonSupervisor {
 		if (!existsSync(record.sessionFile))
 			throw new Error(`Mesh session ${record.sessionId}: session file is missing: ${record.sessionFile}`);
 		if (!isOpen()) throw new Error("Mesh endpoint closed before worker wake");
+		if (!this.findWorkerBySessionFile(record.sessionFile)) {
+			// Such a worker would refuse the file; each redelivery would start another one.
+			const liveCopy = findLiveSessionCopy(record.sessionFile, this.defaultSessionConfig.agentDir!, (path) =>
+				this.log(`Mesh message ownership check skipped unreadable lease: ${path}`),
+			);
+			if (liveCopy && !isSameSessionFile(liveCopy, record.sessionFile))
+				throw new Error(`Mesh session ${record.sessionId}: another file with this ID is open: ${liveCopy}`);
+		}
 		const command: DaemonCreateCommand = {
 			type: "create",
 			sessionPath: record.sessionFile,

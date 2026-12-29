@@ -10,10 +10,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.js";
+import { ENV_AGENT_DIR } from "../src/config.js";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { getMissingSessionCwdIssue, MissingSessionCwdError } from "../src/core/session-cwd.js";
+import { acquireSessionLease } from "../src/core/session-lease.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { createSessionManager } from "../src/main.js";
 
@@ -40,6 +42,7 @@ describe("session cwd handling", () => {
 	const cleanupPaths: string[] = [];
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		for (const path of cleanupPaths.splice(0)) {
 			rmSync(path, { recursive: true, force: true });
 		}
@@ -166,4 +169,49 @@ describe("session cwd handling", () => {
 		manager.appendSessionInfo("After repair");
 		expect(SessionManager.open(path).getSessionName()).toBe("After repair");
 	});
+
+	it.each(["open", "enrolled"] as const)(
+		"refuses a direct run on a copy while the original is %s (peterkc/prime-agent#275)",
+		async (state) => {
+			const dir = createTempDir("pi-direct-copy");
+			cleanupPaths.push(dir);
+			const original = join(dir, "original", "session.jsonl");
+			const copies = join(dir, "copies");
+			const copy = join(copies, "copy.jsonl");
+			const meshRoot = join(dir, "mesh");
+			for (const folder of [join(dir, "original"), copies, join(meshRoot, "enrollments")])
+				mkdirSync(folder, { recursive: true });
+			for (const path of [original, copy]) writeSessionFile(path, dir);
+			// A damaged tail that a writable open repairs, so an open before the check would change the file.
+			writeFileSync(copy, `${readFileSync(copy, "utf8")}{"type":"message","id":"torn`);
+			const before = readFileSync(copy);
+			vi.stubEnv(ENV_AGENT_DIR, dir);
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const lease = state === "open" ? acquireSessionLease(original, dir) : undefined;
+			if (state === "enrolled")
+				writeFileSync(
+					join(meshRoot, "enrollments", "session-id.json"),
+					JSON.stringify({ sessionId: "session-id", sessionFile: original }),
+				);
+			const start = (args: string[], readOnly = false) =>
+				createSessionManager(parseArgs(args), dir, copies, readOnly, meshRoot);
+			try {
+				for (const args of [["--resume", copy], ["--continue"]]) {
+					await expect(start(args)).rejects.toThrow("Another file already holds this session: ");
+					expect(readFileSync(copy)).toEqual(before);
+					expect((await start(args, true)).getSessionId()).toBe("session-id");
+				}
+				expect((await start(["--fork", copy])).getSessionId()).not.toBe("session-id");
+			} finally {
+				lease?.release();
+			}
+			rmSync(original);
+			for (const args of [["--resume", copy], ["--continue"]]) {
+				utimesSync(copy, new Date(), new Date(Date.now() + 60_000));
+				const manager = await start(args);
+				expect(manager.isPersisted()).toBe(true);
+				expect(manager.getSessionFile()).toBe(copy);
+			}
+		},
+	);
 });

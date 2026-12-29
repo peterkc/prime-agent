@@ -6,7 +6,7 @@ import {
 	DEFAULT_AGENT_MESSAGE_MAX_CHARS,
 	parseAgentMessageScheduling,
 } from "../../../core/agent-messages.js";
-import { readPersistedSessionId } from "../../../core/session-lease.js";
+import { findLiveSessionCopy, isSameSessionFile, readPersistedSessionId } from "../../../core/session-lease.js";
 
 /** The refusal text when another process holds a session's mesh claim. `prime-agent move` matches it. */
 export const CLAIMED_BY_ANOTHER_DAEMON = "claimed by another daemon";
@@ -24,22 +24,53 @@ export function directoryPath(meshRoot: string, sessionId: string): string {
 	return join(meshRoot, "directory", `${sessionKey(sessionId)}.json`);
 }
 
-/** Whether a file still holds this session. An unreadable file counts, because nothing shows that it was replaced. */
+/** Whether a file still holds this session. An unreadable or unreachable file counts, because nothing shows that it was replaced. */
 export function holdsSession(sessionFile: string, sessionId: string): boolean {
-	if (!existsSync(sessionFile)) return false;
 	try {
 		return readPersistedSessionId(sessionFile) === sessionId;
-	} catch {
-		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code !== "ENOENT" && code !== "ENOTDIR";
 	}
 }
 
 /** The transcript that is enrolled for this session, if it still holds the session. */
-export function enrolledSessionFile(meshRoot: string, sessionId: string): string | undefined {
+function enrolledSessionFile(meshRoot: string, sessionId: string): string | undefined {
 	const path = enrollmentPath(meshRoot, sessionId);
 	if (!existsSync(path)) return undefined;
 	const { sessionFile } = JSON.parse(readFileSync(path, "utf8")) as { sessionFile?: unknown };
 	return typeof sessionFile === "string" && holdsSession(sessionFile, sessionId) ? sessionFile : undefined;
+}
+
+/** Another file holds the same saved session. The message names the file to open. */
+export class SessionCopyError extends Error {}
+
+/**
+ * Refuses a second file with a saved session's ID. A caller that holds the lease of its own file first also
+ * sees another open that started at the same time. `meshRoot` is set only with mesh messaging.
+ */
+export function assertOnlySessionFile(
+	sessionPath: string,
+	agentDir: string,
+	meshRoot: string | undefined,
+	log: (message: string) => void,
+): void {
+	let holder = findLiveSessionCopy(sessionPath, agentDir, (path) =>
+		log(`Session copy check skipped unreadable file: ${path}`),
+	);
+	if (!holder && meshRoot) {
+		try {
+			holder = enrolledSessionFile(meshRoot, readPersistedSessionId(sessionPath));
+		} catch {
+			// Parser errors can quote the transcript or the enrollment's identity seed.
+			log(`Session copy check skipped the mesh enrollment: cannot read it or the header of ${sessionPath}`);
+		}
+	}
+	if (holder && !isSameSessionFile(holder, sessionPath)) {
+		throw new SessionCopyError(
+			`Another file already holds this session: ${holder}. Open that file, or use --fork ${sessionPath} to start a new session from this one.`,
+		);
+	}
 }
 
 export interface MeshDirectoryEntry {
