@@ -63,7 +63,7 @@ import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
 import { persistUserStop, readUserStopLift } from "../src/core/session-input-stop.js";
-import { acquireSessionLease, canonicalSessionPath } from "../src/core/session-lease.js";
+import { acquireSessionLease, canonicalSessionPath, hasSessionLease } from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
 	getSessionArtifactPathForFile,
@@ -11025,6 +11025,7 @@ describe("mesh worker persistence", () => {
 				shuttingDown: boolean;
 				createRuntime(...args: unknown[]): Promise<ActiveSessionState>;
 				findPassiveRlmSubagent(...args: unknown[]): Promise<unknown>;
+				waitForPassivation(sessionFile: string): Promise<void>;
 			};
 			const sessionFile = owner === "child" ? fixture.childSessionFile : fixture.parentSessionFile;
 			const sessionId = SessionManager.open(sessionFile).getSessionId();
@@ -11117,35 +11118,28 @@ describe("mesh worker persistence", () => {
 		] as const)(
 			"closes a child whose restore for a claimed heartbeat ends because %s (shutdown: %s)",
 			async (cause, shutdown) => {
-				const creating = createDeferred<void>();
-				const created = createDeferred<void>();
-				const { fixture, daemon, job, sessionFile, close } = await closedJobFixture("child", {
-					childRuntimeStarted: () => creating.resolve(),
-					childRuntimeGate: created.promise,
-				});
+				const { fixture, daemon, job, sessionFile, close } = await closedJobFixture("child");
 				try {
-					const run = daemon.cronScheduler.runDue();
-					await creating.promise;
-					if (shutdown) daemon.shuttingDown = true;
-					const register = vi.spyOn(fixture.runtimeSessions[0]!, "registerRlmChildSession");
+					const register = vi.fn<(...args: unknown[]) => boolean>(() => true);
 					const promptHeartbeat = vi.fn(async () => {});
 					const addRuntime = daemon.addRuntime.bind(daemon);
-					vi.spyOn(daemon, "addRuntime").mockImplementation((runtime, ...rest) => {
+					vi.spyOn(daemon, "addRuntime").mockImplementation(async (runtime, ...rest) => {
+						if (runtime.metadata.kind !== "subagent") return addRuntime(runtime, ...rest);
+						// The child has loaded. Shutdown starts, and closes the parent, while the daemon adds the child.
+						if (shutdown) daemon.shuttingDown = true;
 						Object.assign(runtime.session, { promptHeartbeat });
+						Object.assign(fixture.runtimeSessions[0]!, { registerRlmChildSession: register });
+						if (cause === "the closed parent refuses it") register.mockReturnValue(false);
+						if (cause === "its registration fails") {
+							register.mockImplementation(() => {
+								throw new Error("registration failed");
+							});
+						} else {
+							for (const state of [...daemon.sessions.values()]) await daemon.closeSession(state, "shutdown");
+						}
 						return addRuntime(runtime, ...rest);
 					});
-					if (cause === "the closed parent refuses it") register.mockReturnValue(false);
-					if (cause === "its registration fails") {
-						register.mockImplementation(() => {
-							throw new Error("registration failed");
-						});
-					}
-					// Shutdown closes the parent while the child's runtime is still being created.
-					if (cause !== "its registration fails") {
-						for (const state of [...daemon.sessions.values()]) await daemon.closeSession(state, "shutdown");
-					}
-					created.resolve();
-					await run;
+					await daemon.cronScheduler.runDue();
 
 					expect(register).toHaveBeenCalledOnce();
 					expect(promptHeartbeat).not.toHaveBeenCalled();
@@ -11164,11 +11158,113 @@ describe("mesh worker persistence", () => {
 						expect(archived).toBe(true);
 					}
 				} finally {
-					created.resolve();
 					await close();
 				}
 			},
 		);
+
+		it("keeps a top-level copy of a subagent unarchived when shutdown starts before the restore replaces it", async () => {
+			const { fixture, daemon, job, sessionFile, close } = await closedJobFixture("child");
+			try {
+				const copy = await daemon.createRuntime({ type: "create", sessionPath: sessionFile });
+				expect(copy.runtime.metadata.kind).toBe("top-level");
+				const wait = vi.spyOn(daemon, "waitForPassivation").mockImplementation(async () => {
+					daemon.shuttingDown = true;
+				});
+				const closing = vi.spyOn(daemon, "closeSession");
+				await daemon.cronScheduler.runDue();
+
+				expect(wait).toHaveBeenCalled();
+				expect(closing).not.toHaveBeenCalled();
+				expect(fixture.createRuntime).toHaveBeenCalledTimes(2);
+				expect((await readSessionInfo(sessionFile))?.state?.status).toBe("active");
+				expect(daemon.cronStore.list()[0]).toMatchObject({
+					status: "active",
+					runCount: 0,
+					nextRunAt: job.nextRunAt,
+				});
+			} finally {
+				await close();
+			}
+		});
+
+		it("ends the restore of a subagent while shutdown is still closing its parent", async () => {
+			const { fixture, daemon, job, close } = await closedJobFixture("child");
+			const disposing = createDeferred<void>();
+			const disposed = createDeferred<void>();
+			try {
+				let closed: Promise<void> | undefined;
+				vi.spyOn(daemon, "waitForPassivation").mockImplementation(async () => {
+					if (closed) return;
+					daemon.shuttingDown = true;
+					fixture.runtimeSessions[0]!.disposeAsync = async () => {
+						disposing.resolve();
+						await disposed.promise;
+					};
+					closed = daemon.closeSession([...daemon.sessions.values()][0]!, "shutdown");
+					await disposing.promise;
+				});
+				const find = daemon.findPassiveRlmSubagent.bind(daemon);
+				const lookups = vi.spyOn(daemon, "findPassiveRlmSubagent").mockImplementation((...args) => {
+					// Ends a restore that keeps looking, so that the count below can fail.
+					if (lookups.mock.calls.length === 10) disposed.resolve();
+					return find(...args);
+				});
+				await daemon.cronScheduler.runDue();
+				// One to open the parent, one for the child, one after the parent began to close.
+				expect(lookups).toHaveBeenCalledTimes(3);
+				disposed.resolve();
+				await closed;
+
+				expect(fixture.createRuntime).toHaveBeenCalledOnce();
+				expect(daemon.sessions.size).toBe(0);
+				expect(daemon.cronStore.list()[0]).toMatchObject({
+					status: "active",
+					runCount: 0,
+					nextRunAt: job.nextRunAt,
+				});
+			} finally {
+				disposed.resolve();
+				await close();
+			}
+		});
+
+		it("does not start a subagent whose load finishes after shutdown closed its parent", async () => {
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const creating = createDeferred<void>();
+			const created = createDeferred<void>();
+			const { fixture, daemon, job, sessionFile, close } = await closedJobFixture("child", {
+				childRuntimeStarted: () => creating.resolve(),
+				childRuntimeGate: created.promise,
+			});
+			try {
+				const run = daemon.cronScheduler.runDue();
+				await creating.promise;
+				daemon.shuttingDown = true;
+				const agentDir = daemon.sessions.values().next().value!.runtime.services.agentDir;
+				for (const state of [...daemon.sessions.values()]) await daemon.closeSession(state, "shutdown");
+				expect(daemon.sessions.size).toBe(0);
+				expect(hasSessionLease(sessionFile, agentDir)).toBe(true);
+				const addRuntime = vi.spyOn(daemon, "addRuntime");
+				created.resolve();
+				await run;
+
+				expect(addRuntime).not.toHaveBeenCalled();
+				expect(fixture.runtimeSessions[1]!.disposeAsync).toHaveBeenCalledOnce();
+				expect(hasSessionLease(sessionFile, agentDir)).toBe(false);
+				expect(daemon.sessions.size).toBe(0);
+				expect((await readSessionInfo(sessionFile))?.state?.status).not.toBe("archived");
+				expect(daemon.cronStore.list()[0]).toMatchObject({
+					status: "active",
+					runCount: 0,
+					nextRunAt: job.nextRunAt,
+				});
+			} finally {
+				created.resolve();
+				await close();
+				vi.unstubAllEnvs();
+			}
+		});
 
 		it("holds a claim whose input handler still runs at shutdown", async () => {
 			const handling = createDeferred<void>();

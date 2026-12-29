@@ -3479,6 +3479,9 @@ export class AgentDaemon {
 		if (this.updateRestart !== undefined) {
 			throw new BoundSessionUnavailableError("Daemon is preparing an update restart");
 		}
+		if (this.shuttingDown) {
+			throw new BoundSessionUnavailableError("Daemon is shutting down");
+		}
 		const isResident = (state: ActiveSessionState): boolean =>
 			this.sessions.get(state.activeSessionId) === state && !this.closingSessions.has(state.activeSessionId);
 		const restartAfterParentChange = async (staleParent: ActiveSessionState): Promise<ActiveSessionState> => {
@@ -3548,6 +3551,9 @@ export class AgentDaemon {
 	): Promise<ActiveSessionState> {
 		if (this.updateRestart !== undefined) {
 			throw new BoundSessionUnavailableError("Daemon is preparing an update restart");
+		}
+		if (this.shuttingDown) {
+			throw new BoundSessionUnavailableError("Daemon is shutting down");
 		}
 		const sessionKey = resolve(entry.sessionFile);
 		const reservation = this.reservingSessionOpens.get(sessionKey);
@@ -3698,6 +3704,10 @@ export class AgentDaemon {
 					},
 				}),
 			);
+			// The parent can be closed by now, and the exit does not wait for this child.
+			if (this.shuttingDown) {
+				throw new BoundSessionUnavailableError("Daemon is shutting down");
+			}
 			const state = await this.addRuntime(
 				runtime,
 				undefined,
