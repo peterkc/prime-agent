@@ -2347,7 +2347,7 @@ export class AgentDaemon {
 			return "skipped";
 		}
 		// Do not open a session only to hold its job.
-		if (this.isCronJobHeld(dueJob)) {
+		if (this.shuttingDown || this.isCronJobHeld(dueJob)) {
 			return "held";
 		}
 		const state = await this.getOrCreateCronJobSession(dueJob, requirePersistedJob);
@@ -2775,12 +2775,14 @@ export class AgentDaemon {
 			const residentChild = this.findSessionBySessionFile(job.sessionFile);
 			await this.createRuntime(
 				{ type: "create", sessionPath: parentSessionPath },
-				() => this.getRunnableCronJob(job.id) !== undefined,
+				() => !this.shuttingDown && this.getRunnableCronJob(job.id) !== undefined,
 			);
 			const passiveSubagent = await this.findPassiveRlmSubagent(
 				job.sessionFile,
 				residentChild !== undefined && residentChild.runtime.metadata.kind !== "subagent",
 			);
+			// Shutdown can close the parent during the lookup. The child is then missing, but its heartbeat stays due.
+			if (this.shuttingDown) return undefined;
 			const resident = this.findSessionBySessionFile(job.sessionFile);
 			const childState = passiveSubagent
 				? await this.hydratePassiveRlmSubagent(passiveSubagent)
@@ -2820,7 +2822,7 @@ export class AgentDaemon {
 			const sessionFile = resolve(job.sessionFile);
 			const sessionInfo = await readSessionInfo(sessionFile);
 			const current = this.getRunnableCronJob(jobId);
-			if (!current) {
+			if (!current || this.shuttingDown) {
 				return false;
 			}
 			if (resolve(current.sessionFile) !== sessionFile || current.sessionId !== job.sessionId) {

@@ -11013,6 +11013,90 @@ describe("mesh worker persistence", () => {
 			},
 		);
 
+		it.each([
+			["parent", "before the run starts"],
+			["parent", "while the lookup opens it"],
+			["child", "while the lookup opens its parent"],
+			["child", "after its parent closed during the lookup"],
+			["child", "never"],
+		] as const)(
+			"opens no session for a claimed job once shutdown started (job of a closed %s, shutdown %s)",
+			async (owner, when) => {
+				const tempDir = mkdtempSync(join(tmpdir(), "prime-agent-daemon-jobs-shutdown-"));
+				const fixture = makePersistedRlmDaemonFixture(tempDir);
+				const daemon = fixture.daemon as unknown as JobsDaemon & {
+					shuttingDown: boolean;
+					createRuntime(...args: unknown[]): Promise<ActiveSessionState>;
+					findPassiveRlmSubagent(...args: unknown[]): Promise<unknown>;
+				};
+				try {
+					const sessionFile = owner === "child" ? fixture.childSessionFile : fixture.parentSessionFile;
+					const sessionId = SessionManager.open(sessionFile).getSessionId();
+					daemon.cronStore.registerSessionArtifact(
+						sessionId,
+						getSessionArtifactPathForFile(sessionFile, sessionId),
+					);
+					const job = await daemon.cronStore.createRlmHeartbeat({
+						activeSessionId: "closed",
+						sessionId,
+						sessionFile,
+						cwd: tempDir,
+						...(owner === "child" ? { runtimeKind: "subagent" as const } : {}),
+						scheduleText: "every 1m",
+						prompt: "claimed heartbeat",
+						now: new Date(Date.now() - 90_000),
+					});
+					const promptHeartbeat = vi.fn(async () => {});
+					const getSession = daemon.getOrCreateCronJobSession.bind(daemon);
+					const lookup = vi.spyOn(daemon, "getOrCreateCronJobSession").mockImplementation(async (...args) => {
+						const state = await getSession(...args);
+						if (state) Object.assign(state.runtime.session, { promptHeartbeat });
+						return state;
+					});
+					if (when === "before the run starts") {
+						const run = daemon.runCronJob.bind(daemon);
+						vi.spyOn(daemon, "runCronJob").mockImplementation((...args) => {
+							daemon.shuttingDown = true;
+							return run(...args);
+						});
+					} else if (when.startsWith("while the lookup opens")) {
+						const open = daemon.createRuntime.bind(daemon);
+						vi.spyOn(daemon, "createRuntime").mockImplementation((...args) => {
+							daemon.shuttingDown = true;
+							return open(...args);
+						});
+					} else if (when === "after its parent closed during the lookup") {
+						const find = daemon.findPassiveRlmSubagent.bind(daemon);
+						vi.spyOn(daemon, "findPassiveRlmSubagent").mockImplementation(async (...args) => {
+							// Opening the parent does a lookup of its own first.
+							if (daemon.sessions.size === 0) return find(...args);
+							daemon.shuttingDown = true;
+							for (const state of [...daemon.sessions.values()]) await daemon.closeSession(state, "shutdown");
+							return find(...args);
+						});
+					}
+					await daemon.cronScheduler.runDue();
+
+					const saved = daemon.cronStore.list()[0]!;
+					if (when === "never") {
+						expect(fixture.createRuntime).toHaveBeenCalledTimes(2);
+						expect(daemon.sessions.size).toBe(2);
+						expect(promptHeartbeat).toHaveBeenCalledOnce();
+						expect(saved.status).toBe("active");
+						return;
+					}
+					expect(saved).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+					expect(daemon.sessions.size).toBe(0);
+					expect(lookup).toHaveBeenCalledTimes(when === "before the run starts" ? 0 : 1);
+					expect(fixture.createRuntime).toHaveBeenCalledTimes(when.startsWith("after") ? 1 : 0);
+				} finally {
+					daemon.cronScheduler.stop();
+					await waitForCronJobsStateLocks();
+					rmSync(tempDir, { recursive: true, force: true });
+				}
+			},
+		);
+
 		it("holds a claim whose input handler still runs at shutdown", async () => {
 			const handling = createDeferred<void>();
 			const handled = createDeferred<void>();
