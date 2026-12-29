@@ -90,8 +90,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 47 adds optional, connection-bound goal dialogs on the existing extension UI transport.
 // Revision 48 adds capability-gated RPC source markers for steer, follow_up, and abort.
 // Revision 49 adds optional worker availability details to the global heartbeat list.
-export const DAEMON_SCHEMA_REVISION = 50;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-50-one-shot-completion";
+// Revision 51 adds optional run outcomes to agent_end and auto_retry_end session events.
+export const DAEMON_SCHEMA_REVISION = 51;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-51-run-outcome";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.

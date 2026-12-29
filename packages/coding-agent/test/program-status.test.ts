@@ -1,6 +1,12 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { APP_NAME } from "../src/config.js";
+import type { AgentSessionEvent } from "../src/core/agent-session.js";
+import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
+import type { ExtensionFactory } from "../src/core/extensions/index.js";
+import { createAgentConnectionState } from "../src/modes/agent-connection/snapshot.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import {
 	formatProgramStatus,
@@ -9,6 +15,8 @@ import {
 	withOpenDialog,
 } from "../src/modes/interactive/program-status.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
+import { createHarness, type HarnessOptions } from "./suite/harness.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 function parse(report: string): Record<string, string> {
 	expect(report.startsWith("\x1b]7501;") && report.endsWith("\x1b\\")).toBe(true);
@@ -131,6 +139,234 @@ describe("OSC 7501 program status", () => {
 		proto.stop.call(mode);
 		mode.setRunStatus({ state: "done" });
 		expect(write.mock.calls.slice(4)).toEqual([[PROGRAM_STATUS_CLEAR]]);
+	});
+});
+
+const failed = (errorMessage = "overloaded_error") => fauxAssistantMessage("", { stopReason: "error", errorMessage });
+const overflow = () => failed("prompt is too long");
+const ok = () => fauxAssistantMessage("ok");
+const retry = (maxRetries = 3, baseDelayMs = 1) => ({ retry: { enabled: maxRetries > 0, maxRetries, baseDelayMs } });
+const compacting = { ...retry(0), compaction: { enabled: true, keepRecentTokens: 1 } };
+
+/** Supplies the summary, so a compaction makes no provider call. */
+const summarize: ExtensionFactory = (pi) => {
+	pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+		compaction: { summary: "summary", firstKeptEntryId, tokensBefore },
+	}));
+};
+
+/** Passes a real session's events, in order, to a client and to one behind a worker without run outcomes. */
+async function realRun(options: HarnessOptions = {}) {
+	const harness = await createHarness(options);
+	onTestFinished(harness.cleanup);
+	const { session } = harness;
+	const client = () => {
+		const fake = fakeMode();
+		fake.mode.connectionState = { sessionActions: session.getSessionActionSnapshot(), retryAttempt: 0 };
+		fake.mode.isAgentStreaming = () => fake.mode.connectionState.isStreaming;
+		fake.mode.workingStartedAt = undefined;
+		const notified = () => fake.mode.ui.terminal.notify.mock.calls.map(([n]: [{ type: string }]) => n.type);
+		return { ...fake, notified };
+	};
+	const [current, old] = [client(), client()];
+	let handled: Promise<unknown> = Promise.resolve();
+	session.subscribe((event) => {
+		handled = handled.then(async () => {
+			await current.event(event);
+			await old.event({ ...event, outcome: undefined, cancelled: undefined });
+		});
+	});
+	const on = (type: AgentSessionEvent["type"], action: () => void) => {
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== type) return;
+			unsubscribe();
+			action();
+		});
+	};
+	const run = async (responses: Parameters<typeof harness.setResponses>[0]) => {
+		harness.setResponses(responses);
+		await session.prompt("test");
+		await session.waitForIdle();
+		await (session as unknown as { _agentEventQueue: Promise<void> })._agentEventQueue;
+		await handled;
+	};
+	/** A first turn for a compaction to summarize, hidden from the clients' reports. */
+	const seed = async () => {
+		await run([ok()]);
+		for (const fake of [current, old]) {
+			fake.write.mockClear();
+			fake.mode.ui.terminal.notify.mockClear();
+			fake.mode.runStatus = { state: "idle" };
+			fake.mode.reportedProgramStatus = undefined;
+		}
+		harness.events.length = 0;
+	};
+	return { harness, session, current, old, on, run, seed, handled: () => handled };
+}
+
+describe("run status of a real session", () => {
+	beforeEach(() => {
+		vi.stubEnv("TERM_PROGRAM", "ghostty");
+		vi.stubEnv("PI_NOTIFICATIONS", "on");
+	});
+
+	test.each([
+		["a retry that succeeds", retry(), [failed(), failed(), ok()], "done", "completion"],
+		["exhausted retries", retry(1), [failed(), failed()], "error", "error"],
+		["a failure without a retry", retry(0), [failed()], "error", "error"],
+	] as const)("reports %s once (peterkc/prime-agent#278)", async (_name, settings, responses, state, notification) => {
+		const { current, run } = await realRun({ settings });
+		await run([...responses]);
+		expect(current.reports()).toEqual(["working", state]);
+		expect(current.notified()).toEqual([notification]);
+	});
+
+	test("keeps today's reports behind a worker without run outcomes (peterkc/prime-agent#278)", async () => {
+		const { old, run } = await realRun({ settings: retry() });
+		await run([failed(), ok()]);
+		expect(old.reports()).toEqual(["working", "error", "working", "done"]);
+	});
+
+	test("reports an error when the announced retry cannot be prepared (peterkc/prime-agent#278)", async () => {
+		const { session, current, run, handled } = await realRun({ settings: retry() });
+		vi.spyOn(session.settingsManager, "getProviderRetrySettings").mockImplementation(() => {
+			throw new Error("no space left");
+		});
+		await expect(run([failed()])).rejects.toThrow("no space left");
+		await handled();
+		expect(session.isRetrying).toBe(false);
+		expect(current.reports()).toEqual(["working", "error"]);
+		expect(current.notified()).toEqual(["error"]);
+	});
+
+	test.each(["wait", "abortRetry", "gap", "stream"])(
+		"reports idle for a cancel from another client during a retry: %s (peterkc/prime-agent#279)",
+		async (when) => {
+			const { session, current, run, on, harness } = await realRun({
+				settings: retry(3, when === "wait" || when === "abortRetry" ? 60_000 : 1),
+			});
+			const stop = () => (when === "abortRetry" ? session.abortRetry() : session.requestAbort({ userStop: true }));
+			if (when === "gap") {
+				const internals = session as unknown as { _retryAfterDelay(...args: unknown[]): Promise<boolean> };
+				const wait = internals._retryAfterDelay.bind(session);
+				internals._retryAfterDelay = async (...args) => {
+					const retrying = await wait(...args);
+					stop();
+					return retrying;
+				};
+			} else if (when === "stream") on("auto_retry_start", () => on("agent_start", stop));
+			// The wait's abort controller exists only after auto_retry_start has been delivered.
+			else on("auto_retry_start", () => queueMicrotask(stop));
+			await run([failed(), ok()]);
+			expect(current.reports()).toEqual(["working", "idle"]);
+			expect(current.notified()).toEqual([]);
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: false, cancelled: true }]);
+		},
+	);
+
+	test("reports idle for a stop from another client while a tool runs (peterkc/prime-agent#279)", async () => {
+		const release = createDeferred();
+		const tool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Waits",
+			parameters: Type.Object({}),
+			execute: async () => {
+				await release.promise;
+				return { content: [], details: {} };
+			},
+		};
+		const { session, current, on, run } = await realRun({ tools: [tool] });
+		on("tool_execution_start", () => {
+			session.requestAbort({ userStop: true });
+			release.resolve();
+		});
+		await run([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }), ok()]);
+		expect(current.reports()).toEqual(["working", "idle"]);
+		expect(current.notified()).toEqual([]);
+	});
+
+	test.each(["stop", "compact"])(
+		"keeps a finished answer done after a %s in an agent_end extension handler (peterkc/prime-agent#279)",
+		async (action) => {
+			let act = () => {};
+			const { session, current, old, run, seed } = await realRun({
+				settings: compacting,
+				extensionFactories: [summarize, (pi) => void pi.on("agent_end", () => act())],
+			});
+			await seed();
+			act = () => {
+				act = () => {};
+				if (action === "stop") session.requestAbort({ userStop: true });
+				else void session.compact().catch(() => undefined);
+			};
+			// The handler can run before the agent is idle; the answer itself is complete either way.
+			await run([ok()]);
+			await session.waitForIdle();
+			expect(current.reports().slice(0, 2)).toEqual(["working", "done"]);
+			expect(current.reports()).toEqual(old.reports());
+			expect(current.notified()).toEqual(old.notified());
+		},
+	);
+
+	test("reports idle for a stop between a recovery compaction and its continuation (peterkc/prime-agent#279)", async () => {
+		const { harness, session, current, old, run, seed, on } = await realRun({
+			settings: compacting,
+			extensionFactories: [summarize],
+		});
+		await seed();
+		// The continuation is scheduled right after compaction_end is delivered.
+		on("compaction_end", () => queueMicrotask(() => session.requestAbort({ userStop: true })));
+		await run([overflow(), ok()]);
+		expect(current.reports().at(-1)).toBe("idle");
+		expect(old.reports().at(-1)).toBe("idle");
+		expect(harness.eventsOfType("compaction_end").map((event) => [event.aborted, event.willRetry])).toEqual([
+			[false, true],
+			[true, false],
+		]);
+	});
+
+	test("changes nothing for a recovery that continues (peterkc/prime-agent#278)", async () => {
+		const { harness, current, old, run, seed } = await realRun({
+			settings: compacting,
+			extensionFactories: [summarize],
+		});
+		await seed();
+		await run([overflow(), ok()]);
+		expect(current.reports()).toEqual(old.reports());
+		expect(current.reports().at(-1)).toBe("done");
+		expect(harness.eventsOfType("compaction_end")).toHaveLength(1);
+	});
+
+	test("sends extensions no outcome (peterkc/prime-agent#278)", async () => {
+		const ends: object[] = [];
+		const { run } = await realRun({
+			settings: retry(),
+			extensionFactories: [(pi) => void pi.on("agent_end", (event) => void ends.push(event))],
+		});
+		await run([failed(), ok()]);
+		expect(ends.map((event) => Object.keys(event).sort())).toEqual([
+			["messages", "type"],
+			["messages", "type"],
+		]);
+	});
+
+	test.each([
+		["succeeds", "done"],
+		["is cancelled", "idle"],
+	])("keeps working after a resync during a retry that %s (peterkc/prime-agent#278)", async (how, state) => {
+		const cancel = how === "is cancelled";
+		const { session, current, run, on, harness } = await realRun({ settings: retry(3, cancel ? 60_000 : 1) });
+		on("auto_retry_start", () => {
+			const runtime = { session, cwd: harness.tempDir } as unknown as AgentSessionRuntime;
+			queueMicrotask(() => {
+				// The failed reply is gone from the messages, so they end with an older, finished answer.
+				current.mode.syncRunStatus(createAgentConnectionState(runtime), [assistant("stop")]);
+				if (cancel) session.abortRetry();
+			});
+		});
+		await run([failed(), ok()]);
+		expect(current.reports()).toEqual(["working", state]);
 	});
 });
 

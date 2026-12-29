@@ -601,7 +601,9 @@ export interface AgentConnectionRlmChildAgentSnapshot {
 }
 
 export type AgentConnectionSessionEvent =
-	| AgentEvent
+	| Exclude<AgentEvent, { type: "agent_end" }>
+	/** `outcome` is absent when the messages alone tell how the run ended, and from older workers. */
+	| (Extract<AgentEvent, { type: "agent_end" }> & { outcome?: "cancelled" | "retrying" })
 	| { type: "ipython_sent_agent_message"; toolCallId: string; message: KernelSentAgentMessage }
 	| { type: "session_action_update"; actions: SessionActionSnapshot }
 	| {
@@ -638,6 +640,8 @@ export type AgentConnectionSessionEvent =
 			success: boolean;
 			attempt: number;
 			finalError?: string;
+			/** The retry was cancelled; it did not fail. Absent from older workers. */
+			cancelled?: true;
 			/** "provider/model-id" restored after a backup-model retry succeeded. */
 			restoredModel?: string;
 	  }
