@@ -647,6 +647,38 @@ describe("daemon mode helpers", () => {
 			}
 		});
 
+		it("keeps a closed parent closed when a copy of its subagent is refused", async () => {
+			const root = mkdtempSync(join(tmpdir(), "prime-agent-daemon-nested-copy-"));
+			roots.push(root);
+			const fixture = makePersistedRlmDaemonFixture(root);
+			const daemon = fixture.daemon as unknown as Internals & {
+				agentDir: string;
+				sessions: Map<string, ActiveSessionState>;
+			};
+			const top = await daemon.createRuntime({ type: "create", sessionPath: fixture.parentSessionFile });
+			const openFiles = () => [...daemon.sessions.values()].map((state) => state.runtime.session.sessionFile);
+			const copy = join(root, "Copy.jsonl");
+			copyFileSync(fixture.grandchildSessionFile, copy);
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const lease = acquireSessionLease(copy, daemon.agentDir);
+			const closed = [fixture.childSessionFile, fixture.grandchildSessionFile];
+			const before = closed.map((file) => readFileSync(file));
+			try {
+				await expect(daemon.getOrHydrateBoundSessionState(fixture.grandchildId)).rejects.toThrow(
+					`Another file already holds this session: ${canonicalSessionPath(copy)}`,
+				);
+				expect(openFiles()).toEqual([fixture.parentSessionFile]);
+				expect(closed.map((file) => readFileSync(file))).toEqual(before);
+				expect(closed.map((file) => existsSync(`${file}.lock`))).toEqual([false, false]);
+				lease?.release();
+				await daemon.getOrHydrateBoundSessionState(fixture.grandchildId);
+				expect(openFiles()).toEqual([fixture.parentSessionFile, ...closed]);
+			} finally {
+				lease?.release();
+				await daemon.closeSession(top, "shutdown");
+			}
+		});
+
 		it.each(["is gone", "holds another session", "is the same file behind a link"])(
 			"opens a file when the enrolled path %s",
 			async (reason) => {

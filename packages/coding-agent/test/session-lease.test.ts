@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -137,6 +138,34 @@ describe("session leases", () => {
 			);
 			expect(() => assertOnlySessionFile(copy, agentDir, undefined, () => undefined)).not.toThrow();
 		} finally {
+			lease?.release();
+		}
+	});
+
+	it("recognizes its own file when the native path lookup fails (peterkc/prime-agent#275)", () => {
+		const agentDir = createTempDir();
+		const meshRoot = join(agentDir, "mesh");
+		const [own, copy] = ["own.jsonl", "session copy.jsonl"].map((name) =>
+			canonicalSessionPath(join(agentDir, name)),
+		) as [string, string];
+		for (const path of [own, copy]) writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
+		mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+		writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile: own }));
+		const lease = acquireSessionLease(own, agentDir, enabledEnvironment("own"));
+		const native = vi.spyOn(realpathSync, "native").mockImplementation(() => {
+			throw new Error("native lookup failed");
+		});
+		const check = (path: string) => assertOnlySessionFile(path, agentDir, meshRoot, () => undefined);
+		const refusal = `Open that file, or use --fork "${copy}" to start`;
+		try {
+			expect(() => check(own)).not.toThrow();
+			expect(() => check(copy)).toThrow(refusal);
+			lease?.release();
+			// Now only the enrollment names the original.
+			expect(() => check(own)).not.toThrow();
+			expect(() => check(copy)).toThrow(refusal);
+		} finally {
+			native.mockRestore();
 			lease?.release();
 		}
 	});

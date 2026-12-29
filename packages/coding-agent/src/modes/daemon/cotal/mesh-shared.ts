@@ -84,7 +84,7 @@ export function assertOnlySessionFile(
 		}
 	}
 	if (refusal) {
-		throw new SessionCopyError(`${refusal}, or use --fork ${sessionPath} to start a new session from this one.`);
+		throw new SessionCopyError(`${refusal}, or use --fork "${sessionPath}" to start a new session from this one.`);
 	}
 }
 

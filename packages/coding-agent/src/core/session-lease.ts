@@ -423,6 +423,7 @@ export function readPersistedSessionId(sessionPath: string): string {
 
 /** Whether two paths name one reachable file, also when only their letter case differs on a case-insensitive volume. */
 export function isSameSessionFile(left: string, right: string): boolean {
+	if (canonicalSessionPath(left) === canonicalSessionPath(right)) return true;
 	try {
 		return realpathSync.native(left) === realpathSync.native(right);
 	} catch {

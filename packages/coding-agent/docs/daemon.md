@@ -290,7 +290,8 @@ while another file with the same ID is open in a live process that uses the same
 messaging, it also refuses a copy while the session's enrolled file still holds that session, even if that file
 is closed. The same rule applies when a worker or an update restart reopens a session, when a finished subagent
 is reopened, and to a direct `-p`, `--mode json` or `--mode rpc` run. Open the file that the error names, or use
-`--fork <copy>` to start a new session from the copy.
+`--fork <copy>` to start a new session from the copy. If the copied transcript was rotated, `--fork` also needs its
+archive files. Without them it fails and changes nothing.
 
 If the first line of the enrolled file is damaged or unreadable, the error says that the file cannot be verified.
 Back up that file before you open it, because opening it can replace its contents.
@@ -309,7 +310,8 @@ Back up that file before you open it, because opening it can replace its content
   messaging is off there, or the move record fails its checks.
 
 A mesh message to a closed session starts no worker while a copy of its file is open. The message stays
-unacknowledged, so the broker sends it again.
+unacknowledged, so the broker sends it again. Exception: a leftover registration of a dead worker can still cause
+one start, which is then refused.
 
 Native agent-message wakes also refuse a saved copy when a lease snapshot finds the same session ID live at another canonical path.
 

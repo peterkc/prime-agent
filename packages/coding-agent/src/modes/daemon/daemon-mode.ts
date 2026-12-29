@@ -3400,6 +3400,10 @@ export class AgentDaemon {
 		if (!isResident(rootParent)) {
 			return restartAfterParentChange(rootParent);
 		}
+		// A refusal must leave the closed parents in the chain closed. Each open checks again under its lease.
+		for (const { sessionFile } of passive.chain) {
+			if (existsSync(sessionFile)) this.assertOnlySessionFile(sessionFile, rootParent.runtime.services.agentDir);
+		}
 		let parentState = rootParent;
 		for (const entry of passive.chain) {
 			await this.waitForPassivation(entry.sessionFile);
