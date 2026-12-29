@@ -504,7 +504,8 @@ type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "ac
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
 
-type AutoCompactionResult = "retry" | "no-retry" | "stopped";
+/** "cancelled": stopped after it was saved. "stopped": no progress. */
+type AutoCompactionResult = "retry" | "no-retry" | "cancelled" | "stopped";
 
 const MAX_NO_PROGRESS_COMPACTION_EPOCHS = 3;
 const COMPACTION_NO_PROGRESS_NOTICE =
@@ -1976,6 +1977,8 @@ export class AgentSession {
 	private _retryAttempt = 0;
 	/** Bumped by every retry resolution; stale scheduled-continue callbacks check it before touching retry state. */
 	private _retryGeneration = 0;
+	/** Counts abortRetry() calls, because the retry generation also changes for other reasons. */
+	private _retryAbortCount = 0;
 	private _retryPromise: Promise<void> | undefined = undefined;
 	private _retryResolve: (() => void) | undefined = undefined;
 	private _retryAuthFailureSources: AuthSourceToken[] = [];
@@ -4608,16 +4611,15 @@ export class AgentSession {
 		}
 	}
 
-	private _clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-		shouldContinueAfterThreshold: boolean,
-		queuedMessages: AgentMessage[],
-	): void {
-		if (shouldContinueAfterThreshold) {
-			this._clearQueuedAutonomousContinuations({
-				restoreAutonomousState: true,
-				messages: queuedMessages,
-			});
-		}
+	/** After a stop: withdraw the continuation of a threshold compaction that no longer runs. */
+	private _dropThresholdContinuation(): void {
+		if (!this._continueAfterThresholdCompaction) return;
+		this._clearQueuedAutonomousContinuations({
+			restoreAutonomousState: true,
+			messages: this._pendingThresholdCompactionAutonomousMessages.splice(0),
+		});
+		this._clearQueuedGoalThresholdContinuation(this._queuedGoalThresholdContinuation);
+		this._continueAfterThresholdCompaction = false;
 	}
 
 	/**
@@ -5220,7 +5222,9 @@ export class AgentSession {
 		this._maskAgentEventOutput(event);
 		// Read now: a stop that arrives after the run ended does not cancel its answer.
 		const aborted = signal?.aborted === true;
-		this._enqueueAgentEvent(() => this._processAgentEvent(event, aborted));
+		const abortEpoch = this._sessionInputAbortEpoch;
+		const retryAbortCount = this._retryAbortCount;
+		this._enqueueAgentEvent(() => this._processAgentEvent(event, aborted, abortEpoch, retryAbortCount));
 	};
 
 	private _enqueueAgentEvent(publish: () => void | Promise<void>): void {
@@ -5356,7 +5360,12 @@ export class AgentSession {
 		}
 	}
 
-	private async _processAgentEvent(event: AgentEvent, aborted = false): Promise<void> {
+	private async _processAgentEvent(
+		event: AgentEvent,
+		aborted = false,
+		abortEpoch = this._sessionInputAbortEpoch,
+		retryAbortCount = this._retryAbortCount,
+	): Promise<void> {
 		if (event.type === "tool_execution_update" && this._secretValues.size > 0) return;
 		let clearedDispatchEnded = false;
 		if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "toolResult") {
@@ -5416,10 +5425,21 @@ export class AgentSession {
 
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
-		const retrying = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
+		const canRetry = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
+		// After any stop, also one that arrives while the ended run waits here, no retry, compaction or continuation starts.
+		// abortRetry() alone stops only a run that would be retried.
+		const isStopped = () =>
+			aborted ||
+			abortEpoch !== this._sessionInputAbortEpoch ||
+			(canRetry && retryAbortCount !== this._retryAbortCount);
+		const stopped = isStopped();
+		// A finished answer stays finished. A failed or interrupted run was cancelled.
+		const unfinished = endedRun?.msg.stopReason === "error" || endedRun?.msg.stopReason === "toolUse";
+		const cancelled = aborted || (stopped && unfinished);
+		const retrying = !stopped && canRetry;
 		const startsRetries = retrying && this._retryAttempt === 0;
 		if (event.type === "agent_end") {
-			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : aborted ? { outcome: "cancelled" } : {}) });
+			this._emit({ ...event, ...(retrying ? { outcome: "retrying" } : cancelled ? { outcome: "cancelled" } : {}) });
 		} else {
 			this._emit(event);
 		}
@@ -5515,6 +5535,7 @@ export class AgentSession {
 				try {
 					didRetry = await this._handleRetryableError(msg, {
 						startsRetries,
+						stopped: isStopped(),
 						markAuthStaleOnFailure: retryConcreteAuthFailure,
 						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
 					});
@@ -5544,7 +5565,7 @@ export class AgentSession {
 				if (didRetry) return; // Retry was initiated, don't proceed to compaction
 			}
 
-			const compaction = await this._checkCompaction(msg);
+			const compaction = await this._checkCompaction(msg, true, true, isStopped);
 			this._compactionStopNoticeShown = false;
 			const recoveringFirstRun = compaction === "retry" && this._rlmSpawnRun?.status === "running";
 			// A scheduled continuation can be stopped before it produces an assistant message.
@@ -5570,7 +5591,8 @@ export class AgentSession {
 				if (!this._serializedRefine) {
 					const consumedRequestedRefine = this._consumePendingRequestedRefine();
 					if (!consumedRequestedRefine) {
-						this._scheduleAutoRefineAfterAgentEnd();
+						if (compaction === "cancelled") this._scheduleAutoRefine("turn_interval");
+						else this._scheduleAutoRefineAfterAgentEnd();
 					}
 				}
 			}
@@ -12020,10 +12042,11 @@ export class AgentSession {
 		assistantMessage: AssistantMessage,
 		skipAbortedCheck = true,
 		queueAutonomousContinuation = true,
+		isStopped = () => false,
 	): Promise<AutoCompactionResult> {
 		// An abort drops any compaction the model requested this turn, even on the
 		// pre-prompt path (skipAbortedCheck=false) which continues to threshold checks.
-		if (assistantMessage.stopReason === "aborted") {
+		if (isStopped() || assistantMessage.stopReason === "aborted") {
 			this._pendingRequestedCompaction = undefined;
 			// An abort also drops any pending explicit refine.run request: the
 			// turn that would service it (non-serialized: _consumePendingRequestedRefine
@@ -12041,7 +12064,10 @@ export class AgentSession {
 					this._serializedExplicitRefineOptions = undefined;
 				}
 			}
-			if (skipAbortedCheck) return "no-retry";
+			if (skipAbortedCheck) {
+				this._dropThresholdContinuation();
+				return "no-retry";
+			}
 		}
 
 		const settings = this.settingsManager.getCompactionSettings();
@@ -12121,6 +12147,11 @@ export class AgentSession {
 				(await this._queueAutonomousContinuationForThresholdCompaction(assistantMessage))
 			) {
 				this._continueAfterThresholdCompaction = true;
+			}
+			// A stop can arrive while the quality gates run.
+			if (isStopped()) {
+				this._dropThresholdContinuation();
+				return "no-retry";
 			}
 			return await this._runAutoCompaction("threshold", false);
 		}
@@ -12284,10 +12315,10 @@ export class AgentSession {
 			epochsWithoutProgress = 0;
 		}
 		if (epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
-			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-				reason === "threshold" && shouldContinueAfterCompaction,
-				queuedAutonomousContinuationsForThisCompaction,
-			);
+			this._clearQueuedAutonomousContinuations({
+				restoreAutonomousState: true,
+				messages: queuedAutonomousContinuationsForThisCompaction,
+			});
 			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
 			this._clearAutonomousContinuationAwait();
 			this._compactionEpochsWithoutProgress = MAX_NO_PROGRESS_COMPACTION_EPOCHS;
@@ -12308,7 +12339,12 @@ export class AgentSession {
 
 		// Requested/threshold stop the loop on purpose, so a failed or skipped compaction must not stall it.
 		// Overflow stays excluded: a failed overflow recovery must not re-issue the overflowing request.
+		// A stop during the compaction ends the loop too.
 		const resumeAfterFailure = () => {
+			if (this._autoCompactionAbortController?.signal.aborted) {
+				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+				return;
+			}
 			if (
 				(reason === "requested" || reason === "threshold") &&
 				(shouldContinueAfterCompaction || this.agent.hasQueuedMessages() || this.hasPendingSessionWork)
@@ -12317,8 +12353,9 @@ export class AgentSession {
 			}
 		};
 
-		this._emit({ type: "compaction_start", reason, customInstructions });
+		// Before the event, so that a listener can stop the compaction.
 		this._autoCompactionAbortController = new AbortController();
+		this._emit({ type: "compaction_start", reason, customInstructions });
 		let resolveCompactionOperation: () => void = () => {};
 		const compactionOperation = new Promise<void>((resolve) => {
 			resolveCompactionOperation = resolve;
@@ -12335,10 +12372,10 @@ export class AgentSession {
 							? "no API key is available"
 							: authResult.error;
 				this._endCompactionUnsuccessfully(reason, "failed", `Compaction failed: ${detail}`);
-				this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-					reason === "threshold" && shouldContinueAfterCompaction,
-					queuedAutonomousContinuationsForThisCompaction,
-				);
+				this._clearQueuedAutonomousContinuations({
+					restoreAutonomousState: true,
+					messages: queuedAutonomousContinuationsForThisCompaction,
+				});
 				resumeAfterFailure();
 				return "no-retry";
 			}
@@ -12361,17 +12398,33 @@ export class AgentSession {
 				willRetry,
 				customInstructions,
 			});
-			// Queued work lives in both the agent queues and the session-owned queues.
-			const hasQueuedMessages = this.agent.hasQueuedMessages() || this.hasPendingSessionWork;
-			const willContinueAfterCompaction = willRetry || shouldContinueAfterCompaction || hasQueuedMessages;
-
 			if (willRetry) {
+				// The rebuilt context brings the failed reply back.
 				const messages = this.agent.state.messages;
 				const lastMsg = messages[messages.length - 1];
 				if (lastMsg?.role === "assistant" && (lastMsg as AssistantMessage).stopReason === "error") {
 					this.agent.state.messages = messages.slice(0, -1);
 				}
+			}
+			if (this._autoCompactionAbortController.signal.aborted) {
+				// The stop came after the compaction was saved: keep it, but continue nothing.
+				this._clearQueuedAutonomousContinuations({
+					restoreAutonomousState: true,
+					messages: queuedAutonomousContinuationsForThisCompaction,
+				});
+				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
+				if (willRetry) {
+					this._emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
+				}
+				// The next turn reviews this compaction.
+				this._scheduleAutoRefineAfterCompaction(true);
+				return "cancelled";
+			}
+			// Queued work lives in both the agent queues and the session-owned queues.
+			const hasQueuedMessages = this.agent.hasQueuedMessages() || this.hasPendingSessionWork;
+			const willContinueAfterCompaction = willRetry || shouldContinueAfterCompaction || hasQueuedMessages;
 
+			if (willRetry) {
 				this._schedulePostCompactionContinue(true, retryTurn);
 				this._scheduleAutoRefineAfterCompaction(willContinueAfterCompaction);
 				return "retry";
@@ -12385,10 +12438,10 @@ export class AgentSession {
 			}
 			return "no-retry";
 		} catch (error) {
-			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-				reason === "threshold" && shouldContinueAfterCompaction,
-				queuedAutonomousContinuationsForThisCompaction,
-			);
+			this._clearQueuedAutonomousContinuations({
+				restoreAutonomousState: true,
+				messages: queuedAutonomousContinuationsForThisCompaction,
+			});
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			const aborted =
 				errorMessage === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
@@ -15891,17 +15944,25 @@ export class AgentSession {
 		message: AssistantMessage,
 		options?: {
 			startsRetries?: boolean;
+			stopped?: boolean;
 			markAuthStaleOnFailure?: boolean;
 			authSourceTokens?: readonly AuthSourceToken[];
 		},
 	): Promise<boolean> {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled) {
+		if (options?.stopped || !settings.enabled) {
 			this._markProviderAuthStaleForRetryFailure(message, options);
 			if (options?.startsRetries) {
-				// An agent_end listener turned retries off, but clients already wait for this retry.
-				// _finishActiveRetryWithFailure() ends a later one.
-				this._emit({ type: "auto_retry_end", success: false, attempt: 0, finalError: message.errorMessage });
+				// An agent_end listener stopped the run or turned retries off, but clients already wait for this retry.
+				// abortRetry() or _finishActiveRetryWithFailure() ends a later one.
+				this._emit({
+					type: "auto_retry_end",
+					success: false,
+					attempt: 0,
+					...(options.stopped
+						? { finalError: "Retry cancelled", cancelled: true }
+						: { finalError: message.errorMessage }),
+				});
 			}
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
@@ -16026,6 +16087,8 @@ export class AgentSession {
 			this._semanticEdges.prepareTurnRetry();
 		}
 
+		// Before the event, so that a listener can stop the wait.
+		this._retryAbortController = new AbortController();
 		this._emit(emitStart);
 
 		const messages = this.agent.state.messages;
@@ -16033,7 +16096,6 @@ export class AgentSession {
 			this.agent.state.messages = messages.slice(0, -1);
 		}
 
-		this._retryAbortController = new AbortController();
 		try {
 			await sleep(delayMs, this._retryAbortController.signal);
 		} catch {
@@ -16205,10 +16267,13 @@ export class AgentSession {
 			// already fired (or was never armed), so nothing else would resume it.
 			// Future-scheduled parks survive; only stale post-wake parks clear.
 			const stalePark = this._quotaPark;
+			const retryGeneration = this._retryGeneration;
 			if (reason === "usage" && stalePark !== undefined && stalePark.resumeAtMs <= Date.now()) {
 				await this._cancelQuotaParkWake(stalePark);
 				this._quotaPark = undefined;
 			}
+			// The retry was stopped meanwhile and already reported its end.
+			if (this._retryGeneration !== retryGeneration) return false;
 			this._markProviderAuthStaleForRetryFailure(message, options);
 			const restoredModel = this._restorePrimaryModelAfterBackup();
 			this._emit({
@@ -16271,10 +16336,18 @@ export class AgentSession {
 			);
 			return false;
 		}
+		const retryGeneration = this._retryGeneration;
 		await this._cancelQuotaParkWake(existing);
 		const parkCount = (existing?.parkCount ?? 0) + 1;
 		const resumeAtMs = Date.now() + pauseMs;
-		const jobId = await this._createQuotaResumeJob(resumeAtMs);
+		const isStopped = () => this._retryGeneration !== retryGeneration;
+		const jobId = isStopped() ? undefined : await this._createQuotaResumeJob(resumeAtMs);
+		if (isStopped()) {
+			// The retry was stopped meanwhile and already reported its end: leave no wake behind.
+			await this._cancelQuotaParkWake({ resumeAtMs, jobId });
+			if (existing) await this._endQuotaPark("wake-aborted");
+			return false;
+		}
 		const timer = this._scheduleQuotaResumeTimer(resumeAtMs);
 		this._quotaPark = {
 			parkCount,
@@ -16730,6 +16803,7 @@ export class AgentSession {
 	}
 
 	abortRetry(): void {
+		this._retryAbortCount++;
 		if (this._retryAbortController) {
 			this._retryAbortController.abort();
 			return;

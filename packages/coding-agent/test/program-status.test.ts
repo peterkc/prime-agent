@@ -145,6 +145,7 @@ describe("OSC 7501 program status", () => {
 const failed = (errorMessage = "overloaded_error") => fauxAssistantMessage("", { stopReason: "error", errorMessage });
 const overflow = () => failed("prompt is too long");
 const ok = () => fauxAssistantMessage("ok");
+const callBig = () => fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" });
 const retry = (maxRetries = 3, baseDelayMs = 1) => ({ retry: { enabled: maxRetries > 0, maxRetries, baseDelayMs } });
 const compacting = { ...retry(0), compaction: { enabled: true, keepRecentTokens: 1 } };
 
@@ -335,6 +336,225 @@ describe("run status of a real session", () => {
 			expect(current.reports().slice(0, 2)).toEqual(["working", "done"]);
 			expect(current.reports()).toEqual(old.reports());
 			expect(current.notified()).toEqual(old.notified());
+		},
+	);
+
+	test.each([
+		["an agent turn_end listener, before the run ends", failed, 1],
+		["a slow agent_end extension handler", failed, 1],
+		["an agent turn_end listener, before the run ends, on an overflow", overflow, 1],
+		["a slow agent_end extension handler on an overflow", overflow, 1],
+		["a slow agent_end extension handler of a second failure", failed, 2],
+	])("starts nothing after a stop from %s (peterkc/prime-agent#823)", async (where, reply, failures) => {
+		let ends = 0;
+		const { harness, session, current, run, seed } = await realRun({
+			settings: { ...retry(), compaction: compacting.compaction },
+			extensionFactories: [
+				summarize,
+				(pi) =>
+					void pi.on("agent_end", async () => {
+						if (!where.includes("agent_end") || ends++ !== failures) return;
+						await session.agent.waitForIdle();
+						session.requestAbort({ userStop: true });
+					}),
+			],
+		});
+		await seed();
+		if (where.includes("turn_end")) {
+			const unsubscribe = session.agent.subscribe((event) => {
+				if (event.type !== "turn_end") return;
+				unsubscribe();
+				session.requestAbort({ userStop: true });
+			});
+		}
+		const before = harness.faux.state.callCount;
+		await run([...Array.from({ length: failures }, reply), ok()]);
+		expect(harness.faux.state.callCount - before).toBe(failures);
+		expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("cancelled");
+		expect(harness.eventsOfType("compaction_start")).toEqual([]);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+		expect(current.reports()).toEqual(["working", "idle"]);
+		expect(current.notified()).toEqual([]);
+	});
+
+	test.each([
+		[1, "requestAbort"],
+		[2, "requestAbort"],
+		[1, "abortRetry"],
+		[2, "abortRetry"],
+	] as const)(
+		"cancels retry %s when an agent_end listener calls %s (peterkc/prime-agent#823)",
+		async (failures, stop) => {
+			const { harness, session, current, run } = await realRun({ settings: retry() });
+			let ends = 0;
+			session.subscribe((event) => {
+				if (event.type !== "agent_end" || ++ends !== failures) return;
+				if (stop === "abortRetry") session.abortRetry();
+				else session.requestAbort({ userStop: true });
+			});
+			await run([...Array.from({ length: failures }, () => failed()), ok()]);
+			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ attempt: failures - 1, cancelled: true }]);
+			expect(harness.faux.state.callCount).toBe(failures);
+			expect(current.reports()).toEqual(["working", "idle"]);
+			expect(current.notified()).toEqual([]);
+		},
+	);
+
+	test.each([1, 2])(
+		"starts no retry %s after abortRetry in an agent_end extension handler (peterkc/prime-agent#823)",
+		async (failures) => {
+			let ends = 0;
+			const { harness, session, current, run } = await realRun({
+				settings: retry(),
+				extensionFactories: [
+					(pi) =>
+						void pi.on("agent_end", () => {
+							if (++ends === failures) session.abortRetry();
+						}),
+				],
+			});
+			await run([...Array.from({ length: failures }, () => failed()), ok()]);
+			expect(harness.faux.state.callCount).toBe(failures);
+			expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("cancelled");
+			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+			// The first retry was never announced, so it has no end to report.
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject(
+				failures === 1 ? [] : [{ attempt: 1, cancelled: true }],
+			);
+			expect(harness.eventsOfType("auto_retry_end")).toHaveLength(failures - 1);
+			expect(current.reports()).toEqual(["working", "idle"]);
+			expect(current.notified()).toEqual([]);
+		},
+	);
+
+	test.each([
+		["abortRetry", undefined, "error"],
+		["requestAbort", "cancelled", "idle"],
+	] as const)(
+		"with retries off, a failure after %s in an agent_end extension handler has the outcome %s (peterkc/prime-agent#823)",
+		async (stop, outcome, state) => {
+			const { harness, session, current, run } = await realRun({
+				settings: retry(0),
+				extensionFactories: [
+					(pi) =>
+						void pi.on("agent_end", () => {
+							if (stop === "abortRetry") session.abortRetry();
+							else session.requestAbort({ userStop: true });
+						}),
+				],
+			});
+			await run([failed(), ok()]);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.eventsOfType("agent_end").map((event) => event.outcome)).toEqual([outcome]);
+			expect(harness.eventsOfType("auto_retry_start")).toEqual([]);
+			expect(harness.eventsOfType("auto_retry_end")).toEqual([]);
+			expect(current.reports()).toEqual(["working", state]);
+		},
+	);
+
+	test("keeps a finished answer done after abortRetry in an agent_end extension handler (peterkc/prime-agent#823)", async () => {
+		let act = () => {};
+		const { harness, session, current, run, seed } = await realRun({
+			settings: { ...retry(), compaction: { enabled: true, reserveTokens: 500, keepRecentTokens: 1 } },
+			models: [{ id: "faux-1", contextWindow: 6_000 }],
+			extensionFactories: [summarize, (pi) => void pi.on("agent_end", () => act())],
+		});
+		await seed();
+		act = () => session.abortRetry();
+		await run([fauxAssistantMessage("x".repeat(22_000))]);
+		await session.waitForIdle();
+		expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBeUndefined();
+		expect(harness.eventsOfType("compaction_end")).toMatchObject([{ reason: "threshold", aborted: false }]);
+		expect(current.reports().slice(0, 2)).toEqual(["working", "done"]);
+	});
+
+	const big = {
+		name: "big",
+		label: "big",
+		description: "returns big text",
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [{ type: "text" as const, text: "x".repeat(40_000) }], details: {} }),
+	};
+	test.each([
+		["an error", failed, "cancelled", 0],
+		["an overflow", overflow, "cancelled", 1],
+		["a tool loop over the threshold", callBig, "cancelled", 1],
+		["a finished answer over the threshold", () => fauxAssistantMessage("x".repeat(22_000)), undefined, 1],
+	])(
+		"starts no work when a stop arrives after %s, until the next prompt (peterkc/prime-agent#823)",
+		async (_name, reply, outcome, compactions) => {
+			for (const stops of [false, true]) {
+				let stop = async () => {};
+				const { harness, session, run, seed } = await realRun({
+					settings: { ...retry(), compaction: { enabled: true, reserveTokens: 500, keepRecentTokens: 1 } },
+					models: [{ id: "faux-1", contextWindow: 6_000 }],
+					tools: [big],
+					extensionFactories: [summarize, (pi) => void pi.on("agent_end", () => stop())],
+				});
+				await seed();
+				stop = async () => {
+					stop = async () => {};
+					await session.agent.waitForIdle();
+					if (stops) session.requestAbort({ userStop: true });
+				};
+				const before = harness.faux.state.callCount;
+				await run([reply(), ok()]);
+				const work = () => harness.events.filter((e) => /^(compaction|auto_retry)_start$/.test(e.type)).length;
+				if (!stops) {
+					expect(work()).toBe(1);
+					continue;
+				}
+				expect([harness.faux.state.callCount - before, work()]).toEqual([1, 0]);
+				expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe(outcome);
+				// The next prompt compacts first if it must, and does not go on with the stopped work.
+				await run([ok(), ok()]);
+				expect([harness.faux.state.callCount - before, work()]).toEqual([2, compactions]);
+			}
+		},
+	);
+
+	test.each([
+		["compaction_start", overflow, "compaction_end", { aborted: true }],
+		["auto_retry_start", failed, "auto_retry_end", { cancelled: true }],
+	] as const)("a listener can stop the work at %s (peterkc/prime-agent#823)", async (start, reply, end, event) => {
+		const { harness, session, current, on, run, seed } = await realRun({
+			settings: { ...retry(3, 60_000), compaction: compacting.compaction },
+			extensionFactories: [summarize],
+		});
+		await seed();
+		on(start, () => session.requestAbort({ userStop: true }));
+		const before = harness.faux.state.callCount;
+		await run([reply(), ok()]);
+		expect(harness.faux.state.callCount - before).toBe(1);
+		expect(harness.eventsOfType(end)).toMatchObject([event]);
+		expect(current.reports().at(-1)).toBe("idle");
+	});
+
+	test.each(["session_compact", "compaction_end"])(
+		"keeps the compaction but starts no recovery after a stop from %s (peterkc/prime-agent#824)",
+		async (where) => {
+			let stop = () => {};
+			const { harness, session, current, on, run, seed } = await realRun({
+				settings: compacting,
+				extensionFactories: [summarize, (pi) => void pi.on("session_compact", () => stop())],
+			});
+			await seed();
+			const abort = () => session.requestAbort({ userStop: true });
+			if (where === "session_compact") stop = abort;
+			else on("compaction_end", abort);
+			const before = harness.faux.state.callCount;
+			await run([overflow(), ok()]);
+			expect(harness.faux.state.callCount - before).toBe(1);
+			expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+			expect(harness.eventsOfType("compaction_end").map((event) => [event.aborted, event.willRetry])).toEqual([
+				[false, true],
+				[true, false],
+			]);
+			expect(session.agent.state.messages.filter((m) => m.role === "assistant" && m.stopReason === "error")).toEqual(
+				[],
+			);
+			expect(current.reports().at(-1)).toBe("idle");
 		},
 	);
 

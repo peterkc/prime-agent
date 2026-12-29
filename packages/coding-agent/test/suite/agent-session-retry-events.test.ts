@@ -1375,6 +1375,65 @@ describe("AgentSession retry and event characterization", () => {
 		expect(savedGoal(h)).toMatchObject({ status: "limit_reached", turnsUsed: 2 });
 	}
 
+	it.each([
+		["requestAbort", 1],
+		["abortRetry", 1],
+		["requestAbort", 2],
+	] as const)("schedules no wake after %s during park %s (peterkc/prime-agent#826)", async (stop, park) => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		harness.setResponses([farReset(), farReset(), fauxAssistantMessage("not requested")]);
+		const internals = harness.session as unknown as {
+			_createQuotaResumeJob(at: number): Promise<string | undefined>;
+		};
+		const create = internals._createQuotaResumeJob.bind(harness.session);
+		const jobs: Array<string | undefined> = [];
+		internals._createQuotaResumeJob = async (at) => {
+			const id = await create(at);
+			if (jobs.push(id) === park) {
+				if (stop === "requestAbort") harness.session.requestAbort({ userStop: true });
+				else harness.session.abortRetry();
+			}
+			return id;
+		};
+		await harness.session.prompt("do the work");
+		if (park === 2) await wakeQuotaProbe(harness)().catch(() => undefined);
+		await harness.session.waitForIdle();
+		expect(jobs).toHaveLength(park);
+		expect(jobs.map((id) => readQuotaWakeJob(harness, id)?.status)).toEqual(Array(park).fill("cancelled"));
+		expect(harness.session.isQuotaParked).toBe(false);
+		expect(harness.eventsOfType("auto_retry_end").at(-1)).toMatchObject({ success: false, cancelled: true });
+		expect(harness.eventsOfType("auto_retry_end")).toHaveLength(park);
+		expect(harness.faux.state.callCount).toBe(park);
+	});
+
+	it.each([
+		["another park", 3],
+		["the last park", 1],
+	])(
+		"ends once after a stop while the old wake is cancelled before the end of %s (peterkc/prime-agent#826)",
+		async (_name, maxParks) => {
+			const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000, maxParks }), true);
+			harness.setResponses([farReset(), farReset(), fauxAssistantMessage("not requested")]);
+			await promptParked(harness, "do the work");
+			const internals = harness.session as unknown as {
+				_cancelQuotaParkWake(park: unknown): Promise<void>;
+				_createQuotaResumeJob(at: number): Promise<string | undefined>;
+			};
+			const create = vi.spyOn(internals, "_createQuotaResumeJob");
+			const cancel = internals._cancelQuotaParkWake.bind(harness.session);
+			vi.spyOn(internals, "_cancelQuotaParkWake").mockImplementationOnce(async (park) => {
+				await cancel(park);
+				harness.session.requestAbort({ userStop: true });
+			});
+			await wakeQuotaProbe(harness)();
+			await harness.session.waitForIdle();
+			expect(create).not.toHaveBeenCalled();
+			expect(harness.session.isQuotaParked).toBe(false);
+			expect(harness.eventsOfType("auto_retry_end").map((event) => event.cancelled)).toEqual([undefined, true]);
+			expect(harness.faux.state.callCount).toBe(2);
+		},
+	);
+
 	it("does not park while a backup model is configured and available", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1" }, { id: "faux-backup" }],
