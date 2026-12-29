@@ -824,9 +824,9 @@ export class AgentCronJobStore {
 		dispatchId: string,
 		result: { now?: Date; outcome: AgentCronJobRunResult; error?: unknown },
 	): Promise<AgentCronJob | undefined> {
-		const results = await this.mutateDispatches([dispatchId], (state) =>
-			recordDispatchResultInState(state, dispatchId, result, this.ownDispatchIds.get(dispatchId)),
-		);
+		const record = (state: CronJobsState) =>
+			recordDispatchResultInState(state, dispatchId, result, this.ownDispatchIds.get(dispatchId));
+		const results = await this.mutateDispatches([dispatchId], record, record, true);
 		this.ownDispatchIds.delete(dispatchId);
 		this.acceptedDispatchIds.delete(dispatchId);
 		return results[0];
@@ -870,16 +870,21 @@ export class AgentCronJobStore {
 		dispatchIds: readonly string[],
 		mutator: (state: CronJobsState) => AgentCronJob[],
 		firstMutator = mutator,
+		skipUnreadable = false,
 	): Promise<AgentCronJob[]> {
 		const pass = async (mutate: typeof mutator, lockAll: boolean) => {
-			const { results } = await this.mutateStates((state) => {
-				const before = state.dispatches;
-				const jobs = mutate(state);
-				return {
-					dispatches: [],
-					results: [{ jobs, ended: before.filter((entry) => !state.dispatches.includes(entry)) }],
-				};
-			}, lockAll);
+			const { results } = await this.mutateStates(
+				(state) => {
+					const before = state.dispatches;
+					const jobs = mutate(state);
+					return {
+						dispatches: [],
+						results: [{ jobs, ended: before.filter((entry) => !state.dispatches.includes(entry)) }],
+					};
+				},
+				lockAll,
+				skipUnreadable,
+			);
 			return {
 				jobs: results.flatMap(({ jobs }) => jobs),
 				endedIds: new Set(results.flatMap(({ ended }) => ended.map(({ id }) => id))),
@@ -996,17 +1001,29 @@ export class AgentCronJobStore {
 	private async mutateStates<T>(
 		mutator: (state: CronJobsState) => CronJobsStateMutation<T>,
 		lockAll = false,
+		skipUnreadable = false,
 	): Promise<CronJobsStateMutation<T>> {
 		const paths = this.sessionArtifactMode ? [...this.sessionArtifactFiles.values()] : [this.requireFilePath()];
 		const changedPaths: string[] = [];
+		let unreadable: { error: unknown } | undefined;
 		for (const path of lockAll ? [] : paths) {
-			const probe = roundTripJobsState(this.readState(path));
+			let current: CronJobsState;
+			try {
+				current = this.readState(path);
+			} catch (error) {
+				if (!skipUnreadable) throw error;
+				unreadable = { error };
+				continue;
+			}
+			const probe = roundTripJobsState(current);
 			const before = JSON.stringify(probe);
 			mutator(probe);
 			if (JSON.stringify(probe) !== before) {
 				changedPaths.push(path);
 			}
 		}
+		// Another session's broken file must not stop a save. With nothing else to save, its error is the answer.
+		if (unreadable && changedPaths.length === 0) throw unreadable.error;
 		// An empty probe locks every path instead: a change landing in the
 		// probe->lock gap is applied under the locks, not missed until restart.
 		const pathsToLock = changedPaths.length > 0 ? changedPaths : paths;

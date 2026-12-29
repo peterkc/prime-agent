@@ -1622,6 +1622,50 @@ describe("AgentCronScheduler", () => {
 		expect(AgentCronJobStore.forSessionArtifacts().hasWaitingJob("unknown")).toBe(false);
 	});
 
+	it.each(["held", "ran"] as const)(
+		"#673 saves a %s result although another session's jobs file is broken",
+		async (outcome) => {
+			const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+			const saved = () => JSON.parse(readFileSync(paths[1]!, "utf8"));
+			const due = saved().dispatches[0].scheduledFor;
+			const id = saved().dispatches[0].id;
+			writeFileSync(paths[0]!, "{");
+			// "held" goes through the exit path, "ran" is the result of a run that finished.
+			const onError = vi.fn();
+			if (outcome === "held") await store.holdUnacceptedClaims(onError);
+			else await store.recordDispatchResult(id, { outcome });
+			// Only the broken session's own claim reports its file.
+			expect(onError).toHaveBeenCalledTimes(outcome === "held" ? 1 : 0);
+			expect(saved().jobs[0]).toMatchObject(
+				outcome === "held" ? { status: "active", runCount: 0, nextRunAt: due } : { runCount: 1 },
+			);
+			expect(saved().dispatches).toEqual([]);
+			// A claim still needs every file.
+			await expect(store.claimDue(new Date("2026-01-01T13:00:00.000Z"))).rejects.toThrow(SyntaxError);
+		},
+	);
+
+	it("#673 reports a broken jobs file of the claim itself before it takes any lock", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+		const id = JSON.parse(readFileSync(paths[0]!, "utf8")).dispatches[0].id;
+		writeFileSync(paths[0]!, "{");
+		const release = await lock(paths[1]!, { realpath: false, lockfilePath: `${paths[1]}.lock`, stale: 30_000 });
+		try {
+			await expect(store.recordDispatchResult(id, { outcome: "held" })).rejects.toThrow(SyntaxError);
+		} finally {
+			await release();
+		}
+	});
+
+	it("#673 recovers nothing when one of the jobs files is broken", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+		const ids = paths.map((path) => JSON.parse(readFileSync(path, "utf8")).dispatches[0].id);
+		writeFileSync(paths[0]!, "{");
+		// A save before the error would end the run and lose the recovered job from the answer.
+		await expect(store.recoverInterruptedDispatchesById(ids)).rejects.toThrow(SyntaxError);
+		expect(JSON.parse(readFileSync(paths[1]!, "utf8")).dispatches).toHaveLength(1);
+	});
+
 	it.each(["after the claim", "after a saved result"] as const)(
 		"#673 still runs a claimed job when the timer read fails %s",
 		async (when) => {
