@@ -1,5 +1,5 @@
-import "../../coding-agent/src/bun/sandbox-env-setup.ts";
-import "../../coding-agent/src/bun/runtime-setup.ts";
+import "@earendil-works/pi-coding-agent/bun/sandbox-env-setup";
+import "@earendil-works/pi-coding-agent/bun/runtime-setup";
 import { fileURLToPath } from "node:url";
 import { main } from "@earendil-works/pi-coding-agent";
 import { run, SUPERVISOR_ENTRY } from "./cli.ts";

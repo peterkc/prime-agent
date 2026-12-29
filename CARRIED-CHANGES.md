@@ -1385,6 +1385,7 @@ still needed, including wiring covered by another entry.
 - **Files:**
   - `scripts/build-binaries.sh`
   - `scripts/local-release.mjs`
+  - `scripts/smoke-test-codemode-binary.mjs`
   - `.github/workflows/build-binaries.yml`
   - `README.md`
   - `packages/coding-agent/package.json`
@@ -1397,10 +1398,15 @@ still needed, including wiring covered by another entry.
   - `packages/prime/src/daemon/supervisor.ts`
   - `packages/prime/src/daemon/worker.ts`
   - `packages/prime/src/kernel-setup.ts`
+  - `packages/prime/tsconfig.bun-aot.json`
+  - `tsconfig.json`
   - `packages/prime/.changes/standalone-pi-agent.md`
+  - `packages/prime/.changes/standalone-aot.md`
 - **Reason:** Compile the Prime CLI, supervisor and worker into one `pi-agent`
   executable and ship its Python runtime beside the existing binary assets.
   Use the same build script for the local npm command and release archives.
+  Optional host-only AOT uses the same entry with the built workspace packages.
+  The release smoke test checks that a daemon role cannot start without IPC.
   The Node CLI and npm `pi` command still use their own entries.
   `config.ts` is listed because the program's update text points to this fork.
 - **Kind:** required integration (the `packages/prime` files are fork-only).
