@@ -733,6 +733,80 @@ describe("ACP mode end to end", () => {
 		close();
 	});
 
+	it("cancels a waiting prompt whenever the cancel arrives around the end of the terminal wait (#775)", async () => {
+		const missed: number[] = [];
+		for (let step = 0; step < 90; step++) {
+			const publishing = createDeferred();
+			const release = createDeferred();
+			const finishWork = createDeferred();
+			let hold = false;
+			let turns = 0;
+			// The waiting prompt is the third turn. Without a cancel it works until `finishWork`.
+			const connection = fakeAcpConnection({
+				onPromptAndWait: () => (++turns === 3 ? finishWork.promise : undefined),
+			});
+			const { client, close } = connectAcpClient(connection, {
+				beforeAcpUpdatePublish: async (update) => {
+					if (!hold || acpUpdatePhase(update) !== "terminalQuiescence") return;
+					publishing.resolve();
+					await release.promise;
+				},
+			});
+			await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+			const { sessionId } = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+			const prompt = () => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
+
+			// A cancel does not apply to a prompt sent after it.
+			await client.notify("session/cancel", { sessionId });
+			await expect(prompt()).resolves.toEqual({ stopReason: "end_turn" });
+
+			hold = true;
+			const first = prompt();
+			await publishing.promise;
+			const waiting = prompt();
+			await new Promise((resolve) => setImmediate(resolve));
+			release.resolve();
+			for (let microtask = 0; microtask < step; microtask++) await Promise.resolve();
+			await client.notify("session/cancel", { sessionId });
+			await new Promise((resolve) => setImmediate(resolve));
+			finishWork.resolve();
+			await first;
+			if ((await waiting).stopReason !== "cancelled") missed.push(step);
+			close();
+		}
+		expect(missed).toEqual([]);
+	});
+
+	it("reports a failed cancel to a prompt that was waiting when it arrived", async () => {
+		const settling = createDeferred();
+		const release = createDeferred();
+		const connection = fakeAcpConnection({
+			onWaitForHeadlessCompletion: async (options) => {
+				if (!options?.waitForRlmQuiescence) return;
+				settling.resolve();
+				await release.promise;
+			},
+			onAbort: () => {
+				throw new Error("stop broke");
+			},
+		});
+		const { client, close } = connectAcpClient(connection);
+		await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+		const { sessionId } = await client.request("session/new", { cwd: process.cwd(), mcpServers: [] });
+		const prompt = () => client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
+		const first = prompt();
+		await settling.promise;
+		const waiting = expect(prompt()).rejects.toMatchObject({
+			data: { details: "ACP session stop failed: stop broke" },
+		});
+		await client.notify("session/cancel", { sessionId });
+		await new Promise((resolve) => setImmediate(resolve));
+		release.resolve();
+		await expect(first).resolves.toEqual({ stopReason: "cancelled" });
+		await waiting;
+		close();
+	});
+
 	it("coalesces duplicate cancellation notifications under one stop owner", async () => {
 		let releaseAbort!: () => void;
 		const abortGate = new Promise<void>((resolve) => {

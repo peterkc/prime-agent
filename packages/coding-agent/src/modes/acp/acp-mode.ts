@@ -125,6 +125,8 @@ interface AcpSessionEntry {
 	models: AgentConnectionModel[];
 	abort: AbortController | undefined;
 	cancelling: boolean;
+	/** Counts `session/cancel` notifications, so a waiting prompt can tell that one arrived. */
+	cancelCount: number;
 	cancelTask: Promise<void> | undefined;
 	stopFailure: string | undefined;
 	inputPause: AgentConnectionSessionInputPause | undefined;
@@ -822,6 +824,7 @@ export async function runAcpModeWithConnection(
 					models: [],
 					abort: undefined,
 					cancelling: false,
+					cancelCount: 0,
 					cancelTask: undefined,
 					stopFailure: undefined,
 					inputPause: closedInputPause,
@@ -977,6 +980,7 @@ export async function runAcpModeWithConnection(
 			if (!entry) throw new Error(`Unknown ACP session: ${params.sessionId}`);
 			if (sessionCloseInFlight) throw new Error(`ACP session is closing: ${params.sessionId}`);
 			if (entry.cancelling) throw new Error(`ACP session is cancelling: ${params.sessionId}`);
+			const cancelCount = entry.cancelCount;
 			await entry.inputPauseRelease?.promise;
 			// A prompt response precedes its correlated terminal update. Serialize the
 			// next turn behind that lifecycle so it cannot overwrite terminal ownership.
@@ -988,6 +992,8 @@ export async function runAcpModeWithConnection(
 			// instead of a request error.
 			if (entry.cancelling) return { stopReason: "cancelled" satisfies AcpStopReason };
 			if (entry.stopFailure) throw new Error(`ACP session stop failed: ${entry.stopFailure}`);
+			// A cancel that arrives just after the previous turn ended finds no turn to abort.
+			if (entry.cancelCount !== cancelCount) return { stopReason: "cancelled" satisfies AcpStopReason };
 			if (entry.pendingTerminal?.failure) {
 				throw new Error(`ACP lifecycle reconciliation failed: ${entry.pendingTerminal.failure}`);
 			}
@@ -1183,6 +1189,7 @@ export async function runAcpModeWithConnection(
 			// AbortController unmarked so it reports a wrong stop reason.
 			if (session?.id !== params.sessionId) return;
 			const cancelling = session;
+			cancelling.cancelCount++;
 			if (cancelling.cancelling) {
 				await cancelling.cancelTask;
 				return;
