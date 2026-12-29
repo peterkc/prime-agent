@@ -600,8 +600,8 @@ describe("daemon mode helpers", () => {
 			f.enroll(enrolled);
 			await f.expectRefused({ sessionPath: f.copy });
 			await f.expectRefused({ continueRecent: true });
-			// An unreadable enrolled file is not evidence that another session replaced it. Opening it could erase it.
-			const unverified = `Another file is enrolled for this session, but its header cannot be verified: ${enrolled}. Back up that file before you open it, or use --fork`;
+			// An unreadable enrolled file is not evidence that another session replaced it.
+			const unverified = `Another file is enrolled for this session, but its header cannot be verified: ${enrolled}. Check or repair that file, or use --fork`;
 			writeFileSync(f.original, "damaged\n");
 			await f.expectRefused({ sessionPath: f.copy }, unverified);
 			// Neither is a path that cannot be reached, here because of a link loop.
