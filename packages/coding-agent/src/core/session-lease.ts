@@ -465,7 +465,7 @@ export function findLiveSessionCopy(
 				continue;
 			}
 			const ownerPath = canonicalSessionPath(owner.sessionPath);
-			if (ownerPath === targetPath) continue;
+			if (isSameSessionFile(ownerPath, targetPath)) continue;
 			if (readPersistedSessionId(ownerPath) !== sessionId) continue;
 			if (isLeaseOwnerAlive(owner)) return ownerPath;
 		} catch (error) {

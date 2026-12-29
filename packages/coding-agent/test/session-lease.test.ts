@@ -37,6 +37,7 @@ import {
 	appendSessionStateToExistingFile,
 	SessionManager,
 } from "../src/core/session-manager.js";
+import { assertOnlySessionFile } from "../src/modes/daemon/cotal/mesh-shared.js";
 import { spawnHidden } from "../src/utils/child-process.js";
 
 const tempDirs: string[] = [];
@@ -118,6 +119,26 @@ describe("session leases", () => {
 		);
 		expect(skipped).toEqual(kind === "owner" || kind === "header" ? [directory] : []);
 		expect(existsSync(directory)).toBe(true);
+	});
+
+	it("finds the enrolled original behind a live lease for another letter case of the same file (peterkc/prime-agent#275)", () => {
+		const agentDir = createTempDir();
+		const meshRoot = join(agentDir, "mesh");
+		const [original, copy] = ["original.jsonl", "Copy.jsonl"].map((name) => join(agentDir, name)) as [string, string];
+		for (const path of [original, copy]) writeFileSync(path, `${JSON.stringify({ type: "session", id: "T" })}\n`);
+		mkdirSync(join(meshRoot, "enrollments"), { recursive: true });
+		writeFileSync(join(meshRoot, "enrollments", "T.json"), JSON.stringify({ sessionFile: original }));
+		// On a case-sensitive volume this names no file, and the original is found in the same way.
+		const lease = acquireSessionLease(join(agentDir, "copy.jsonl"), agentDir, enabledEnvironment("alias"));
+		try {
+			expect(findLiveSessionCopy(copy, agentDir, () => undefined)).toBeUndefined();
+			expect(() => assertOnlySessionFile(copy, agentDir, meshRoot, () => undefined)).toThrow(
+				`Another file already holds this session: ${original}. Open that file`,
+			);
+			expect(() => assertOnlySessionFile(copy, agentDir, undefined, () => undefined)).not.toThrow();
+		} finally {
+			lease?.release();
+		}
 	});
 
 	it("reads an invariant process start identity on Windows", () => {

@@ -292,6 +292,9 @@ is closed. The same rule applies when a worker or an update restart reopens a se
 is reopened, and to a direct `-p`, `--mode json` or `--mode rpc` run. Open the file that the error names, or use
 `--fork <copy>` to start a new session from the copy.
 
+If the first line of the enrolled file is damaged or unreadable, the error says that the file cannot be verified.
+Back up that file before you open it, because opening it can replace its contents.
+
 - A switch to another file inside a running session is not checked.
 - With native messaging, nothing records which closed file is the original, so either one can open.
 - If a daemon opens both files at the same moment with one agent directory, at most one opens, and both can be
@@ -301,7 +304,9 @@ is reopened, and to a direct `-p`, `--mode json` or `--mode rpc` run. Open the f
 - If an import or switch ends but its mesh endpoint is not confirmed, the enrollment can still name the old
   file. Opening the new file is then refused while the old one exists.
 - If a move stops after it published the new files, a moved subagent can be refused while its old file and
-  enrollment remain. The next start of the daemon that the session moved from finishes the move.
+  enrollment remain. The next start of the daemon that the session moved from tries to finish the move. The
+  refusal can last longer, for example while an old file is open, another daemon holds the enrollment, mesh
+  messaging is off there, or the move record fails its checks.
 
 A mesh message to a closed session starts no worker while a copy of its file is open. The message stays
 unacknowledged, so the broker sends it again.

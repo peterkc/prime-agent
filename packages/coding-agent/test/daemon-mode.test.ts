@@ -565,11 +565,12 @@ describe("daemon mode helpers", () => {
 				);
 			};
 			const close = () => holder.closeSession(state, "shutdown");
-			const expectRefused = async (command: { sessionPath?: string; continueRecent?: boolean }, file = original) => {
+			const expectRefused = async (
+				command: { sessionPath?: string; continueRecent?: boolean },
+				message = `Another file already holds this session: ${canonicalSessionPath(original)}. Open that file, or use --fork`,
+			) => {
 				const before = readFileSync(copy);
-				await expect(other.createRuntime({ type: "create", ...command })).rejects.toThrow(
-					`Another file already holds this session: ${canonicalSessionPath(file)}. Open that file, or use --fork`,
-				);
+				await expect(other.createRuntime({ type: "create", ...command })).rejects.toThrow(message);
 				expect(reached).not.toHaveBeenCalled();
 				expect(readFileSync(copy)).toEqual(before);
 				expect(existsSync(`${copy}.lock`)).toBe(false);
@@ -595,16 +596,18 @@ describe("daemon mode helpers", () => {
 		it("refuses the copy while the enrolled original is closed, using the supervisor's mesh folder", async () => {
 			const f = await copiedSession();
 			await f.close();
-			f.enroll(canonicalSessionPath(f.original));
+			const enrolled = canonicalSessionPath(f.original);
+			f.enroll(enrolled);
 			await f.expectRefused({ sessionPath: f.copy });
 			await f.expectRefused({ continueRecent: true });
-			// An unreadable enrolled file is not evidence that another session replaced it.
+			// An unreadable enrolled file is not evidence that another session replaced it. Opening it could erase it.
+			const unverified = `Another file is enrolled for this session, but its header cannot be verified: ${enrolled}. Back up that file before you open it, or use --fork`;
 			writeFileSync(f.original, "damaged\n");
-			await f.expectRefused({ sessionPath: f.copy });
+			await f.expectRefused({ sessionPath: f.copy }, unverified);
 			// Neither is a path that cannot be reached, here because of a link loop.
 			rmSync(f.original);
 			symlinkSync(f.original, f.original);
-			await f.expectRefused({ sessionPath: f.copy });
+			await f.expectRefused({ sessionPath: f.copy }, unverified);
 		});
 
 		it("opens the file without logging the contents of a damaged enrollment", async () => {

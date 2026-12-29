@@ -317,8 +317,10 @@ describe("daemon supervisor prompt admission ownership", () => {
 			throw new Error("worker requested");
 		});
 		let resident = false;
+		const openingWorkers = new Map<string, object>();
 		const supervisor = Object.assign(canWaitHarness(root), {
 			createOrReuseWorker,
+			openingWorkers,
 			findWorkerBySessionFile: () => (resident ? {} : undefined),
 		}) as unknown as { handoffMeshMessage(...args: unknown[]): Promise<unknown> };
 		const handoff = () =>
@@ -339,6 +341,10 @@ describe("daemon supervisor prompt admission ownership", () => {
 			resident = true;
 			await expect(handoff()).rejects.toThrow("worker requested");
 			resident = false;
+			// The message joins a worker that is still opening the target.
+			openingWorkers.set(canonicalSessionPath(file), {});
+			await expect(handoff()).rejects.toThrow("worker requested");
+			openingWorkers.clear();
 			lease?.release();
 			await expect(handoff()).rejects.toThrow("worker requested");
 		} finally {

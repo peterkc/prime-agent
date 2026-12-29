@@ -24,25 +24,41 @@ export function directoryPath(meshRoot: string, sessionId: string): string {
 	return join(meshRoot, "directory", `${sessionKey(sessionId)}.json`);
 }
 
-/** Whether a file still holds this session. An unreadable or unreachable file counts, because nothing shows that it was replaced. */
-export function holdsSession(sessionFile: string, sessionId: string): boolean {
+/** "unverified" means that the file is there, but its header does not show which session it holds. */
+function sessionFileState(sessionFile: string, sessionId: string): "holds" | "unverified" | "gone" {
 	try {
-		return readPersistedSessionId(sessionFile) === sessionId;
+		return readPersistedSessionId(sessionFile) === sessionId ? "holds" : "gone";
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
-		return code !== "ENOENT" && code !== "ENOTDIR";
+		return code === "ENOENT" || code === "ENOTDIR" ? "gone" : "unverified";
 	}
 }
 
-/** The transcript that is enrolled for this session, if it still holds the session. */
-function enrolledSessionFile(meshRoot: string, sessionId: string): string | undefined {
+/** Whether a file still holds this session. An unreadable or unreachable file counts, because nothing shows that it was replaced. */
+export function holdsSession(sessionFile: string, sessionId: string): boolean {
+	return sessionFileState(sessionFile, sessionId) !== "gone";
+}
+
+/** Why the transcript that is enrolled for this session rules out opening another file, if it does. */
+function enrolledFileRefusal(meshRoot: string, sessionPath: string): string | undefined {
+	const sessionId = readPersistedSessionId(sessionPath);
 	const path = enrollmentPath(meshRoot, sessionId);
 	if (!existsSync(path)) return undefined;
 	const { sessionFile } = JSON.parse(readFileSync(path, "utf8")) as { sessionFile?: unknown };
-	return typeof sessionFile === "string" && holdsSession(sessionFile, sessionId) ? sessionFile : undefined;
+	if (typeof sessionFile !== "string" || isSameSessionFile(sessionFile, sessionPath)) return undefined;
+	const state = sessionFileState(sessionFile, sessionId);
+	if (state === "gone") return undefined;
+	// Opening a file with a damaged header can replace its contents.
+	return state === "holds"
+		? openHolderText(sessionFile)
+		: `Another file is enrolled for this session, but its header cannot be verified: ${sessionFile}. Back up that file before you open it`;
 }
 
-/** Another file holds the same saved session. The message names the file to open. */
+function openHolderText(holder: string): string {
+	return `Another file already holds this session: ${holder}. Open that file`;
+}
+
+/** Another file holds the same saved session. The message names that file. */
 export class SessionCopyError extends Error {}
 
 /**
@@ -55,21 +71,20 @@ export function assertOnlySessionFile(
 	meshRoot: string | undefined,
 	log: (message: string) => void,
 ): void {
-	let holder = findLiveSessionCopy(sessionPath, agentDir, (path) =>
+	const liveCopy = findLiveSessionCopy(sessionPath, agentDir, (path) =>
 		log(`Session copy check skipped unreadable file: ${path}`),
 	);
-	if (!holder && meshRoot) {
+	let refusal = liveCopy && openHolderText(liveCopy);
+	if (!refusal && meshRoot) {
 		try {
-			holder = enrolledSessionFile(meshRoot, readPersistedSessionId(sessionPath));
+			refusal = enrolledFileRefusal(meshRoot, sessionPath);
 		} catch {
 			// Parser errors can quote the transcript or the enrollment's identity seed.
 			log(`Session copy check skipped the mesh enrollment: cannot read it or the header of ${sessionPath}`);
 		}
 	}
-	if (holder && !isSameSessionFile(holder, sessionPath)) {
-		throw new SessionCopyError(
-			`Another file already holds this session: ${holder}. Open that file, or use --fork ${sessionPath} to start a new session from this one.`,
-		);
+	if (refusal) {
+		throw new SessionCopyError(`${refusal}, or use --fork ${sessionPath} to start a new session from this one.`);
 	}
 }
 
