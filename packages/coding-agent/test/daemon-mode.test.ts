@@ -11128,6 +11128,12 @@ describe("mesh worker persistence", () => {
 					await creating.promise;
 					if (shutdown) daemon.shuttingDown = true;
 					const register = vi.spyOn(fixture.runtimeSessions[0]!, "registerRlmChildSession");
+					const promptHeartbeat = vi.fn(async () => {});
+					const addRuntime = daemon.addRuntime.bind(daemon);
+					vi.spyOn(daemon, "addRuntime").mockImplementation((runtime, ...rest) => {
+						Object.assign(runtime.session, { promptHeartbeat });
+						return addRuntime(runtime, ...rest);
+					});
 					if (cause === "the closed parent refuses it") register.mockReturnValue(false);
 					if (cause === "its registration fails") {
 						register.mockImplementation(() => {
@@ -11142,8 +11148,10 @@ describe("mesh worker persistence", () => {
 					await run;
 
 					expect(register).toHaveBeenCalledOnce();
-					expect([...daemon.sessions.values()].some((state) => state.runtime.metadata.kind === "subagent")).toBe(
-						false,
+					expect(promptHeartbeat).not.toHaveBeenCalled();
+					// Only the failed registration leaves the parent open: nothing closes it here.
+					expect([...daemon.sessions.values()].map((state) => state.runtime.session.sessionFile)).toEqual(
+						cause === "its registration fails" ? [fixture.parentSessionFile] : [],
 					);
 					const archived = (await readSessionInfo(sessionFile))?.state?.status === "archived";
 					const saved = daemon.cronStore.list()[0]!;
