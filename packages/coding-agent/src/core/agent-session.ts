@@ -4609,13 +4609,14 @@ export class AgentSession {
 		}
 	}
 
-	/** After a stop: forget the continuation of a threshold compaction that no longer runs. The stop withdrew its action. */
+	/** After a stop: withdraw the continuation of a threshold compaction that no longer runs. */
 	private _dropThresholdContinuation(): void {
 		if (!this._continueAfterThresholdCompaction) return;
 		this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
 			true,
 			this._pendingThresholdCompactionAutonomousMessages.splice(0),
 		);
+		this._clearQueuedGoalThresholdContinuation(this._queuedGoalThresholdContinuation);
 		this._continueAfterThresholdCompaction = false;
 	}
 

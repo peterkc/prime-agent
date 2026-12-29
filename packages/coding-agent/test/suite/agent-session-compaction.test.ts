@@ -1599,15 +1599,41 @@ describe("AgentSession compaction", () => {
 		expect(harness.faux.state.callCount).toBe(1);
 	});
 
-	it.each([
-		["autonomous", { autonomous: autonomousGateConfig }],
-		["goal", { initialGoal: { objective: "finish the task" } }],
-	])(
-		"withdraws the queued %s continuation after a stop at the end of a run (peterkc/prime-agent#824)",
-		async (_name, options) => {
+	it("withdraws the queued autonomous continuation after a stop at the end of a run (peterkc/prime-agent#824)", async () => {
+		let stop = async () => {};
+		const harness = await createHarness({
+			autonomous: autonomousGateConfig,
+			persistSession: true,
+			models: [{ id: "faux-1", contextWindow: 10_000 }],
+			settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			extensionFactories: [extensionCompaction(), (pi) => void pi.on("agent_end", () => stop())],
+		});
+		harnesses.push(harness);
+		const { session } = harness;
+		let queued = 0;
+		stop = async () => {
+			stop = async () => {};
+			await session.agent.waitForIdle();
+			queued = session.unfinishedActionCount;
+			session.requestAbort({ userStop: true });
+		};
+		harness.setResponses([fauxAssistantMessage(`done ${"x".repeat(9_000)}`), fauxAssistantMessage("not requested")]);
+
+		await session.prompt("make the change");
+		await session.waitForIdle();
+
+		expect(queued).toBeGreaterThan(0);
+		expect(session.unfinishedActionCount).toBe(0);
+		expect(session.getAutonomousStatus().continuationsUsed).toBe(0);
+		expect(harness.eventsOfType("compaction_start")).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(1);
+	});
+
+	it.each([true, false])(
+		"withdraws the queued goal continuation after a stop at the end of a run, with userStop %s (peterkc/prime-agent#824)",
+		async (userStop) => {
 			let stop = async () => {};
 			const harness = await createHarness({
-				...options,
 				persistSession: true,
 				models: [{ id: "faux-1", contextWindow: 10_000 }],
 				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
@@ -1615,26 +1641,29 @@ describe("AgentSession compaction", () => {
 			});
 			harnesses.push(harness);
 			const { session } = harness;
-			let queued = 0;
-			stop = async () => {
-				stop = async () => {};
-				await session.agent.waitForIdle();
-				queued = session.unfinishedActionCount;
-				session.requestAbort({ userStop: true });
-			};
+			const queued: string[] = [];
 			harness.setResponses([
-				fauxAssistantMessage(`done ${"x".repeat(9_000)}`),
+				goalDraftResponse(),
+				() => {
+					stop = async () => {
+						stop = async () => {};
+						await session.agent.waitForIdle();
+						queued.push(...session.getFollowUpMessages());
+						session.requestAbort({ userStop });
+					};
+					return fauxAssistantMessage(`The work is incomplete. ${"x".repeat(9_000)}`);
+				},
 				fauxAssistantMessage("not requested"),
 			]);
 
-			await session.prompt("make the change");
-			await session.waitForIdle();
+			await confirmCompactionGoal(harness, "finish the task", 4);
+			await session.waitForHeadlessIdle();
 
-			expect(queued).toBeGreaterThan(0);
+			expect(queued).toEqual([expect.stringContaining("finish the task")]);
 			expect(session.unfinishedActionCount).toBe(0);
-			expect(session.getAutonomousStatus().continuationsUsed).toBe(0);
+			expect(session.goalState.status).toBe(userStop ? "paused" : "active");
 			expect(harness.eventsOfType("compaction_start")).toEqual([]);
-			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.faux.state.callCount).toBe(2);
 		},
 	);
 
