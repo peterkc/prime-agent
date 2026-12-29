@@ -1386,8 +1386,11 @@ still needed, including wiring covered by another entry.
   - `scripts/build-binaries.sh`
   - `scripts/local-release.mjs`
   - `.github/workflows/build-binaries.yml`
+  - `README.md`
   - `packages/coding-agent/package.json`
+  - `packages/coding-agent/src/config.ts`
   - `packages/coding-agent/.changes/standalone-pi-agent.md`
+  - `packages/prime/README.md`
   - `packages/prime/src/bun-cli.ts`
   - `packages/prime/tsconfig.build.json`
   - `packages/prime/src/cli.ts`
@@ -1399,6 +1402,7 @@ still needed, including wiring covered by another entry.
   executable and ship its Python runtime beside the existing binary assets.
   Use the same build script for the local npm command and release archives.
   The Node CLI and npm `pi` command still use their own entries.
+  `config.ts` is listed because the program's update text points to this fork.
 - **Kind:** required integration (the `packages/prime` files are fork-only).
 - **Removal condition:** Remove when the fork no longer ships standalone
   pi-agent or a shared build ships the same daemon, workers and Python setup.

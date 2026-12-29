@@ -109,6 +109,8 @@ If you set `PI_AGENT_KERNEL_VENV`, use an absolute path to a folder only Prime u
 
 Setup installs the Python runtime from the installed `@peterkc/prime-agent` package in editable mode, so the environment points to that package's runtime files. After updating `pi-agent`, rerun `pi-agent kernel setup` to sync its runtime and dependencies. An older runtime can still start without an error if its protocol version matches.
 
+With the standalone `pi-agent` binary, setup installs from the `runtime/` folder beside the executable instead. Keep that folder in place, and rerun `pi-agent kernel setup` after you move or replace it.
+
 To use an existing compatible Python interpreter instead, set `PI_AGENT_KERNEL_PYTHON`. Install any user Python skills into that interpreter directly (or unset `PI_AGENT_KERNEL_PYTHON` and run `pi-agent kernel setup`).
 
 ### Python MCP
