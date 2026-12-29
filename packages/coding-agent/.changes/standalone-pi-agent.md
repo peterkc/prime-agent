@@ -1,0 +1,1 @@
+- Changed `npm run build:binary` to build the full `pi-agent` binary and its assets in the host platform’s `binaries/` directory. The npm `pi` command is unchanged.

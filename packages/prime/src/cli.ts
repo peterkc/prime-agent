@@ -27,6 +27,8 @@ import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
 
+export const SUPERVISOR_ENTRY = new URL("./daemon/supervisor.js", import.meta.url);
+
 const ATTACHED = Symbol("attached");
 const DAEMON_USAGE =
 	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID_OR_NAME|wait ID|kill ID|delete ID|restart ID [--socket PATH]";
@@ -77,7 +79,7 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
 		// Workers and their shells read a selection from the environment, so hand it down as an absolute path.
 		if (socket !== undefined || env[variable] !== undefined) env[variable] = getDaemonSocket(socket);
-		const child = fork(new URL("./daemon/supervisor.js", import.meta.url), agentDir === undefined ? [] : [agentDir], {
+		const child = fork(SUPERVISOR_ENTRY, agentDir === undefined ? [] : [agentDir], {
 			env,
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],

@@ -1379,3 +1379,26 @@ still needed, including wiring covered by another entry.
 - **Kind:** upstreamable hook.
 - **Removal condition:** Remove when pi keeps the named model of a signed-in
   extension provider while a newer refresh is pending.
+
+## Standalone pi-agent release
+
+- **Files:**
+  - `scripts/build-binaries.sh`
+  - `scripts/local-release.mjs`
+  - `.github/workflows/build-binaries.yml`
+  - `packages/coding-agent/package.json`
+  - `packages/coding-agent/.changes/standalone-pi-agent.md`
+  - `packages/prime/src/bun-cli.ts`
+  - `packages/prime/tsconfig.build.json`
+  - `packages/prime/src/cli.ts`
+  - `packages/prime/src/daemon/supervisor.ts`
+  - `packages/prime/src/daemon/worker.ts`
+  - `packages/prime/src/kernel-setup.ts`
+  - `packages/prime/.changes/standalone-pi-agent.md`
+- **Reason:** Compile the Prime CLI, supervisor and worker into one `pi-agent`
+  executable and ship its Python runtime beside the existing binary assets.
+  Use the same build script for the local npm command and release archives.
+  The Node CLI and npm `pi` command still use their own entries.
+- **Kind:** required integration (the `packages/prime` files are fork-only).
+- **Removal condition:** Remove when the fork no longer ships standalone
+  pi-agent or a shared build ships the same daemon, workers and Python setup.

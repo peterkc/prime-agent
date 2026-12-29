@@ -1,0 +1,1 @@
+- Added a standalone Bun `pi-agent` binary with the hosted daemon and Python tooling. Run `pi-agent kernel setup` to prepare its Python environment.

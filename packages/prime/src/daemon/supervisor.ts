@@ -121,8 +121,10 @@ async function bounded<T>(
 		clearTimeout(timer);
 	}
 }
+export const WORKER_ENTRY = new URL("./worker.js", import.meta.url);
+
 function launchWorker() {
-	return fork(new URL("./worker.js", import.meta.url), [], {
+	return fork(WORKER_ENTRY, [], {
 		stdio: ["ignore", "ignore", "inherit", "ipc"],
 		execArgv: [],
 	});
@@ -1985,7 +1987,8 @@ export async function supervise(
 		}
 	}
 }
-if (import.meta.main) {
+/** Run the supervisor process started by the CLI. */
+export async function runSupervisor(): Promise<void> {
 	try {
 		await supervise(undefined, undefined, process.argv[2]);
 	} catch (error) {
@@ -1995,4 +1998,8 @@ if (import.meta.main) {
 	} finally {
 		if (process.connected) process.disconnect();
 	}
+}
+
+if (import.meta.main) {
+	await runSupervisor();
 }
