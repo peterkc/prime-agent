@@ -1,0 +1,1 @@
+- Added a host-only Bun 1.5.0 AOT build via `npm run build:binary -- --aot` from `packages/coding-agent`.

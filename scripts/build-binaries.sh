@@ -4,12 +4,14 @@
 # Mirrors .github/workflows/build-binaries.yml
 #
 # Usage:
-#   ./scripts/build-binaries.sh [--skip-install] [--skip-build] [--offline-model-data] [--platform <platform>] [--out <dir>]
+#   ./scripts/build-binaries.sh [--skip-install] [--skip-build] [--offline-model-data] [--aot] [--platform <platform>] [--out <dir>]
 #
 # Options:
 #   --skip-install       Skip npm ci
 #   --skip-build         Skip the package build
 #   --offline-model-data Build with bundled model data instead of refreshing it
+#   --aot                Use Bun's AOT compiler for the host platform only.
+#                        With --skip-build, AOT uses the existing built workspace packages.
 #   --platform <name>    Build only for specified platform (host, all, darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64, windows-arm64)
 #   --out <dir>          Output directory (default: packages/coding-agent/binaries)
 #
@@ -29,6 +31,7 @@ cd "$(dirname "$0")/.."
 SKIP_INSTALL=false
 SKIP_BUILD=false
 OFFLINE_MODEL_DATA=false
+AOT=false
 PLATFORM=""
 OUTPUT_DIR=""
 
@@ -46,6 +49,10 @@ while [[ $# -gt 0 ]]; do
             OFFLINE_MODEL_DATA=true
             shift
             ;;
+        --aot)
+            AOT=true
+            shift
+            ;;
         --platform)
             PLATFORM="$2"
             shift 2
@@ -61,8 +68,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$PLATFORM" == "host" ]]; then
-    PLATFORM="$(node -p 'process.platform.replace(/^win32$/, "windows") + "-" + process.arch')"
+if [[ "$AOT" == "true" || "$PLATFORM" == "host" ]]; then
+    host_platform="$(node -p 'process.platform.replace(/^win32$/, "windows") + "-" + process.arch')"
+    if [[ "$AOT" == "true" && -n "$PLATFORM" && "$PLATFORM" != "host" && "$PLATFORM" != "$host_platform" ]]; then
+        echo "Bun AOT can only build the host platform ($host_platform)." >&2
+        exit 1
+    fi
+    PLATFORM="$host_platform"
 elif [[ "$PLATFORM" == "all" ]]; then
     PLATFORM=""
 fi
@@ -146,8 +158,13 @@ for platform in "${PLATFORMS[@]}"; do
     if [[ "$platform" == windows-* ]]; then
         binary=pi-agent.exe
     fi
+    set --
+    if [[ "$AOT" == "true" ]]; then
+        # The AOT checker uses built JS for the coding agent, with one shared config instance.
+        set -- --aot --aot-allow-code-from-disk --tsconfig-override=../prime/tsconfig.bun-aot.json --define PRIME_BUN_AOT=true
+    fi
     bun build --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --compile-autoload-package-json \
-        --target="$bun_target" --root=. --define PRIME_BUN_BINARY=true \
+        --target="$bun_target" --root=. --define PRIME_BUN_BINARY=true "$@" \
         ../prime/src/bun-cli.ts ./src/utils/image-resize-worker.ts ./src/extensions/codemode/worker.ts \
         --outfile "$OUTPUT_DIR/$platform/$binary"
 done

@@ -9,6 +9,8 @@ import {
 	execFile,
 	execFileSync,
 	execSync,
+	type ForkOptions,
+	fork,
 	type SpawnOptions,
 	type SpawnSyncOptions,
 	type SpawnSyncOptionsWithStringEncoding,
@@ -19,8 +21,19 @@ import {
 import { readFileSync } from "node:fs";
 import { constants } from "node:os";
 import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
+
+declare const PRIME_BUN_AOT: boolean;
+export const IS_BUN_AOT = typeof PRIME_BUN_AOT !== "undefined" && PRIME_BUN_AOT;
 
 const EXIT_STDIO_GRACE_MS = 100;
+
+/** Bun AOT starts the fork target directly. Start the dispatcher so every role gets the CLI's setup. */
+export function forkDaemonRole(role: URL, args: readonly string[], options: ForkOptions): ChildProcess {
+	return IS_BUN_AOT
+		? fork(new URL("../bun-cli.ts", import.meta.url), [fileURLToPath(role), ...args], options)
+		: fork(role, args, options);
+}
 
 /** windowsHide for every non-interactive spawn (console children of a windowless parent flash a fresh console on Windows); only spawns that intentionally hand the user a console call node:child_process directly. */
 export function spawnHidden(command: string, args: readonly string[], options: SpawnOptions = {}): ChildProcess {
