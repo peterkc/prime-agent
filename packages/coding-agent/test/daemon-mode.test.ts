@@ -519,6 +519,116 @@ describe("daemon mode helpers", () => {
 		}
 	});
 
+	describe("a second file with a saved session's ID (peterkc/prime-agent#275)", () => {
+		const roots: string[] = [];
+		afterEach(() => {
+			vi.unstubAllEnvs();
+			for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+		});
+
+		type Internals = {
+			meshRoot?: string;
+			createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+			closeSession(state: ActiveSessionState, reason: "shutdown"): Promise<void>;
+		};
+
+		async function copiedSession() {
+			vi.stubEnv("PRIME_AGENT_INTERNAL_SESSION_LEASES", "1");
+			const root = mkdtempSync(join(tmpdir(), "prime-agent-daemon-session-copy-"));
+			roots.push(root);
+			const fixture = makePersistedRlmDaemonFixture(root);
+			const holder = fixture.daemon as unknown as Internals;
+			const original = fixture.parentSessionFile;
+			const state = await holder.createRuntime({ type: "create", sessionPath: original });
+			const id = state.runtime.session.sessionId;
+			const sessionDir = join(root, "copies");
+			const copy = join(sessionDir, "Copy.jsonl");
+			mkdirSync(sessionDir);
+			copyFileSync(original, copy);
+			const reached = vi.fn(async () => {
+				throw new Error("runtime reached");
+			});
+			const agentDir = (fixture.daemon as unknown as { agentDir: string }).agentDir;
+			const other = new AgentDaemon(join(root, "other.sock"), {
+				defaultSessionConfig: { agentDir, cwd: root, sessionDir },
+				createRuntime: reached,
+			}) as unknown as Internals;
+			const enroll = (sessionFile: string) => {
+				// Not below the worker's agent folder: the supervisor names the folder.
+				other.meshRoot = join(root, "supervisor-mesh");
+				mkdirSync(join(other.meshRoot, "enrollments"), { recursive: true });
+				writeFileSync(
+					join(other.meshRoot, "enrollments", `${id}.json`),
+					JSON.stringify({ sessionId: id, sessionFile }),
+				);
+			};
+			const close = () => holder.closeSession(state, "shutdown");
+			const expectRefused = async (command: { sessionPath?: string; continueRecent?: boolean }, file = original) => {
+				const before = readFileSync(copy);
+				await expect(other.createRuntime({ type: "create", ...command })).rejects.toThrow(
+					`Another file already holds this session: ${canonicalSessionPath(file)}. Open that file, or use --fork`,
+				);
+				expect(reached).not.toHaveBeenCalled();
+				expect(readFileSync(copy)).toEqual(before);
+				expect(existsSync(`${copy}.lock`)).toBe(false);
+			};
+			const expectOpened = (command: { sessionPath?: string; continueRecent?: boolean; noSession?: boolean }) =>
+				expect(other.createRuntime({ type: "create", ...command })).rejects.toThrow("runtime reached");
+			return { root, id, original, copy, sessionDir, enroll, close, expectRefused, expectOpened };
+		}
+
+		it("refuses the copy by path and as the most recent session while the original is open", async () => {
+			const f = await copiedSession();
+			try {
+				await f.expectRefused({ sessionPath: f.copy });
+				await f.expectRefused({ continueRecent: true });
+				await f.expectOpened({ continueRecent: true, noSession: true });
+			} finally {
+				await f.close();
+			}
+			// Without an enrollment, nothing records which closed file is the original.
+			await f.expectOpened({ sessionPath: f.copy });
+		});
+
+		it("refuses the copy while the enrolled original is closed, using the supervisor's mesh folder", async () => {
+			const f = await copiedSession();
+			await f.close();
+			f.enroll(canonicalSessionPath(f.original));
+			await f.expectRefused({ sessionPath: f.copy });
+			await f.expectRefused({ continueRecent: true });
+			// An unreadable enrolled file is not evidence that another session replaced it.
+			writeFileSync(f.original, "damaged\n");
+			await f.expectRefused({ sessionPath: f.copy });
+		});
+
+		it.each(["is gone", "holds another session", "is the same file behind a link"])(
+			"opens a file when the enrolled path %s",
+			async (reason) => {
+				const f = await copiedSession();
+				await f.close();
+				f.enroll(canonicalSessionPath(f.original));
+				const link = join(f.root, "link.jsonl");
+				symlinkSync(f.original, link);
+				const actions: Record<string, () => void> = {
+					"is gone": () => rmSync(f.original),
+					"holds another session": () =>
+						writeFileSync(f.original, readFileSync(f.original, "utf8").replaceAll(f.id, "another-session")),
+					"is the same file behind a link": () => {},
+				};
+				actions[reason]!();
+				await f.expectOpened({ sessionPath: reason === "is the same file behind a link" ? link : f.copy });
+			},
+		);
+
+		// test-policy: allow conditional-or-disabled-test -- Only macOS volumes are case-insensitive by default; elsewhere the second spelling is another file.
+		it.skipIf(process.platform !== "darwin")("opens the enrolled file under another letter case", async () => {
+			const f = await copiedSession();
+			await f.close();
+			f.enroll(canonicalSessionPath(f.copy));
+			await f.expectOpened({ sessionPath: join(f.sessionDir, "copy.jsonl") });
+		});
+	});
+
 	it.each(["by path", "as the most recent session"])(
 		"refuses to open %s a session that a daemon with another agent folder holds",
 		async (route) => {

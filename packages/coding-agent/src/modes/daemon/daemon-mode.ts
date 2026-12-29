@@ -125,6 +125,9 @@ import { assertRpcInputAllowed, readUserStop } from "../../core/session-input-st
 import {
 	acquireSessionLease,
 	canonicalSessionPath,
+	findLiveSessionCopy,
+	isSameSessionFile,
+	readPersistedSessionId,
 	SessionAlreadyActiveError,
 	type SessionLease,
 } from "../../core/session-lease.js";
@@ -174,7 +177,7 @@ import {
 	workerRosterEntryFromSummary,
 } from "./agent-roster.js";
 import { createCompactAssistantDelta } from "./compact-session-stream.js";
-import { scanMeshDirectory } from "./cotal/mesh-shared.js";
+import { enrolledSessionFile, scanMeshDirectory } from "./cotal/mesh-shared.js";
 import { DaemonAutoReloadScheduler } from "./daemon-auto-reload.js";
 import { DaemonCapabilityUnavailableError } from "./daemon-client.js";
 import { filterClientEnv, withClientEnv } from "./daemon-client-env.js";
@@ -650,6 +653,7 @@ export class AgentDaemon {
 	private readonly supervisorClaims = new Map<DaemonSocketClient, BoundSupervisorGenerationClaim>();
 	// Keep the last authenticated mode while disconnected; never fall back from Cotal to native.
 	private agentMessageTransport: "native" | "cotal" = "native";
+	private meshRoot?: string;
 	private readonly peerGrants = new Map<string, DaemonWorkerPeerGrant>();
 	private readonly peerClaims = new Map<DaemonSocketClient, DaemonWorkerPeerGrant>();
 	private peerAdmissionsFenced = false;
@@ -2015,6 +2019,25 @@ export class AgentDaemon {
 		}
 	}
 
+	/** Refuses a second file with a saved session's ID. This file's lease is already held, so two opens see each other. */
+	private assertOnlySessionFile(sessionPath: string, agentDir: string): void {
+		let holder = findLiveSessionCopy(sessionPath, agentDir, (path) =>
+			this.log(`Session copy check skipped unreadable file: ${path}`),
+		);
+		if (!holder && this.meshRoot) {
+			try {
+				holder = enrolledSessionFile(this.meshRoot, readPersistedSessionId(sessionPath));
+			} catch (error) {
+				this.log(`Session copy check skipped the mesh enrollment: ${String(error)}`);
+			}
+		}
+		if (holder && !isSameSessionFile(holder, sessionPath)) {
+			throw new Error(
+				`Another file already holds this session: ${holder}. Open that file, or use --fork ${sessionPath} to start a new session from this one.`,
+			);
+		}
+	}
+
 	private async createRuntime(
 		command: Extract<DaemonCommand, { type: "create" }>,
 		runtimeOpenGuard?: RuntimeOpenGuard,
@@ -2153,6 +2176,7 @@ export class AgentDaemon {
 		let sessionManager: SessionManager;
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir, process.env, "create-folder");
+			if (sessionPath && existsSync(sessionPath)) this.assertOnlySessionFile(sessionPath, agentDir);
 			const openSessionDir = sessionDirectoryOverrideForOpen(config.sessionDir, command.runtimeMetadata);
 			sessionManager = sessionPath
 				? await SessionManager.openAsync(sessionPath, openSessionDir, cwdOverride)
@@ -3968,6 +3992,7 @@ export class AgentDaemon {
 				supervisorProcessStartId?: unknown;
 				supervisorSocketPath?: unknown;
 				agentMessageTransport?: unknown;
+				meshRoot?: unknown;
 				activeSessionId?: unknown;
 				admissionId?: unknown;
 				capabilities?: unknown;
@@ -4061,6 +4086,7 @@ export class AgentDaemon {
 						: {}),
 					supervisorSocketPath: parsed.supervisorSocketPath,
 					agentMessageTransport: parsed.agentMessageTransport === "cotal" ? "cotal" : "native",
+					...(typeof parsed.meshRoot === "string" ? { meshRoot: parsed.meshRoot } : {}),
 				};
 				let ownerFingerprint: string;
 				try {
@@ -4080,6 +4106,7 @@ export class AgentDaemon {
 				client.authenticationRole = "supervisor";
 				this.supervisorClaims.set(client, { claim, ownerFingerprint });
 				this.agentMessageTransport = claim.agentMessageTransport ?? "native";
+				this.meshRoot = claim.meshRoot;
 				this.meshReplacementOffered =
 					Array.isArray(parsed.capabilities) &&
 					parsed.capabilities.includes(DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY);

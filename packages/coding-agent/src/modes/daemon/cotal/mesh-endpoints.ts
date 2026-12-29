@@ -14,7 +14,12 @@ import {
 	normalizeAgentSessionMessage,
 	parseAgentMessageScheduling,
 } from "../../../core/agent-messages.js";
-import { canonicalSessionPath, SessionAlreadyActiveError, type SessionLease } from "../../../core/session-lease.js";
+import {
+	canonicalSessionPath,
+	isSameSessionFile,
+	SessionAlreadyActiveError,
+	type SessionLease,
+} from "../../../core/session-lease.js";
 import type { SessionMoveMeshWrites } from "../../../core/session-move.js";
 import { readDeletedRlmChildPaths } from "../rlm-ledger.js";
 import { resolveDirectoryAddress } from "./address.js";
@@ -47,6 +52,7 @@ import {
 import {
 	CLAIMED_BY_ANOTHER_DAEMON,
 	type GateWatcherRecord,
+	holdsSession,
 	InvalidMeshPayloadError,
 	MeshNotStoredError,
 	MeshStorageUnknownError,
@@ -327,7 +333,7 @@ export class MeshEndpoints {
 			});
 			if (canonicalSessionPath(sessionFile) !== canonicalSessionPath(record.sessionFile)) {
 				// A second file with this ID must not take the enrollment from a file that still exists.
-				if (existsSync(record.sessionFile))
+				if (holdsSession(record.sessionFile, sessionId) && !isSameSessionFile(record.sessionFile, sessionFile))
 					throw new Error(
 						`Session ${sessionId}: enrolled at another file that still exists: ${record.sessionFile}`,
 					);
@@ -686,13 +692,6 @@ export class MeshEndpoints {
 			throw error;
 		});
 		return session.close;
-	}
-
-	/** The transcript that holds this session's enrollment, if that file still exists. */
-	enrolledFile(sessionId: string): string | undefined {
-		if (!existsSync(enrollmentPath(this.options.meshRoot, sessionId))) return undefined;
-		const { sessionFile } = readEnrollment(this.options.meshRoot, sessionId);
-		return existsSync(sessionFile) ? sessionFile : undefined;
 	}
 
 	/** Sessions enrolled with a transcript path below this canonical directory, which may be gone. */

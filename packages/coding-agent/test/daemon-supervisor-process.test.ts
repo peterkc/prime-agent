@@ -959,6 +959,45 @@ export default function(pi) {
 		},
 	);
 
+	it("never opens a session file and its copy together (peterkc/prime-agent#275)", async () => {
+		const root = tempDir();
+		const agentDir = join(root, "agent");
+		const socketPath = join(tmpdir(), `prime-supervisor-copy-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		const manager = SessionManager.create(root, join(root, "original"));
+		manager.appendMessage({ role: "user", content: "saved", timestamp: 1 });
+		manager.flushNow();
+		const original = manager.getSessionFile()!;
+		const copy = join(root, "copy", basename(original));
+		mkdirSync(dirname(copy));
+		copyFileSync(original, copy);
+		const supervisor = spawnSupervisor(agentDir, socketPath, root);
+		const client = await connectEventually(socketPath, supervisor);
+		const open = (sessionPath: string) =>
+			client.request({
+				type: "create",
+				sessionPath,
+				config: { cwd: root, agentDir, noTools: true, noExtensions: true },
+			});
+
+		const responses = await Promise.all([open(original), open(copy)]);
+		const opened = responses.filter((response) => response.success);
+		expect(opened.length).toBeLessThanOrEqual(1);
+		expect(responses.filter((response) => !response.success)).toEqual(
+			responses
+				.filter((response) => !response.success)
+				.map(() =>
+					expect.objectContaining({ error: expect.stringContaining("Another file already holds this session: ") }),
+				),
+		);
+		expect(countWorkerDescriptors(agentDir)).toBe(opened.length);
+
+		// A later open of either file still works or names the file that is open.
+		const later = await open(original);
+		const other = await open(copy);
+		expect([later.success, other.success].filter(Boolean)).toHaveLength(1);
+		expect(countWorkerDescriptors(agentDir)).toBe(1);
+	});
+
 	it("delivers native sibling messages but refuses a copy held by another live owner", async () => {
 		const root = tempDir();
 		const agentDir = join(root, "agent");
@@ -3928,11 +3967,11 @@ describe("mesh supervisor compatibility", () => {
 			if (summary.workerPid) workerPids.add(summary.workerPid);
 			return summary;
 		};
-		const expectRefusal = async () => {
+		const expectRefusal = async (config?: { agentDir: string }) => {
 			const record = readFileSync(recordPath, "utf8");
 			const saved = readFileSync(copy);
 			const workers = countWorkerDescriptors(f.agentDir);
-			expect(await holder.client.request({ type: "create", sessionPath: copy })).toMatchObject({
+			expect(await holder.client.request({ type: "create", sessionPath: copy, config })).toMatchObject({
 				success: false,
 				error: expect.stringContaining(
 					`Another file already holds this session: ${canonicalSessionPath(original)}. Open that file, or use --fork`,
@@ -3947,6 +3986,8 @@ describe("mesh supervisor compatibility", () => {
 			mkdirSync(dirname(copy));
 			copyFileSync(original, copy);
 			await expectRefusal();
+			// The enrollment stays in the supervisor's folder when a worker uses another agent folder.
+			await expectRefusal({ agentDir: join(f.root, "other-agent") });
 
 			// The message reaches the original, which is still closed when it is sent.
 			const sender = await f.create(holder, "sender");

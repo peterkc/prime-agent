@@ -285,13 +285,20 @@ another live process already holds the lock beside the transcript.
 
 This prevents daemon workers and one-shot clients from writing the same transcript concurrently.
 
-A copied session file keeps the session ID of the original. Before a worker starts, opening or continuing a
-session, and a native agent-message wake, refuse such a copy while another file with the same ID is open in a
-live process that uses the same agent directory. With mesh messaging, opening or continuing also refuses a
-copy while the session's enrolled file still exists, even if that file is closed. Open the file that the error
-names, or use `--fork <copy>` to start a new session from the copy. With native messaging, nothing records
-which closed file is the original, so either one can open. The check is a snapshot: two files opened at the
-same moment can both pass it.
+A copied session file keeps the session ID of the original. A worker refuses to open or continue such a copy
+while another file with the same ID is open in a live process that uses the same agent directory. With mesh
+messaging, it also refuses a copy while the session's enrolled file still holds that session, even if that file
+is closed. The same rule applies when a worker or an update restart reopens a session. Open the file that the
+error names, or use `--fork <copy>` to start a new session from the copy.
+
+- With native messaging, nothing records which closed file is the original, so either one can open.
+- If both files are opened at the same moment, at most one opens, and both can be refused. Open the one you
+  want again.
+- A copy whose first line is damaged cannot be recognized.
+- If an import or switch ends but its mesh endpoint is not confirmed, the enrollment can still name the old
+  file. Opening the new file is then refused while the old one exists.
+
+Native agent-message wakes also refuse a saved copy when a lease snapshot finds the same session ID live at another canonical path.
 
 ## Mesh Agent Messaging
 

@@ -377,19 +377,6 @@ describe("mesh endpoints", () => {
 		expect(Endpoint.instances).toHaveLength(3);
 	});
 
-	it("#275 names an enrolled file only while it exists", async () => {
-		const { mesh, root } = await fixture();
-		const enrolled = join(root, "enrolled.json");
-		writeFileSync(enrolled, "{}");
-		vi.spyOn(enrollment, "readEnrollment").mockReturnValue(
-			enrollment.ensureEnrollmentRecord(root, "a", enrolled) as enrollment.EnrollmentRecord,
-		);
-		expect(mesh.enrolledFile("a")).toBe(enrolled);
-		expect(mesh.enrolledFile("not-enrolled")).toBeUndefined();
-		rmSync(enrolled);
-		expect(mesh.enrolledFile("a")).toBeUndefined();
-	});
-
 	it("pi-dkwcu enrolls again once another daemon releases the claim, logging the refusal once", async () => {
 		const { mesh, root, log } = await fixture();
 		const file = join(root, "c.json");

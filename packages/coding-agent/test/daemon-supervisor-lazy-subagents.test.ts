@@ -1,13 +1,4 @@
-import {
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	rmSync,
-	symlinkSync,
-	utimesSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -16,7 +7,6 @@ import {
 	assertAgentFamilyReach,
 	sessionNameReservationKey,
 } from "../src/core/agent-messages.js";
-import { acquireSessionLease, canonicalSessionPath, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
 import { getSessionArtifactPathForFile, readSessionInfo, SessionManager } from "../src/core/session-manager.js";
 import { sessionArchivePath } from "../src/core/session-storage-paths.js";
 import { type WorkerRosterEntry, workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
@@ -38,14 +28,7 @@ interface SupervisorInternals {
 	findSummaryInWorker(worker: WorkerFixture, selector: string): SessionSummary | undefined;
 	createOrReuseWorker(
 		clientId: string,
-		command: {
-			type: "create";
-			name?: string;
-			sessionPath?: string;
-			continueRecent?: boolean;
-			noSession?: boolean;
-			lifecycle?: "client_owned";
-		},
+		command: { type: "create"; name?: string; sessionPath?: string; lifecycle?: "client_owned" },
 	): Promise<WorkerFixture>;
 	assertSupervisorSavedSessionNameAvailable(sessionPath: string, name: string): Promise<void>;
 	assertSavedSiblingNameAvailable(
@@ -1245,106 +1228,5 @@ describe("daemon supervisor passive subagent topology", () => {
 			supervisor.workers.clear();
 			await supervisor.cleanupSupervisorResources();
 		}
-	});
-});
-
-describe("a second file with a saved session's ID (peterkc/prime-agent#275)", () => {
-	function copiedSession(copyPrefix = "") {
-		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-session-copy-"));
-		tempDirs.push(directory);
-		const sessionDir = join(directory, "sessions");
-		mkdirSync(sessionDir);
-		const header = `${JSON.stringify({ type: "session", version: 3, id: "same-id", timestamp: new Date(0).toISOString(), cwd: directory })}\n`;
-		const original = join(directory, "original.jsonl");
-		const copy = join(sessionDir, "copy.jsonl");
-		writeFileSync(original, header);
-		writeFileSync(copy, copyPrefix + header);
-		const supervisor = new DaemonSupervisor(join(directory, "daemon.sock"), {
-			defaultSessionConfig: { agentDir: directory, cwd: directory, sessionDir },
-			descriptorDir: join(directory, "workers"),
-		}) as unknown as SupervisorInternals;
-		const resident = worker("opened");
-		const launchWorker = vi.fn(async (_command: object) => resident);
-		Object.assign(supervisor, { launchWorker });
-		const own = (path: string) => acquireSessionLease(path, directory, { [SESSION_LEASES_ENABLED_ENV]: "1" })!;
-		return { directory, sessionDir, original, copy, supervisor, resident, launchWorker, own };
-	}
-
-	it.each([
-		["an ordinary header", ""],
-		["a blank first line", "\n"],
-		["a malformed first line", '{"type":"sess\n'],
-		["a header behind NUL bytes", "\0\0\0\0"],
-	])("refuses a copy with %s while another owner has the original open", async (_name, prefix) => {
-		const f = copiedSession(prefix);
-		const before = readFileSync(f.copy);
-		const lease = f.own(f.original);
-		try {
-			await expect(
-				f.supervisor.createOrReuseWorker("client", { type: "create", sessionPath: f.copy }),
-			).rejects.toThrow(
-				`Another file already holds this session: ${canonicalSessionPath(f.original)}. Open that file, or use --fork ${f.copy}`,
-			);
-		} finally {
-			lease.release();
-		}
-		expect(f.launchWorker).not.toHaveBeenCalled();
-		expect(readFileSync(f.copy)).toEqual(before);
-
-		// Without a mesh enrollment, nothing records which idle file is the original.
-		await f.supervisor.createOrReuseWorker("client", { type: "create", sessionPath: f.copy });
-		expect(f.launchWorker).toHaveBeenCalledOnce();
-	});
-
-	it("refuses a most recent session that is a copy, and launches the one file that it checked", async () => {
-		const f = copiedSession();
-		const lease = f.own(f.original);
-		const continueRecent = () => f.supervisor.createOrReuseWorker("client", { type: "create", continueRecent: true });
-		try {
-			await expect(continueRecent()).rejects.toThrow("Another file already holds this session");
-			expect(f.launchWorker).not.toHaveBeenCalled();
-		} finally {
-			lease.release();
-		}
-
-		const newer = join(f.sessionDir, "newer.jsonl");
-		writeFileSync(newer, readFileSync(f.copy, "utf8").replace("same-id", "other-id"));
-		utimesSync(f.copy, 1, 1);
-		await continueRecent();
-		expect(f.launchWorker.mock.lastCall![0]).toMatchObject({ sessionPath: newer, continueRecent: false });
-	});
-
-	it("starts a new session once when there is no recent one, and leaves an unsaved session alone", async () => {
-		const f = copiedSession();
-		const lease = f.own(f.original);
-		try {
-			await f.supervisor.createOrReuseWorker("client", { type: "create", continueRecent: true, noSession: true });
-			expect(f.launchWorker.mock.lastCall![0]).toEqual({ type: "create", continueRecent: true, noSession: true });
-		} finally {
-			lease.release();
-		}
-		rmSync(f.copy);
-		await f.supervisor.createOrReuseWorker("client", { type: "create", continueRecent: true });
-		expect(f.launchWorker.mock.lastCall![0]).toEqual({ type: "create", continueRecent: false });
-	});
-
-	it("keeps the enrolled file as the session's file while it is closed", async () => {
-		const f = copiedSession();
-		const enrolledFile = vi.fn((_id: string): string | undefined => f.original);
-		Object.assign(f.supervisor, { mesh: { enrolledFile } });
-		const open = (sessionPath: string) => f.supervisor.createOrReuseWorker("client", { type: "create", sessionPath });
-		await expect(open(f.copy)).rejects.toThrow("Another file already holds this session");
-		expect(enrolledFile).toHaveBeenCalledWith("same-id");
-		expect(f.launchWorker).not.toHaveBeenCalled();
-
-		const link = join(f.directory, "link.jsonl");
-		symlinkSync(f.original, link);
-		await open(link);
-		await open(f.original);
-		expect(f.launchWorker).toHaveBeenCalledTimes(2);
-
-		enrolledFile.mockReturnValue(undefined);
-		await open(f.copy);
-		expect(f.launchWorker).toHaveBeenCalledTimes(3);
 	});
 });

@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -5,6 +6,7 @@ import {
 	DEFAULT_AGENT_MESSAGE_MAX_CHARS,
 	parseAgentMessageScheduling,
 } from "../../../core/agent-messages.js";
+import { readPersistedSessionId } from "../../../core/session-lease.js";
 
 /** The refusal text when another process holds a session's mesh claim. `prime-agent move` matches it. */
 export const CLAIMED_BY_ANOTHER_DAEMON = "claimed by another daemon";
@@ -20,6 +22,24 @@ export function enrollmentPath(meshRoot: string, sessionId: string): string {
 
 export function directoryPath(meshRoot: string, sessionId: string): string {
 	return join(meshRoot, "directory", `${sessionKey(sessionId)}.json`);
+}
+
+/** Whether a file still holds this session. An unreadable file counts, because nothing shows that it was replaced. */
+export function holdsSession(sessionFile: string, sessionId: string): boolean {
+	if (!existsSync(sessionFile)) return false;
+	try {
+		return readPersistedSessionId(sessionFile) === sessionId;
+	} catch {
+		return true;
+	}
+}
+
+/** The transcript that is enrolled for this session, if it still holds the session. */
+export function enrolledSessionFile(meshRoot: string, sessionId: string): string | undefined {
+	const path = enrollmentPath(meshRoot, sessionId);
+	if (!existsSync(path)) return undefined;
+	const { sessionFile } = JSON.parse(readFileSync(path, "utf8")) as { sessionFile?: unknown };
+	return typeof sessionFile === "string" && holdsSession(sessionFile, sessionId) ? sessionFile : undefined;
 }
 
 export interface MeshDirectoryEntry {

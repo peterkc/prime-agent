@@ -73,12 +73,9 @@ import {
 	canonicalSessionPath,
 	findLiveSessionCopy,
 	getProcessStartId,
-	readPersistedSessionId,
 	SessionAlreadyActiveError,
 } from "../../core/session-lease.js";
 import {
-	findMostRecentSessionForCwd,
-	getDefaultSessionDir,
 	getDeletableSessionArtifactPath,
 	getSessionArtifactPathForFile,
 	getSessionArtifactsRoot,
@@ -2082,6 +2079,7 @@ export class DaemonSupervisor {
 		supervisorProcessStartId?: string;
 		supervisorSocketPath: string;
 		agentMessageTransport: "native" | "cotal";
+		meshRoot?: string;
 		capabilities: readonly string[];
 	} {
 		const record = this.ownership?.record;
@@ -2094,6 +2092,7 @@ export class DaemonSupervisor {
 			...(record.processStartId ? { supervisorProcessStartId: record.processStartId } : {}),
 			supervisorSocketPath: record.socketPath,
 			agentMessageTransport: this.agentMessageTransport,
+			...(this.mesh ? { meshRoot: join(this.defaultSessionConfig.agentDir!, "mesh") } : {}),
 			capabilities: [DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY, DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY],
 		};
 	}
@@ -4476,10 +4475,8 @@ export class DaemonSupervisor {
 				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
 			}
 		}
-		const launchCommand = this.withRecentSessionFile(createCommand);
-		if (launchCommand.sessionPath) this.assertOnlySessionFile(launchCommand.sessionPath);
 		const opening = (async () => {
-			if (!createCommand.name) return this.launchWorker(launchCommand, undefined, ownerClientId);
+			if (!createCommand.name) return this.launchWorker(createCommand, undefined, ownerClientId);
 			const savedSiblings = createCommand.sessionPath ? await this.rlmLedgerSiblings(createCommand.sessionPath) : [];
 			const target = savedSiblings.find(
 				(session) => canonicalSessionPath(session.path) === canonicalSessionPath(createCommand.sessionPath!),
@@ -4499,7 +4496,7 @@ export class DaemonSupervisor {
 					createCommand.name!,
 					targetSummary.rlmDepth ?? 0,
 				);
-				return this.launchWorker(launchCommand, undefined, ownerClientId);
+				return this.launchWorker(createCommand, undefined, ownerClientId);
 			});
 		})();
 		this.openingWorkers.set(key, opening);
@@ -4515,35 +4512,6 @@ export class DaemonSupervisor {
 			if (this.catalogOpeningWorkers.get(key) === opening) {
 				this.catalogOpeningWorkers.delete(key);
 			}
-		}
-	}
-
-	/** Chooses the most recent session once, so that the worker opens the same file that the copy check reads. */
-	private withRecentSessionFile(command: DaemonCreateCommand): DaemonCreateCommand {
-		if (command.sessionPath || !command.continueRecent || command.noSession) return command;
-		const config = mergeAgentSessionRuntimeConfig(this.defaultSessionConfig, command.config);
-		const cwd = resolve(config.cwd ?? process.cwd());
-		const recent = findMostRecentSessionForCwd(config.sessionDir ?? getDefaultSessionDir(cwd), cwd);
-		return { ...command, continueRecent: false, ...(recent ? { sessionPath: resolve(recent) } : {}) };
-	}
-
-	/** Refuses a second file with a saved session's ID before a worker starts: both would write their own history. */
-	private assertOnlySessionFile(sessionPath: string): void {
-		let holder = findLiveSessionCopy(sessionPath, this.defaultSessionConfig.agentDir!, (path) =>
-			this.log(`Session copy check skipped unreadable file: ${path}`),
-		);
-		if (!holder && this.mesh) {
-			try {
-				holder = this.mesh.enrolledFile(readPersistedSessionId(canonicalSessionPath(sessionPath)));
-			} catch (error) {
-				// The open or the enrollment reports an unreadable file itself.
-				this.log(`Session copy check skipped the mesh enrollment: ${redactMeshError(error)}`);
-			}
-		}
-		if (holder && canonicalSessionPath(holder) !== canonicalSessionPath(sessionPath)) {
-			throw new Error(
-				`Another file already holds this session: ${holder}. Open that file, or use --fork ${sessionPath} to start a new session from this one.`,
-			);
 		}
 	}
 
