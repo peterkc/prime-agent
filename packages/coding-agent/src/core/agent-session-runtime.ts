@@ -1,4 +1,4 @@
-import { constants, copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { AgentSession } from "./agent-session.js";
@@ -749,22 +749,25 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
 		requireActiveSessionPath(inputPath);
 		const resolvedPath = resolve(inputPath);
-		if (!existsSync(resolvedPath)) {
-			throw new SessionImportFileNotFoundError(resolvedPath);
-		}
-
 		const sessionDir = this.session.sessionManager.getSessionDir();
 		const destinationPath = join(sessionDir, basename(resolvedPath));
 		requireActiveSessionPath(destinationPath);
-		const copy = !isSameFile(resolvedPath, destinationPath);
-		if (copy && existsSync(destinationPath)) throw importTargetExists(resolvedPath, destinationPath);
-		SessionManager.assertImportEvidence(resolvedPath, destinationPath);
-		if (!existsSync(sessionDir)) {
-			mkdirSync(sessionDir, { recursive: true });
-		}
+		const copy = this.checkImport(resolvedPath, destinationPath, cwdOverride);
 		return this.withReplacementBarrier(resolvedPath, destinationPath, copy, (start) =>
-			this.copyReplacementSession(resolvedPath, destinationPath, sessionDir, cwdOverride, copy, start),
+			this.copyReplacementSession(resolvedPath, destinationPath, sessionDir, cwdOverride, start),
 		);
+	}
+
+	/** Refuses an unusable import before anything is written. Returns whether the input must be copied. */
+	private checkImport(inputPath: string, destinationPath: string, cwdOverride: string | undefined): boolean {
+		if (!existsSync(inputPath)) throw new SessionImportFileNotFoundError(inputPath);
+		const copy = !isSameFile(inputPath, destinationPath);
+		if (copy && existsSync(destinationPath)) throw importTargetExists(inputPath, destinationPath);
+		const savedCwd = SessionManager.readImportCwd(inputPath);
+		SessionManager.assertImportEvidence(inputPath, destinationPath);
+		const source = { getCwd: () => cwdOverride ?? savedCwd ?? "", getSessionFile: () => inputPath };
+		assertSessionCwdExists(source, this.cwd);
+		return copy;
 	}
 
 	private async copyReplacementSession(
@@ -772,7 +775,6 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		destinationPath: string,
 		sessionDir: string,
 		cwdOverride: string | undefined,
-		copy: boolean,
 		start: () => void,
 	): Promise<{ cancelled: boolean }> {
 		const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
@@ -781,21 +783,18 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		}
 
 		const previousSessionFile = this.session.sessionFile;
+		// The files can have changed while the barrier and the extensions ran. Nothing waits from here to the teardown.
+		const copy = this.checkImport(resolvedPath, destinationPath, cwdOverride);
+		mkdirSync(sessionDir, { recursive: true });
 		const lease = this.acquireReplacementLease(destinationPath);
 		let sessionManager: SessionManager;
-		let copied = false;
 		try {
-			start();
-			if (copy) {
-				copyNewFile(resolvedPath, destinationPath);
-				copied = true;
-			}
-
+			if (copy) copyNewFile(resolvedPath, destinationPath);
 			sessionManager = SessionManager.open(destinationPath, sessionDir, cwdOverride);
 			assertSessionCwdExists(sessionManager, this.cwd);
+			// The current session is untouched until here, so an earlier failure keeps its message delivery.
+			start();
 		} catch (error) {
-			// Remove only the copy made above, under its lease, so that a retry finds the name free.
-			if (copied) rmSync(destinationPath, { force: true });
 			this.releaseUncommittedLease(lease);
 			throw error;
 		}
@@ -840,6 +839,8 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 			} catch (finishError) {
 				if (!(error instanceof Error))
 					throw new AggregateError([error, finishError], "Session replacement failed", { cause: error });
+				if (error instanceof SessionImportRefusedError)
+					error.message += " This session may not receive agent messages now. Reopen it to restore delivery.";
 				error.cause =
 					error.cause === undefined
 						? finishError

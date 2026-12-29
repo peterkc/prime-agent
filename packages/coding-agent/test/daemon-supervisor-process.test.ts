@@ -3596,9 +3596,8 @@ describe("mesh supervisor compatibility", () => {
 	// test-policy: allow explicit-test-timeout -- Same-ID rebind rows start real supervisors and workers (11 to 19 s alone at seed 17); lead timing showed PR 6 does not slow the product path. fork-pr-check runs six files in parallel, so the 30 s default expired under machine load. The timer only bounds failure; every wait awaits a concrete event.
 	it.each([
 		"import",
-		"overwrite",
+		"refused",
 		"move",
-		"queued",
 		"started",
 		"buffered",
 		"cancelled",
@@ -3792,17 +3791,15 @@ describe("mesh supervisor compatibility", () => {
 			}
 			const incomingDir = join(f.root, "incoming");
 			mkdirSync(incomingDir);
-			const samePath = !["import", "move"].includes(mode);
-			const incoming = join(incomingDir, samePath ? target.sessionFile!.split("/").at(-1)! : "different.jsonl");
+			const incoming = join(incomingDir, "different.jsonl");
 			copyFileSync(target.sessionFile!, incoming);
 			SessionManager.open(incoming).appendSessionInfo("replacement");
 			writeFileSync(join(f.agentDir, "hold-turn"), "hold");
 			if (mode === "started") writeFileSync(join(f.agentDir, "hold-event"), "hold");
 			if (
-				mode === "queued" ||
 				mode === "import" ||
 				mode === "move" ||
-				mode === "overwrite" ||
+				mode === "refused" ||
 				mode === "cancelled" ||
 				mode === "crash-before-copy"
 			) {
@@ -3826,19 +3823,21 @@ describe("mesh supervisor compatibility", () => {
 					.filter((line) => line.includes(`agentmsg_${stored.cotalId}`)).length;
 			if (mode === "buffered" || mode === "started") expect(count(target.sessionFile!)).toBe(0);
 			if (mode === "cancelled") writeFileSync(join(f.agentDir, "cancel-before-copy"), "cancel");
-			if (mode === "crash-before-copy") writeFileSync(join(f.agentDir, "hold-before-copy"), "hold");
+			if (mode === "crash-before-copy" || mode === "refused")
+				writeFileSync(join(f.agentDir, "hold-before-copy"), "hold");
 			if (postcopy) {
 				const lines = readFileSync(incoming, "utf8").trimEnd().split("\n");
 				lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), cwd: join(f.root, "missing-cwd") });
 				writeFileSync(incoming, `${lines.join("\n")}\n`);
 			}
 			let destination = join(dirname(target.sessionFile!), incoming.split("/").at(-1)!);
-			if (mode === "move") {
+			if (mode === "move" || postcopy) {
 				destination = join(f.root, "moved.jsonl");
-				renameSync(target.sessionFile!, destination);
+				renameSync(mode === "move" ? target.sessionFile! : incoming, destination);
+				rmSync(target.sessionFile!, { force: true });
 			}
 			const replacing = holder.client.request(
-				mode === "move"
+				mode === "move" || postcopy
 					? { type: "switch_session", activeSessionId, sessionPath: destination }
 					: { type: "import_jsonl", activeSessionId, inputPath: incoming },
 			);
@@ -3868,14 +3867,26 @@ describe("mesh supervisor compatibility", () => {
 				expect(readFileSync(join(f.agentDir, "acks.jsonl"), "utf8").split(stored.cotalId)).toHaveLength(2);
 				return;
 			}
+			if (mode === "refused") {
+				await meshPath(join(f.agentDir, "before-copy-held"), cleanup.signal);
+				writeFileSync(destination, "someone else");
+				rmSync(join(f.agentDir, "hold-before-copy"));
+			}
 			const result = await replacing;
-			if (postcopy) {
+			if (mode === "refused") {
+				expect(result).toMatchObject({ success: false, errorInfo: { code: "session_import_refused" } });
+				expect(readFileSync(destination, "utf8")).toBe("someone else");
+				// The session that stays open gets the held message and the next one.
+				destination = target.sessionFile!;
+			} else if (postcopy) {
 				expect(result).toMatchObject({ success: false, error: expect.stringContaining("missing-cwd") });
 				expect(count(destination)).toBe(0);
 				expect(existsSync(join(f.agentDir, "acks.jsonl"))).toBe(false);
 				rmSync(join(f.agentDir, "hold-acks"));
 				if (mode === "postcopy-open") {
 					await f.request(holder.client, { type: "kill", activeSessionId });
+					// The open session wrote its missing file again.
+					rmSync(target.sessionFile!, { force: true });
 					const opened = requireSummary(
 						await f.request(holder.client, { type: "create", sessionPath: destination, config: { cwd: f.root } }),
 					);
@@ -3919,7 +3930,7 @@ describe("mesh supervisor compatibility", () => {
 			})) as { cotalId: string };
 			await meshSignal(holder.child, "ack", second.cotalId);
 			expect(readFileSync(destination, "utf8").split(`"id":"agentmsg_${second.cotalId}"`)).toHaveLength(2);
-			if (!samePath && mode !== "move") expect(count(target.sessionFile!)).toBe(0);
+			if (mode === "import") expect(count(target.sessionFile!)).toBe(0);
 			await f.request(holder.client, { type: "shutdown" });
 			holder.client.close();
 			await waitForExit(holder.child);

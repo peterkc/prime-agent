@@ -12101,7 +12101,16 @@ export class InteractiveMode {
 
 		try {
 			this.stopWorkingLoader();
-			const result = await this.agentConnection.importFromJsonl(inputPath);
+			let result: { cancelled: boolean };
+			try {
+				result = await this.agentConnection.importFromJsonl(inputPath);
+			} catch (error: unknown) {
+				if (!(error instanceof MissingSessionCwdError)) throw error;
+				const selectedCwd = await this.promptForMissingSessionCwd(error);
+				result = selectedCwd
+					? await this.agentConnection.importFromJsonl(inputPath, selectedCwd)
+					: { cancelled: true };
+			}
 			if (result.cancelled) {
 				this.showStatus("Import cancelled");
 				return;
@@ -12109,21 +12118,6 @@ export class InteractiveMode {
 			await this.renderCurrentSessionState();
 			this.showStatus(`Session imported from: ${inputPath}`);
 		} catch (error: unknown) {
-			if (error instanceof MissingSessionCwdError) {
-				const selectedCwd = await this.promptForMissingSessionCwd(error);
-				if (!selectedCwd) {
-					this.showStatus("Import cancelled");
-					return;
-				}
-				const result = await this.agentConnection.importFromJsonl(inputPath, selectedCwd);
-				if (result.cancelled) {
-					this.showStatus("Import cancelled");
-					return;
-				}
-				await this.renderCurrentSessionState();
-				this.showStatus(`Session imported from: ${inputPath}`);
-				return;
-			}
 			if (error instanceof SessionImportFileNotFoundError || error instanceof SessionImportRefusedError) {
 				this.showError(`Failed to import session: ${error.message}`);
 				return;

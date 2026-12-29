@@ -11,6 +11,7 @@ import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provide
 import { emptyGoalState, GOAL_INTAKE_REQUIRED_REASON } from "../src/core/goals.js";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type { ModelRegistry } from "../src/core/model-registry.js";
+import { MissingSessionCwdError } from "../src/core/session-cwd.js";
 import { SessionImportRefusedError } from "../src/core/session-import-errors.js";
 import {
 	createQuestionnaireToolDefinition,
@@ -2827,23 +2828,24 @@ describe("InteractiveMode extension dialog ownership", () => {
 });
 
 describe("InteractiveMode /import refusal (#834)", () => {
-	test("shows the refusal and keeps the window open", async () => {
+	test.each(["first import", "retry with a chosen folder"])("keeps the window open: %s", async (attempt) => {
+		const issue = { sessionCwd: "/gone", fallbackCwd: "/tmp" };
+		const importFromJsonl = vi.fn().mockRejectedValue(new SessionImportRefusedError("Cannot import /tmp/a.jsonl"));
+		if (attempt !== "first import") importFromJsonl.mockRejectedValueOnce(new MissingSessionCwdError(issue));
 		const showError = vi.fn();
 		const handleFatalRuntimeError = vi.fn();
 		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
 			showExtensionConfirm: async () => true,
 			stopWorkingLoader: vi.fn(),
-			agentConnection: {
-				importFromJsonl: async () => {
-					throw new SessionImportRefusedError("Cannot import /tmp/a.jsonl");
-				},
-			},
+			promptForMissingSessionCwd: async () => "/tmp",
+			agentConnection: { importFromJsonl },
 			showError,
 			handleFatalRuntimeError,
 		}) as { handleImportCommand(text: string): Promise<void> };
 
 		await mode.handleImportCommand("/import /tmp/a.jsonl");
 
+		expect(importFromJsonl).toHaveBeenCalledTimes(attempt === "first import" ? 1 : 2);
 		expect(showError).toHaveBeenCalledWith("Failed to import session: Cannot import /tmp/a.jsonl");
 		expect(handleFatalRuntimeError).not.toHaveBeenCalled();
 	});

@@ -9644,7 +9644,7 @@ describe("mesh worker persistence", () => {
 				incoming,
 				[JSON.stringify({ ...JSON.parse(header!), cwd: join(live.tempDir, "missing") }), ...entries].join("\n"),
 			);
-			const replacing = runtime.importFromJsonl(incoming);
+			const replacing = runtime.switchSession(incoming);
 			await expect(replacing).rejects.toBeInstanceOf(MissingSessionCwdError);
 			await expect(replacing).rejects.toHaveProperty("cause", finishError);
 			expect(finish).toHaveBeenCalledTimes(1);
