@@ -41,7 +41,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.4.4
+          bun-version: 1.5.0
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -168,19 +168,19 @@ jobs:
               platform="${runtime_platform}"
               archive="release-assets/pi-${platform}.tar.gz"
               root="extracted/pi"
-              binary="${root}/pi"
+              binary="${root}/pi-agent"
               ;;
             win32-arm64)
               platform="windows-arm64"
               archive="release-assets/pi-${platform}.zip"
               root="extracted"
-              binary="${root}/pi.exe"
+              binary="${root}/pi-agent.exe"
               ;;
             win32-x64)
               platform="windows-x64"
               archive="release-assets/pi-${platform}.zip"
               root="extracted"
-              binary="${root}/pi.exe"
+              binary="${root}/pi-agent.exe"
               ;;
             *)
               echo "::error::Unsupported runner platform ${runtime_platform}"

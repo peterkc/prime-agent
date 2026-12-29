@@ -1,6 +1,6 @@
-import { accessSync, constants, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	APP_NAME,
@@ -18,6 +18,9 @@ const usage = `Usage: ${APP_NAME} [--agent-dir <dir>] kernel setup`;
 const PYTHON_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PINNED_REQUIREMENT = /^[A-Za-z0-9._-]+==/;
 export const KERNEL_PYTHON_MINOR = "3.14";
+
+// Defined only by the standalone build; ordinary Node and Bun source runs keep the module-relative path.
+declare const PRIME_BUN_BINARY: boolean;
 
 export interface PythonSkillSpec {
 	readonly name: string;
@@ -137,8 +140,12 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 	const venvDir = getKernelVenv();
 	const env: NodeJS.ProcessEnv = { ...process.env, UV_PROJECT_ENVIRONMENT: venvDir };
 	delete env.OSC7577_TOKEN;
+	const runtimeDir =
+		typeof PRIME_BUN_BINARY !== "undefined" && PRIME_BUN_BINARY
+			? join(dirname(realpathSync(process.execPath)), "runtime")
+			: fileURLToPath(new URL("../runtime/", import.meta.url));
 	const result = spawnSyncHidden(uv, ["sync", "--locked", "--python", KERNEL_PYTHON_MINOR], {
-		cwd: fileURLToPath(new URL("../runtime/", import.meta.url)),
+		cwd: runtimeDir,
 		env,
 		stdio: "inherit",
 	});
@@ -155,7 +162,7 @@ export async function runKernelSetup(argv: string[]): Promise<number | undefined
 		process.platform === "win32" ? "python.exe" : "python",
 	);
 	const freeze = spawnSyncHidden(uv, ["pip", "freeze", "--exclude-editable", "--python", venvPython], {
-		cwd: fileURLToPath(new URL("../runtime/", import.meta.url)),
+		cwd: runtimeDir,
 		env,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],

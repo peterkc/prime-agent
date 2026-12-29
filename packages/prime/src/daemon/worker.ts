@@ -1266,7 +1266,12 @@ export async function serveWorker(channel: WorkerChannel) {
 		},
 	);
 }
-if (import.meta.main) {
+/** Run the session worker process started by the supervisor. */
+export async function runWorker(): Promise<never> {
 	await serveWorker(process);
 	process.exit(0);
+}
+
+if (import.meta.main) {
+	await runWorker();
 }

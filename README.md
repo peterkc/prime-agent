@@ -163,7 +163,9 @@ cd "pi-${VERSION}"
 ./scripts/build-binaries.sh --offline-model-data --platform linux-x64 --out "$PWD/out"
 ```
 
-The archive includes release model data and native prebuilds. `--offline-model-data` uses that model data without refreshing provider catalogs. The script installs dependencies and builds the executable with its runtime assets; pass `--skip-install` if dependencies are already provided.
+The archive includes release model data and native prebuilds. `--offline-model-data` uses that model data without refreshing provider catalogs. The script installs dependencies and builds the `pi-agent` executable with its runtime assets; pass `--skip-install` if dependencies are already provided. It needs Bun 1.5.0 on `PATH`, and both `zip` and `unzip` for a Windows build.
+
+In a checkout with installed dependencies and generated model data, `npm run build:binary` in `packages/coding-agent` builds the host platform into `packages/coding-agent/binaries/`. It does not generate the model data; run `npm run build` from the repository root first if it is missing.
 
 ## Supply-chain hardening
 
