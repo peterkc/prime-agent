@@ -338,6 +338,85 @@ describe("run status of a real session", () => {
 		},
 	);
 
+	test.each([
+		["an agent turn_end listener, before the run ends", failed, 1],
+		["a slow agent_end extension handler", failed, 1],
+		["an agent turn_end listener, before the run ends, on an overflow", overflow, 1],
+		["a slow agent_end extension handler on an overflow", overflow, 1],
+		["a slow agent_end extension handler of a second failure", failed, 2],
+	])("starts nothing after a stop from %s (peterkc/prime-agent#823)", async (where, reply, failures) => {
+		let ends = 0;
+		const { harness, session, current, run, seed } = await realRun({
+			settings: { ...retry(), compaction: compacting.compaction },
+			extensionFactories: [
+				summarize,
+				(pi) =>
+					void pi.on("agent_end", async () => {
+						if (!where.includes("agent_end") || ends++ !== failures) return;
+						await session.agent.waitForIdle();
+						session.requestAbort({ userStop: true });
+					}),
+			],
+		});
+		await seed();
+		if (where.includes("turn_end")) {
+			const unsubscribe = session.agent.subscribe((event) => {
+				if (event.type !== "turn_end") return;
+				unsubscribe();
+				session.requestAbort({ userStop: true });
+			});
+		}
+		const before = harness.faux.state.callCount;
+		await run([...Array.from({ length: failures }, reply), ok()]);
+		expect(harness.faux.state.callCount - before).toBe(failures);
+		expect(harness.eventsOfType("agent_end").at(-1)?.outcome).toBe("cancelled");
+		expect(harness.eventsOfType("compaction_start")).toEqual([]);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+		expect(current.reports()).toEqual(["working", "idle"]);
+		expect(current.notified()).toEqual([]);
+	});
+
+	test.each([1, 2])(
+		"cancels retry %s when an agent_end listener stops the run (peterkc/prime-agent#823)",
+		async (failures) => {
+			const { harness, session, current, run } = await realRun({ settings: retry() });
+			let ends = 0;
+			session.subscribe((event) => {
+				if (event.type === "agent_end" && ++ends === failures) session.requestAbort({ userStop: true });
+			});
+			await run([...Array.from({ length: failures }, () => failed()), ok()]);
+			expect(harness.eventsOfType("auto_retry_start")).toHaveLength(failures - 1);
+			expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ attempt: failures - 1, cancelled: true }]);
+			expect(harness.faux.state.callCount).toBe(failures);
+			expect(current.reports()).toEqual(["working", "idle"]);
+			expect(current.notified()).toEqual([]);
+		},
+	);
+
+	test.each(["session_compact", "compaction_end"])(
+		"keeps the compaction but starts no recovery after a stop from %s (peterkc/prime-agent#824)",
+		async (where) => {
+			let stop = () => {};
+			const { harness, session, current, on, run, seed } = await realRun({
+				settings: compacting,
+				extensionFactories: [summarize, (pi) => void pi.on("session_compact", () => stop())],
+			});
+			await seed();
+			const abort = () => session.requestAbort({ userStop: true });
+			if (where === "session_compact") stop = abort;
+			else on("compaction_end", abort);
+			const before = harness.faux.state.callCount;
+			await run([overflow(), ok()]);
+			expect(harness.faux.state.callCount - before).toBe(1);
+			expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(1);
+			expect(harness.eventsOfType("compaction_end").map((event) => [event.aborted, event.willRetry])).toEqual([
+				[false, true],
+				[true, false],
+			]);
+			expect(current.reports().at(-1)).toBe("idle");
+		},
+	);
+
 	test("reports idle for a stop between a recovery compaction and its continuation (peterkc/prime-agent#279)", async () => {
 		const { harness, session, current, old, run, seed, on } = await realRun({
 			settings: compacting,

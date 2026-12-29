@@ -1,0 +1,2 @@
+- Fixed a stop being lost just before an automatic retry or while an overflow compaction finished, so that Prime sent another request ([#823](https://github.com/peterkc/prime-agent/issues/823), [#824](https://github.com/peterkc/prime-agent/issues/824)).
+- Fixed a stop during the switch to waiting for a provider quota reset leaving a scheduled wake that could resume the work ([#826](https://github.com/peterkc/prime-agent/issues/826)).
