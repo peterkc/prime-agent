@@ -546,7 +546,7 @@ describe("SessionManager.setSessionFile with corrupted files", () => {
 	it.each<[string, string]>([
 		["an empty file", ""],
 		["a file of zeros", "\0".repeat(4096)],
-		["blank lines", " \n\n"],
+		["blank lines", " \t\r\n\n"],
 	])("starts a new session in %s at the explicit path", (_label, content) => {
 		const file = join(tempDir, "recovered.jsonl");
 		writeFileSync(file, content);
