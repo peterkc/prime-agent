@@ -1905,6 +1905,42 @@ describe("AgentSession compaction", () => {
 		expect(harness.eventsOfType("compaction_end")[0]?.errorMessage).toContain("skipped");
 	});
 
+	it.each([
+		["fails", { ok: false as const, error: "no key" }, 1],
+		["is skipped", undefined, 1_000_000],
+	])(
+		"does not go on with a tool loop that was stopped before its compaction %s (peterkc/prime-agent#824)",
+		async (_name, result, keepRecentTokens) => {
+			const harness = await createHarness({
+				tools: [bigTool],
+				settings: { compaction: { enabled: true, reserveTokens: 500, keepRecentTokens } },
+				models: [{ id: "faux-1", contextWindow: 6_000 }],
+				persistSession: true,
+			});
+			harnesses.push(harness);
+			const { session } = harness;
+			const registry = session.modelRegistry;
+			const lookUp = registry.getApiKeyAndHeaders.bind(registry);
+			const unsubscribe = session.subscribe((event) => {
+				if (event.type !== "compaction_start") return;
+				unsubscribe();
+				vi.spyOn(registry, "getApiKeyAndHeaders").mockImplementationOnce(async (model) => {
+					session.requestAbort({ userStop: true });
+					return result ?? lookUp(model);
+				});
+			});
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("big", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("not requested"),
+			]);
+
+			await session.prompt("run the tool then summarize");
+			await session.waitForHeadlessIdle();
+			expect(harness.eventsOfType("compaction_end")).toMatchObject([{ reason: "threshold", result: undefined }]);
+			expect(harness.faux.state.callCount).toBe(1);
+		},
+	);
+
 	it("e2e: headless idle includes a successful post-compaction continuation", async () => {
 		const harness = await createHarness({
 			tools: [bigTool],

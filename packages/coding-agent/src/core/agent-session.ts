@@ -12341,7 +12341,9 @@ export class AgentSession {
 
 		// Requested/threshold stop the loop on purpose, so a failed or skipped compaction must not stall it.
 		// Overflow stays excluded: a failed overflow recovery must not re-issue the overflowing request.
+		// A stop during the compaction ends the loop too.
 		const resumeAfterFailure = () => {
+			if (this._autoCompactionAbortController?.signal.aborted) return;
 			if (
 				(reason === "requested" || reason === "threshold") &&
 				(shouldContinueAfterCompaction || this.agent.hasQueuedMessages() || this.hasPendingSessionWork)
