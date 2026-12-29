@@ -4614,24 +4614,12 @@ export class AgentSession {
 	/** After a stop: withdraw the continuation of a threshold compaction that no longer runs. */
 	private _dropThresholdContinuation(): void {
 		if (!this._continueAfterThresholdCompaction) return;
-		this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-			true,
-			this._pendingThresholdCompactionAutonomousMessages.splice(0),
-		);
+		this._clearQueuedAutonomousContinuations({
+			restoreAutonomousState: true,
+			messages: this._pendingThresholdCompactionAutonomousMessages.splice(0),
+		});
 		this._clearQueuedGoalThresholdContinuation(this._queuedGoalThresholdContinuation);
 		this._continueAfterThresholdCompaction = false;
-	}
-
-	private _clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-		shouldContinueAfterThreshold: boolean,
-		queuedMessages: AgentMessage[],
-	): void {
-		if (shouldContinueAfterThreshold) {
-			this._clearQueuedAutonomousContinuations({
-				restoreAutonomousState: true,
-				messages: queuedMessages,
-			});
-		}
 	}
 
 	/**
@@ -12326,10 +12314,10 @@ export class AgentSession {
 			epochsWithoutProgress = 0;
 		}
 		if (epochsWithoutProgress >= MAX_NO_PROGRESS_COMPACTION_EPOCHS) {
-			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-				reason === "threshold" && shouldContinueAfterCompaction,
-				queuedAutonomousContinuationsForThisCompaction,
-			);
+			this._clearQueuedAutonomousContinuations({
+				restoreAutonomousState: true,
+				messages: queuedAutonomousContinuationsForThisCompaction,
+			});
 			this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
 			this._clearAutonomousContinuationAwait();
 			this._compactionEpochsWithoutProgress = MAX_NO_PROGRESS_COMPACTION_EPOCHS;
@@ -12383,10 +12371,10 @@ export class AgentSession {
 							? "no API key is available"
 							: authResult.error;
 				this._endCompactionUnsuccessfully(reason, "failed", `Compaction failed: ${detail}`);
-				this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-					reason === "threshold" && shouldContinueAfterCompaction,
-					queuedAutonomousContinuationsForThisCompaction,
-				);
+				this._clearQueuedAutonomousContinuations({
+					restoreAutonomousState: true,
+					messages: queuedAutonomousContinuationsForThisCompaction,
+				});
 				resumeAfterFailure();
 				return "no-retry";
 			}
@@ -12419,10 +12407,10 @@ export class AgentSession {
 			}
 			if (this._autoCompactionAbortController.signal.aborted) {
 				// The stop came after the compaction was saved: keep it, but continue nothing.
-				this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-					reason === "threshold" && shouldContinueAfterCompaction,
-					queuedAutonomousContinuationsForThisCompaction,
-				);
+				this._clearQueuedAutonomousContinuations({
+					restoreAutonomousState: true,
+					messages: queuedAutonomousContinuationsForThisCompaction,
+				});
 				this._clearQueuedGoalThresholdContinuation(queuedGoalContinuationForThisCompaction);
 				if (willRetry) {
 					this._emit({ type: "compaction_end", reason, result: undefined, aborted: true, willRetry: false });
@@ -12449,10 +12437,10 @@ export class AgentSession {
 			}
 			return "no-retry";
 		} catch (error) {
-			this._clearQueuedAutonomousContinuationsAfterSkippedThresholdCompaction(
-				reason === "threshold" && shouldContinueAfterCompaction,
-				queuedAutonomousContinuationsForThisCompaction,
-			);
+			this._clearQueuedAutonomousContinuations({
+				restoreAutonomousState: true,
+				messages: queuedAutonomousContinuationsForThisCompaction,
+			});
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			const aborted =
 				errorMessage === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
