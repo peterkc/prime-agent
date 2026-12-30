@@ -7432,7 +7432,7 @@ export class AgentSession {
 					throw new Error("Session input was invalidated before admission");
 				}
 				// A refused lift stops here, before any part of the prompt runs.
-				if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+				if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options?.liftUserStop);
 				options?.admissionCommitted?.();
 				if (this._bootstrapGoalNoticePending) {
 					this._appendDurableSessionCommandMessage(
@@ -7458,7 +7458,7 @@ export class AgentSession {
 					this._extensionRunner.getCommand(commandName)
 				) {
 					// The callbacks above can take a pause.
-					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options.liftUserStop);
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
@@ -7484,7 +7484,7 @@ export class AgentSession {
 				) {
 					throw new Error("Session input was invalidated before admission");
 				}
-				if (commitFence || liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+				if (commitFence || liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options?.liftUserStop);
 				if (normalized.kind === "extensionCommand") {
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 					commitFence?.release();
@@ -8250,7 +8250,7 @@ export class AgentSession {
 			);
 	}
 
-	private _assertSessionActionAdmissionAvailable(resumeSuspendedInput: boolean): void {
+	private _assertSessionActionAdmissionAvailable(resumeSuspendedInput: boolean, liftUserStop?: boolean): void {
 		if (this._disposed || this._disposing) {
 			throw new Error("Cannot admit a session action because the session is disposing or disposed.");
 		}
@@ -8261,6 +8261,19 @@ export class AgentSession {
 		}
 		if (this._sessionInputPumpSuspended && (!resumeSuspendedInput || this._sessionInputSuspendedForUpdateRestart)) {
 			throw new Error("Cannot admit a session action while queued session input is suspended.");
+		}
+		if (resumeSuspendedInput) this._assertNoLiftWhileClosing(liftUserStop);
+	}
+
+	/** A closing session cannot be resumed. Input that waits for the user is still saved for the next open. */
+	private _assertNoLiftWhileClosing(liftUserStop?: boolean): void {
+		if (
+			this.isClosing &&
+			this._sessionInputSuspendedForUserStop &&
+			!this._sessionInputSuspendedForUpdateRestart &&
+			!this._holdsForUserStop(liftUserStop)
+		) {
+			throw new Error("Cannot resume: the session is closing.");
 		}
 	}
 
@@ -8329,6 +8342,10 @@ export class AgentSession {
 			}
 			return { accepted: false, disposition: "queued" };
 		}
+		const resumesInput =
+			options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate");
+		if (!options.restore && options.wake !== false && resumesInput)
+			this._assertNoLiftWhileClosing(options.liftUserStop);
 		const canStartImmediately =
 			options.immediatelyEligible === true &&
 			(this._actionStore.unfinishedActions().length === 0 || options.front === true);
@@ -8372,11 +8389,7 @@ export class AgentSession {
 				action.wake === "immediate")
 		) {
 			try {
-				this._commitSessionInputAdmission(
-					options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate"),
-					userStopEpoch,
-					options.liftUserStop,
-				);
+				this._commitSessionInputAdmission(resumesInput, userStopEpoch, options.liftUserStop);
 			} catch (error) {
 				// The caller gets the refusal, so the input must not run after a later resume.
 				this._cancelSessionActions((candidate) => candidate === action, this._asError(error));
