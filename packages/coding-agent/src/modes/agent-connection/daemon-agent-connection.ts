@@ -2814,9 +2814,19 @@ export class DaemonAgentConnection implements AgentConnection {
 			this.latestSnapshot = undefined;
 		}
 		try {
-			const snapshot = await this.getInitialSnapshot();
+			const sessionRevision = this.sessionRevision;
+			let snapshot = await this.getInitialSnapshot();
 			if (this.disposed || this.terminalCloseEmitted) {
 				return;
+			}
+			if (!this.latestSnapshotIsFresh && sessionRevision === this.sessionRevision) {
+				// An event arrived during the read, so the parts can be older than what listeners already saw. Read once
+				// more; another event during that read, or its failure, can still leave an old copy.
+				const first = snapshot;
+				snapshot = await this.getInitialSnapshot().catch(() => first);
+				if (this.disposed || this.terminalCloseEmitted) {
+					return;
+				}
 			}
 			this.attachedSessionId = snapshot.state.sessionId;
 			this.attachedSessionFile = snapshot.state.sessionFile;

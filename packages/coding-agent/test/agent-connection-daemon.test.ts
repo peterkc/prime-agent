@@ -4819,4 +4819,114 @@ describe("DaemonAgentConnection deferred session events", () => {
 		await expect(send(stale)).resolves.toBeUndefined();
 		expect(stale.requests.map(({ type }) => type)).toEqual(["abort_and_send_queued", "abort"]);
 	});
+
+	describe("events during the recovery of a failed snapshot (#827)", () => {
+		const recover = async (
+			purpose: "replacement" | "resync",
+			duringRead: (read: number, emitRunEnd: () => void) => void | Promise<void>,
+		) => {
+			const fakeClient = new FakeDaemonClient();
+			const connection = new DaemonAgentConnection(asDaemonClient(fakeClient), "active-1");
+			await connection.attach();
+			const run = { streaming: true, reads: 0, sequence: 14 };
+			fakeClient.connectionStateFactory = (activeSessionId) => ({
+				...createConnectionState(activeSessionId, "session-next"),
+				isStreaming: run.streaming,
+			});
+			const emitRunEnd = () => {
+				run.streaming = false;
+				run.sequence++;
+				fakeClient.emitMessage({
+					type: "session_event",
+					activeSessionId: "active-1",
+					event: { type: "agent_end", messages: [] },
+					meta: {
+						id: `active-1:${run.sequence}`,
+						protocol: DAEMON_PROTOCOL_INFO,
+						activeSessionId: "active-1",
+						sequence: run.sequence,
+						cursor: { generation: "generation-active-1", sequence: run.sequence },
+						emittedAt: "2026-01-01T00:00:00.000Z",
+					},
+				});
+			};
+			const request = fakeClient.request.bind(fakeClient);
+			vi.spyOn(fakeClient, "request").mockImplementation(async (...args) => {
+				const response = await request(...args);
+				// The state was read before this part of the snapshot.
+				if (args[0].type === "get_session_context") await duringRead(++run.reads, emitRunEnd);
+				return response;
+			});
+			const shown: string[] = [];
+			const settled = createDeferred<void>();
+			connection.subscribe((event) => {
+				if (event.type === "session_event") shown.push(event.event.type);
+				if (event.type === "closed") shown.push("closed");
+				if (event.type === "session_replaced") shown.push(event.state.isStreaming ? "working" : "idle");
+				if (event.type === "session_resynced") shown.push(event.snapshot.state.isStreaming ? "working" : "idle");
+				if (event.type !== "session_event") settled.resolve();
+			});
+			emitChunkedSnapshot(fakeClient, {
+				purpose,
+				sessionId: "session-next",
+				inline: purpose === "replacement",
+				fail: "lost",
+			});
+			return { connection, run, settled, shown };
+		};
+
+		it.each(["replacement", "resync"] as const)("shows the ended run after a %s", async (purpose) => {
+			const { connection, run, settled, shown } = await recover(purpose, (read, emitRunEnd) => {
+				if (read === 1) emitRunEnd();
+			});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("reads once when no event arrives", async () => {
+			const { connection, run, settled, shown } = await recover("resync", () => {});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["working"], reads: 1 });
+			await connection.dispose();
+		});
+
+		it("stops after the second read when events keep arriving", async () => {
+			const { connection, run, settled, shown } = await recover("resync", (_read, emitRunEnd) => emitRunEnd());
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "agent_end", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("keeps the window open with the first copy when the second read fails", async () => {
+			const { connection, run, settled, shown } = await recover("resync", (read, emitRunEnd) => {
+				if (read === 2) throw new Error("read failed");
+				emitRunEnd();
+			});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "working"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("reads and shows nothing more after a close during the first read", async () => {
+			const reading = createDeferred<void>();
+			const release = createDeferred<void>();
+			const { connection, run, shown } = await recover("resync", async (_read, emitRunEnd) => {
+				emitRunEnd();
+				reading.resolve();
+				await release.promise;
+			});
+			await reading.promise;
+			const recovery = [
+				...(
+					connection as unknown as { snapshotRecoveryPromises: Map<string, Promise<void>> }
+				).snapshotRecoveryPromises.values(),
+			];
+			await connection.dispose();
+			release.resolve();
+			await Promise.all(recovery);
+			expect(recovery).toHaveLength(1);
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end"], reads: 1 });
+		});
+	});
 });
