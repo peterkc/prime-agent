@@ -1,0 +1,1 @@
+- Fixed `prime-agent stop` waiting up to 24 hours for a hung session process; the daemon now ends it, and a timed-out stop request says that it may still be running ([#911](https://github.com/peterkc/prime-agent/issues/911)).

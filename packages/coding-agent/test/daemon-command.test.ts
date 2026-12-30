@@ -14,7 +14,7 @@ import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
 import { emptyGoalState } from "../src/core/goals.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
-import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
+import { DaemonCommandNotSentError, DaemonRequestTimeoutError } from "../src/modes/daemon/daemon-client.js";
 import {
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
@@ -448,6 +448,26 @@ describe("daemon command", () => {
 	afterEach(() => {
 		process.exitCode = undefined;
 		vi.restoreAllMocks();
+	});
+
+	it.each([
+		["kill", "before the daemon took it"],
+		["kill", "after the daemon took it"],
+		["detach", "after the daemon took it"],
+	])("peterkc/prime-agent#911 reports a %s request that timed out %s", async (command, when) => {
+		const timeout = `Timed out after 30000ms waiting for the Prime Agent daemon response to "${command}".`;
+		const taken: string[] = [];
+		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "request").mockImplementation(async (request) => {
+			if (when === "after the daemon took it") taken.push(request.type);
+			throw new DaemonRequestTimeoutError(timeout);
+		});
+		await handleDaemonCommand(["daemon", "--socket", "/tmp/prime-agent.sock", command, "arc-advisor"]);
+		expect(process.exitCode).toBe(1);
+		expect(consoleErrorMessages.join("\n")).toBe(
+			command === "kill"
+				? "Error: The stop request timed out. It may still be running in the daemon. Check with `prime-agent list`."
+				: `Error: ${timeout}`,
+		);
 	});
 
 	it.each(["host", "no-host", "other"] as const)(

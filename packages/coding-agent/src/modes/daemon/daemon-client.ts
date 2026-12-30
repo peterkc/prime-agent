@@ -87,6 +87,9 @@ export class DaemonSocketClosedError extends Error {
 /** The request failed before any command bytes were submitted to the socket. */
 export class DaemonCommandNotSentError extends Error {}
 
+/** The client stopped waiting for a response; the daemon may still be handling the request. */
+export class DaemonRequestTimeoutError extends Error {}
+
 export class DaemonCapabilityUnavailableError extends Error {
 	constructor(
 		readonly command: DaemonCommand["type"],
@@ -416,7 +419,7 @@ export class DaemonClient {
 		pending.timeout = setTimeout(() => {
 			this.pendingRequests.delete(id);
 			pending.reject(
-				new Error(
+				new DaemonRequestTimeoutError(
 					`Timed out after ${pending.timeoutMs}ms waiting for the Prime Agent daemon response to "${pending.commandType}". ${daemonEndpointDetails(this.socketPath)}`,
 				),
 			);

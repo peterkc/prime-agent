@@ -252,6 +252,7 @@ import {
 import { assertDaemonSupervisorOwnerCurrent, isDaemonShutdownAdmissionActive } from "./daemon-supervisor-ownership.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+	DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 	DAEMON_WORKER_MESH_DELIVERY_CAPABILITY,
 	DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
@@ -4265,6 +4266,7 @@ export class AgentDaemon {
 							DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 							DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 							DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
+							DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 							...(this.options.worker.workerInstanceId !== undefined
 								? [DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY]
 								: []),
@@ -9389,10 +9391,6 @@ export class AgentDaemon {
 			clearTimeout(this.supervisorFenceTimer);
 			this.supervisorFenceTimer = undefined;
 		}
-		if (this.rosterHeartbeatTimer) {
-			clearInterval(this.rosterHeartbeatTimer);
-			this.rosterHeartbeatTimer = undefined;
-		}
 		if (this.rosterFlushTimer) {
 			clearTimeout(this.rosterFlushTimer);
 			this.rosterFlushTimer = undefined;
@@ -9411,6 +9409,11 @@ export class AgentDaemon {
 		}
 		for (const state of [...this.sessions.values()]) {
 			await this.closeSession(state, closingReason);
+		}
+		// Cleared only now: a slow save must not look like a hung worker to the supervisor.
+		if (this.rosterHeartbeatTimer) {
+			clearInterval(this.rosterHeartbeatTimer);
+			this.rosterHeartbeatTimer = undefined;
 		}
 		for (const client of this.clients) {
 			client.detachInput();

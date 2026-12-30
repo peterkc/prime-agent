@@ -2068,6 +2068,68 @@ export default (pi) => {
 		await waitForSocketGone(socketPath);
 	});
 
+	it("peterkc/prime-agent#911 ends a worker that no longer answers a kill and reopens its session", {
+		tags: ["process-stress"],
+	}, async () => {
+		const root = tempDir();
+		const agentDir = join(root, "agent");
+		const projectDir = join(root, "project");
+		const sessionDir = join(agentDir, "sessions");
+		const socketPath = join(tmpdir(), `prime-supervisor-silent-${process.pid}-${randomUUID().slice(0, 8)}.sock`);
+		mkdirSync(projectDir, { recursive: true });
+		const supervisor = spawnSupervisor(
+			agentDir,
+			socketPath,
+			projectDir,
+			[],
+			{},
+			resolve(__dirname, "fixtures/supervisor-fast-roster-timer.ts"),
+		);
+		const client = await connectEventually(socketPath, supervisor);
+		const config = { cwd: projectDir, agentDir, sessionDir, noTools: true, noExtensions: true };
+
+		async function open(sessionPath: string): Promise<SessionSummary & { workerPid: number }> {
+			const response = await client.request({ type: "create", sessionPath, config });
+			if (!response.success) throw new Error(response.error);
+			const summary = requireSummary(response.data);
+			if (!summary.workerPid) throw new Error("Resident worker did not expose its pid");
+			workerPids.add(summary.workerPid);
+			return summary as SessionSummary & { workerPid: number };
+		}
+
+		function savedSession(content: string): string {
+			const sessionManager = SessionManager.create(projectDir, sessionDir);
+			sessionManager.appendMessage({ role: "user", content, timestamp: 1 });
+			return sessionManager.getSessionFile()!;
+		}
+
+		const sessionFile = savedSession("hang me");
+		const hung = await open(sessionFile);
+		const other = await open(savedSession("leave me"));
+
+		process.kill(hung.workerPid, "SIGSTOP");
+		let killed = false;
+		const kill = client
+			.request({ type: "kill", activeSessionId: hung.activeSessionId ?? hung.id }, 30_000)
+			.finally(() => {
+				killed = true;
+			});
+		const state = await client.request({ type: "get_state", activeSessionId: other.activeSessionId ?? other.id });
+		expect(state.success).toBe(true);
+		expect(killed).toBe(false);
+		await expect(kill).resolves.toMatchObject({ success: false, error: expect.stringContaining("did not stop") });
+
+		await waitForProcessGone(hung.workerPid);
+		workerPids.delete(hung.workerPid);
+		const reopened = await open(sessionFile);
+		expect(reopened.sessionId).toBe(hung.sessionId);
+		expect(reopened.workerPid).not.toBe(hung.workerPid);
+
+		await client.request({ type: "shutdown" });
+		client.close();
+		await waitForSocketGone(socketPath);
+	});
+
 	it("resumes a saved session immediately after a worker stop fails and the process dies", {
 		tags: ["process-stress"],
 		timeout: 45_000,

@@ -48,6 +48,9 @@ export const DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY = "mesh_follow_up";
 export const DAEMON_WORKER_RESTART_READINESS_CAPABILITY = "restart_readiness";
 export const DAEMON_WORKER_RESTART_POLICY_CAPABILITY = "restart_policy";
 
+/** The worker keeps sending roster heartbeats until its sessions are closed, so silence during a kill means it hangs. */
+export const DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY = "closing_heartbeat";
+
 export type DaemonWorkerPersistenceOutbound =
 	| { type: "agent_message_persisted"; cotalId: string; attemptToken: string }
 	| { type: "agent_message_dropped"; cotalId: string; attemptToken: string; reason: "cleared" | "closed" | "other" };

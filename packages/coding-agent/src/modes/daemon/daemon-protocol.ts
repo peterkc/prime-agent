@@ -92,8 +92,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 49 adds optional worker availability details to the global heartbeat list.
 // Revision 51 adds optional run outcomes to agent_end and auto_retry_end session events.
 // Revision 52 adds the optional session_import_refused failure info. Older clients show the message and close the window.
-export const DAEMON_SCHEMA_REVISION = 52;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-52-import-refused";
+// Revision 53 adds the capability-gated worker promise to send heartbeats until its sessions are closed.
+export const DAEMON_SCHEMA_REVISION = 53;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-53-closing-heartbeat";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.

@@ -197,6 +197,9 @@ Normal interactive sessions use resident workers:
 - Worker descriptors, authentication tokens, active-session IDs, session paths, and recovery journals are written with owner-only permissions under the agent directory.
 - Workers monitor the public supervisor socket. If it disappears, one worker acquires an atomic launch lease and starts a replacement supervisor.
 - A replacement supervisor adopts live workers and their active-session IDs.
+- When you stop a root session and its process sends nothing for three heartbeat intervals (about 45 s), the daemon treats it as hung and stops it. The process ends roughly a minute after the stop request, if the daemon can verify its identity; otherwise it stays. A healthy process that is blocked that long, or whose frames do not arrive, is treated the same and can lose Python state not yet saved.
+  This needs a session process started by a build with this behavior. `stop` waits as before for a hung process from an older build.
+  The daemon keeps waiting if the process still sends heartbeats but its close never ends. Stopping a child session of a hung process also waits; stopping the root session of that process ends every session in it.
 - A worker crash affects one root tree. Recovery retries after 250 ms, 1 second, and 5 seconds; three failures mark that root failed.
 - SIGTERM stops the supervisor and its workers without archiving sessions or cancelling their schedules. This includes saved client-owned sessions.
   After the next daemon start, heartbeats and scheduled jobs can resume when you open the session or when a due job wakes it. A due job can wake a session only if its file is directly in the sessions root. For sessions stored elsewhere, heartbeats and scheduled jobs wait until you open the session.

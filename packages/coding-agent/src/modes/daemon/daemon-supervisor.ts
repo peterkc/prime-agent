@@ -217,6 +217,7 @@ import {
 } from "./daemon-worker-client.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+	DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 	DAEMON_WORKER_INSTANCE_ID_ENV,
 	DAEMON_WORKER_MESH_DELIVERY_CAPABILITY,
 	DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
@@ -409,6 +410,7 @@ interface ResidentWorker {
 	promotedOwnerClientId?: string;
 	updateRestartPrepareClient?: DaemonWorkerClient;
 	lastFrameAt?: number;
+	framesReceived?: number;
 	rosterStale?: boolean;
 	/** worker_auth advertised peer-transport support; absent on workers from older builds. */
 	peerTransportCapable?: boolean;
@@ -417,6 +419,7 @@ interface ResidentWorker {
 	meshReplacementCapable?: boolean;
 	restartReadinessCapable?: boolean;
 	restartPolicyCapable?: boolean;
+	closingHeartbeatCapable?: boolean;
 	/** In-flight replacement connection during authentication; an allowed frame source alongside client. */
 	pendingClient?: DaemonWorkerClient;
 	/** Consecutive defer->probe rounds against a live-but-silent worker; bounded by MAX_DEFERRED_RECOVERY_ROUNDS. */
@@ -3841,9 +3844,9 @@ export class DaemonSupervisor {
 			}
 			this.persistWorkerStopTombstone(match.worker, true);
 			const releaseStopOwnership = this.acquireWorkerStopOwnership(match.worker);
-			let response: DaemonResponse;
+			let response: DaemonResponse | undefined;
 			try {
-				response = await this.forwardToWorker(match.worker, resolvedCommand);
+				response = await this.forwardRootKill(match.worker, resolvedCommand);
 			} finally {
 				try {
 					await this.stopWorker(match.worker, true, false, true);
@@ -3851,7 +3854,8 @@ export class DaemonSupervisor {
 					releaseStopOwnership();
 				}
 			}
-			return response;
+			// No answer means the worker went silent, and the stop above ended it.
+			return response ?? success(command.id, command.type);
 		} finally {
 			if (admission) this.deletePromptAdmission(admission);
 		}
@@ -5085,6 +5089,9 @@ export class DaemonSupervisor {
 					worker.restartPolicyCapable =
 						Array.isArray(authData?.capabilities) &&
 						authData.capabilities.includes(DAEMON_WORKER_RESTART_POLICY_CAPABILITY);
+					worker.closingHeartbeatCapable =
+						Array.isArray(authData?.capabilities) &&
+						authData.capabilities.includes(DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY);
 					worker.lastFrameAt = Date.now();
 					const previous = worker.client;
 					worker.client = client;
@@ -7152,6 +7159,31 @@ export class DaemonSupervisor {
 		return responseWithId(response, command.id);
 	}
 
+	/**
+	 * Forwards a root kill, but resolves without an answer once the worker sent no frame for
+	 * three heartbeat intervals. Counts timer ticks, so time asleep does not count as silence.
+	 */
+	private async forwardRootKill(worker: ResidentWorker, command: DaemonCommand): Promise<DaemonResponse | undefined> {
+		// An older worker may stop its heartbeats before a slow close is done, so wait for it as before.
+		if (!worker.closingHeartbeatCapable) return this.forwardToWorker(worker, command);
+		let frames = worker.framesReceived;
+		let silentIntervals = 0;
+		let timer: ReturnType<typeof setInterval> | undefined;
+		const silent = new Promise<undefined>((resolve) => {
+			timer = setInterval(() => {
+				// A lost connection rejects the forward by itself.
+				silentIntervals = worker.client && worker.framesReceived === frames ? silentIntervals + 1 : 0;
+				frames = worker.framesReceived;
+				if (silentIntervals === 3) resolve(undefined);
+			}, ROSTER_HEARTBEAT_INTERVAL_MS);
+		});
+		try {
+			return await Promise.race([this.forwardToWorker(worker, command), silent]);
+		} finally {
+			clearInterval(timer);
+		}
+	}
+
 	private async attachClient(
 		client: DaemonSocketClient,
 		command: Extract<DaemonCommand, { type: "attach" }>,
@@ -7722,6 +7754,7 @@ export class DaemonSupervisor {
 			return;
 		}
 		worker.lastFrameAt = Date.now();
+		worker.framesReceived = (worker.framesReceived ?? 0) + 1;
 		this.clearRosterStaleness(worker);
 		const {
 			outboundType,

@@ -115,6 +115,7 @@ import {
 	type DaemonWorkerCommand,
 	type DaemonWorkerFrameHeader,
 	isDaemonWorkerFrameHeader,
+	ROSTER_HEARTBEAT_INTERVAL_MS,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import {
@@ -11846,6 +11847,57 @@ describe("mesh worker persistence", () => {
 			}
 			return left;
 		}
+
+		it.each(["shutdown", "kill"] as const)(
+			"peterkc/prime-agent#911 keeps sending heartbeats while a slow close is pending (%s first)",
+			async (first) => {
+				const f = await jobsFixture();
+				vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+				try {
+					const worker = f.daemon as unknown as {
+						clients: Set<DaemonSocketClient>;
+						rosterHeartbeatTimer?: ReturnType<typeof setInterval>;
+						broadcastRosterFrame(message: { type: "roster_heartbeat" }): boolean;
+					};
+					worker.clients.add(Object.assign(f.h.client, { detachInput: vi.fn() }));
+					// The timer that start() arms in a worker.
+					// test-policy: allow wall-clock-timer -- runs only under Vitest fake intervals
+					worker.rosterHeartbeatTimer = setInterval(
+						() => worker.broadcastRosterFrame({ type: "roster_heartbeat" }),
+						ROSTER_HEARTBEAT_INTERVAL_MS,
+					);
+					const saving = createDeferred();
+					const saved = createDeferred();
+					const dispose = f.state.runtime.dispose.bind(f.state.runtime);
+					f.state.runtime.dispose = async () => {
+						saving.resolve();
+						await saved.promise;
+						await dispose();
+					};
+					const kill = () =>
+						f.h.internals.handleLine(
+							f.h.client,
+							JSON.stringify({ id: "kill", type: "kill", activeSessionId: f.state.activeSessionId }),
+						);
+					const beats = () => f.h.frames().filter((frame) => frame.type === "roster_heartbeat").length;
+
+					const pending: Array<Promise<unknown>> = [first === "kill" ? kill() : shutDown(f)];
+					await saving.promise;
+					pending.push(first === "kill" ? shutDown(f) : kill());
+					await vi.advanceTimersByTimeAsync(4 * ROSTER_HEARTBEAT_INTERVAL_MS);
+					expect(beats()).toBe(4);
+					saved.resolve();
+					await Promise.all(pending);
+					expect(f.h.frames().find((frame) => frame.id === "kill")).toMatchObject({ success: true });
+					expect(f.h.frames()[0].data.capabilities).toContain("closing_heartbeat");
+					await vi.advanceTimersByTimeAsync(ROSTER_HEARTBEAT_INTERVAL_MS);
+					expect(beats()).toBe(4);
+				} finally {
+					vi.useRealTimers();
+					await f.close();
+				}
+			},
+		);
 
 		it.each(["once", "heartbeat", "busy"] as const)(
 			"holds a claim whose session lookup still runs at shutdown, and does not run it afterwards (%s)",

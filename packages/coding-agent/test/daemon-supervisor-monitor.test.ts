@@ -50,10 +50,12 @@ import {
 } from "../src/modes/daemon/daemon-worker-client.js";
 import {
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_ROSTER_CAPABILITY,
 	DAEMON_WORKER_STARTUP_GATE_COMMIT,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
 	type DaemonWorkerCommandBody,
 	type DaemonWorkerFrameHeader,
+	ROSTER_HEARTBEAT_INTERVAL_MS,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { MutationDrainLatch } from "../src/modes/daemon/mutation-drain-latch.js";
 import { WorkerRecoveryJournal } from "../src/modes/daemon/worker-recovery-journal.js";
@@ -3022,6 +3024,193 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(workers.has(worker.descriptor.workerId)).toBe(false);
 		expect(deleteWorkerDescriptor).toHaveBeenCalledWith(worker);
 		expect(supervisor.workerStopCounts.has(worker)).toBe(false);
+	});
+
+	function silentRootKill(
+		stopFailure?: Error,
+		connectionCloses: Promise<void> = Promise.resolve(),
+		closingHeartbeatCapable = true,
+	) {
+		const worker = {
+			descriptor: { workerId: "worker-silent", pid: 1, rootActiveSessionId: "root-active", lifecycle: "ready" },
+			client: {} as object | undefined,
+			closingHeartbeatCapable,
+			stopRevision: 0,
+		};
+		const answers: Array<ReturnType<typeof createDeferred<DaemonResponse>>> = [];
+		const stopProcess = vi.fn(async () => {
+			await connectionCloses;
+			// Closing the worker connection rejects every forward that is still pending.
+			for (const answer of answers) answer.reject(new Error("Daemon worker client closed"));
+			if (stopFailure) throw stopFailure;
+		});
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			workers: new Map([[worker.descriptor.workerId, worker]]),
+			workerStopCounts: new Map(),
+			persistWorkerStopTombstone: vi.fn(),
+			findWorkerForClient: async () => ({ worker, summary: { id: "root-active" } }),
+			forwardToWorker: () => {
+				const answer = createDeferred<DaemonResponse>();
+				answers.push(answer);
+				return answer.promise;
+			},
+			stopWorkerUntracked: stopProcess,
+		}) as {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			handleWorkerFrame(target: typeof worker, frame: PrivateFrame<DaemonWorkerFrameHeader>): void;
+		};
+		return {
+			worker,
+			answers,
+			stopProcess,
+			kill: () =>
+				supervisor.handleCommand({} as DaemonSocketClient, { type: "kill", activeSessionId: "root-active" }),
+			frame: () =>
+				supervisor.handleWorkerFrame(worker, {
+					header: { kind: "outbound", outboundType: "roster_heartbeat" },
+					payload: Buffer.alloc(0),
+				}),
+		};
+	}
+
+	async function withFakeIntervals(run: (passIntervals: (count: number) => Promise<void>) => Promise<void>) {
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			await run(async (count) => {
+				await vi.advanceTimersByTimeAsync(count * ROSTER_HEARTBEAT_INTERVAL_MS);
+			});
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	}
+
+	it.each(["ends", "times out"])(
+		"peterkc/prime-agent#911 stops waiting for a silent worker after 3 intervals (stop %s)",
+		async (outcome) => {
+			await withFakeIntervals(async (passIntervals) => {
+				const failure = outcome === "times out" ? new Error("Session worker did not stop") : undefined;
+				const { kill, stopProcess } = silentRootKill(failure);
+				const result = kill().catch((error: unknown) => error);
+				await passIntervals(2);
+				expect(stopProcess).not.toHaveBeenCalled();
+				await passIntervals(1);
+				expect(stopProcess).toHaveBeenCalledOnce();
+				expect(await result).toEqual(failure ?? success(undefined, "kill"));
+			});
+		},
+	);
+
+	it("peterkc/prime-agent#911 waits for the worker's own kill answer while frames keep coming", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			const { kill, frame, answers, stopProcess } = silentRootKill();
+			const result = kill();
+			for (let interval = 0; interval < 6; interval++) {
+				frame();
+				await passIntervals(1);
+			}
+			expect(stopProcess).not.toHaveBeenCalled();
+			const answer = success(undefined, "kill", { saved: true });
+			answers[0]!.resolve(answer);
+			await expect(result).resolves.toEqual(answer);
+			expect(stopProcess).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("peterkc/prime-agent#911 does not cut off a worker that sends a frame after 2 silent intervals", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			const { kill, frame, answers, stopProcess } = silentRootKill();
+			const result = kill();
+			await passIntervals(2);
+			frame();
+			await passIntervals(1);
+			expect(stopProcess).not.toHaveBeenCalled();
+			const answer = success(undefined, "kill", { saved: true });
+			answers[0]!.resolve(answer);
+			await expect(result).resolves.toEqual(answer);
+		});
+	});
+
+	it("peterkc/prime-agent#911 counts silent intervals again after a frame", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			const { kill, frame, stopProcess } = silentRootKill();
+			const result = kill();
+			await passIntervals(2);
+			frame();
+			await passIntervals(3);
+			expect(stopProcess).not.toHaveBeenCalled();
+			await passIntervals(1);
+			expect(stopProcess).toHaveBeenCalledOnce();
+			await result;
+		});
+	});
+
+	it("peterkc/prime-agent#911 ends one process for two kills of a silent worker", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			// The stop closes the connection only after its shutdown request had time to be answered.
+			const close = createDeferred();
+			const { kill, stopProcess } = silentRootKill(undefined, close.promise);
+			const results = Promise.all([kill(), kill()]);
+			await passIntervals(3);
+			close.resolve();
+			await expect(results).resolves.toHaveLength(2);
+			expect(stopProcess).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("peterkc/prime-agent#911 does not give up on a kill whose worker connection is lost", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			const { kill, worker, answers, stopProcess } = silentRootKill();
+			const result = kill().catch((error: unknown) => error);
+			await passIntervals(2);
+			worker.client = undefined;
+			await passIntervals(4);
+			expect(stopProcess).not.toHaveBeenCalled();
+			const lost = new Error("Daemon worker socket closed");
+			answers[0]!.reject(lost);
+			expect(await result).toBe(lost);
+		});
+	});
+
+	it("peterkc/prime-agent#911 waits as before for a silent worker without the heartbeat capability", async () => {
+		await withFakeIntervals(async (passIntervals) => {
+			const { kill, answers, stopProcess } = silentRootKill(undefined, undefined, false);
+			const result = kill();
+			await passIntervals(6);
+			expect(stopProcess).not.toHaveBeenCalled();
+			const answer = success(undefined, "kill", { saved: true });
+			answers[0]!.resolve(answer);
+			await expect(result).resolves.toEqual(answer);
+			expect(stopProcess).toHaveBeenCalledOnce();
+		});
+	});
+
+	it("peterkc/prime-agent#911 stores the heartbeat capability at every worker authentication", async () => {
+		// An unknown value stands for a capability newer than this supervisor, which it ignores.
+		const advertised = [["closing_heartbeat", "added_later"], []];
+		vi.spyOn(DaemonWorkerClient.prototype, "connect").mockResolvedValue();
+		vi.spyOn(DaemonWorkerClient.prototype, "waitForHello").mockResolvedValue({} as never);
+		vi.spyOn(DaemonWorkerClient.prototype, "authenticateWorker").mockImplementation(async () => ({
+			type: "response",
+			command: "worker_auth",
+			success: true,
+			data: { capabilities: [DAEMON_WORKER_ROSTER_CAPABILITY, ...advertised.shift()!] },
+		}));
+		const worker: { descriptor: object; closingHeartbeatCapable?: boolean } = {
+			descriptor: { socketPath: "unused", authenticationToken: "token" },
+		};
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			assertRecoveryAllowed: async () => {},
+			supervisorAuthenticationClaim: () => ({}),
+		}) as { connectWorker(target: typeof worker, timeoutMs: number): Promise<DaemonWorkerClient> };
+		try {
+			await supervisor.connectWorker(worker, 1000);
+			expect(worker.closingHeartbeatCapable).toBe(true);
+			await supervisor.connectWorker(worker, 1000);
+			expect(worker.closingHeartbeatCapable).toBe(false);
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("cancels an in-flight recovery after an intentional stop tombstone", async () => {

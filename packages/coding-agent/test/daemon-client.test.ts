@@ -4,6 +4,7 @@ import type { DaemonHello } from "../src/modes/daemon/daemon-client.js";
 import {
 	DaemonClient,
 	DaemonCommandNotSentError,
+	DaemonRequestTimeoutError,
 	getDaemonSocketCloseReason,
 } from "../src/modes/daemon/daemon-client.js";
 import {
@@ -1091,6 +1092,8 @@ describe("DaemonClient", () => {
 				expect(timedOut).toHaveBeenCalledExactlyOnceWith(
 					expect.objectContaining({ message: expect.stringContaining(`Timed out after ${timeoutMs}ms`) }),
 				);
+				// peterkc/prime-agent#911: the CLI tells a request timeout from other errors by its class.
+				expect(timedOut.mock.calls[0]![0]).toBeInstanceOf(DaemonRequestTimeoutError);
 				const { id } = JSON.parse(socket.writes[0]!) as { id: string };
 				const reply = { id, type: "response", command: command.type, success: true };
 				socket.emit("data", `${JSON.stringify(reply)}\n`);
