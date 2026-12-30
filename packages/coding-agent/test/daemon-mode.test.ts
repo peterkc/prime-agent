@@ -11461,6 +11461,55 @@ describe("mesh worker persistence", () => {
 			}
 		});
 
+		it.each([
+			["closed for good", "skipped"],
+			["replaced, then closed for good", "held"],
+		] as const)(
+			"peterkc/prime-agent#916 settles a job whose session is %s before its input handler returns as %s",
+			async (end, outcome) => {
+				const reached = createDeferred<void>();
+				const release = createDeferred<void>();
+				const f = await jobsFixture({
+					extensionFactories: [
+						(pi) => {
+							pi.on("input", async ({ text }) => {
+								if (text.includes("one time work")) {
+									reached.resolve();
+									await release.promise;
+								}
+								return { action: "continue" };
+							});
+						},
+					],
+				});
+				const next = await jobsFixture();
+				try {
+					await f.due("one time work", 90);
+					const running = f.daemon.cronScheduler.runDue();
+					await reached.promise;
+					if (end !== "closed for good") {
+						await f.live.session.disposeAsync({ kernelSnapshot: false });
+						const manager = next.live.sessionManager;
+						f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+						Object.assign(f.state.runtime, { session: next.live.session });
+						await f.daemon.rebindCronJobsToState(f.state);
+					}
+					await f.daemon.closeSession(f.state, "shutdown");
+					release.resolve();
+					expect(await running).toBe(0);
+					expect(f.job("one time work")).toMatchObject({
+						status: outcome === "held" ? "active" : "completed",
+						runCount: 0,
+					});
+					expect(f.delivered("one time work")).toBe(0);
+				} finally {
+					release.resolve();
+					await next.close();
+					await f.close();
+				}
+			},
+		);
+
 		it("peterkc/prime-agent#916 holds a due job until it has moved to the next session", async () => {
 			const f = await jobsFixture();
 			const next = await jobsFixture();

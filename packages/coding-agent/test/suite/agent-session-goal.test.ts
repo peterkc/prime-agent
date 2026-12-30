@@ -995,6 +995,41 @@ describe("AgentSession goals", () => {
 		},
 	);
 
+	it("#916 keeps the goal active when the session closes at the end of a run that would be retried", async () => {
+		const h = await createHarness({
+			persistSession: true,
+			settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 } },
+		});
+		const { session } = h;
+		const refined = createDeferred();
+		const ended = createDeferred();
+		try {
+			let closing: Promise<void> | undefined;
+			Object.assign(session, { _drainPendingRefinementForDisposal: () => refined.promise });
+			await startConfirmedGoal(h, "finish the artifact", 3, [
+				() => {
+					session.subscribe((event) => {
+						if (event.type !== "agent_end") return;
+						closing ??= session.disposeAsync();
+						ended.resolve();
+					});
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 overloaded_error" });
+				},
+				fauxAssistantMessage("late"),
+			]);
+			await ended.promise;
+			await session.agent.waitForIdle();
+			// The end of the run is processed before the close stops it.
+			await new Promise((resolve) => setImmediate(resolve));
+			refined.resolve();
+			await closing;
+			expect(restoreGoalState(h.sessionManager.getBranch())).toMatchObject({ status: "active" });
+		} finally {
+			refined.resolve();
+			h.cleanup();
+		}
+	});
+
 	it("#268 P1: Bash started under a held goal delivers once without resuming it", async () => {
 		const h = await createHarness({ persistSession: true });
 		const { session } = h;

@@ -2304,7 +2304,11 @@ export class AgentDaemon {
 
 	/** The old session drops queued input while it closes. Its due jobs wait and move to the session that follows. */
 	private isBeingReplaced(state: ActiveSessionState): boolean {
-		return state.runtime.session.isClosing && !this.closingSessions.has(state.activeSessionId);
+		return (
+			state.runtime.session.isClosing &&
+			this.sessions.get(state.activeSessionId) === state &&
+			!this.closingSessions.has(state.activeSessionId)
+		);
 	}
 
 	private wakeForLiftedUserStop(session: AgentSession): void {

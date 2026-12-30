@@ -5471,7 +5471,9 @@ export class AgentSession {
 			this._disposed ||
 			abortEpoch !== this._sessionInputAbortEpoch ||
 			(canRetry && retryAbortCount !== this._retryAbortCount);
-		const stopped = isStopped();
+		// A close starts no retry, also while it still waits for a refinement. A requested refinement survives it.
+		const retryStopped = () => isStopped() || (canRetry && this.isClosing);
+		const stopped = retryStopped();
 		// A finished answer stays finished. A failed or interrupted run was cancelled.
 		const unfinished = endedRun?.msg.stopReason === "error" || endedRun?.msg.stopReason === "toolUse";
 		const cancelled = aborted || (stopped && unfinished);
@@ -5570,11 +5572,13 @@ export class AgentSession {
 				if (retryConcreteAuthFailure) {
 					this._captureRetryAuthFailureSource(msg);
 				}
+				// The close cancelled this run; the failure must not pause the goal.
+				if (canRetry && this.isClosing) this._goalAbortInProgress = this._goalState.status === "active";
 				let didRetry: boolean;
 				try {
 					didRetry = await this._handleRetryableError(msg, {
 						startsRetries,
-						stopped: isStopped(),
+						stopped: retryStopped(),
 						markAuthStaleOnFailure: retryConcreteAuthFailure,
 						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
 					});
@@ -5986,8 +5990,6 @@ export class AgentSession {
 		try {
 			this.abortRetry();
 		} catch (error) {
-			// Returning from a backup model writes to the session file.
-			this._resolveRetry();
 			console.warn(`Warning: Could not finish the retry of a closed session: ${this._asError(error).message}`);
 		}
 	}
@@ -8759,9 +8761,7 @@ export class AgentSession {
 		if (point === "pump") {
 			return (
 				externalBusy ||
-				this._disposed ||
-				// Set before _disposing: closing first waits for a refinement.
-				this._disposeAsyncPromise !== undefined ||
+				this.isClosing ||
 				this._sessionInputPumpSuspended ||
 				this._queuedWorkPauses.size > 0 ||
 				this._branchSummaryOperation !== undefined
@@ -11448,6 +11448,8 @@ export class AgentSession {
 			try {
 				await this.agent.waitForIdle();
 				if (
+					// A refinement of the close can release this wait before the close stops the run.
+					this.isClosing ||
 					!this._postCompactionContinuationScheduled ||
 					this._postCompactionContinuationSettlement !== settlement
 				) {
@@ -17179,23 +17181,31 @@ export class AgentSession {
 			this._retryAbortController.abort();
 			return;
 		}
-		if (this._retryAttempt > 0) {
-			this._autoCompactionAbortController?.abort();
-			this._cancelPostCompactionContinue();
-			const restoredModel = this._restorePrimaryModelAfterBackup();
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: "Retry cancelled",
-				cancelled: true,
-				...(restoredModel ? { restoredModel } : {}),
-			});
-			this._retryAttempt = 0;
-			this._providerWait = undefined;
+		const attempt = this._retryAttempt;
+		let restoredModel: string | undefined;
+		try {
+			if (attempt > 0) {
+				this._autoCompactionAbortController?.abort();
+				this._cancelPostCompactionContinue();
+				// Returning from a backup model writes to the session file.
+				restoredModel = this._restorePrimaryModelAfterBackup();
+			}
+		} finally {
+			if (attempt > 0) {
+				this._emit({
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError: "Retry cancelled",
+					cancelled: true,
+					...(restoredModel ? { restoredModel } : {}),
+				});
+				this._retryAttempt = 0;
+				this._providerWait = undefined;
+			}
+			this._retryAuthFailureSources = [];
+			this._resolveRetry();
 		}
-		this._retryAuthFailureSources = [];
-		this._resolveRetry();
 	}
 
 	private async waitForRetry(): Promise<void> {

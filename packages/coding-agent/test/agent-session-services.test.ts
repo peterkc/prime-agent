@@ -814,6 +814,12 @@ describe("createAgentSessionFromServices", () => {
 			vi.useRealTimers();
 		});
 
+		const openHarness = async (...options: Parameters<typeof createHarness>) => {
+			const harness = await createHarness(...options);
+			unregisters.push(() => harness.cleanup());
+			return harness;
+		};
+
 		const close = {
 			"dispose()": async (session: AgentSession, _duringSave: () => Promise<void>) => session.dispose(),
 			"disposeAsync() while it saves the Python state": async (
@@ -887,10 +893,88 @@ describe("createAgentSessionFromServices", () => {
 			expect(faux.state.callCount).toBe(1);
 		});
 
+		it.each(["before", "after"])(
+			"sends no continuation that waits for the refinement of the close, checked %s the run is stopped",
+			async (when) => {
+				const { session, setResponses, faux } = await openHarness();
+				setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("late")]);
+				await session.prompt("first");
+				const requests = faux.state.callCount;
+				const refined = createDeferred<void>();
+				const drained = createDeferred<void>();
+				const saved = createDeferred<void>();
+				const internals = session as unknown as {
+					_refineInFlight?: Promise<void>;
+					_schedulePostCompactionContinue(): void;
+					_drainPendingRefinementForDisposal(): Promise<void>;
+				};
+				internals._refineInFlight = refined.promise.then(() => {
+					internals._refineInFlight = undefined;
+				});
+				session.agent.state.messages = session.agent.state.messages.slice(0, 1);
+				internals._schedulePostCompactionContinue();
+				const settle = () => new Promise((resolve) => setImmediate(resolve));
+				// The close may start another refinement after the one in progress, or stop the run at once.
+				const drain = internals._drainPendingRefinementForDisposal.bind(session);
+				internals._drainPendingRefinementForDisposal = async () => {
+					if (when === "before") {
+						await drain();
+						await drained.promise;
+					}
+				};
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: () => saved.promise } });
+				const closing = session.disposeAsync();
+				await settle();
+				refined.resolve();
+				await settle();
+				drained.resolve();
+				await settle();
+				saved.resolve();
+				await closing;
+				expect(faux.state.callCount).toBe(requests);
+			},
+		);
+
+		it.each(["before the end of the run is reported", "when the end of the run is reported"])(
+			"starts no retry when the close begins %s",
+			async (moment) => {
+				let closing: Promise<void> | undefined;
+				const { session, setResponses, faux, eventsOfType } = await openHarness({
+					settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 } },
+					extensionFactories: [
+						(pi) => {
+							pi.on("agent_end", () => {
+								if (moment.startsWith("before")) closing = session.disposeAsync();
+							});
+						},
+					],
+				});
+				// Keeps the close from stopping the run, so that only the retry decision counts.
+				const refined = createDeferred<void>();
+				Object.assign(session, { _drainPendingRefinementForDisposal: () => refined.promise });
+				setResponses([
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 overloaded_error" }),
+					fauxAssistantMessage("late"),
+				]);
+				session.subscribe((event) => {
+					if (event.type === "agent_end") closing ??= session.disposeAsync();
+				});
+				await session.prompt("work").catch(() => {});
+				expect(eventsOfType("agent_end")[0]?.outcome).toBe(moment.startsWith("before") ? "cancelled" : "retrying");
+				expect(eventsOfType("auto_retry_start")).toEqual([]);
+				expect(eventsOfType("auto_retry_end")).toMatchObject(
+					moment.startsWith("before") ? [] : [{ success: false, cancelled: true }],
+				);
+				refined.resolve();
+				await closing;
+				expect(faux.state.callCount).toBe(1);
+			},
+		);
+
 		it.each(["dispose", "disposeAsync"] as const)(
 			"still aborts the run and closes with %s when the end of a backup-model retry cannot be saved",
 			async (method) => {
-				const harness = await createHarness({
+				const harness = await openHarness({
 					models: [{ id: "faux-1" }, { id: "faux-backup" }],
 					settings: {
 						providerBackupModel: "faux/faux-backup",
@@ -925,13 +1009,17 @@ describe("createAgentSessionFromServices", () => {
 				const saved = vi.fn(async () => {});
 				Object.assign(session, { _ipythonKernelProvisioner: { dispose: saved } });
 				const cleared = vi.spyOn(session.agent, "clearAllQueues");
+				const ended: Array<{ success: boolean }> = [];
+				session.subscribe((event) => {
+					if (event.type === "auto_retry_end") ended.push(event);
+				});
 				await session[method]();
 				release.resolve();
 				await run;
 				expect(signal?.aborted).toBe(true);
+				expect(ended.map(({ success }) => success)).toEqual([false]);
 				expect(cleared).toHaveBeenCalled();
 				if (method === "disposeAsync") expect(saved).toHaveBeenCalledTimes(1);
-				harness.cleanup();
 			},
 		);
 
@@ -1023,7 +1111,7 @@ describe("createAgentSessionFromServices", () => {
 		);
 
 		it.each(["a compaction", "a branch summary"])("stops %s and saves no summary", async (kind) => {
-			const harness = await createHarness({
+			const harness = await openHarness({
 				settings: { compaction: { enabled: false, reserveTokens: 1000, keepRecentTokens: 1 } },
 			});
 			const { session } = harness;
@@ -1051,11 +1139,10 @@ describe("createAgentSessionFromServices", () => {
 			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain(
 				kind === "a compaction" ? "compaction" : "branch_summary",
 			);
-			harness.cleanup();
 		});
 
 		it("keeps the final answer when the session closes during the compaction after it", async () => {
-			const harness = await createHarness({
+			const harness = await openHarness({
 				models: [{ id: "faux-1", contextWindow: 10_000 }],
 				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
 			});
@@ -1072,13 +1159,12 @@ describe("createAgentSessionFromServices", () => {
 				{ stopReason: "stop" },
 			]);
 			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
-			harness.cleanup();
 		});
 
 		it.each(["requested", "threshold"])(
 			"starts no %s compaction when disposeAsync() is called at the end of the run, and still refines",
 			async (reason) => {
-				const harness = await createHarness({
+				const harness = await openHarness({
 					models: [{ id: "faux-1", contextWindow: reason === "threshold" ? 10_000 : 100_000 }],
 					settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
 				});
@@ -1117,12 +1203,11 @@ describe("createAgentSessionFromServices", () => {
 				expect({ requests, refinements }).toEqual({ requests: 1, refinements: 1 });
 				expect(harness.eventsOfType("compaction_start")).toEqual([]);
 				expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
-				harness.cleanup();
 			},
 		);
 
 		it("completes the prompt when dispose() follows a final answer over the compaction threshold", async () => {
-			const harness = await createHarness({
+			const harness = await openHarness({
 				models: [{ id: "faux-1", contextWindow: 10_000 }],
 				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
 			});
@@ -1135,7 +1220,6 @@ describe("createAgentSessionFromServices", () => {
 			const messages = harness.sessionManager.getEntries().filter((entry) => entry.type === "message");
 			expect(messages.map(({ message }) => message.role)).toEqual(["user", "assistant"]);
 			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
-			harness.cleanup();
 		});
 
 		it.each(["message_end", "turn_end", "agent_end"] as const)(
