@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { canSignalPid } from "../src/utils/child-process.js";
 
 const installer = resolve(__dirname, "../../../install.sh");
 // The installer probe deadline is injected so the run is bounded by the product timer under test,
@@ -116,7 +117,7 @@ printf '%s\\n' '${version}'
 				if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 				await result;
 				if (existsSync(probePids))
-					for (const pid of readFileSync(probePids, "utf8").trim().split("\n").map(Number)) {
+					for (const pid of readFileSync(probePids, "utf8").trim().split("\n").map(Number).filter(canSignalPid)) {
 						try {
 							process.kill(pid, "SIGKILL");
 						} catch {

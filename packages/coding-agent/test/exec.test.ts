@@ -259,6 +259,19 @@ describe("process lifecycle", () => {
 		}
 	});
 
+	it("peterkc/prime-agent#914 signalProcessGroupIfHeld reports an invalid process number as not held", () => {
+		// The probe would succeed, so only the number check can refuse.
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		try {
+			for (const pid of [1, 0, -1, -4321, 1.5, Number.NaN]) {
+				expect(signalProcessGroupIfHeld(pid, "SIGKILL")).toBe(false);
+			}
+			expect(kill).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("peterkc/prime-agent#914 falls back to the process number only when it is valid", () => {
 		const kill = vi.spyOn(process, "kill").mockImplementation(() => {
 			throw new Error("ESRCH");

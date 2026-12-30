@@ -29,7 +29,6 @@ import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js
 import { acquireDaemonShutdownAdmission } from "../modes/daemon/daemon-supervisor-ownership.js";
 import type { DaemonWorkerDescriptor } from "../modes/daemon/daemon-worker-protocol.js";
 import {
-	canSignalPid,
 	isProcessAlive,
 	processGroupHasLiveMember,
 	processIdExists,
@@ -1382,7 +1381,8 @@ function removeSocketFile(socketPath: string): boolean {
 }
 
 function signalDaemon(socketPath: string, pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): void {
-	if (!canSignalPid(pid)) return;
+	// Sent to one process, never to a group. A service that is the first process of a container has number 1.
+	if (!Number.isInteger(pid) || pid < 1) return;
 	withCheckedDaemonSocketDir(socketPath, () => {
 		try {
 			process.kill(pid, signal);
