@@ -901,6 +901,53 @@ describe("AgentSession retry and event characterization", () => {
 		await parked;
 	};
 
+	const overloaded = (): AssistantMessage =>
+		fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+	const noWait = { waitForUsage: { enabled: false } };
+	it.each([
+		{ end: "a success", retry: {}, second: () => fauxAssistantMessage("answer"), error: undefined },
+		{
+			end: "a failure that is not retried",
+			retry: {},
+			second: () => structuredProviderFailure("invalid_request"),
+			error: "invalid_request",
+		},
+		{
+			end: "the last failed attempt",
+			retry: { maxRetries: 1, provider: noWait },
+			second: overloaded,
+			error: "overloaded_error",
+		},
+		{
+			end: "a requested wait above the limit",
+			retry: { provider: { ...noWait, maxRetryDelayMs: 100 } },
+			second: () => rateLimitedFailure(3_600_000),
+			error: "maxRetryDelayMs",
+		},
+		{
+			end: "the last ping",
+			retry: { provider: { waitForUsage: { maxAttempts: 0 } } },
+			second: () => quotaFailure(),
+			error: "maxAttempts",
+		},
+		{ end: "a quota pause", retry: parkSettings({}).retry, second: farReset, error: "Session parked until" },
+	])(
+		"peterkc/prime-agent#916 reports the end of a retry once when a listener closes the session at $end",
+		async ({ retry, second, error }) => {
+			const harness = await parkHarness({ retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, ...retry } });
+			harness.setResponses([overloaded(), second()]);
+			harness.session.subscribe((event) => {
+				if (event.type === "auto_retry_end") harness.session.dispose();
+			});
+
+			await harness.session.prompt("test").catch(() => {});
+
+			const ends = harness.eventsOfType("auto_retry_end");
+			expect(ends.map((event) => event.success)).toEqual([error === undefined]);
+			if (error) expect(ends[0]?.finalError).toContain(error);
+		},
+	);
+
 	const quotaEntries = (harness: Harness, customType: string): Array<Record<string, unknown>> =>
 		harness.sessionManager
 			.getEntries()

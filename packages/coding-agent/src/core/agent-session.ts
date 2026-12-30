@@ -5540,11 +5540,9 @@ export class AgentSession {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
-						attempt: this._retryAttempt,
+						attempt: this._clearRetryAttempt(),
 						...(restoredModel ? { restoredModel } : {}),
 					});
-					this._retryAttempt = 0;
-					this._providerWait = undefined;
 					this._retryAuthFailureSources = [];
 				}
 				if (assistantMsg.stopReason === "aborted") {
@@ -16292,6 +16290,14 @@ export class AgentSession {
 		return false;
 	}
 
+	/** Call before the end of a retry is reported: a listener that closes the session would report it again. */
+	private _clearRetryAttempt(): number {
+		const attempt = this._retryAttempt;
+		this._retryAttempt = 0;
+		this._providerWait = undefined;
+		return attempt;
+	}
+
 	private _finishActiveRetryWithFailure(message: AssistantMessage): void {
 		if (this._retryAttempt === 0) {
 			return;
@@ -16301,11 +16307,9 @@ export class AgentSession {
 		this._emit({
 			type: "auto_retry_end",
 			success: false,
-			attempt: this._retryAttempt,
+			attempt: this._clearRetryAttempt(),
 			finalError: message.errorMessage,
 		});
-		this._retryAttempt = 0;
-		this._providerWait = undefined;
 		this._retryAuthFailureSources = [];
 	}
 
@@ -16380,11 +16384,10 @@ export class AgentSession {
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
-				attempt: this._retryAttempt - 1,
+				attempt: this._clearRetryAttempt() - 1,
 				finalError: message.errorMessage,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry(); // Resolve so waitForRetry() completes
 			return false;
@@ -16402,11 +16405,10 @@ export class AgentSession {
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
-				attempt: this._retryAttempt - 1,
+				attempt: this._clearRetryAttempt() - 1,
 				finalError: `Provider requested a ${Math.ceil(delay.retryAfterMs / 1000)}s wait before retrying (above retry.provider.maxRetryDelayMs=${maxRetryDelayMs}ms): ${message.errorMessage || "unknown error"}`,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
@@ -16645,6 +16647,7 @@ export class AgentSession {
 			if (this._retryGeneration !== retryGeneration) return false;
 			this._markProviderAuthStaleForRetryFailure(message, options);
 			const restoredModel = this._restorePrimaryModelAfterBackup();
+			this._clearRetryAttempt();
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
@@ -16652,8 +16655,6 @@ export class AgentSession {
 				finalError: `${decision.message}: ${message.errorMessage || "unknown error"}`,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
-			this._providerWait = undefined;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
@@ -16752,9 +16753,8 @@ export class AgentSession {
 		finalError: string,
 	): void {
 		this._markProviderAuthStaleForRetryFailure(message, options);
+		this._clearRetryAttempt();
 		this._emit({ type: "auto_retry_end", success: false, attempt: parkedAttempt, finalError });
-		this._retryAttempt = 0;
-		this._providerWait = undefined;
 		this._retryAuthFailureSources = [];
 		this._resolveRetry();
 	}
@@ -17192,9 +17192,7 @@ export class AgentSession {
 			}
 		} finally {
 			if (attempt > 0) {
-				// First, so that a listener that closes the session does not end this retry again.
-				this._retryAttempt = 0;
-				this._providerWait = undefined;
+				this._clearRetryAttempt();
 				this._emit({
 					type: "auto_retry_end",
 					success: false,
