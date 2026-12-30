@@ -161,7 +161,7 @@ Append to the default prompt without replacing it with `APPEND_SYSTEM.md` in eit
 
 ## Exporting and Sharing Sessions
 
-Use `/export [file]` to write a session to HTML.
+Use `/export [file]` to write a session to HTML. With a path that ends in `.jsonl`, it writes the current branch as JSONL instead, and refuses a path that already exists.
 
 Use `/share` to upload a private GitHub gist with a shareable HTML link.
 

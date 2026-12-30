@@ -17749,6 +17749,7 @@ export class AgentSession {
 	/**
 	 * Export the current session branch to a JSONL file.
 	 * Writes the session header followed by all entries on the current branch path.
+	 * Never replaces an existing file, because that file can be a saved session.
 	 * @param outputPath Target file path. If omitted, generates a timestamped file in cwd.
 	 * @returns The resolved output file path.
 	 */
@@ -17778,7 +17779,13 @@ export class AgentSession {
 			prevId = entry.id;
 		}
 
-		writeFileSync(filePath, `${lines.join("\n")}\n`);
+		try {
+			// Only a new file: the path can name a saved session, which another process may have open.
+			writeFileSync(filePath, `${lines.join("\n")}\n`, { flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			throw new Error(`File already exists: ${filePath}. Choose another file name.`, { cause: error });
+		}
 		return filePath;
 	}
 

@@ -12045,7 +12045,8 @@ export class InteractiveMode {
 		const outputPath = this.getPathCommandArgument(text, "/export");
 
 		try {
-			if (outputPath?.endsWith(".jsonl")) {
+			// Ignore case, because the file system may: the HTML export would replace a saved session.
+			if (outputPath?.toLowerCase().endsWith(".jsonl")) {
 				const filePath = await this.agentConnection.exportToJsonl(outputPath);
 				this.showStatus(`Session exported to: ${filePath}`);
 			} else {
