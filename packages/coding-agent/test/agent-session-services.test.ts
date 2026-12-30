@@ -1011,7 +1011,10 @@ describe("createAgentSessionFromServices", () => {
 				const cleared = vi.spyOn(session.agent, "clearAllQueues");
 				const ended: Array<{ success: boolean }> = [];
 				session.subscribe((event) => {
-					if (event.type === "auto_retry_end") ended.push(event);
+					if (event.type !== "auto_retry_end") return;
+					ended.push(event);
+					// A listener may close the session again.
+					if (ended.length === 1) session.dispose();
 				});
 				await session[method]();
 				release.resolve();

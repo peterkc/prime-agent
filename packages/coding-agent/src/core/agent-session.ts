@@ -17192,6 +17192,9 @@ export class AgentSession {
 			}
 		} finally {
 			if (attempt > 0) {
+				// First, so that a listener that closes the session does not end this retry again.
+				this._retryAttempt = 0;
+				this._providerWait = undefined;
 				this._emit({
 					type: "auto_retry_end",
 					success: false,
@@ -17200,8 +17203,6 @@ export class AgentSession {
 					cancelled: true,
 					...(restoredModel ? { restoredModel } : {}),
 				});
-				this._retryAttempt = 0;
-				this._providerWait = undefined;
 			}
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
