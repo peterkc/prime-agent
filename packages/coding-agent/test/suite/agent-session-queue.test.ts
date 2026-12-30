@@ -36,7 +36,7 @@ import {
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, type RefinementResult } from "../../src/core/refinement/index.js";
-import type { ActionStore, SessionAction } from "../../src/core/session-action-store.js";
+import type { ActionStore, QueuedMessageMutation, SessionAction } from "../../src/core/session-action-store.js";
 import { dropUserStopInput, saveUserStopInput } from "../../src/core/session-input-stop.js";
 import { parseSessionSlashCommand } from "../../src/core/slash-commands.js";
 import type { BashOperations } from "../../src/core/tools/bash.js";
@@ -4004,6 +4004,48 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 				chmodSync(artifactDir, 0o700);
 				chmodSync(record(first), 0o600);
 			}
+		},
+	);
+
+	it.each(["a prompt", "a resume", "a queued edit", "a queued delete", "an immediate send"] as const)(
+		"peterkc/prime-agent#916 keeps the waiting input when %s arrives while the session closes",
+		async (action) => {
+			const first = await create();
+			stop(first);
+			await first.session.steer("waiting item");
+			// The close waits for this refinement, which does not hold back queued input by itself.
+			const planned = createDeferred<void>();
+			const internals = first.session as unknown as { _refinePlanInFlight?: Promise<void> };
+			internals._refinePlanInFlight = planned.promise.then(() => {
+				internals._refinePlanInFlight = undefined;
+			});
+			const closing = first.session.disposeAsync();
+			const mutate = (mutation: QueuedMessageMutation) =>
+				first.session.mutateQueuedMessage("steering", 0, "waiting item", mutation);
+			const act = {
+				"a prompt": () => first.session.prompt("user resumes", { liftUserStop: true }),
+				"a resume": async () => {
+					const result = first.session.resumeQueuedWork({ requireQueuedWork: true });
+					if (!result.ok) throw new Error(result.reason);
+				},
+				"a queued edit": async () => mutate({ type: "replace", text: "edited", lane: "steering" }),
+				"a queued delete": async () => mutate({ type: "delete" }),
+				"an immediate send": async () => {
+					if (!first.session.abortAndSendQueued()) throw new Error("Cannot resume");
+				},
+			}[action];
+
+			await expect(act()).rejects.toThrow("Cannot resume");
+
+			expect(first.session.isUserStopped).toBe(true);
+			expect(first.session.getSteeringMessages()).toEqual(["waiting item"]);
+			planned.resolve();
+			await closing;
+			const second = await reopen(first);
+			expect(second.session.getSteeringMessages()).toEqual(["waiting item"]);
+			await second.session.prompt("later", { liftUserStop: true });
+			await second.session.waitForSessionInputIdle();
+			expect([times(second, "waiting item"), times(second, "user resumes")]).toEqual([1, 0]);
 		},
 	);
 

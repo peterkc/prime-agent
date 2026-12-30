@@ -948,6 +948,32 @@ describe("AgentSession retry and event characterization", () => {
 		},
 	);
 
+	it.each([
+		{ at: "with attempts left", maxRetries: 3 },
+		{ at: "at the last attempt", maxRetries: 1 },
+	])("peterkc/prime-agent#916 reports a retry that a close stops as cancelled, $at", async ({ maxRetries }) => {
+		const harness = await parkHarness({ retry: { enabled: true, maxRetries, baseDelayMs: 1, provider: noWait } });
+		// Keeps the close from stopping the run, so that only the end of the failed attempt counts.
+		const refined = createDeferred<void>();
+		Object.assign(harness.session, { _drainPendingRefinementForDisposal: () => refined.promise });
+		harness.setResponses([overloaded(), overloaded(), fauxAssistantMessage("late")]);
+		let closing: Promise<void> | undefined;
+		harness.session.subscribe((event) => {
+			if (event.type === "agent_end" && harness.faux.state.callCount === 2) closing = harness.session.disposeAsync();
+		});
+
+		await harness.session.prompt("test").catch(() => {});
+		await harness.session.agent.waitForIdle();
+		refined.resolve();
+		await closing;
+
+		expect(closing).toBeDefined();
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.eventsOfType("auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled", cancelled: true },
+		]);
+	});
+
 	const quotaEntries = (harness: Harness, customType: string): Array<Record<string, unknown>> =>
 		harness.sessionManager
 			.getEntries()

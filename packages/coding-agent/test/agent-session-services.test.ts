@@ -927,6 +927,7 @@ describe("createAgentSessionFromServices", () => {
 				await settle();
 				refined.resolve();
 				await settle();
+				expect(session.isSessionActive).toBe(false);
 				drained.resolve();
 				await settle();
 				saved.resolve();

@@ -5622,7 +5622,7 @@ export class AgentSession {
 						msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
 					);
 				}
-				this._finishActiveRetryWithFailure(msg);
+				this._finishActiveRetryWithFailure(msg, canRetry && this.isClosing);
 				this._resolveRetry();
 			}
 			if (compaction !== "retry") {
@@ -9918,6 +9918,8 @@ export class AgentSession {
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
+			// A closing session delivers nothing more, so its waiting input has to stay in the stop record.
+			if (this.isClosing) throw new Error("Cannot resume: the session is closing.");
 			const liftedAt = Date.now();
 			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), liftedAt);
 			// Input left on disk would be delivered again at the next open, so nothing runs while it cannot be removed.
@@ -9955,7 +9957,7 @@ export class AgentSession {
 		const resumeUserStop = requireQueuedWork && this._sessionInputSuspendedForUserStop;
 		const noWork = { ok: false, reason: "No queued work to resume" } as const;
 		if (resumeUserStop) {
-			if (this._disposed || this._disposing)
+			if (this.isClosing)
 				return { ok: false, reason: "Cannot resume queued work because the session is disposing or disposed." };
 			if (this._sessionInputAdmissionPauses.size > 0)
 				return { ok: false, reason: "Cannot resume queued work while session input admission is paused." };
@@ -10402,10 +10404,7 @@ export class AgentSession {
 				primaryDeliveryRecord(action).message.role === "user",
 		);
 		const canResume =
-			!this._disposed &&
-			!this._disposing &&
-			this._sessionInputAdmissionPauses.size === 0 &&
-			this._queuedWorkPauses.size === 0;
+			!this.isClosing && this._sessionInputAdmissionPauses.size === 0 && this._queuedWorkPauses.size === 0;
 		if (queuedSteering.length === 0 || !canResume) {
 			this.requestAbort({ userStop: true });
 			return false;
@@ -11402,9 +11401,10 @@ export class AgentSession {
 		void this._runScheduledPostCompactionContinue(settlement)
 			.catch(() => undefined)
 			.finally(() => {
-				if (this._postCompactionContinuationSettlement === settlement) {
-					this._settlePostCompactionContinue();
-				}
+				if (this._postCompactionContinuationSettlement !== settlement) return;
+				// A close can end the wait before the continuation starts, which leaves it scheduled.
+				if (this.isClosing) this._cancelPostCompactionContinue();
+				else this._settlePostCompactionContinue();
 			});
 	}
 
@@ -16298,11 +16298,16 @@ export class AgentSession {
 		return attempt;
 	}
 
-	private _finishActiveRetryWithFailure(message: AssistantMessage): void {
+	/** `cancelled`: a close stopped the next attempt, so the failure is not the end of the retry. */
+	private _finishActiveRetryWithFailure(message: AssistantMessage, cancelled: boolean): void {
 		if (this._retryAttempt === 0) {
 			return;
 		}
 		this._markProviderAuthStaleForRetryFailure(message);
+		if (cancelled) {
+			this.abortRetry();
+			return;
+		}
 		this._restorePrimaryModelAfterBackup();
 		this._emit({
 			type: "auto_retry_end",
