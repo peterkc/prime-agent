@@ -11,7 +11,11 @@ import { parseQuestionnaireOutcome } from "../../core/tools/questionnaire.js";
 import { createAgentConnectionState } from "../agent-connection/snapshot.js";
 import type { AgentConnectionState } from "../agent-connection/types.js";
 import { type Theme, theme } from "../interactive/theme/theme.js";
-import type { ActiveSessionState } from "./active-session-state.js";
+import {
+	type ActiveSessionState,
+	daemonClientCapabilitiesForSession,
+	daemonClientSupportsExtensionUi,
+} from "./active-session-state.js";
 import { execEnvForSession, withClientEnv } from "./daemon-client-env.js";
 import {
 	type DaemonExtensionUIResponse,
@@ -293,17 +297,13 @@ function createExtensionUIContext(
 
 function hasExtensionUiClientForMethod(state: ActiveSessionState, method: string): boolean {
 	if (method === "questionnaire") {
-		const uiClients = [...state.clients].filter(
-			(client) =>
-				client.capabilitiesByActiveSessionId?.get(state.activeSessionId)?.has("extension_ui") ??
-				client.supportsExtensionUi,
+		const uiClients = [...state.clients].filter((client) =>
+			daemonClientSupportsExtensionUi(client, state.activeSessionId),
 		);
 		return (
 			uiClients.length > 0 &&
 			uiClients.every((client) =>
-				(client.capabilitiesByActiveSessionId?.get(state.activeSessionId) ?? client.capabilities).has(
-					"questionnaire_ui",
-				),
+				daemonClientCapabilitiesForSession(client, state.activeSessionId).has("questionnaire_ui"),
 			)
 		);
 	}

@@ -178,3 +178,15 @@ function formatSessionMatch(state: ActiveSessionState): string {
 	const name = session.sessionName ? ` (${session.sessionName})` : "";
 	return `${state.activeSessionId}/${session.sessionId}${name}`;
 }
+
+/** A client can attach to several sessions, each with its own capabilities. */
+export function daemonClientCapabilitiesForSession(
+	client: DaemonSocketClient,
+	activeSessionId: string,
+): ReadonlySet<DaemonClientCapability> {
+	return client.capabilitiesByActiveSessionId?.get(activeSessionId) ?? client.capabilities;
+}
+
+export function daemonClientSupportsExtensionUi(client: DaemonSocketClient, activeSessionId: string): boolean {
+	return client.capabilitiesByActiveSessionId?.get(activeSessionId)?.has("extension_ui") ?? client.supportsExtensionUi;
+}

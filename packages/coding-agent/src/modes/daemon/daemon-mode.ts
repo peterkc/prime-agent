@@ -163,6 +163,8 @@ import {
 	AmbiguousActiveSessionError,
 	createActiveSessionId,
 	type DaemonSocketClient,
+	daemonClientCapabilitiesForSession,
+	daemonClientSupportsExtensionUi,
 	resolveActiveSessionState,
 	writeToClientSocket,
 } from "./active-session-state.js";
@@ -9520,17 +9522,6 @@ function removeDaemonClientSessionCapabilities(client: DaemonSocketClient, activ
 	client.supportsExtensionUi = [...(client.capabilitiesByActiveSessionId?.values() ?? [])].some((value) =>
 		value.has("extension_ui"),
 	);
-}
-
-function daemonClientCapabilitiesForSession(
-	client: DaemonSocketClient,
-	activeSessionId: string,
-): ReadonlySet<DaemonClientCapability> {
-	return client.capabilitiesByActiveSessionId?.get(activeSessionId) ?? client.capabilities;
-}
-
-function daemonClientSupportsExtensionUi(client: DaemonSocketClient, activeSessionId: string): boolean {
-	return client.capabilitiesByActiveSessionId?.get(activeSessionId)?.has("extension_ui") ?? client.supportsExtensionUi;
 }
 
 export function markClientSnapshotStreaming(client: DaemonSocketClient, activeSessionId: string): AbortSignal {
