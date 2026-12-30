@@ -368,6 +368,7 @@ describe("runPrintMode exit codes", () => {
 		expect(runtimeHost.session.promptAndWait).toHaveBeenCalledWith(expectedMessage, {
 			...expectedOptions,
 			source: "interactive",
+			liftUserStop: true,
 		});
 	});
 

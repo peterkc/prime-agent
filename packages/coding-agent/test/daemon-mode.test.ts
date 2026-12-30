@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	appendFileSync,
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -91,6 +92,7 @@ import {
 	type DaemonAttachResult,
 	type DaemonCommand,
 	type DaemonOutbound,
+	type DaemonSessionClosedReason,
 } from "../src/modes/daemon/daemon-protocol.js";
 import {
 	isEvictableEmptySessionSummary,
@@ -5551,6 +5553,377 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
+	it("#673 keeps a mesh message out of the stop record", async () => {
+		const { live, receive } = await liveFixture();
+		live.session.requestAbort({ userStop: true });
+
+		await receive({ message: "from the mesh", cotal: { id: "stopped", attemptToken: "a", deliveryCount: 1 } });
+
+		expect(live.session.queuedActionCount).toBe(1);
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		live.cleanup();
+	});
+
+	it.each([
+		["killed", "stopped\n"],
+		["completed", "stopped\n"],
+		["shutdown", "waiting"],
+		["update", "waiting"],
+		["replaced", "waiting"],
+	] as const)("#673 keeps or drops the waiting input of a stopped session on a %s close", async (reason, kept) => {
+		const { live, h, state } = await liveFixture();
+		const dispose = async () => {
+			// Input that arrives while the session closes.
+			await live.session.followUp("late");
+			live.session.dispose();
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		// Not an empty draft, which a close deletes.
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+
+		await (
+			h.internals as unknown as {
+				closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+			}
+		).closeSession(state, reason);
+
+		const text = readFileSync(record, "utf8");
+		if (kept === "stopped\n") expect(text).toBe(kept);
+		else expect(text).toContain(kept);
+		live.cleanup();
+	});
+
+	/** A stopped session with waiting input, not an empty draft. */
+	async function stoppedWithInput() {
+		const fixture = await liveFixture();
+		fixture.live.setResponses([fauxAssistantMessage("ok")]);
+		await fixture.live.session.prompt("history");
+		fixture.live.session.requestAbort({ userStop: true });
+		await fixture.live.session.followUp("waiting");
+		const artifactDir = fixture.live.sessionManager.getSessionArtifactDir()!;
+		const close = (
+			fixture.h.internals as unknown as {
+				closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+			}
+		).closeSession.bind(fixture.h.internals);
+		return { ...fixture, artifactDir, record: join(artifactDir, "user-stop"), close };
+	}
+
+	it("#673 empties the stop record in place for a kill when it cannot be replaced", async () => {
+		const { live, state, artifactDir, record, close } = await stoppedWithInput();
+		Object.assign(state.runtime, { dispose: async () => live.session.dispose(), diagnostics: [] });
+		chmodSync(artifactDir, 0o500);
+		try {
+			await close(state, "killed");
+			expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		} finally {
+			chmodSync(artifactDir, 0o700);
+		}
+		live.cleanup();
+	});
+
+	it("#673 keeps the waiting input and the stop when a kill joins a shutdown close", async () => {
+		const { live, state, record, close } = await stoppedWithInput();
+		const reached = createDeferred();
+		const release = createDeferred();
+		const dispose = async () => {
+			reached.resolve();
+			await release.promise;
+			live.session.dispose();
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		const shutdown = close(state, "shutdown");
+		await reached.promise;
+
+		const kill = close(state, "killed");
+		release.resolve();
+		await Promise.all([shutdown, kill]);
+
+		expect(readFileSync(record, "utf8")).toContain("waiting");
+		const reopened = await createHarness({ persistSession: true, existingSessionFile: live.session.sessionFile! });
+		expect([reopened.session.isUserStopped, reopened.session.queuedActionCount]).toEqual([true, 1]);
+		reopened.cleanup();
+		live.cleanup();
+	});
+
+	it.each(["queued", "preparing"])(
+		"#673 leaves nothing waiting when the daemon clears the queue with an automatic turn %s",
+		async (when) => {
+			const reached = createDeferred();
+			const prepare = createDeferred();
+			const { live, h } = await liveFixture({
+				extensionFactories:
+					when === "preparing"
+						? [
+								(pi) =>
+									void pi.on("before_agent_start", async () => {
+										reached.resolve();
+										await prepare.promise;
+									}),
+							]
+						: [],
+			});
+			const session = live.session;
+			// Without a pump an admitted turn stays queued.
+			const internal = session as unknown as {
+				_scheduleSessionInputPump(): void;
+				_canStartSessionActionImmediately(): boolean;
+			};
+			const stalls =
+				when === "queued"
+					? [
+							vi.spyOn(internal, "_scheduleSessionInputPump").mockImplementation(() => {}),
+							vi.spyOn(internal, "_canStartSessionActionImmediately").mockReturnValue(false),
+						]
+					: [];
+			let admit = () => {};
+			const admitted = new Promise<void>((resolve) => {
+				admit = resolve;
+			});
+			// A hidden action emits no queue event, so wait for its admission.
+			const admission = session as unknown as { _admitSessionInput(...args: unknown[]): unknown };
+			const admitSessionInput = admission._admitSessionInput.bind(session);
+			vi.spyOn(admission, "_admitSessionInput").mockImplementation((...args) => {
+				const result = admitSessionInput(...args);
+				admit();
+				return result;
+			});
+			const sent = (
+				when === "queued"
+					? session.sendCustomMessage(
+							{ customType: "note", content: "automatic", display: false },
+							{ triggerTurn: true },
+						)
+					: session.sendUserMessage("automatic")
+			).catch(() => undefined);
+			if (when === "preparing") await reached.promise;
+			else await admitted;
+			expect(session.unfinishedActionCount).toBe(1);
+			expect(session.queuedActionCount).toBe(0);
+			const internals = h.internals as unknown as {
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			};
+
+			await internals.handleCommand(h.client, { type: "abort_and_clear_queue", activeSessionId: "target" });
+			const waiting = session.waitForIdle();
+			prepare.resolve();
+			for (const stall of stalls) stall.mockRestore();
+			await sent;
+			await session.waitForHeadlessIdle();
+			await waiting;
+
+			expect(session.unfinishedActionCount).toBe(0);
+			const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+			expect(readFileSync(record, "utf8")).toBe("stopped\n");
+			live.cleanup();
+		},
+	);
+
+	it.each([
+		["steer", "extension"],
+		["steer", undefined],
+		["follow_up", "extension"],
+		["follow_up", undefined],
+	] as const)("#673 lets only the user lift a stop with the daemon's %s (source: %s)", async (type, source) => {
+		const { live, h } = await liveFixture();
+		live.setResponses([fauxAssistantMessage("ok")]);
+		live.session.requestAbort({ userStop: true });
+		const internals = h.internals as unknown as {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+		};
+
+		await internals.handleCommand(h.client, { type, activeSessionId: "target", message: "sent", source });
+		await live.session.waitForHeadlessIdle();
+
+		expect([live.session.isUserStopped, live.session.queuedActionCount]).toEqual(
+			source === "extension" ? [true, 1] : [false, 0],
+		);
+		live.cleanup();
+	});
+
+	it.each([true, false])("#673 answers wait_for_idle according to the stop (stopped: %s)", async (stopped) => {
+		const { live, h, started, release } = await liveFixture({}, !stopped);
+		let running: Promise<void> | undefined;
+		if (stopped) live.session.requestAbort({ userStop: true });
+		else {
+			live.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {})),
+				fauxAssistantMessage("ok"),
+				fauxAssistantMessage("ok"),
+			]);
+			running = live.session.prompt("running");
+			await started.promise;
+		}
+		await live.session.followUp("waiting");
+		const internals = h.internals as unknown as {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+		};
+		let answered = false;
+
+		const waiting = internals
+			.handleCommand(h.client, { type: "wait_for_idle", activeSessionId: "target" })
+			.then(() => {
+				answered = true;
+			});
+		// A stopped session answers while its input waits; a running one must not have answered yet.
+		if (stopped) await waiting;
+		else for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+		expect([answered, live.session.queuedActionCount]).toEqual([stopped, 1]);
+		release.resolve();
+		await running;
+		await waiting;
+		expect([live.session.isUserStopped, live.session.queuedActionCount]).toEqual(stopped ? [true, 1] : [false, 0]);
+		live.cleanup();
+	});
+
+	it.each([
+		["killed", "after", "open"],
+		["shutdown", "after", "open"],
+		["shutdown", "before", "open"],
+		["shutdown", "after", "closed again"],
+	] as const)(
+		"#673 keeps a reopened child's new input when a kill joins the %s close of its parent (%s the reopen, child %s)",
+		async (reason, joins, atKill) => {
+			const { live, h, state } = await liveFixture();
+			const child = await createHarness({ persistSession: true });
+			child.setResponses([fauxAssistantMessage("ok")]);
+			await child.session.prompt("history");
+			child.session.requestAbort({ userStop: true });
+			await child.session.followUp("old input");
+			const childState = makeState("child", "target");
+			childState.runtime = {
+				...childState.runtime,
+				session: child.session,
+				dispose: async () => child.session.dispose(),
+				diagnostics: [],
+			} as unknown as ActiveSessionState["runtime"];
+			h.internals.sessions.set("child", childState);
+			const reached = createDeferred();
+			const release = createDeferred();
+			const dispose = async () => {
+				reached.resolve();
+				await release.promise;
+				live.session.dispose();
+			};
+			Object.assign(state.runtime, { dispose, diagnostics: [] });
+			const close = (
+				h.internals as unknown as {
+					closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+				}
+			).closeSession.bind(h.internals);
+			const first = close(state, reason);
+			// The parent's close has released the child.
+			await reached.promise;
+			expect(h.internals.sessions.has("child")).toBe(false);
+			const early = joins === "before" ? close(state, "killed") : undefined;
+
+			const reopened = await createHarness({
+				persistSession: true,
+				existingSessionFile: child.session.sessionFile!,
+			});
+			const reopenedState = makeState("reopened");
+			reopenedState.runtime = {
+				...reopenedState.runtime,
+				session: reopened.session,
+				dispose: async () => reopened.session.dispose(),
+				diagnostics: [],
+			} as unknown as ActiveSessionState["runtime"];
+			h.internals.sessions.set("reopened", reopenedState);
+			await reopened.session.followUp("new input");
+			if (atKill === "closed again") await close(reopenedState, "shutdown");
+			const second = early ?? close(state, "killed");
+			release.resolve();
+			await Promise.all([first, second]);
+
+			const record = join(reopened.sessionManager.getSessionArtifactDir()!, "user-stop");
+			expect(readFileSync(record, "utf8")).toContain("new input");
+			reopened.cleanup();
+			child.cleanup();
+			live.cleanup();
+		},
+	);
+
+	it("#673 closes a killed session and keeps its input dropped when the disposal fails", async () => {
+		const { live, h, state } = await liveFixture();
+		const dispose = async () => {
+			throw new Error("disposal failed");
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+
+		await expect(
+			(
+				h.internals as unknown as {
+					closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+				}
+			).closeSession(state, "killed"),
+		).rejects.toThrow("disposal failed");
+		await live.session.followUp("arrives later");
+
+		expect(h.internals.sessions.has("target")).toBe(false);
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		live.cleanup();
+	});
+
+	it("#673 keeps the waiting input when a kill fails and the session stays open", async () => {
+		const { live, h, state } = await liveFixture();
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+		const internals = h.internals as unknown as {
+			cancelScheduledJobsForSession(state: ActiveSessionState): Promise<void>;
+			closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+		};
+		const cancelling = createDeferred();
+		internals.cancelScheduledJobsForSession = async () => {
+			await cancelling.promise;
+			throw new Error("jobs cannot be cancelled");
+		};
+
+		const first = internals.closeSession(state, "killed");
+		// This kill joins the first one before that one fails.
+		const joined = internals.closeSession(state, "killed");
+		const rejected = Promise.all([
+			expect(first).rejects.toThrow("jobs cannot be cancelled"),
+			expect(joined).rejects.toThrow("jobs cannot be cancelled"),
+		]);
+		cancelling.resolve();
+		await rejected;
+		await live.session.followUp("arrives later");
+
+		expect(h.internals.sessions.get("target")).toBe(state);
+		const record = readFileSync(join(live.sessionManager.getSessionArtifactDir()!, "user-stop"), "utf8");
+		expect(record).toContain("waiting");
+		expect(record).toContain("arrives later");
+		live.cleanup();
+	});
+
+	it("#673 control, as on main: a saved stopped session adds nothing to the update manifest", async () => {
+		const { live, h, state } = await liveFixture();
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+
+		const { queue } = (
+			h.internals as unknown as {
+				createUpdateRestartSession(state: ActiveSessionState): { queue: { actions: { actions: unknown[] } } };
+			}
+		).createUpdateRestartSession(state);
+
+		expect(queue.actions.actions).toEqual([]);
+		live.cleanup();
+	});
+
 	it("#208 idle eviction stays blocked after terminal failure of a recovered prefix", async () => {
 		const { live, state } = await liveFixture();
 		Object.assign(state.runtime, { diagnostics: [] });
@@ -7652,6 +8025,75 @@ describe("mesh worker persistence", () => {
 	});
 
 	it.each([
+		["prompt", { streamingBehavior: "followUp" }, true],
+		["prompt", { streamingBehavior: "followUp", source: "rpc" }, false],
+		["steer", {}, true],
+		["follow_up", {}, true],
+	] as const)("#673 %s %o on a stopped session lifts the stop: %s", async (type, extra, lifts) => {
+		const fixture = await liveFixture();
+		const { live, h } = fixture;
+		try {
+			await stopThrough(fixture, "abort");
+			live.setResponses([fauxAssistantMessage("reply handled")]);
+			const answered = createDeferred();
+			const write = h.socket.write;
+			h.socket.write = (data) => {
+				const written = write(data);
+				if (h.frames().at(-1)?.id === "input") answered.resolve();
+				return written;
+			};
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({ id: "input", type, activeSessionId: "target", message: "reply", ...extra }),
+			);
+			await answered.promise;
+			await live.session.waitForSessionInputIdle();
+
+			expect(live.session.isUserStopped).toBe(!lifts);
+		} finally {
+			live.cleanup();
+		}
+	});
+
+	it("#673 refuses an RPC prompt that a stop catches in an input handler", async () => {
+		const reached = createDeferred();
+		const gate = createDeferred();
+		const { live, h } = await liveFixture({
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", async () => {
+						reached.resolve();
+						await gate.promise;
+					}),
+			],
+		});
+		try {
+			const answered = createDeferred();
+			const write = h.socket.write;
+			h.socket.write = (data) => {
+				const written = write(data);
+				if (h.frames().at(-1)?.id === "input") answered.resolve();
+				return written;
+			};
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({ id: "input", type: "prompt", activeSessionId: "target", message: "x", source: "rpc" }),
+			);
+			await reached.promise;
+			live.session.requestAbort({ userStop: true });
+			gate.resolve();
+			await answered.promise;
+
+			expect(h.frames().find((frame) => frame.id === "input")).toMatchObject({ success: false });
+			expect(live.session.queuedActionCount).toBe(0);
+			expect(live.session.isUserStopped).toBe(true);
+		} finally {
+			gate.resolve();
+			live.cleanup();
+		}
+	});
+
+	it.each([
 		["prompt", "interactive", true],
 		["prompt", undefined, false],
 		["steer", undefined, true],
@@ -7708,40 +8150,63 @@ describe("mesh worker persistence", () => {
 		{ storage: "saved", stopped: true },
 		{ storage: "no-session", stopped: false },
 		{ storage: "no-session", stopped: true },
-	])("preserves the stop across update preparation ($storage, stopped=$stopped)", async ({ storage, stopped }) => {
-		const fixture = await liveFixture({ persistSession: storage === "saved" });
-		const { live, h, state } = fixture;
-		state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
-		try {
-			live.setResponses([fauxAssistantMessage("saved history")]);
-			await live.session.prompt("keep this session");
-			const pause = live.session.acquireQueuedWorkPause();
+		{ storage: "saved", stopped: true, failedSave: true },
+		{ storage: "saved", stopped: true, cancelFirst: true },
+	])(
+		"preserves the stop across update preparation ($storage, stopped=$stopped, failedSave=$failedSave, cancelFirst=$cancelFirst)",
+		async ({ storage, stopped, failedSave, cancelFirst }) => {
+			const fixture = await liveFixture({ persistSession: storage === "saved" });
+			const { live, h, state } = fixture;
+			state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
 			try {
-				await live.session.followUp("work queued for update");
-				if (stopped) await stopThrough(fixture, "abort");
-				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
-				expect(h.frames().at(-1)).toMatchObject({
-					command: "worker_prepare_update",
-					success: true,
-					data: {
-						sessions: [{ queue: { actions: { actions: [{ payload: { text: "work queued for update" } }] } } }],
-					},
-				});
-				const stopPath = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
-				const stopRecord = existsSync(stopPath) ? readFileSync(stopPath, "utf8") : undefined;
-				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
-				expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
-				expect(stopRecord).toBe(stopped ? "stopped\n" : undefined);
-				expect(readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>")).toBe(
-					!stopped,
-				);
+				live.setResponses([fauxAssistantMessage("saved history")]);
+				await live.session.prompt("keep this session");
+				const pause = live.session.acquireQueuedWorkPause();
+				try {
+					await live.session.followUp("work queued for update");
+					if (stopped) await stopThrough(fixture, "abort");
+					const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+					const artifactDir = live.sessionManager.getSessionArtifactDir();
+					try {
+						if (failedSave) {
+							chmodSync(artifactDir!, 0o500);
+							await live.session.followUp("work not saved");
+						}
+						if (cancelFirst) {
+							await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+							await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_cancel_update" }));
+							expect(live.session.queuedActionCount).toBe(1);
+						}
+						await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+					} finally {
+						if (failedSave) chmodSync(artifactDir!, 0o700);
+						warn.mockRestore();
+					}
+					const queued = [{ payload: { text: "work queued for update" } }];
+					// After a failed save, the record still holds the first item.
+					const inManifest = failedSave ? [{ payload: { text: "work not saved" } }] : stopped ? [] : queued;
+					expect(h.frames().at(-1)).toMatchObject({
+						command: "worker_prepare_update",
+						success: true,
+						data: { sessions: [{ queue: { actions: { actions: inManifest } } }] },
+					});
+					const stopPath = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+					const stopRecord = existsSync(stopPath) ? readFileSync(stopPath, "utf8") : undefined;
+					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
+					expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
+					if (stopped) expect(stopRecord).toContain("work queued for update");
+					else expect(stopRecord).toBeUndefined();
+					expect(
+						readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>"),
+					).toBe(!stopped);
+				} finally {
+					pause.release();
+				}
 			} finally {
-				pause.release();
+				live.cleanup();
 			}
-		} finally {
-			live.cleanup();
-		}
-	});
+		},
+	);
 
 	function blockStopRecordWrite(live: Harness): () => void {
 		const artifactDir = live.sessionManager.getSessionArtifactDir()!;
@@ -7874,7 +8339,7 @@ describe("mesh worker persistence", () => {
 						return fauxAssistantMessage("", { stopReason: "aborted" });
 					},
 				]);
-				const running = live.session.prompt(`work ${index}`);
+				const running = live.session.prompt(`work ${index}`, { liftUserStop: true });
 				await entered.promise;
 				await live.session.abort({ userStop: true });
 				await running;
@@ -7982,10 +8447,11 @@ describe("mesh worker persistence", () => {
 							: []),
 						fauxAssistantMessage("FYI handled"),
 					]);
-					if (input === "prompt") await live.session.prompt("next ordinary user prompt");
-					else if (input === "steer") await live.session.steer("user steering", undefined, { resumeIfIdle: true });
+					if (input === "prompt") await live.session.prompt("next ordinary user prompt", { liftUserStop: true });
+					else if (input === "steer")
+						await live.session.steer("user steering", undefined, { resumeIfIdle: true, liftUserStop: true });
 					else if (input === "follow-up")
-						await live.session.followUp("user follow-up", undefined, { resumeIfIdle: true });
+						await live.session.followUp("user follow-up", undefined, { resumeIfIdle: true, liftUserStop: true });
 					else if (input === "resume_queue") {
 						await h.internals.handleLine(
 							h.client,
@@ -8053,7 +8519,7 @@ describe("mesh worker persistence", () => {
 			await h.internals.handleLine(h.client, JSON.stringify({ type: "resume_queue", activeSessionId: "target" }));
 			expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: false, error });
 			expect(session.isQueuedWorkSuspended).toBe(true);
-			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			expect(readFileSync(marker, "utf8")).toMatch(/^stopped\n/);
 		} finally {
 			pause?.release();
 			live.cleanup();
@@ -8581,7 +9047,7 @@ describe("mesh worker persistence", () => {
 					);
 					expect(h.frames()).toContainEqual(expect.objectContaining({ command: "resume_queue", success: true }));
 				} else {
-					await expect(reopened.session.prompt("new user input")).resolves.toBeUndefined();
+					await expect(reopened.session.prompt("new user input", { liftUserStop: true })).resolves.toBeUndefined();
 				}
 				await reopened.session.waitForSessionInputIdle();
 				expect(reopened.eventsOfType("agent_start")).toHaveLength(input === "prompt" ? 2 : 1);
@@ -8645,7 +9111,7 @@ describe("mesh worker persistence", () => {
 		};
 		try {
 			live.setResponses([fauxAssistantMessage("ordinary prompt complete")]);
-			await live.session.prompt("resume ordinary work");
+			await live.session.prompt("resume ordinary work", { liftUserStop: true });
 			await live.session.abort({ userStop: false });
 			for (let index = 0; index < gates.length; index++) {
 				const id = `multi-${index}`;
@@ -10834,7 +11300,7 @@ describe("mesh worker persistence", () => {
 						fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
 						...Array.from({ length: 8 }, () => fauxAssistantMessage("ok")),
 					]);
-					const prompt = f.live.session.prompt("user resumes");
+					const prompt = f.live.session.prompt("user resumes", { liftUserStop: true });
 					// All three are handed over while the user's turn still runs.
 					await results;
 					expect(f.live.session.isStreaming).toBe(true);
@@ -10865,6 +11331,53 @@ describe("mesh worker persistence", () => {
 			},
 		);
 
+		// Covers one order: the dispatch result is saved before the reply ends. In the other order the park queues
+		// its own marker too, so two reach the transcript, also without a user stop.
+		it("runs a quota wake that fired during a stop once when its result is saved before the reply ends", async () => {
+			const f = await jobsFixture({
+				settings: { retry: { provider: { waitForUsage: { maxPauseMs: 2_000 } } } },
+			});
+			try {
+				const session = f.live.session as unknown as {
+					_quotaPark: { resumeAtMs: number; jobId?: string } | undefined;
+					_resumeFromQuotaPark: () => Promise<void>;
+				};
+				const limit = fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 usage limit" });
+				const details = { kind: "rate_limit", status: 429, retryAfterMs: 3_600_000 };
+				f.live.setResponses([
+					{ ...limit, diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details }] },
+				]);
+				const parked = createDeferred<void>();
+				f.live.session.subscribe((event) => {
+					if (event.type === "auto_retry_end") parked.resolve();
+				});
+				await f.live.session.prompt("do the work");
+				await parked.promise;
+				const jobId = session._quotaPark!.jobId;
+				f.stop();
+				session._quotaPark!.resumeAtMs = Date.now() - 1;
+				await session._resumeFromQuotaPark();
+				const later = new Date(Date.now() + 3_700_000);
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(0);
+
+				f.live.session.resumeQueuedWork();
+				expect(f.delivered("<provider_quota_resumed>")).toBe(0);
+				const results = f.saved(1);
+				// The park sees that the job ran only once the scheduler has saved its dispatch.
+				f.live.setResponses([() => results.then(() => fauxAssistantMessage("ok"))]);
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(1);
+				await results;
+				await f.live.session.waitForSessionInputIdle();
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(0);
+
+				expect(f.delivered("<provider_quota_resumed>")).toBe(1);
+				expect(f.daemon.cronStore.list().find((job) => job.id === jobId)?.status).toBe("completed");
+				expect(f.live.session.isQuotaParked).toBe(false);
+			} finally {
+				await f.close();
+			}
+		});
+
 		it("keeps released jobs waiting through a second stop, and counts them once", async () => {
 			const f = await jobsFixture();
 			try {
@@ -10874,14 +11387,14 @@ describe("mesh worker persistence", () => {
 				const results = f.saved(2);
 				f.daemon.cronScheduler.start();
 				f.live.setResponses([fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" })]);
-				const prompt = f.live.session.prompt("user resumes");
+				const prompt = f.live.session.prompt("user resumes", { liftUserStop: true });
 				await results;
 				f.stop();
 				f.release.resolve();
 				await prompt;
 				expect(f.delivered("heartbeat")).toBe(0);
 				f.answer();
-				await f.live.session.prompt("user resumes again");
+				await f.live.session.prompt("user resumes again", { liftUserStop: true });
 				await f.live.session.waitForSessionInputIdle();
 				expect([f.delivered("first heartbeat"), f.delivered("second heartbeat")]).toEqual([1, 1]);
 				expect([f.job("first heartbeat").runCount, f.job("second heartbeat").runCount]).toEqual([1, 1]);
@@ -12001,7 +12514,7 @@ describe("mesh worker persistence", () => {
 					const results = reopened.saved(2);
 					reopened.daemon.cronScheduler.start();
 					reopened.answer();
-					await reopened.live.session.prompt("user resumes");
+					await reopened.live.session.prompt("user resumes", { liftUserStop: true });
 					await results;
 					await reopened.live.session.waitForSessionInputIdle();
 					expect([reopened.delivered("first work"), reopened.delivered("second work")]).toEqual([1, 1]);

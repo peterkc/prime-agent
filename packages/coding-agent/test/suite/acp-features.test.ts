@@ -583,7 +583,9 @@ describe("ACP mode preserves prime-agent features", () => {
 
 		// After close the subscription is released and the backing session remains
 		// admission-fenced until its replacement is established.
-		await expect(harness.session.prompt("post-close activity")).rejects.toThrow("session input admission is paused");
+		await expect(harness.session.prompt("post-close activity", { liftUserStop: true })).rejects.toThrow(
+			"session input admission is paused",
+		);
 		expect(fixture.updates.length).toBe(afterClose);
 
 		// Closing frees the single-session slot, so a new session is accepted.

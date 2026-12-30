@@ -29,7 +29,11 @@ import {
 import { AuthStorage } from "../src/core/auth-storage.js";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.js";
 import { type HostRequestHandler, type HostRequestHandlers, ReplKernelManager } from "../src/core/kernel/index.js";
-import { ASYNC_BASH_COMPLETION_CUSTOM_TYPE, convertToLlm } from "../src/core/messages.js";
+import {
+	ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+	convertToLlm,
+	createRlmChildTerminalNoticeMessage,
+} from "../src/core/messages.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import {
 	createDefaultRlmSubagentSessionName,
@@ -1285,6 +1289,292 @@ describe("AgentSession rlm recursion", () => {
 		// error run addressable for deletion.
 		expect((root as unknown as InspectableRlmSession)._activeRlmChildRuns.size).toBe(failCompletion ? 0 : 1);
 		if (failCompletion) expect(root.getRlmChildSession(spawned.rlm_child_id)).toBeUndefined();
+	});
+
+	describe("#673 a parent that waits for a user-stopped child", () => {
+		// The limit turns a wait that spins into a failure, so that it cannot hang the run.
+		// Every pass of a wait starts with the headless wait, so this bounds the parent and each child.
+		const bounded = (session: AgentSession) => {
+			const wait = session.waitForHeadlessIdle.bind(session);
+			let calls = 0;
+			vi.spyOn(session, "waitForHeadlessIdle").mockImplementation(() => {
+				if (++calls > 1000) throw new Error("the wait spins");
+				return wait();
+			});
+			return session;
+		};
+		const retain = (parent: AgentSession, id: string, streamFn?: StreamFn) => {
+			const child = createSession({ rlmSessionDir: join(tempDir, id), streamFn });
+			expect(parent.registerRlmChildSession(id, child)).toBe(true);
+			return bounded(child);
+		};
+		const stopWithHeldMessage = async (child: AgentSession) => {
+			child.requestAbort({ userStop: true });
+			await child.followUp("held message");
+		};
+		const watch = (parent: AgentSession) => {
+			const state = { done: false, failed: "", wait: parent.waitForRlmQuiescence() };
+			void state.wait.then(
+				() => {
+					state.done = true;
+				},
+				(error: Error) => {
+					state.done = true;
+					state.failed = error.message;
+				},
+			);
+			return state;
+		};
+		const settle = async () => {
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		};
+		const gatedModel = () => {
+			const gate = deferred<void>();
+			const asked = deferred<void>();
+			const streamFn: StreamFn = async (_model, context) => {
+				asked.resolve();
+				await gate.promise;
+				return streamAnswer(`answer: ${userText(context)}`);
+			};
+			return { gate, asked, streamFn };
+		};
+
+		it.each(["a held message", "a held child notice"])("ends for a stopped child with %s", async (held) => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			if (held === "a held message") await stopWithHeldMessage(child);
+			else {
+				child.requestAbort({ userStop: true });
+				const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "g", sessionName: "g" });
+				await (
+					child as unknown as { _deferRlmTerminalNotice(message: typeof notice): Promise<void> }
+				)._deferRlmTerminalNotice(notice);
+			}
+
+			await root.waitForRlmQuiescence();
+
+			expect(child.isUserStopped).toBe(true);
+		});
+
+		it("waits for a stopped child's live background command", async () => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			const internals = child as unknown as {
+				_hasLiveBackgroundBashHandles(): boolean;
+				_notifySessionInputCheckpointChange(): void;
+			};
+			const live = vi.spyOn(internals, "_hasLiveBackgroundBashHandles").mockReturnValue(true);
+			await stopWithHeldMessage(child);
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			live.mockReturnValue(false);
+			internals._notifySessionInputCheckpointChange();
+
+			await waiting.wait;
+		});
+
+		it("waits for a stopped child's grandchild whose run has not ended", async () => {
+			const root = bounded(createSession({ maxDepth: 3 }));
+			const model = gatedModel();
+			const child = bounded(
+				createSession({ rlmSessionDir: join(tempDir, "child"), maxDepth: 3, streamFn: model.streamFn }),
+			);
+			expect(root.registerRlmChildSession("child", child)).toBe(true);
+			await child.runRlmChild("work", { name: "grandchild" });
+			await model.asked.promise;
+			await stopWithHeldMessage(child);
+			const runs = (child as unknown as { _unsettledRlmChildRuns: Set<{ settled: boolean }> })
+				._unsettledRlmChildRuns;
+			expect([...runs].map((run) => run.settled)).toEqual([false]);
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			model.gate.resolve();
+
+			await waiting.wait;
+			expect([...runs].filter((run) => !run.settled)).toEqual([]);
+		});
+
+		it("waits for a stopped child's grandchild that is active again after its run", async () => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			const model = gatedModel();
+			const grandchild = retain(child, "grandchild", model.streamFn);
+			await stopWithHeldMessage(child);
+			const running = grandchild.prompt("work");
+			await model.asked.promise;
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			model.gate.resolve();
+
+			await waiting.wait;
+			await running;
+			expect(grandchild.isStreaming).toBe(false);
+		});
+
+		it("hands the parent's bash wait to a stopped child", async () => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			const internals = child as unknown as {
+				_ipythonKernelProvisioner: unknown;
+				_notifySessionInputCheckpointChange(): void;
+			};
+			const manager = { backgroundBashPid: 41 as number | undefined, hasBackgroundWork: true };
+			const provisioner = internals._ipythonKernelProvisioner;
+			internals._ipythonKernelProvisioner = { manager };
+			try {
+				await stopWithHeldMessage(child);
+				const handedOver = deferred<void>();
+				const onWaitForBash = vi.fn(() => handedOver.resolve());
+				let done = false;
+
+				const waiting = root
+					.waitForRlmQuiescence(undefined, { skipBackgroundBash: () => false, onWaitForBash })
+					.then(() => {
+						done = true;
+					});
+				await handedOver.promise;
+				await settle();
+				expect([done, onWaitForBash.mock.calls[0]]).toEqual([false, [41]]);
+				manager.backgroundBashPid = undefined;
+				manager.hasBackgroundWork = false;
+				internals._notifySessionInputCheckpointChange();
+
+				await waiting;
+			} finally {
+				internals._ipythonKernelProvisioner = provisioner;
+			}
+		});
+
+		it("waits for a running sibling of the stopped child", async () => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			const model = gatedModel();
+			const sibling = retain(root, "sibling", model.streamFn);
+			await stopWithHeldMessage(child);
+			const running = sibling.prompt("work");
+			await model.asked.promise;
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			model.gate.resolve();
+
+			await waiting.wait;
+			await running;
+		});
+
+		it("keeps the collect wait for a stopped child's held notice", async () => {
+			const child = bounded(createSession());
+			child.requestAbort({ userStop: true });
+			const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "g", sessionName: "g" });
+			const internals = child as unknown as {
+				_deferRlmTerminalNotice(message: typeof notice): Promise<void>;
+				_waitForRlmQuiescence(signal: AbortSignal, mode: "collect"): Promise<void>;
+			};
+			await internals._deferRlmTerminalNotice(notice);
+			// The collect wait starts each pass here, so this bounds it.
+			const passes = child as unknown as { _waitForIdleOrSettlement(...args: unknown[]): Promise<void> };
+			const pass = passes._waitForIdleOrSettlement.bind(passes);
+			let calls = 0;
+			vi.spyOn(passes, "_waitForIdleOrSettlement").mockImplementation((...args) => {
+				if (++calls > 1000) throw new Error("the wait spins");
+				return pass(...args);
+			});
+			const stop = new AbortController();
+			let done = false;
+
+			const waiting = internals._waitForRlmQuiescence(stop.signal, "collect").finally(() => {
+				done = true;
+			});
+			void waiting.catch(() => undefined);
+			await settle();
+
+			expect(done).toBe(false);
+			stop.abort();
+			await expect(waiting).rejects.toThrow("RLM quiescence wait cancelled");
+		});
+
+		it("still waits for the pending notice of a session that is not stopped", async () => {
+			const root = bounded(createSession());
+			const pause = root.acquireSessionInputPause();
+			const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "g", sessionName: "g" });
+			await (
+				root as unknown as { _deferRlmTerminalNotice(message: typeof notice): Promise<void> }
+			)._deferRlmTerminalNotice(notice);
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			pause.release();
+
+			await waiting.wait;
+		});
+
+		it("still waits for the queued input of a child that is not stopped", async () => {
+			const root = bounded(createSession());
+			const child = retain(root, "child");
+			const pause = child.acquireQueuedWorkPause();
+			await child.followUp("queued message");
+
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			pause.release();
+			child.resumeQueuedWork();
+
+			await waiting.wait;
+			expect(child.queuedActionCount).toBe(0);
+		});
+
+		it("ends when the child is stopped while the parent already waits", async () => {
+			const root = bounded(createSession());
+			const model = gatedModel();
+			const child = retain(root, "child", model.streamFn);
+			const running = child.prompt("work").catch(() => undefined);
+			await model.asked.promise;
+			const waiting = watch(root);
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+
+			await stopWithHeldMessage(child);
+			model.gate.resolve();
+
+			// As on main, a stop cancels the waits that run through the stopped session.
+			await expect(waiting.wait).rejects.toThrow("RLM quiescence wait cancelled");
+			await running;
+			await root.waitForRlmQuiescence();
+			expect(child.queuedActionCount).toBe(1);
+		});
+
+		it("waits for the held message once the stop is lifted during the wait", async () => {
+			const root = bounded(createSession());
+			const childModel = gatedModel();
+			const child = retain(root, "child", childModel.streamFn);
+			const model = gatedModel();
+			const grandchild = retain(child, "grandchild", model.streamFn);
+			await stopWithHeldMessage(child);
+			const running = grandchild.prompt("work");
+			await model.asked.promise;
+			const waiting = watch(root);
+			await settle();
+
+			expect(child.resumeQueuedWork()).toBe(true);
+			await childModel.asked.promise;
+			model.gate.resolve();
+			await running;
+			await settle();
+			expect([waiting.failed, waiting.done]).toEqual(["", false]);
+			childModel.gate.resolve();
+
+			await waiting.wait;
+			expect(child.queuedActionCount).toBe(0);
+		});
 	});
 
 	it("strong quiescence waits for a gated child bash activity change", async () => {
@@ -3073,6 +3363,7 @@ describe("AgentSession RLM session dir", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		session?.dispose();
 		session = undefined;
 		rmSync(tempDir, { recursive: true, force: true });
@@ -3123,6 +3414,9 @@ describe("AgentSession RLM session dir", () => {
 	}
 
 	it("does not create a /tmp dir or set RLM_SESSION_DIR for a non-persisted session", () => {
+		// Other processes also make these folders in the shared temp folder.
+		vi.stubEnv("TMPDIR", tempDir);
+		vi.stubEnv("TEMP", tempDir);
 		const root = createSession(SessionManager.inMemory(tempDir));
 		const inspectable = root as unknown as InspectableRlmDirSession;
 

@@ -249,7 +249,7 @@ export class InProcessAgentConnection implements AgentConnection {
 
 	async abortAndClearQueue(): Promise<AgentConnectionQueueState> {
 		const queue = this.session.clearQueue();
-		this.session.requestAbort({ userStop: true });
+		this.session.requestAbort({ userStop: true, keepUndeliveredInput: false });
 		return queue;
 	}
 
@@ -374,6 +374,7 @@ export class InProcessAgentConnection implements AgentConnection {
 		options: AgentConnectionPromptOptions | undefined,
 		editor: boolean,
 	): Promise<void> {
+		const liftUserStop = (options?.source ?? "interactive") === "interactive";
 		await new Promise<void>((resolve, reject) => {
 			let settled = false;
 			let accepted = false;
@@ -391,6 +392,7 @@ export class InProcessAgentConnection implements AgentConnection {
 			};
 			const submit = editor ? this.session.promptFromGoalEditor : this.session.prompt;
 			const prompt = submit.call(this.session, message, {
+				liftUserStop,
 				...(options?.images ? { images: options.images } : {}),
 				...(options?.streamingBehavior ? { streamingBehavior: options.streamingBehavior, resumeIfIdle: true } : {}),
 				...(options?.queueIfBusy !== undefined ? { queueIfBusy: options.queueIfBusy } : {}),
@@ -413,6 +415,7 @@ export class InProcessAgentConnection implements AgentConnection {
 	async promptAndWait(message: string, options?: AgentConnectionPromptOptions): Promise<void> {
 		assertRpcInputAllowed(this.session, options?.source);
 		await this.session.promptAndWait(message, {
+			liftUserStop: (options?.source ?? "interactive") === "interactive",
 			...(options?.images ? { images: options.images } : {}),
 			...(options?.streamingBehavior ? { streamingBehavior: options.streamingBehavior, resumeIfIdle: true } : {}),
 			...(options?.queueIfBusy !== undefined ? { queueIfBusy: options.queueIfBusy } : {}),
@@ -455,12 +458,14 @@ export class InProcessAgentConnection implements AgentConnection {
 
 	async steer(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
 		assertRpcInputAllowed(this.session, source);
-		await this.session.steer(message, images, { resumeIfIdle: true });
+		const liftUserStop = (source ?? "interactive") === "interactive";
+		await this.session.steer(message, images, { resumeIfIdle: true, liftUserStop });
 	}
 
 	async followUp(message: string, images?: ImageContent[], source?: InputSource): Promise<void> {
 		assertRpcInputAllowed(this.session, source);
-		await this.session.followUp(message, images, { resumeIfIdle: true });
+		const liftUserStop = (source ?? "interactive") === "interactive";
+		await this.session.followUp(message, images, { resumeIfIdle: true, liftUserStop });
 	}
 
 	async abort(source?: "rpc"): Promise<void> {
@@ -476,7 +481,8 @@ export class InProcessAgentConnection implements AgentConnection {
 	}
 
 	async waitForIdle(): Promise<void> {
-		await this.session.waitForIdle();
+		// Its callers cannot lift a stop from the wait.
+		await this.session.waitForIdle({ headless: true });
 	}
 
 	async waitForHeadlessCompletion(options?: AgentConnectionHeadlessCompletionOptions): Promise<AgentAutonomousStatus> {
@@ -712,7 +718,7 @@ export class InProcessAgentConnection implements AgentConnection {
 		await session.bindExtensions({
 			uiContext: this.headlessExtensionOptions?.uiContext,
 			commandContextActions: {
-				waitForIdle: () => session.waitForIdle(),
+				waitForIdle: () => session.waitForIdle({ headless: true }),
 				newSession: (options) => this.runtimeHost.newSession(options),
 				fork: async (entryId, options) => {
 					const result = await this.runtimeHost.fork(entryId, options);

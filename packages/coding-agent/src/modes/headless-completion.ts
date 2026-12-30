@@ -110,7 +110,7 @@ export async function waitForHeadlessCompletion(
 		if (options.waitForRlmQuiescence) await session.waitForRlmQuiescence(undefined, oneShot);
 		else await session.waitForHeadlessIdle();
 		const status = session.getAutonomousStatus();
-		if (!shouldContinueAutonomousGates(status) || !status.lastGateFailure) {
+		if (session.isUserStopped || !shouldContinueAutonomousGates(status) || !status.lastGateFailure) {
 			return status;
 		}
 		const progressKey = autonomousProgressKey(status);
@@ -122,6 +122,7 @@ export async function waitForHeadlessCompletion(
 		}
 		if (repeatedProgressPrompts > 0) {
 			await new Promise((resolve) => setTimeout(resolve, Math.min(1000, repeatedProgressPrompts * 50)));
+			if (session.isUserStopped) continue;
 		}
 		session.recordHostAutonomousContinuation();
 		await session.prompt(
@@ -135,7 +136,8 @@ export async function waitForHeadlessCompletion(
 				suppressAutonomousContinuation: true,
 			},
 		);
-		await session.waitForIdle();
+		await session.waitForIdle({ headless: true });
+		if (session.isUserStopped) continue;
 		await session.refreshAutonomousGates();
 		const { primary } = selectHeadlessTerminalResult(session.state.messages);
 		if (primary?.role === "assistant") {

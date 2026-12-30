@@ -3223,6 +3223,32 @@ except RuntimeError as error:
 			expect(harness.eventsOfType("agent_start")).toHaveLength(1);
 		});
 
+		it("#673 keeps the stop that arrives while an extension compaction starts", async () => {
+			const { harness, running } = await blockedGoal({ settings: { compaction: { keepRecentTokens: 1 } } });
+			// An idle session with an active goal: the stop finds no work, so it does not pause the goal.
+			await harness.session.abort({ userStop: false });
+			await running;
+			await harness.session.waitForSessionInputIdle();
+			const abort = harness.session.abort.bind(harness.session);
+			vi.spyOn(harness.session, "abort").mockImplementationOnce(async (options) => {
+				await abort(options);
+				harness.session.requestAbort({ userStop: true });
+			});
+			harness.setResponses([fauxAssistantMessage("summary"), fauxAssistantMessage("must not run")]);
+
+			await expect(harness.session.compact(undefined, { source: "extension" })).rejects.toThrow(
+				"the user has stopped the session",
+			);
+			await harness.session.waitForSessionInputIdle();
+
+			expect(harness.session.isUserStopped).toBe(true);
+			expect(harness.getPendingResponseCount()).toBe(2);
+			// The session must still record what happens after the refusal.
+			await harness.session.prompt("after the refusal", { liftUserStop: true });
+			await harness.session.waitForSessionInputIdle();
+			expect(JSON.stringify(harness.sessionManager.getEntries())).toContain("after the refusal");
+		});
+
 		it("pi-9waqh still stops active work if goal-pause persistence fails", async () => {
 			const { harness, running } = await blockedGoal();
 			const flush = vi.spyOn(harness.sessionManager, "flushNow").mockImplementationOnce(() => {
@@ -3254,6 +3280,7 @@ except RuntimeError as error:
 							streamingBehavior: "followUp",
 							followUpQueueKey: "same-work",
 							preflightResult,
+							liftUserStop: true,
 						});
 					if (outcome === "rejected") {
 						const pause = session.acquireSessionInputPause();
@@ -3279,7 +3306,7 @@ except RuntimeError as error:
 			const writer = vi.spyOn(harness.sessionManager, "appendPairedCustomEntries");
 			try {
 				harness.setResponses([fauxAssistantMessage("interjection answered")]);
-				await harness.session.prompt("user interjection");
+				await harness.session.prompt("user interjection", { liftUserStop: true });
 				expect(visibleAssistantTexts(harness)).toContain("interjection answered");
 				expectStopPaused(harness);
 				expect(writer).not.toHaveBeenCalled();
@@ -3300,7 +3327,7 @@ except RuntimeError as error:
 						return fauxAssistantMessage("interjection answered");
 					},
 				]);
-				await harness.session.prompt("user interjection", { source });
+				await harness.session.prompt("user interjection", { source, liftUserStop: true });
 				expect(visibleAssistantTexts(harness)).toEqual(["interjection answered"]);
 				expectStopPaused(harness);
 				expect(harness.session.goalState).toMatchObject({ continuationsUsed: 0, turnsUsed: 1 });
@@ -3323,7 +3350,7 @@ except RuntimeError as error:
 				await harness.session.abort({ userStop: true });
 				await running;
 				harness.setResponses([fauxAssistantMessage("new request answered")]);
-				await harness.session.prompt("new request");
+				await harness.session.prompt("new request", { liftUserStop: true });
 				expect(harness.session.goalState).toEqual(before);
 			},
 		);
@@ -3367,7 +3394,7 @@ except RuntimeError as error:
 					return fauxAssistantMessage("ordinary response after restart");
 				},
 			]);
-			await reopened.session.prompt("new user prompt");
+			await reopened.session.prompt("new user prompt", { liftUserStop: true });
 			expectStopPaused(reopened);
 			expect(reopened.faux.state.callCount).toBe(1);
 			reopened.setResponses([fauxAssistantMessage("Resumed report.")]);
@@ -3382,7 +3409,7 @@ except RuntimeError as error:
 			const before = restoreGoalState(readSavedSessionBranch(harness.session.sessionFile!));
 			await harness.session.promptFromGoalEditor("/goal pause");
 			harness.setResponses([fauxAssistantMessage("new request answered")]);
-			await harness.session.prompt("new request");
+			await harness.session.prompt("new request", { liftUserStop: true });
 			expect(visibleAssistantTexts(harness)).toEqual(["new request answered"]);
 			expect(restoreGoalState(readSavedSessionBranch(harness.session.sessionFile!))).toEqual(before);
 		});
@@ -3409,7 +3436,7 @@ except RuntimeError as error:
 		await harness.session.waitForSessionInputIdle();
 		expect(harness.session.goalState).toMatchObject({ active: false, status: "paused", turnsUsed: 1 });
 		harness.setResponses([fauxAssistantMessage("answered the interjection"), fauxAssistantMessage("Final report.")]);
-		await harness.session.prompt("answer this before continuing the goal");
+		await harness.session.prompt("answer this before continuing the goal", { liftUserStop: true });
 		expect(visibleAssistantTexts(harness)).toEqual(["answered the interjection"]);
 		expect(harness.session.goalState.status).toBe("paused");
 		await harness.session.promptFromGoalEditor("/goal resume");

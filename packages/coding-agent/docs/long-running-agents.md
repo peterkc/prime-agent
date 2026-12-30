@@ -107,22 +107,30 @@ await agent_message.send(
 
 Messages use steering delivery by default. With Cotal, `can_wait=True` can defer an uncorrelated message to a separate follow-up run after the target becomes idle. Messages to parents or children and correlated replies still steer. Native messaging or an older peer falls back to steering.
 
-An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Held messages wait until an input lifts the stop. Inputs that can lift the stop while the session runs include:
+An interactive stop is an abort or stop you give inside the session. It survives any worker reopen, including an update relaunch. Only your own action lifts it:
 
-- Your prompts, steering, and follow-ups outside RPC mode.
+- Your prompts, typed commands, steering, and follow-ups outside RPC mode, including `prime-agent daemon steer` and `follow-up`.
 - Queue edits that resume work, and explicit queue resume.
-- Background-command completion notices and quota-park resume.
-- Extension messages that trigger a turn.
 
-Scheduled jobs and heartbeats do not lift an interactive stop. They stay due while it is in effect, and each waiting job runs once after it is lifted. A heartbeat that was queued behind your prompt after the lift is lost for that one time if you stop again and the session closes before it runs. A worker crash can still end a job that was picked up but not started: a one-time job ends with an error, and a recurring job moves to its next time.
+`prime-agent daemon prompt` cannot resume a stopped session.
+
+Everything else waits until then: held messages, background-command completion notices, quota-park resume, and extension messages that would start a turn. Held messages, notices and extension messages show in the queue and are delivered after you resume. An extension cannot compact a stopped session; `/compact` still works.
+
+Waiting input survives closing and reopening the session, a daemon restart, an update relaunch, and a crash. Its text and images are stored unmasked in the session's stop record, readable only by your user account. The record is rewritten at each change and removed when you lift the stop. Delivered messages stay in the session file as before. With Cotal, waiting agent messages are not copied there, because the broker delivers them again.
+
+The saved copy protects input only while the session is stopped. It is removed when you lift the stop, before delivery ends. After the resume, a close or crash can still lose undelivered items that exist only in memory, such as an accepted job queued behind your prompt. If Prime crashes while a waiting item is being handed to the conversation, that item can be lost, also when it was saved before. This lasts until the extensions' `message_end` handlers have finished. If saving waiting input fails, or the stop record cannot be read, Prime warns, and a crash or close can still lose the unsaved items, and input that you removed can come back. After a failed save, an update restart can also change the order of waiting items. A crash during a save can also leave a temporary copy of the unmasked input beside the record, and lifting the stop does not remove it. A resume is refused only when the record with waiting input can be neither removed nor emptied. The session then stays stopped, the resume reports the error, and the prompt, command or queue edit that asked for it does not run. An extension input handler, or the `/goal` status report, can still act before the refusal.
+
+`prime-agent restart --check` counts queued input of an open stopped session as unfinished actions, so a restart asks you to confirm. It does not count next-turn context alone. It does not count the saved input of a closed session, which is restored when you next open it.
+
+Scheduled jobs and heartbeats do not lift an interactive stop. They stay due while it is in effect, and each waiting job runs once after it is lifted. A worker crash can still end a job that was picked up but not started: a one-time job ends with an error, and a recurring job moves to its next time.
 
 [RPC](rpc.md#prompting) prompts, steering, and follow-ups do not lift an interactive stop. An RPC `abort` cancels work without saving a stop or clearing an earlier one.
 
-Closing or cancelling a session from an ACP client saves an interactive stop. Held messages wait until an input lifts it. To resume it yourself after closing the ACP session, disconnect the ACP client, then use another client. For a live session, run `prime-agent attach <agent>` and send a prompt.
+Closing or cancelling a session from an ACP client saves an interactive stop. Held messages wait until you lift it. To resume it yourself after closing the ACP session, disconnect the ACP client, then use another client. For a live session, run `prime-agent attach <agent>` and send a prompt.
 
-Closing with `kill` does not save a stop. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. When the session reopens, held messages run as before unless a user stop was already in effect.
+Closing with `kill` does not save a stop, and it drops the waiting input of a session that is already stopped. This is what `prime-agent stop <agent>` and Stop or Deactivate in the agents view send. `prime-agent shutdown` also drops the waiting input of the stopped sessions that are open in the daemon; `prime-agent restart` keeps it. The saved input of a closed session stays. A kill that arrives while the session is already closing for another reason, such as a restart, idle passivation, or an update, also keeps it; the session stays stopped. When the session reopens, held messages run as before unless a user stop was already in effect. If Prime cannot empty the stop record, the kill still reports success, the daemon only logs a warning, and the input comes back at the next open. The input can also be kept when another window resumes and stops the session again while the kill still runs a shutdown hook.
 
-If you roll back and resume on an older build, a later reopen on a newer build may start stopped until an input lifts the stop.
+If you roll back and resume on an older build, a later reopen on a newer build may start stopped until an input lifts the stop. Before this change, an update restart to an older build kept waiting input. Now the older build does not bring it back. An older build stays stopped on a record that holds input and leaves it on disk, but resuming there deletes it. Do not resume such a session on the older build; first go back to a build that reads the record.
 
 Set `"agentMessageCanWait": false` in the daemon's global `settings.json` to make new marked messages steer, or `true` (the default) to restore marked delivery. Any value other than `true` counts as off. The setting applies on the next settings re-read, normally in 1 to 5 minutes, and later during an update or shutdown. Downgraded new marked sends report `schedulingFallback: "steer"`; native messages still steer. A held message keeps its mark only while it stays in the supervisor's in-memory mesh queue. Any redelivery through intake while off, including after a session close or supervisor restart, becomes one plain steer, in arrival order among steers (so it can pass held messages that are still marked), without early acknowledgement, deletion or bulk replay.
 

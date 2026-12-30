@@ -203,6 +203,55 @@ function connectAcpClient(connection: any, options: ClientHarnessOptions = {}): 
 }
 
 describe("ACP mode end to end", () => {
+	it("closes a session that has an automatic turn in preparation", async () => {
+		let reached = () => {};
+		const preparing = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		let release = () => {};
+		const prepare = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const h = await createHarness({
+			persistSession: true,
+			extensionFactories: [
+				(pi) =>
+					void pi.on("before_agent_start", async () => {
+						reached();
+						await prepare;
+					}),
+			],
+		});
+		const { client, close } = connectAcpClient(new InProcessAgentConnection(runtimeHostFor(h.session)));
+		try {
+			await client.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+			const { sessionId } = await client.request("session/new", { cwd: h.tempDir, mcpServers: [] });
+			const sent = h.session.sendUserMessage("automatic").catch(() => undefined);
+			await preparing;
+			let stopped = () => {};
+			const stopping = new Promise<void>((resolve) => {
+				stopped = resolve;
+			});
+			const requestAbort = h.session.requestAbort.bind(h.session);
+			vi.spyOn(h.session, "requestAbort").mockImplementation((options) => {
+				requestAbort(options);
+				stopped();
+			});
+			const closing = client.request("session/close", { sessionId });
+			await stopping;
+			release();
+			await sent;
+			await h.session.waitForHeadlessIdle();
+			await closing;
+
+			expect(h.session.unfinishedActionCount).toBe(0);
+		} finally {
+			release();
+			close();
+			h.cleanup();
+		}
+	});
+
 	it.each(["in-process", "ACP", "ACP current"])(
 		"returns the provider's cause for an unavailable %s selection",
 		async (path) => {

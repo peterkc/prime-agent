@@ -5199,6 +5199,7 @@ export class AgentDaemon {
 					expandPromptTemplates: command.expandPromptTemplates,
 					skipInputHandlers: command.expandPromptTemplates === false ? true : undefined,
 					source: command.source,
+					liftUserStop: (command.source ?? "interactive") === "interactive",
 					priority: command.type === "prompt" && command.recoveryContinuation === true ? "pinned" : undefined,
 					...(admission?.controller
 						? {
@@ -5280,6 +5281,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
+						liftUserStop: (command.source ?? "interactive") === "interactive",
 					});
 				}
 				this.recordWorkerRecoveryState(state, "steer_queued", true);
@@ -5305,6 +5307,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
+						liftUserStop: (command.source ?? "interactive") === "interactive",
 					});
 					admitted = queued;
 				}
@@ -5563,7 +5566,8 @@ export class AgentDaemon {
 
 			case "wait_for_idle": {
 				const state = this.getSessionState(command.activeSessionId);
-				await state.runtime.session.waitForIdle();
+				// Its clients (RPC at the end of its input, ACP, an extension command) cannot lift a stop from the wait.
+				await state.runtime.session.waitForIdle({ headless: true });
 				return success(command.id, "wait_for_idle");
 			}
 
@@ -5769,7 +5773,7 @@ export class AgentDaemon {
 			case "abort_and_clear_queue": {
 				const state = this.getSessionState(command.activeSessionId);
 				const queue = state.runtime.session.clearQueue();
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: true, keepUndeliveredInput: false });
 				return success(command.id, "abort_and_clear_queue", queue);
 			}
 
@@ -7754,6 +7758,7 @@ export class AgentDaemon {
 			streamingBehavior: payload.deliveryMode === "follow_up" ? "followUp" : "steer",
 			queueIfBusy: true,
 			customMessage: message,
+			brokerOwned: this.agentMessageTransport === "cotal",
 			admissionCommitted: () => {
 				if (this.unsafeMeshSessions.has(recipientSession)) throw new Error("Mesh session is held for replacement");
 				if (this.agentMessagesPaused) {
@@ -7926,7 +7931,8 @@ export class AgentDaemon {
 			},
 			runtimeMetadata: isSubagent && metadata.sessionDir ? { ...metadata, sessionDir } : metadata,
 			...(state.clientEnv ? { clientEnv: { ...state.clientEnv } } : {}),
-			queue,
+			// What a stopped session's record holds must not be restored from here too.
+			queue: session.unsavedUserStopInput(queue),
 			shouldResume,
 			wasStreaming,
 			wasCompacting,
@@ -8386,6 +8392,12 @@ export class AgentDaemon {
 		}
 		this.recordWorkerRecoveryState(state, `closed:${reason}`, false);
 		state.unsubscribe?.();
+		// "closed" is a kill or a completion of this session or its parent, also from `prime-agent shutdown`,
+		// which archives its sessions. It is not a restart, an update or a worker's own exit.
+		// A kill that joins one of those closes keeps the input, and the session stays stopped.
+		// Here, because a step above can fail and leave the session open.
+		const { session } = state.runtime;
+		if (messageDropReason === "closed" && session.isUserStopped) session.discardUserStopInput();
 		let disposeError: unknown;
 		try {
 			await state.runtime.dispose(disposal);

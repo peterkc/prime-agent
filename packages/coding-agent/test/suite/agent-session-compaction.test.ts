@@ -1739,7 +1739,7 @@ describe("AgentSession compaction", () => {
 		expect(harness.eventsOfType("compaction_end")).toMatchObject([{ aborted: false }]);
 		expect(scheduled()).toEqual(["turn_interval"]);
 
-		await harness.session.prompt("go on");
+		await harness.session.prompt("go on", { liftUserStop: true });
 		await internals._agentEventQueue;
 		expect(scheduled()).toEqual(["turn_interval", "compact"]);
 		await reviewed.promise;

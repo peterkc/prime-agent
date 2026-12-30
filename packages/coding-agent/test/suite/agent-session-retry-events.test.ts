@@ -963,6 +963,67 @@ describe("AgentSession retry and event characterization", () => {
 			.filter((entry) => entry.type === "message" && entry.message.role === "user")
 			.at(-1)!.id;
 
+	it("#673 keeps the durable wake and starts no turn when a user stop holds the parked session", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		harness.setResponses([farReset(), fauxAssistantMessage("unused")]);
+		await promptParked(harness, "do the work");
+		const jobId = quotaPark(harness)?.jobId;
+		harness.session.requestAbort({ userStop: true });
+
+		await fireQuotaWake(harness);
+		await harness.session.waitForSessionInputIdle();
+
+		expect([harness.faux.state.callCount, harness.session.isUserStopped]).toEqual([1, true]);
+		expect(readQuotaWakeJob(harness, jobId)?.status).toBe("active");
+	});
+
+	it("#673 lets the user's prompt replace a quota wake that fired during a stop", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		harness.setResponses([farReset(), fauxAssistantMessage("answered"), fauxAssistantMessage("continued")]);
+		await promptParked(harness, "do the work");
+		const jobId = quotaPark(harness)?.jobId;
+		harness.session.requestAbort({ userStop: true });
+		await fireQuotaWake(harness);
+
+		await harness.session.prompt("resume", { liftUserStop: true });
+		await harness.session.waitForSessionInputIdle();
+
+		expect(getUserTexts(harness).filter((text) => text.includes("<provider_quota_resumed>"))).toHaveLength(1);
+		expect(readQuotaWakeJob(harness, jobId)?.status).toBe("cancelled");
+		expect(harness.session.isQuotaParked).toBe(false);
+	});
+
+	it("#673 queues no second marker when a reopen finds the one a stop kept", async () => {
+		const settings = parkSettings({ maxPauseMs: 60_000 });
+		const harness = await parkHarness(settings, true);
+		harness.setResponses([farReset()]);
+		// No durable wake job, so only the in-process timer wakes the park.
+		const create = vi.spyOn(AgentCronJobStore.prototype, "create").mockRejectedValue(new Error("no job"));
+		onTestFinished(() => create.mockRestore());
+		await promptParked(harness, "do the work");
+		harness.session.requestAbort({ userStop: true });
+		await fireQuotaWake(harness);
+		expect(harness.session.queuedActionCount).toBe(1);
+
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		vi.setSystemTime(quotaPark(harness)!.resumeAtMs + 3_600_001);
+		const restored = await createHarness({ existingSessionFile: harness.session.sessionFile!, settings });
+		harnesses.push(restored);
+		// The restore arms a due timer. Firing it is the second wake.
+		await vi.advanceTimersByTimeAsync(1);
+		expect(quotaPark(restored)?.waking).toBe(true);
+		await restored.session.waitForSessionInputIdle();
+		expect(restored.session.queuedActionCount).toBe(1);
+
+		restored.setResponses([fauxAssistantMessage("continued"), fauxAssistantMessage("answered")]);
+		await restored.session.prompt("resume", { liftUserStop: true });
+		await restored.session.waitForSessionInputIdle();
+		expect(getUserTexts(restored).filter((text) => text.includes("<provider_quota_resumed>"))).toHaveLength(1);
+	});
+
 	it("parks a quota-blocked session until the provider reset and resumes automatically", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
 		harness.setResponses([farReset(), farReset(), fauxAssistantMessage("recovered")]);
