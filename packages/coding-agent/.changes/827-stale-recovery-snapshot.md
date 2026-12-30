@@ -1,0 +1,1 @@
+- Fixed an attached window that could show a finished run as still working after the transfer of a session snapshot failed ([#827](https://github.com/peterkc/prime-agent/issues/827)).

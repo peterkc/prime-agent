@@ -4819,4 +4819,194 @@ describe("DaemonAgentConnection deferred session events", () => {
 		await expect(send(stale)).resolves.toBeUndefined();
 		expect(stale.requests.map(({ type }) => type)).toEqual(["abort_and_send_queued", "abort"]);
 	});
+
+	describe("events during the recovery of a failed snapshot (#827)", () => {
+		const recover = async (
+			purpose: "replacement" | "resync",
+			duringRead: (read: number, emitRunEnd: () => void) => void | Promise<void>,
+		) => {
+			const fakeClient = new FakeDaemonClient();
+			const connection = new DaemonAgentConnection(asDaemonClient(fakeClient), "active-1");
+			await connection.attach();
+			const run = { streaming: true, reads: 0, sequence: 14, recoverable: [] as (boolean | undefined)[] };
+			fakeClient.connectionStateFactory = (activeSessionId) => ({
+				...createConnectionState(activeSessionId, "session-next"),
+				isStreaming: run.streaming,
+			});
+			const emitRunEnd = () => {
+				run.streaming = false;
+				run.sequence++;
+				fakeClient.emitMessage({
+					type: "session_event",
+					activeSessionId: "active-1",
+					event: { type: "agent_end", messages: [] },
+					meta: {
+						id: `active-1:${run.sequence}`,
+						protocol: DAEMON_PROTOCOL_INFO,
+						activeSessionId: "active-1",
+						sequence: run.sequence,
+						cursor: { generation: "generation-active-1", sequence: run.sequence },
+						emittedAt: "2026-01-01T00:00:00.000Z",
+					},
+				});
+			};
+			const request = fakeClient.request.bind(fakeClient);
+			vi.spyOn(fakeClient, "request").mockImplementation(async (...args) => {
+				const response = await request(...args);
+				// The state was read before this part of the snapshot.
+				if (args[0].type === "get_session_context") {
+					run.recoverable.push(args[2]?.recoverable);
+					await duringRead(++run.reads, emitRunEnd);
+				}
+				return response;
+			});
+			const shown: string[] = [];
+			const settled = createDeferred<void>();
+			connection.subscribe((event) => {
+				if (event.type === "session_event") shown.push(event.event.type);
+				if (event.type === "closed") shown.push("closed");
+				if (event.type === "session_replaced") shown.push(event.state.isStreaming ? "working" : "idle");
+				if (event.type === "session_resynced") shown.push(event.snapshot.state.isStreaming ? "working" : "idle");
+				if (event.type !== "session_event") settled.resolve();
+			});
+			emitChunkedSnapshot(fakeClient, {
+				purpose,
+				sessionId: "session-next",
+				inline: purpose === "replacement",
+				fail: "lost",
+			});
+			return { connection, fakeClient, run, settled, shown };
+		};
+
+		const recoveries = (connection: DaemonAgentConnection): Promise<void>[] => [
+			...(
+				connection as unknown as { snapshotRecoveryPromises: Map<string, Promise<void>> }
+			).snapshotRecoveryPromises.values(),
+		];
+
+		it.each(["replacement", "resync"] as const)("shows the ended run after a %s", async (purpose) => {
+			const { connection, run, settled, shown } = await recover(purpose, (read, emitRunEnd) => {
+				if (read === 1) emitRunEnd();
+			});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("reads once when no event arrives", async () => {
+			const { connection, run, settled, shown } = await recover("resync", () => {});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["working"], reads: 1 });
+			await connection.dispose();
+		});
+
+		it("stops after the second read when events keep arriving", async () => {
+			const { connection, run, settled, shown } = await recover("resync", (_read, emitRunEnd) => emitRunEnd());
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "agent_end", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("keeps the window open with the first copy when the second read fails", async () => {
+			const { connection, run, settled, shown } = await recover("resync", (read, emitRunEnd) => {
+				if (read === 2) throw new Error("read failed");
+				emitRunEnd();
+			});
+			await settled.promise;
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "working"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it("sends only the second read as not recoverable", async () => {
+			const { connection, run, settled } = await recover("resync", (read, emitRunEnd) => {
+				if (read === 1) emitRunEnd();
+			});
+			await settled.promise;
+			// The client does not keep such a request waiting for a daemon that has shut down.
+			expect(run.recoverable).toEqual([undefined, false]);
+			await connection.dispose();
+		});
+
+		it("keeps the newer copy of another resync when the second read fails", async () => {
+			const reading = createDeferred<void>();
+			const release = createDeferred<void>();
+			const { connection, fakeClient, run, settled, shown } = await recover("resync", async (read, emitRunEnd) => {
+				if (read === 1) return emitRunEnd();
+				reading.resolve();
+				await release.promise;
+				throw new Error("read failed");
+			});
+			await reading.promise;
+			const recovery = recoveries(connection);
+			fakeClient.emitMessage({
+				type: "session_resynced",
+				activeSessionId: "active-1",
+				snapshot: createAttachResult("active-1", "client-1", undefined, run.sequence, {
+					state: createConnectionState("active-1", "session-next"),
+				}).snapshot,
+			});
+			await settled.promise;
+			release.resolve();
+			await Promise.all(recovery);
+			expect(recovery).toHaveLength(1);
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "idle", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
+		it.each([
+			{ close: "dispose", during: 1, fails: false },
+			{ close: "dispose", during: 2, fails: false },
+			{ close: "dispose", during: 2, fails: true },
+			{ close: "session_closed", during: 2, fails: false },
+			{ close: "session_closed", during: 2, fails: true },
+		])(
+			"shows nothing more after $close during read $during (read fails: $fails)",
+			async ({ close, during, fails }) => {
+				const reading = createDeferred<void>();
+				const release = createDeferred<void>();
+				const { connection, fakeClient, run, shown } = await recover("resync", async (read, emitRunEnd) => {
+					if (read === 1) emitRunEnd();
+					if (read < during) return;
+					reading.resolve();
+					await release.promise;
+					if (fails) throw new Error("read failed");
+				});
+				await reading.promise;
+				const recovery = recoveries(connection);
+				if (close === "dispose") await connection.dispose();
+				else fakeClient.emitMessage({ type: "session_closed", activeSessionId: "active-1", reason: "killed" });
+				release.resolve();
+				await Promise.all(recovery);
+				expect(recovery).toHaveLength(1);
+				const expected = close === "dispose" ? ["agent_end"] : ["agent_end", "closed"];
+				expect({ shown, reads: run.reads }).toEqual({ shown: expected, reads: during });
+				await connection.dispose();
+			},
+		);
+
+		it("does not read again when a newer session replaces this one during the first read", async () => {
+			const { connection, fakeClient, run, settled } = await recover("resync", (read) => {
+				if (read !== 1) return;
+				run.sequence++;
+				fakeClient.emitMessage({
+					type: "session_replaced",
+					activeSessionId: "active-1",
+					state: createConnectionState("active-1", "session-newer"),
+					messages: [],
+					snapshotFollows: true,
+					meta: {
+						id: `active-1:${run.sequence}`,
+						protocol: DAEMON_PROTOCOL_INFO,
+						activeSessionId: "active-1",
+						sequence: run.sequence,
+						cursor: { generation: "generation-active-1", sequence: run.sequence },
+						emittedAt: "2026-01-01T00:00:00.000Z",
+					},
+				});
+			});
+			await settled.promise;
+			expect(run.reads).toBe(1);
+			await connection.dispose();
+		});
+	});
 });
