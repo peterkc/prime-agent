@@ -5323,7 +5323,7 @@ export class DaemonSupervisor {
 			} catch (error) {
 				worker.descriptor.lifecycle = "failed";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
-				this.persistWorker(worker);
+				this.persistRecoveryState(worker);
 				this.log(`Could not complete intentional stop for worker ${worker.descriptor.workerId}: ${String(error)}`);
 			}
 			return;
@@ -5400,7 +5400,7 @@ export class DaemonSupervisor {
 			// marking and orphan reaping must never run against a possibly-active worker.
 			worker.descriptor.lifecycle = "failed";
 			worker.descriptor.lastError = `Pre-roster worker process ${worker.descriptor.pid} is still running and cannot be replaced safely`;
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			this.markWorkerRosterEntries(worker, "failed");
 			this.log(`Kept pre-roster worker ${worker.descriptor.workerId} failed: ${worker.descriptor.lastError}`);
 			return;
@@ -5526,16 +5526,18 @@ export class DaemonSupervisor {
 		// roster's failed status) and keep its process alive. The park is not terminal: retry_worker,
 		// attach, and create all retry recovery while the process identity stays current.
 		// Waiting for a shutdown admission is not a probe, so it does not count.
-		if (probed) worker.deferredRecoveryRounds = (worker.deferredRecoveryRounds ?? 0) + 1;
-		if (probed && (worker.deferredRecoveryRounds ?? 0) > MAX_DEFERRED_RECOVERY_ROUNDS) {
-			worker.descriptor.lifecycle = "failed";
-			worker.descriptor.lastError = `Live session worker did not answer recovery probes for ${MAX_DEFERRED_RECOVERY_ROUNDS} rounds: ${disconnectError.message}`;
-			this.persistRecoveryState(worker);
-			this.markWorkerRosterEntries(worker, "failed");
-			this.log(
-				`Worker ${worker.descriptor.workerId} is unresponsive; parked failed after ${MAX_DEFERRED_RECOVERY_ROUNDS} probe rounds`,
-			);
-			return;
+		if (probed) {
+			worker.deferredRecoveryRounds = (worker.deferredRecoveryRounds ?? 0) + 1;
+			if (worker.deferredRecoveryRounds > MAX_DEFERRED_RECOVERY_ROUNDS) {
+				worker.descriptor.lifecycle = "failed";
+				worker.descriptor.lastError = `Live session worker did not answer recovery probes for ${MAX_DEFERRED_RECOVERY_ROUNDS} rounds: ${disconnectError.message}`;
+				this.persistRecoveryState(worker);
+				this.markWorkerRosterEntries(worker, "failed");
+				this.log(
+					`Worker ${worker.descriptor.workerId} is unresponsive; parked failed after ${MAX_DEFERRED_RECOVERY_ROUNDS} probe rounds`,
+				);
+				return;
+			}
 		}
 		worker.deferredRecovery = this.resumeDeferredWorkerRecovery(worker, disconnectError).finally(() => {
 			worker.deferredRecovery = undefined;
@@ -8813,11 +8815,12 @@ export class DaemonSupervisor {
 		recoveryCleanup = false,
 		directChild?: { child: ChildProcess; closed: Promise<void> },
 	): Promise<void> {
-		if (worker.ownerCleanupTimer) {
-			clearTimeout(worker.ownerCleanupTimer);
-			worker.ownerCleanupTimer = undefined;
-		}
+		// A rollback keeps the worker and its owner's cleanup timer. If the timer fires, its stop joins this one.
 		if (!recoveryCleanup) {
+			if (worker.ownerCleanupTimer) {
+				clearTimeout(worker.ownerCleanupTimer);
+				worker.ownerCleanupTimer = undefined;
+			}
 			worker.stopRevision++;
 		}
 		// A retry can rescind this stop and relaunch the worker while we await

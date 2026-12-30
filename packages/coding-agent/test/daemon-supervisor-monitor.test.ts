@@ -1097,6 +1097,24 @@ describe("daemon worker supervisor monitoring", () => {
 		},
 	);
 
+	it("does not count a shutdown that refuses the check after a failed relaunch as a probe (#445)", async () => {
+		const harness = createLostLaunchHarness(true, async () => {
+			harness.supervisor.assertRecoveryAllowed.mockResolvedValueOnce(undefined);
+			harness.supervisor.assertRecoveryAllowed.mockRejectedValueOnce(
+				recoveryDeniedError("supervisor_recovery_cancelled"),
+			);
+			throw new Error("refresh failed");
+		});
+
+		await expect(harness.launch()).rejects.toThrow("supervisor_recovery_cancelled");
+
+		expect(harness.supervisor.deferWorkerRecovery).toHaveBeenCalledExactlyOnceWith(
+			expect.anything(),
+			expect.objectContaining({ code: "supervisor_recovery_cancelled" }),
+			false,
+		);
+	});
+
 	// test-policy: allow conditional-or-disabled-test -- Windows has no process groups; only the worker is signalled there.
 	it.skipIf(process.platform === "win32").each([
 		["ends a process in the group", "known", true, false],
@@ -3807,6 +3825,23 @@ describe("daemon worker supervisor monitoring", () => {
 				handleWorkerClose(target: typeof worker, client: object, error: Error): Promise<void>;
 				recoverWorker(target: typeof worker): Promise<void>;
 				retryWorkerRecovery(target: typeof worker): Promise<void>;
+				restartPreRosterWorker(target: typeof worker, observedProcessStartId: string | undefined): Promise<void>;
+				scheduleOwnedWorkerCleanup(target: typeof worker): void;
+				stopWorker(
+					target: typeof worker,
+					remove: boolean,
+					force: boolean,
+					archive: boolean,
+					recovery: boolean,
+				): Promise<void>;
+				stopWorkerUntracked(
+					target: typeof worker,
+					remove: boolean,
+					force: boolean,
+					archive: boolean,
+					recovery: boolean,
+				): Promise<void>;
+				workers: Map<string, object>;
 				forwardToWorker(target: typeof worker, command: object): Promise<object>;
 			};
 			return { admission, client, log, markWorkerRosterEntries, stopWorker, supervisor, worker };
@@ -3884,7 +3919,117 @@ describe("daemon worker supervisor monitoring", () => {
 
 			expect(worker.descriptor.lifecycle).toBe("ready");
 			expect(connectWorker).toHaveBeenCalledTimes(silent ? 2 : 1);
+			expect(worker.recovery).toBeUndefined();
+			expect(worker.descriptor.consecutiveFailures).toBe(0);
 			expect(log).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		});
+
+		it("keeps starting when a saved stop fails and its state cannot be written", async () => {
+			const { log, supervisor, worker } = recoverySetup({
+				persistWorker: vi.fn(() => {
+					throw new Error("disk full");
+				}),
+				stopWorker: vi.fn(async () => {
+					throw new Error("still running");
+				}),
+			});
+			Object.assign(worker.descriptor, { processStartId: "start", stopRequestedAt: "2026-01-01T00:00:00.000Z" });
+
+			await supervisor.adoptOrRecoverWorker(worker);
+
+			expect(worker.descriptor).toMatchObject({ lifecycle: "failed", lastError: "still running" });
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		});
+
+		it("parks an unverifiable pre-roster worker when its state cannot be written", async () => {
+			const { markWorkerRosterEntries, supervisor, worker } = recoverySetup({
+				processIdentity: () => "unknown",
+				persistWorker: vi.fn(() => {
+					throw new Error("disk full");
+				}),
+			});
+
+			await supervisor.restartPreRosterWorker(worker, undefined);
+
+			expect(worker.descriptor.lifecycle).toBe("failed");
+			expect(markWorkerRosterEntries).toHaveBeenLastCalledWith(worker, "failed");
+		});
+
+		it("logs a background recovery that rejects", async () => {
+			const { client, log, supervisor, worker } = recoverySetup({
+				recoverWorker: vi.fn(async () => {
+					throw new Error("recovery broke");
+				}),
+			});
+
+			await supervisor.handleWorkerClose(worker, client, new Error("worker disconnected"));
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("recovery broke"));
+		});
+
+		it.each([
+			{ name: "removes a worker whose relaunch failed if its owner is gone", returns: false, writes: true },
+			{ name: "removes it also if the rollback cannot save its state", returns: false, writes: false },
+			{ name: "keeps a worker whose relaunch failed if its owner is back", returns: true, writes: true },
+		])("$name", async ({ returns, writes }) => {
+			const launchWorker = vi.fn(async () => {
+				const rollback = supervisor.stopWorkerUntracked(worker, false, true, false, true);
+				if (writes) await rollback;
+				else await expect(rollback).rejects.toThrow("disk full");
+				worker.intentionalStop = false;
+				throw new Error("launch failed");
+			});
+			const { client, stopWorker, supervisor, worker } = recoverySetup({
+				launchWorker,
+				persistWorker: vi.fn(() => {
+					if (!writes) throw new Error("disk full");
+				}),
+				invalidateWorkerSessionInputPauses: vi.fn(),
+				reclaimStoppedWorkerCronLock: vi.fn(),
+				flipWorkerRosterEntriesInactive: vi.fn(),
+				broadcastHeartbeatsChanged: vi.fn(),
+				protocolClientId: (owner: { id: string }) => owner.id,
+			});
+			Object.assign(worker, { launchEnv: {}, transientCreateCommand: { type: "create" } });
+			Object.assign(worker.descriptor, { ownerClientId: "owner", pid: 0x7fffffff });
+			supervisor.scheduleOwnedWorkerCleanup(worker);
+
+			await supervisor.handleWorkerClose(worker, client, new Error("worker disconnected"));
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(launchWorker).toHaveBeenCalled();
+			expect(worker.descriptor.lifecycle).toBe("failed");
+			expect(stopWorker).not.toHaveBeenCalled();
+			if (returns) supervisor.clients.add({ id: "owner" });
+			await vi.advanceTimersByTimeAsync(30_000);
+
+			expect(stopWorker).toHaveBeenCalledTimes(returns ? 0 : 1);
+		});
+
+		it("removes a worker whose owner cleanup fires while a rollback still stops its process", async () => {
+			const answer = createDeferred<void>();
+			const deleteWorkerDescriptor = vi.fn();
+			const { supervisor, worker } = recoverySetup({
+				stopWorker: Reflect.get(DaemonSupervisor.prototype, "stopWorker"),
+				invalidateWorkerSessionInputPauses: vi.fn(),
+				reclaimStoppedWorkerCronLock: vi.fn(),
+				flipWorkerRosterEntriesInactive: vi.fn(),
+				broadcastHeartbeatsChanged: vi.fn(),
+				cancelEphemeralWorkerScheduledJobs: vi.fn(async () => true),
+				deleteWorkerDescriptor,
+			});
+			worker.client = { request: () => answer.promise, close: vi.fn() };
+			Object.assign(worker.descriptor, { ownerClientId: "owner", pid: 0x7fffffff });
+			supervisor.scheduleOwnedWorkerCleanup(worker);
+
+			const rollback = supervisor.stopWorker(worker, false, true, false, true);
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(supervisor.workers.has(worker.descriptor.workerId)).toBe(true);
+			answer.resolve();
+			await rollback;
+
+			expect(supervisor.workers.has(worker.descriptor.workerId)).toBe(false);
+			expect(deleteWorkerDescriptor).toHaveBeenCalledWith(worker);
 		});
 
 		it("recovers a parked worker on the next command after a retry whose write failed", async () => {
