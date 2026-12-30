@@ -4953,21 +4953,60 @@ describe("DaemonAgentConnection deferred session events", () => {
 			await connection.dispose();
 		});
 
-		it("reads and shows nothing more after a close during the first read", async () => {
-			const reading = createDeferred<void>();
-			const release = createDeferred<void>();
-			const { connection, run, shown } = await recover("resync", async (_read, emitRunEnd) => {
-				emitRunEnd();
-				reading.resolve();
-				await release.promise;
+		it.each([
+			{ close: "dispose", during: 1, fails: false },
+			{ close: "dispose", during: 2, fails: false },
+			{ close: "dispose", during: 2, fails: true },
+			{ close: "session_closed", during: 2, fails: false },
+			{ close: "session_closed", during: 2, fails: true },
+		])(
+			"shows nothing more after $close during read $during (read fails: $fails)",
+			async ({ close, during, fails }) => {
+				const reading = createDeferred<void>();
+				const release = createDeferred<void>();
+				const { connection, fakeClient, run, shown } = await recover("resync", async (read, emitRunEnd) => {
+					if (read === 1) emitRunEnd();
+					if (read < during) return;
+					reading.resolve();
+					await release.promise;
+					if (fails) throw new Error("read failed");
+				});
+				await reading.promise;
+				const recovery = recoveries(connection);
+				if (close === "dispose") await connection.dispose();
+				else fakeClient.emitMessage({ type: "session_closed", activeSessionId: "active-1", reason: "killed" });
+				release.resolve();
+				await Promise.all(recovery);
+				expect(recovery).toHaveLength(1);
+				const expected = close === "dispose" ? ["agent_end"] : ["agent_end", "closed"];
+				expect({ shown, reads: run.reads }).toEqual({ shown: expected, reads: during });
+				await connection.dispose();
+			},
+		);
+
+		it("does not read again when a newer session replaces this one during the first read", async () => {
+			const { connection, fakeClient, run, settled } = await recover("resync", (read) => {
+				if (read !== 1) return;
+				run.sequence++;
+				fakeClient.emitMessage({
+					type: "session_replaced",
+					activeSessionId: "active-1",
+					state: createConnectionState("active-1", "session-newer"),
+					messages: [],
+					snapshotFollows: true,
+					meta: {
+						id: `active-1:${run.sequence}`,
+						protocol: DAEMON_PROTOCOL_INFO,
+						activeSessionId: "active-1",
+						sequence: run.sequence,
+						cursor: { generation: "generation-active-1", sequence: run.sequence },
+						emittedAt: "2026-01-01T00:00:00.000Z",
+					},
+				});
 			});
-			await reading.promise;
-			const recovery = recoveries(connection);
+			await settled.promise;
+			expect(run.reads).toBe(1);
 			await connection.dispose();
-			release.resolve();
-			await Promise.all(recovery);
-			expect(recovery).toHaveLength(1);
-			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end"], reads: 1 });
 		});
 	});
 });
