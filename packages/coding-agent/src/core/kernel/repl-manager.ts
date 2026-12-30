@@ -2387,7 +2387,9 @@ export class ReplKernelManager {
 		this.flushingSnapshotForDispose = true;
 		try {
 			const pendingExecutions = this.executionQueue;
-			if (this.activeExecution) void this.interrupt().catch(() => undefined);
+			// An aborted cell was already interrupted; a second interrupt would cut its cleanup short.
+			if (this.activeExecution && !this.activeExecution.opts.signal?.aborted)
+				void this.interrupt().catch(() => undefined);
 			let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
 			const queueSettled = await Promise.race([
 				pendingExecutions.then(() => true),

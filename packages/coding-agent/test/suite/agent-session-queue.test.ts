@@ -36,7 +36,7 @@ import {
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, type RefinementResult } from "../../src/core/refinement/index.js";
-import type { ActionStore, SessionAction } from "../../src/core/session-action-store.js";
+import type { ActionStore, QueuedMessageMutation, SessionAction } from "../../src/core/session-action-store.js";
 import { dropUserStopInput, saveUserStopInput } from "../../src/core/session-input-stop.js";
 import { parseSessionSlashCommand } from "../../src/core/slash-commands.js";
 import type { BashOperations } from "../../src/core/tools/bash.js";
@@ -4006,6 +4006,104 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			}
 		},
 	);
+
+	/** Begins a close that waits for a refinement, which does not hold back queued input by itself. */
+	const beginClose = (harness: Harness): (() => Promise<void>) => {
+		const planned = createDeferred<void>();
+		const internals = harness.session as unknown as { _refinePlanInFlight?: Promise<void> };
+		internals._refinePlanInFlight = planned.promise.then(() => {
+			internals._refinePlanInFlight = undefined;
+		});
+		const closing = harness.session.disposeAsync();
+		return async () => {
+			planned.resolve();
+			await closing;
+		};
+	};
+
+	it.each([
+		"a prompt",
+		"a steering message",
+		"a follow-up",
+		"a resume",
+		"a queued edit",
+		"a queued delete",
+		"an immediate send",
+	] as const)(
+		"peterkc/prime-agent#916 keeps the waiting input when %s arrives while the session closes",
+		async (action) => {
+			const first = await create();
+			stop(first);
+			await first.session.steer("waiting item");
+			const finishClose = beginClose(first);
+			const updates = first.eventsOfType("session_action_update").length;
+			const mutate = (mutation: QueuedMessageMutation) =>
+				first.session.mutateQueuedMessage("steering", 0, "waiting item", mutation);
+			const lift = { resumeIfIdle: true, liftUserStop: true };
+			const refused = "Cannot resume: the session is closing.";
+			if (action === "a resume") {
+				expect(first.session.resumeQueuedWork({ requireQueuedWork: true })).toEqual({
+					ok: false,
+					reason: "Cannot resume queued work because the session is disposing or disposed.",
+				});
+			} else if (action === "an immediate send") {
+				expect(first.session.abortAndSendQueued()).toBe(false);
+			} else {
+				const act = {
+					"a prompt": () => first.session.prompt("user resumes", { liftUserStop: true }),
+					"a steering message": () => first.session.steer("user resumes", undefined, lift),
+					"a follow-up": () => first.session.followUp("user resumes", undefined, lift),
+					"a queued edit": async () => mutate({ type: "replace", text: "edited", lane: "steering" }),
+					"a queued delete": async () => mutate({ type: "delete" }),
+				}[action];
+				await expect(act()).rejects.toThrow(refused);
+				// A refused message is never shown as queued.
+				expect(first.eventsOfType("session_action_update")).toHaveLength(updates);
+			}
+
+			expect(first.session.isUserStopped).toBe(true);
+			expect(first.session.getSteeringMessages()).toEqual(["waiting item"]);
+			await finishClose();
+			const second = await reopen(first);
+			expect(second.session.getSteeringMessages()).toEqual(["waiting item"]);
+			await second.session.prompt("later", { liftUserStop: true });
+			await second.session.waitForSessionInputIdle();
+			expect([times(second, "waiting item"), times(second, "user resumes")]).toEqual([1, 0]);
+		},
+	);
+
+	it.each(["user resumes", "/goal status"])(
+		"peterkc/prime-agent#916 runs no part of %s that arrives while a stopped session closes",
+		async (text) => {
+			const handler = vi.fn();
+			const first = await create({ extensionFactories: [(pi) => pi.on("input", handler)] });
+			stop(first);
+			const finishClose = beginClose(first);
+			handler.mockClear();
+			const before = { entries: first.sessionManager.getEntries().length, events: first.events.length };
+
+			await expect(first.session.prompt(text, { liftUserStop: true })).rejects.toThrow(
+				"Cannot resume: the session is closing.",
+			);
+
+			expect(handler).not.toHaveBeenCalled();
+			expect({ entries: first.sessionManager.getEntries().length, events: first.events.length }).toEqual(before);
+			await finishClose();
+		},
+	);
+
+	it("peterkc/prime-agent#916 saves automatic input that arrives while a stopped session closes", async () => {
+		const first = await create();
+		stop(first);
+		const finishClose = beginClose(first);
+		await first.session.prompt("automatic input", { source: "extension" });
+		await finishClose();
+
+		const second = await reopen(first);
+		expect(second.session.isUserStopped).toBe(true);
+		await resume(second);
+		expect(times(second, "automatic input")).toBe(1);
+	});
 
 	it("moves an item to the follow-up lane ahead of an owed goal continuation", async () => {
 		// A goal continues only in a session that has the ipython tool.

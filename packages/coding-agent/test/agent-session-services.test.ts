@@ -1,13 +1,21 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerFauxProvider, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	registerFauxProvider,
+	type ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
 import { AGENT_MESSAGE_SKILL_NAME, type AgentSessionMessageController } from "../src/core/agent-messages.js";
 import { AGENT_OBSERVE_SKILL_NAME, type AgentObserveController } from "../src/core/agent-observe.js";
+import type { AgentSession } from "../src/core/agent-session.js";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import type { ExtensionFactory } from "../src/core/extensions/types.js";
 import { McpConnectionStore } from "../src/core/mcp/connection-store.js";
 import { McpManager } from "../src/core/mcp/mcp-manager.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
@@ -16,6 +24,7 @@ import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { createHarness } from "./suite/harness.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 describe("createAgentSessionFromServices", () => {
 	const cleanupPaths: string[] = [];
@@ -772,5 +781,475 @@ describe("createAgentSessionFromServices", () => {
 		} finally {
 			withMessageController.dispose();
 		}
+	});
+
+	const createExtensionSession = async (extension: ExtensionFactory) => {
+		const root = mkdtempSync(join(tmpdir(), "context-order-"));
+		cleanupPaths.push(root);
+		const faux = registerFauxProvider();
+		unregisters.push(() => faux.unregister());
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
+		const services = await createAgentSessionServices({
+			cwd: root,
+			agentDir: root,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			telemetryDisabled: true,
+			settingsManager: SettingsManager.inMemory({ enableBuiltinExtensions: false }),
+			resourceLoaderOptions: { ...noResources, extensionFactories: [extension] },
+		});
+		const { session } = await createAgentSessionFromServices({
+			services,
+			sessionManager: SessionManager.inMemory(root),
+			model: faux.getModel(),
+			prewarmIpythonKernel: false,
+		});
+		await session.bindExtensions({});
+		return { faux, session };
+	};
+
+	describe("#916 a closed session stops its run", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const openHarness = async (...options: Parameters<typeof createHarness>) => {
+			const harness = await createHarness(...options);
+			unregisters.push(() => harness.cleanup());
+			return harness;
+		};
+
+		const close = {
+			"dispose()": async (session: AgentSession, _duringSave: () => Promise<void>) => session.dispose(),
+			"disposeAsync() while it saves the Python state": async (
+				session: AgentSession,
+				duringSave: () => Promise<void>,
+			) => {
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: duringSave } });
+				await session.disposeAsync();
+			},
+		};
+
+		it.each(Object.entries(close))("stops a run that waits in a tool: %s", async (_name, closeSession) => {
+			const reached = createDeferred<void>();
+			const release = createDeferred<void>();
+			let tools = 0;
+			let toolSignal: AbortSignal | undefined;
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.registerTool({
+					name: "echo",
+					label: "Echo",
+					description: "Echo",
+					parameters: Type.Object({}),
+					execute: async (_id, _params, signal) => {
+						tools++;
+						toolSignal = signal;
+						reached.resolve();
+						await release.promise;
+						return { content: [{ type: "text", text: "echo" }], details: {} };
+					},
+				});
+			});
+			const useTool = () => fauxAssistantMessage(fauxToolCall("echo", {}), { stopReason: "toolUse" });
+			faux.setResponses([useTool(), useTool(), fauxAssistantMessage("done")]);
+			const finishRun = async () => {
+				release.resolve();
+				await session.agent.waitForIdle();
+			};
+			const run = session.prompt("old").catch(() => {});
+			await reached.promise;
+			await closeSession(session, finishRun);
+			await finishRun();
+			await run;
+			expect({ requests: faux.state.callCount, tools, aborted: toolSignal?.aborted }).toEqual({
+				requests: 1,
+				tools: 1,
+				aborted: true,
+			});
+		});
+
+		it.each(Object.entries(close))("drops a retry that waits: %s", async (_name, closeSession) => {
+			const { faux, session } = await createExtensionSession(() => {});
+			session.settingsManager.applyOverrides({ retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000 } });
+			faux.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 overloaded_error" }),
+				fauxAssistantMessage("late"),
+			]);
+			const waiting = createDeferred<number>();
+			session.subscribe((event) => {
+				if (event.type === "auto_retry_start") waiting.resolve(event.delayMs);
+			});
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const run = session.prompt("old").catch(() => {});
+			const delayMs = await waiting.promise;
+			const passDelay = async () => {
+				await vi.advanceTimersByTimeAsync(delayMs + 1);
+				await session.agent.waitForIdle();
+			};
+			await closeSession(session, passDelay);
+			await passDelay();
+			await run;
+			expect(faux.state.callCount).toBe(1);
+		});
+
+		it.each(["before", "after"])(
+			"sends no continuation that waits for the refinement of the close, checked %s the run is stopped",
+			async (when) => {
+				const { session, setResponses, faux } = await openHarness();
+				setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("late")]);
+				await session.prompt("first");
+				const requests = faux.state.callCount;
+				const refined = createDeferred<void>();
+				const drained = createDeferred<void>();
+				const saved = createDeferred<void>();
+				const internals = session as unknown as {
+					_refineInFlight?: Promise<void>;
+					_schedulePostCompactionContinue(): void;
+					_drainPendingRefinementForDisposal(): Promise<void>;
+				};
+				internals._refineInFlight = refined.promise.then(() => {
+					internals._refineInFlight = undefined;
+				});
+				session.agent.state.messages = session.agent.state.messages.slice(0, 1);
+				internals._schedulePostCompactionContinue();
+				const settle = () => new Promise((resolve) => setImmediate(resolve));
+				// The close may start another refinement after the one in progress, or stop the run at once.
+				const drain = internals._drainPendingRefinementForDisposal.bind(session);
+				internals._drainPendingRefinementForDisposal = async () => {
+					if (when === "before") {
+						await drain();
+						await drained.promise;
+					}
+				};
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: () => saved.promise } });
+				const closing = session.disposeAsync();
+				await settle();
+				refined.resolve();
+				await settle();
+				expect(session.isSessionActive).toBe(false);
+				drained.resolve();
+				await settle();
+				saved.resolve();
+				await closing;
+				expect(faux.state.callCount).toBe(requests);
+			},
+		);
+
+		it.each(["before the end of the run is reported", "when the end of the run is reported"])(
+			"starts no retry when the close begins %s",
+			async (moment) => {
+				let closing: Promise<void> | undefined;
+				const { session, setResponses, faux, eventsOfType } = await openHarness({
+					settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 } },
+					extensionFactories: [
+						(pi) => {
+							pi.on("agent_end", () => {
+								if (moment.startsWith("before")) closing = session.disposeAsync();
+							});
+						},
+					],
+				});
+				// Keeps the close from stopping the run, so that only the retry decision counts.
+				const refined = createDeferred<void>();
+				Object.assign(session, { _drainPendingRefinementForDisposal: () => refined.promise });
+				setResponses([
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 overloaded_error" }),
+					fauxAssistantMessage("late"),
+				]);
+				session.subscribe((event) => {
+					if (event.type === "agent_end") closing ??= session.disposeAsync();
+				});
+				await session.prompt("work").catch(() => {});
+				expect(eventsOfType("agent_end")[0]?.outcome).toBe(moment.startsWith("before") ? "cancelled" : "retrying");
+				expect(eventsOfType("auto_retry_start")).toEqual([]);
+				expect(eventsOfType("auto_retry_end")).toMatchObject(
+					moment.startsWith("before") ? [] : [{ success: false, cancelled: true }],
+				);
+				refined.resolve();
+				await closing;
+				expect(faux.state.callCount).toBe(1);
+			},
+		);
+
+		it.each(["dispose", "disposeAsync"] as const)(
+			"still aborts the run and closes with %s when the end of a backup-model retry cannot be saved",
+			async (method) => {
+				const harness = await openHarness({
+					models: [{ id: "faux-1" }, { id: "faux-backup" }],
+					settings: {
+						providerBackupModel: "faux/faux-backup",
+						retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
+					},
+				});
+				const { session } = harness;
+				const reached = createDeferred<AbortSignal | undefined>();
+				const release = createDeferred<void>();
+				harness.setResponses([
+					{
+						...fauxAssistantMessage("", {
+							stopReason: "error",
+							errorMessage: "429 You have hit your ChatGPT usage limit",
+						}),
+						diagnostics: [
+							{ type: "provider_stream_failure", timestamp: 0, details: { kind: "rate_limit", status: 429 } },
+						],
+					},
+					async (_context, options) => {
+						reached.resolve(options?.signal);
+						await release.promise;
+						return fauxAssistantMessage("late");
+					},
+				]);
+				const run = session.prompt("old").catch(() => {});
+				const signal = await reached.promise;
+				expect(session.model?.id).toBe("faux-backup");
+				vi.spyOn(session.sessionManager, "appendModelChange").mockImplementation(() => {
+					throw new Error("disk full");
+				});
+				const saved = vi.fn(async () => {});
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: saved } });
+				const cleared = vi.spyOn(session.agent, "clearAllQueues");
+				const ended: Array<{ success: boolean }> = [];
+				session.subscribe((event) => {
+					if (event.type !== "auto_retry_end") return;
+					ended.push(event);
+					// A listener may close the session again.
+					if (ended.length === 1) session.dispose();
+				});
+				await session[method]();
+				release.resolve();
+				await run;
+				expect(signal?.aborted).toBe(true);
+				expect(ended.map(({ success }) => success)).toEqual([false]);
+				expect(cleared).toHaveBeenCalled();
+				if (method === "disposeAsync") expect(saved).toHaveBeenCalledTimes(1);
+			},
+		);
+
+		it.each([
+			["dispose", "followUp"],
+			["dispose", "prompt"],
+			["disposeAsync", "followUp"],
+			["disposeAsync", "prompt"],
+		] as const)(
+			"sends no request when a queue listener calls %s before the run of a %s starts",
+			async (method, input) => {
+				const { faux, session } = await createExtensionSession(() => {});
+				faux.setResponses([fauxAssistantMessage("late")]);
+				let closing: void | Promise<void> | undefined;
+				const closed = createDeferred<void>();
+				const internals = session as unknown as {
+					_refineInFlight?: Promise<void>;
+					_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
+				};
+				const refined = createDeferred<void>();
+				const update = () => {
+					const actions = internals._actionStore.unfinishedActions();
+					if (closing || !actions.some(({ lifecycle }) => lifecycle.state === "committing")) return;
+					// A refinement in progress delays the abort of disposeAsync().
+					internals._refineInFlight = refined.promise.then(() => {
+						internals._refineInFlight = undefined;
+					});
+					closing = session[method]() ?? Promise.resolve();
+					closed.resolve();
+				};
+				session.subscribeSessionInputCheckpoint(update);
+				const sent =
+					input === "prompt"
+						? session.prompt("direct")
+						: session.followUp("queued", undefined, { resumeIfIdle: true });
+				const settled = sent.then(
+					() => undefined,
+					() => undefined,
+				);
+				await closed.promise;
+				const idle = session.waitForIdle();
+				await new Promise((resolve) => setImmediate(resolve));
+				refined.resolve();
+				await closing;
+				await settled;
+				await idle;
+				expect(session.unfinishedActionCount).toBe(0);
+				expect(faux.state.callCount).toBe(0);
+			},
+		);
+
+		it.each(["_refinePlanInFlight", "_autoRefineOperations"] as const)(
+			"holds queued input while closing waits for %s",
+			async (field) => {
+				const { faux, session } = await createExtensionSession(() => {});
+				faux.setResponses([fauxAssistantMessage("late")]);
+				const internals = session as unknown as {
+					_refinePlanInFlight?: Promise<void>;
+					_autoRefineOperations: Set<Promise<void>>;
+					_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
+				};
+				const refined = createDeferred<void>();
+				if (field === "_autoRefineOperations") internals._autoRefineOperations.add(refined.promise);
+				else {
+					internals._refinePlanInFlight = refined.promise.then(() => {
+						internals._refinePlanInFlight = undefined;
+					});
+				}
+				let attempts = 0;
+				session.subscribe((event) => {
+					if (event.type !== "session_action_update") return;
+					const actions = internals._actionStore.unfinishedActions();
+					if (!actions.some(({ lifecycle }) => lifecycle.state === "committing")) return;
+					// Endless attempts would block the timers, and with them the time limit of this test.
+					if (++attempts === 100) session.dispose();
+				});
+				const closing = session.disposeAsync();
+				await session.followUp("queued", undefined, { resumeIfIdle: true });
+				const idle = session.waitForIdle();
+				await new Promise((resolve) => setImmediate(resolve));
+				expect(attempts).toBe(0);
+				expect(session.unfinishedActionCount).toBe(1);
+				refined.resolve();
+				await closing;
+				await idle;
+				expect(session.unfinishedActionCount).toBe(0);
+				expect(faux.state.callCount).toBe(0);
+			},
+		);
+
+		it.each(["a compaction", "a branch summary"])("stops %s and saves no summary", async (kind) => {
+			const harness = await openHarness({
+				settings: { compaction: { enabled: false, reserveTokens: 1000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+			await session.prompt("first");
+			await session.prompt("second");
+			const reached = createDeferred<AbortSignal | undefined>();
+			const release = createDeferred<void>();
+			harness.setResponses([
+				async (_context, options) => {
+					reached.resolve(options?.signal);
+					await release.promise;
+					return fauxAssistantMessage("summary");
+				},
+			]);
+			const first = harness.sessionManager.getEntries().find((entry) => entry.type === "message")!;
+			const work = (
+				kind === "a compaction" ? session.compact() : session.navigateTree(first.id, { summarize: true })
+			).catch(() => undefined);
+			const signal = await reached.promise;
+			session.dispose();
+			release.resolve();
+			await work;
+			expect(signal?.aborted).toBe(true);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain(
+				kind === "a compaction" ? "compaction" : "branch_summary",
+			);
+		});
+
+		it("keeps the final answer when the session closes during the compaction after it", async () => {
+			const harness = await openHarness({
+				models: [{ id: "faux-1", contextWindow: 10_000 }],
+				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage(`done ${"x".repeat(9_000)}`), fauxAssistantMessage("summary")]);
+			let closing: Promise<void> | undefined;
+			session.subscribe((event) => {
+				if (event.type === "compaction_start") closing = session.disposeAsync();
+			});
+			await session.prompt("work");
+			await closing;
+			expect(closing).toBeDefined();
+			expect(session.messages.filter((message) => message.role === "assistant")).toMatchObject([
+				{ stopReason: "stop" },
+			]);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
+		});
+
+		it.each(["requested", "threshold"])(
+			"starts no %s compaction when disposeAsync() is called at the end of the run, and still refines",
+			async (reason) => {
+				const harness = await openHarness({
+					models: [{ id: "faux-1", contextWindow: reason === "threshold" ? 10_000 : 100_000 }],
+					settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+				});
+				const { session } = harness;
+				// The close runs a requested refinement itself; a finished run would call refine().
+				const refine = vi.spyOn(session, "refine").mockResolvedValue({} as never);
+				const refineAtClose = vi.fn(async () => {});
+				Object.assign(session, { _runSerializedRefine: refineAtClose });
+				let requests = 0;
+				const answer = (text: string, act?: () => void) => () => {
+					requests++;
+					act?.();
+					return fauxAssistantMessage(`${text} ${"x".repeat(9_000)}`);
+				};
+				if (reason === "requested") {
+					harness.setResponses([fauxAssistantMessage("x".repeat(9_000))]);
+					await session.prompt("earlier work");
+				}
+				harness.setResponses([
+					answer("done", () => {
+						expect(session.handleRefineHostRequest("refine.run").scheduled).toBe(true);
+						if (reason === "requested") {
+							expect(session.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+						}
+					}),
+					answer("summary"),
+				]);
+				let closing: Promise<void> | undefined;
+				session.subscribe((event) => {
+					if (event.type === "agent_end") closing ??= session.disposeAsync();
+				});
+				await session.prompt("work");
+				await closing;
+				expect(closing).toBeDefined();
+				const refinements = refine.mock.calls.length + refineAtClose.mock.calls.length;
+				expect({ requests, refinements }).toEqual({ requests: 1, refinements: 1 });
+				expect(harness.eventsOfType("compaction_start")).toEqual([]);
+				expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			},
+		);
+
+		it("completes the prompt when dispose() follows a final answer over the compaction threshold", async () => {
+			const harness = await openHarness({
+				models: [{ id: "faux-1", contextWindow: 10_000 }],
+				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage(`done ${"x".repeat(9_000)}`), fauxAssistantMessage("summary")]);
+			session.subscribe((event) => {
+				if (event.type === "agent_end") session.dispose();
+			});
+			await session.prompt("work");
+			const messages = harness.sessionManager.getEntries().filter((entry) => entry.type === "message");
+			expect(messages.map(({ message }) => message.role)).toEqual(["user", "assistant"]);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
+		});
+
+		it.each(["message_end", "turn_end", "agent_end"] as const)(
+			"keeps a finished answer when the session closes at its final %s",
+			async (event) => {
+				let closing: Promise<void> | undefined;
+				const { faux, session } = await createExtensionSession((pi) => {
+					const closeNow = () => {
+						closing = session.disposeAsync();
+					};
+					if (event === "message_end")
+						pi.on(event, ({ message }) => (message.role === "assistant" ? closeNow() : undefined));
+					else if (event === "turn_end") pi.on(event, closeNow);
+					else pi.on(event, closeNow);
+				});
+				faux.setResponses([fauxAssistantMessage("answer")]);
+				await session.prompt("question").catch(() => {});
+				await closing;
+				const saved = session.sessionManager
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+					);
+				expect(closing).toBeDefined();
+				expect(saved).toMatchObject([{ stopReason: "stop", content: [{ type: "text", text: "answer" }] }]);
+			},
+		);
 	});
 });

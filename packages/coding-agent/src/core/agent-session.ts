@@ -513,7 +513,7 @@ type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "ac
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
 
-/** "cancelled": stopped after it was saved. "stopped": no progress. */
+/** "cancelled": stopped after it was saved. "stopped": no progress, or the session closes. */
 type AutoCompactionResult = "retry" | "no-retry" | "cancelled" | "stopped";
 
 const MAX_NO_PROGRESS_COMPACTION_EPOCHS = 3;
@@ -5461,13 +5461,18 @@ export class AgentSession {
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
 		const canRetry = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
-		// After any stop, also one that arrives while the ended run waits here, no retry, compaction or continuation starts.
+		// After any stop or close, also one that arrives while the ended run waits here, no retry, compaction or
+		// continuation starts.
 		// abortRetry() alone stops only a run that would be retried.
 		const isStopped = () =>
 			aborted ||
+			this._disposing ||
+			this._disposed ||
 			abortEpoch !== this._sessionInputAbortEpoch ||
 			(canRetry && retryAbortCount !== this._retryAbortCount);
-		const stopped = isStopped();
+		// A close starts no retry, also while it still waits for a refinement. A requested refinement survives it.
+		const retryStopped = () => isStopped() || (canRetry && this.isClosing);
+		const stopped = retryStopped();
 		// A finished answer stays finished. A failed or interrupted run was cancelled.
 		const unfinished = endedRun?.msg.stopReason === "error" || endedRun?.msg.stopReason === "toolUse";
 		const cancelled = aborted || (stopped && unfinished);
@@ -5534,11 +5539,9 @@ export class AgentSession {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
-						attempt: this._retryAttempt,
+						attempt: this._clearRetryAttempt(),
 						...(restoredModel ? { restoredModel } : {}),
 					});
-					this._retryAttempt = 0;
-					this._providerWait = undefined;
 					this._retryAuthFailureSources = [];
 				}
 				if (assistantMsg.stopReason === "aborted") {
@@ -5566,20 +5569,20 @@ export class AgentSession {
 				if (retryConcreteAuthFailure) {
 					this._captureRetryAuthFailureSource(msg);
 				}
+				// The close cancelled this run; the failure must not pause the goal.
+				if (canRetry && this.isClosing) this._goalAbortInProgress = this._goalState.status === "active";
 				let didRetry: boolean;
 				try {
 					didRetry = await this._handleRetryableError(msg, {
 						startsRetries,
-						stopped: isStopped(),
+						stopped: retryStopped(),
 						markAuthStaleOnFailure: retryConcreteAuthFailure,
 						authSourceTokens: retryConcreteAuthFailure ? this._retryAuthFailureSources : undefined,
 					});
 				} catch (error) {
 					// agent_end announced a retry, so clients wait for its end.
 					if (this._retryPromise) {
-						const attempt = this._retryAttempt;
-						this._retryAttempt = 0;
-						this._providerWait = undefined;
+						const attempt = this._clearRetryAttempt();
 						this._retryAuthFailureSources = [];
 						let restoredModel: string | undefined;
 						try {
@@ -5616,7 +5619,7 @@ export class AgentSession {
 						msg.stopReason === "error" ? (msg.errorMessage ?? "Assistant response failed") : undefined,
 					);
 				}
-				this._finishActiveRetryWithFailure(msg);
+				this._finishActiveRetryWithFailure(msg, canRetry && this.isClosing);
 				this._resolveRetry();
 			}
 			if (compaction !== "retry") {
@@ -5833,6 +5836,8 @@ export class AgentSession {
 			}
 			this._disposing = true;
 			this._sessionActionCommitDisposeAbortController.abort();
+			// Closing the children and saving the Python state takes time; no run may go on meanwhile.
+			this._stopRunForDisposal();
 			await this._disposeAsyncOnce(kernelSnapshot);
 		})();
 		return this._disposeAsyncPromise;
@@ -5970,6 +5975,20 @@ export class AgentSession {
 		}
 	}
 
+	/** A closed session must not send further requests or run further tools. */
+	private _stopRunForDisposal(): void {
+		// A provider can report the abort as an error; that must not end the goal.
+		this._goalAbortInProgress = this._goalState.status === "active";
+		this.agent.abort();
+		this.abortCompaction();
+		this.abortBranchSummary();
+		try {
+			this.abortRetry();
+		} catch (error) {
+			console.warn(`Warning: Could not finish the retry of a closed session: ${this._asError(error).message}`);
+		}
+	}
+
 	private async _disposeAsyncOnce(kernelSnapshot: boolean): Promise<void> {
 		// Flush kernels/traces for both still-running and retained children; the sync
 		// dispose() below only tears them down synchronously.
@@ -6085,6 +6104,7 @@ export class AgentSession {
 				if (outcome.completion) this._settleAgentMessage(agentMessageId, "completion", completionError);
 			}
 			this._cancelSessionActions(() => true, deliveryError);
+			this._stopRunForDisposal();
 			this.agent.clearAllQueues();
 			this._extensionRunner.invalidate(
 				"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
@@ -7411,7 +7431,7 @@ export class AgentSession {
 					throw new Error("Session input was invalidated before admission");
 				}
 				// A refused lift stops here, before any part of the prompt runs.
-				if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+				if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options?.liftUserStop);
 				options?.admissionCommitted?.();
 				if (this._bootstrapGoalNoticePending) {
 					this._appendDurableSessionCommandMessage(
@@ -7437,7 +7457,7 @@ export class AgentSession {
 					this._extensionRunner.getCommand(commandName)
 				) {
 					// The callbacks above can take a pause.
-					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options.liftUserStop);
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
@@ -7463,7 +7483,7 @@ export class AgentSession {
 				) {
 					throw new Error("Session input was invalidated before admission");
 				}
-				if (commitFence || liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
+				if (commitFence || liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop, options?.liftUserStop);
 				if (normalized.kind === "extensionCommand") {
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 					commitFence?.release();
@@ -8229,7 +8249,7 @@ export class AgentSession {
 			);
 	}
 
-	private _assertSessionActionAdmissionAvailable(resumeSuspendedInput: boolean): void {
+	private _assertSessionActionAdmissionAvailable(resumeSuspendedInput: boolean, liftUserStop?: boolean): void {
 		if (this._disposed || this._disposing) {
 			throw new Error("Cannot admit a session action because the session is disposing or disposed.");
 		}
@@ -8240,6 +8260,19 @@ export class AgentSession {
 		}
 		if (this._sessionInputPumpSuspended && (!resumeSuspendedInput || this._sessionInputSuspendedForUpdateRestart)) {
 			throw new Error("Cannot admit a session action while queued session input is suspended.");
+		}
+		if (resumeSuspendedInput) this._assertNoLiftWhileClosing(liftUserStop);
+	}
+
+	/** A closing session cannot be resumed. Input that waits for the user is still saved for the next open. */
+	private _assertNoLiftWhileClosing(liftUserStop?: boolean): void {
+		if (
+			this.isClosing &&
+			this._sessionInputSuspendedForUserStop &&
+			!this._sessionInputSuspendedForUpdateRestart &&
+			!this._holdsForUserStop(liftUserStop)
+		) {
+			throw new Error("Cannot resume: the session is closing.");
 		}
 	}
 
@@ -8308,6 +8341,10 @@ export class AgentSession {
 			}
 			return { accepted: false, disposition: "queued" };
 		}
+		const resumesInput =
+			options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate");
+		if (!options.restore && options.wake !== false && resumesInput)
+			this._assertNoLiftWhileClosing(options.liftUserStop);
 		const canStartImmediately =
 			options.immediatelyEligible === true &&
 			(this._actionStore.unfinishedActions().length === 0 || options.front === true);
@@ -8351,11 +8388,7 @@ export class AgentSession {
 				action.wake === "immediate")
 		) {
 			try {
-				this._commitSessionInputAdmission(
-					options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate"),
-					userStopEpoch,
-					options.liftUserStop,
-				);
+				this._commitSessionInputAdmission(resumesInput, userStopEpoch, options.liftUserStop);
 			} catch (error) {
 				// The caller gets the refusal, so the input must not run after a later resume.
 				this._cancelSessionActions((candidate) => candidate === action, this._asError(error));
@@ -8604,6 +8637,8 @@ export class AgentSession {
 								this._actionStore.rollback(action);
 							}
 						}
+						// dispose() already cancelled what was queued, and nothing else would settle these.
+						if (this._disposed) this._cancelSessionActions(() => true, terminalError);
 						if (undelivered.length > 0) this._emitQueueUpdate();
 						blocked = epoch !== this._sessionInputPumpEpoch || this._isBusyForSessionInput("pump");
 						if (blocked) return;
@@ -8734,8 +8769,7 @@ export class AgentSession {
 		if (point === "pump") {
 			return (
 				externalBusy ||
-				this._disposed ||
-				this._disposing ||
+				this.isClosing ||
 				this._sessionInputPumpSuspended ||
 				this._queuedWorkPauses.size > 0 ||
 				this._branchSummaryOperation !== undefined
@@ -8929,6 +8963,8 @@ export class AgentSession {
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();
 					this._emitQueueUpdate();
+					// A listener of these updates can close the session.
+					if (this.isClosing) throw new DeferredSessionInputError("Session closed before session input handoff");
 					// Re-evaluate image routing for the exact message set being sent:
 					// before_agent_start injections land after the earlier per-turn
 					// decision and may carry images the session model cannot serve.
@@ -9477,6 +9513,11 @@ export class AgentSession {
 		return this._sessionInputPumpSuspended;
 	}
 
+	/** True from the start of a close, also while it still waits for a refinement. */
+	get isClosing(): boolean {
+		return this._disposed || this._disposeAsyncPromise !== undefined;
+	}
+
 	get isUserStopped(): boolean {
 		return this._sessionInputSuspendedForUserStop;
 	}
@@ -9887,6 +9928,8 @@ export class AgentSession {
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
+			// A closing session delivers nothing more, so its waiting input has to stay in the stop record.
+			if (this.isClosing) throw new Error("Cannot resume: the session is closing.");
 			const liftedAt = Date.now();
 			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), liftedAt);
 			// Input left on disk would be delivered again at the next open, so nothing runs while it cannot be removed.
@@ -9924,7 +9967,7 @@ export class AgentSession {
 		const resumeUserStop = requireQueuedWork && this._sessionInputSuspendedForUserStop;
 		const noWork = { ok: false, reason: "No queued work to resume" } as const;
 		if (resumeUserStop) {
-			if (this._disposed || this._disposing)
+			if (this.isClosing)
 				return { ok: false, reason: "Cannot resume queued work because the session is disposing or disposed." };
 			if (this._sessionInputAdmissionPauses.size > 0)
 				return { ok: false, reason: "Cannot resume queued work while session input admission is paused." };
@@ -10371,10 +10414,7 @@ export class AgentSession {
 				primaryDeliveryRecord(action).message.role === "user",
 		);
 		const canResume =
-			!this._disposed &&
-			!this._disposing &&
-			this._sessionInputAdmissionPauses.size === 0 &&
-			this._queuedWorkPauses.size === 0;
+			!this.isClosing && this._sessionInputAdmissionPauses.size === 0 && this._queuedWorkPauses.size === 0;
 		if (queuedSteering.length === 0 || !canResume) {
 			this.requestAbort({ userStop: true });
 			return false;
@@ -11371,9 +11411,10 @@ export class AgentSession {
 		void this._runScheduledPostCompactionContinue(settlement)
 			.catch(() => undefined)
 			.finally(() => {
-				if (this._postCompactionContinuationSettlement === settlement) {
-					this._settlePostCompactionContinue();
-				}
+				if (this._postCompactionContinuationSettlement !== settlement) return;
+				// A close can end the wait before the continuation starts, which leaves it scheduled.
+				if (this.isClosing) this._cancelPostCompactionContinue();
+				else this._settlePostCompactionContinue();
 			});
 	}
 
@@ -11415,6 +11456,8 @@ export class AgentSession {
 			try {
 				await this.agent.waitForIdle();
 				if (
+					// A refinement of the close can release this wait before the close stops the run.
+					this.isClosing ||
 					!this._postCompactionContinuationScheduled ||
 					this._postCompactionContinuationSettlement !== settlement
 				) {
@@ -12609,6 +12652,11 @@ export class AgentSession {
 		// (overflow recovery can fire first and take the request with it).
 		const pending = this._pendingRequestedCompaction;
 		this._pendingRequestedCompaction = undefined;
+		// A closing session starts no compaction. A refinement that is due still runs.
+		if (this.isClosing) {
+			this._dropThresholdContinuation();
+			return "stopped";
+		}
 		const customInstructions = pending?.customInstructions;
 		const shouldContinueAfterCompaction =
 			(reason === "threshold" || reason === "requested") && this._continueAfterThresholdCompaction;
@@ -16247,20 +16295,31 @@ export class AgentSession {
 		return false;
 	}
 
-	private _finishActiveRetryWithFailure(message: AssistantMessage): void {
+	/** Call before the end of a retry is reported: a listener that closes the session would report it again. */
+	private _clearRetryAttempt(): number {
+		const attempt = this._retryAttempt;
+		this._retryAttempt = 0;
+		this._providerWait = undefined;
+		return attempt;
+	}
+
+	/** `cancelled`: a close stopped the next attempt, so the failure is not the end of the retry. */
+	private _finishActiveRetryWithFailure(message: AssistantMessage, cancelled: boolean): void {
 		if (this._retryAttempt === 0) {
 			return;
 		}
 		this._markProviderAuthStaleForRetryFailure(message);
+		if (cancelled) {
+			this.abortRetry();
+			return;
+		}
 		this._restorePrimaryModelAfterBackup();
 		this._emit({
 			type: "auto_retry_end",
 			success: false,
-			attempt: this._retryAttempt,
+			attempt: this._clearRetryAttempt(),
 			finalError: message.errorMessage,
 		});
-		this._retryAttempt = 0;
-		this._providerWait = undefined;
 		this._retryAuthFailureSources = [];
 	}
 
@@ -16335,11 +16394,10 @@ export class AgentSession {
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
-				attempt: this._retryAttempt - 1,
+				attempt: this._clearRetryAttempt() - 1,
 				finalError: message.errorMessage,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry(); // Resolve so waitForRetry() completes
 			return false;
@@ -16357,11 +16415,10 @@ export class AgentSession {
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
-				attempt: this._retryAttempt - 1,
+				attempt: this._clearRetryAttempt() - 1,
 				finalError: `Provider requested a ${Math.ceil(delay.retryAfterMs / 1000)}s wait before retrying (above retry.provider.maxRetryDelayMs=${maxRetryDelayMs}ms): ${message.errorMessage || "unknown error"}`,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
@@ -16423,11 +16480,9 @@ export class AgentSession {
 		try {
 			await sleep(delayMs, this._retryAbortController.signal);
 		} catch {
-			const attempt = this._retryAttempt;
 			this._markProviderAuthStaleForRetryFailure(message, options);
-			this._retryAttempt = 0;
+			const attempt = this._clearRetryAttempt();
 			this._retryAbortController = undefined;
-			this._providerWait = undefined;
 			const restoredModel = this._restorePrimaryModelAfterBackup();
 			this._emit({
 				type: "auto_retry_end",
@@ -16456,9 +16511,7 @@ export class AgentSession {
 				if (this._retryGeneration !== retryGeneration || !this.isRetrying) return;
 				this._markProviderAuthStaleForRetryFailure(message, options);
 				const restoredModel = this._restorePrimaryModelAfterBackup();
-				const attempt = this._retryAttempt;
-				this._retryAttempt = 0;
-				this._providerWait = undefined;
+				const attempt = this._clearRetryAttempt();
 				this._retryAuthFailureSources = [];
 				const finalError = error instanceof Error ? error.message : String(error);
 				this._emit({
@@ -16600,6 +16653,7 @@ export class AgentSession {
 			if (this._retryGeneration !== retryGeneration) return false;
 			this._markProviderAuthStaleForRetryFailure(message, options);
 			const restoredModel = this._restorePrimaryModelAfterBackup();
+			this._clearRetryAttempt();
 			this._emit({
 				type: "auto_retry_end",
 				success: false,
@@ -16607,8 +16661,6 @@ export class AgentSession {
 				finalError: `${decision.message}: ${message.errorMessage || "unknown error"}`,
 				...(restoredModel ? { restoredModel } : {}),
 			});
-			this._retryAttempt = 0;
-			this._providerWait = undefined;
 			this._retryAuthFailureSources = [];
 			this._resolveRetry();
 			return false;
@@ -16707,9 +16759,8 @@ export class AgentSession {
 		finalError: string,
 	): void {
 		this._markProviderAuthStaleForRetryFailure(message, options);
+		this._clearRetryAttempt();
 		this._emit({ type: "auto_retry_end", success: false, attempt: parkedAttempt, finalError });
-		this._retryAttempt = 0;
-		this._providerWait = undefined;
 		this._retryAuthFailureSources = [];
 		this._resolveRetry();
 	}
@@ -17136,23 +17187,30 @@ export class AgentSession {
 			this._retryAbortController.abort();
 			return;
 		}
-		if (this._retryAttempt > 0) {
-			this._autoCompactionAbortController?.abort();
-			this._cancelPostCompactionContinue();
-			const restoredModel = this._restorePrimaryModelAfterBackup();
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: "Retry cancelled",
-				cancelled: true,
-				...(restoredModel ? { restoredModel } : {}),
-			});
-			this._retryAttempt = 0;
-			this._providerWait = undefined;
+		const attempt = this._retryAttempt;
+		let restoredModel: string | undefined;
+		try {
+			if (attempt > 0) {
+				this._autoCompactionAbortController?.abort();
+				this._cancelPostCompactionContinue();
+				// Returning from a backup model writes to the session file.
+				restoredModel = this._restorePrimaryModelAfterBackup();
+			}
+		} finally {
+			if (attempt > 0) {
+				this._clearRetryAttempt();
+				this._emit({
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError: "Retry cancelled",
+					cancelled: true,
+					...(restoredModel ? { restoredModel } : {}),
+				});
+			}
+			this._retryAuthFailureSources = [];
+			this._resolveRetry();
 		}
-		this._retryAuthFailureSources = [];
-		this._resolveRetry();
 	}
 
 	private async waitForRetry(): Promise<void> {

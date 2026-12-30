@@ -23,7 +23,14 @@ import { basename, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
-import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
+import {
+	type Api,
+	type Context,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type Model,
+	registerFauxProvider,
+} from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses.js";
@@ -44,6 +51,8 @@ import { AgentSession } from "../src/core/agent-session.js";
 import {
 	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
+	createAgentSessionFromServices,
+	createAgentSessionServices,
 	rlmSubagentRuntimeSpec,
 } from "../src/core/agent-session-runtime.js";
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
@@ -60,6 +69,7 @@ import {
 	createRlmChildTerminalNoticeMessage,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../src/core/messages.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
@@ -4175,7 +4185,7 @@ describe("pi-hpdal worker restart readiness", () => {
 			try {
 				const sessionId = condition === "open" ? session.sessionId : "stored-later";
 				await worker.cronStore.create({
-					activeSessionId: state.activeSessionId,
+					activeSessionId: condition === "open" ? state.activeSessionId : "opened-later",
 					sessionId,
 					sessionFile: join(root, "session.jsonl"),
 					cwd: root,
@@ -11195,6 +11205,8 @@ describe("mesh worker persistence", () => {
 			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
 			closeSession(state: ActiveSessionState, reason: "shutdown" | "killed"): Promise<void>;
 			getOrCreateCronJobSession(job: AgentCronJob, persisted: boolean): Promise<ActiveSessionState | undefined>;
+			rebindCronJobsToState(state: ActiveSessionState): Promise<void>;
+			refreshReplacedSessionState(state: ActiveSessionState): Promise<void>;
 			runCronJob(job: AgentCronJob, scheduledFor: string): Promise<unknown>;
 			sampleRestartReadiness(dueBefore: number): Array<{ dueJobs: unknown[] }>;
 			createRlmHeartbeatForState(
@@ -11222,7 +11234,7 @@ describe("mesh worker persistence", () => {
 				live.setResponses([fauxAssistantMessage("saved history")]);
 				await live.session.prompt("keep this session");
 			}
-			const state = await daemon.addRuntime({
+			const runtime = {
 				session: live.session,
 				metadata: { kind: "top-level", createdAt: 1 },
 				cwd: live.tempDir,
@@ -11230,8 +11242,10 @@ describe("mesh worker persistence", () => {
 				setRebindSession: () => {},
 				setRuntimeEnvScope: () => {},
 				setSubagentRuntimeHost: () => {},
-				dispose: () => live.session.disposeAsync({ kernelSnapshot: false }),
-			} as unknown as AgentSessionRuntime);
+				// Closes the session in the window, also after a replacement.
+				dispose: () => runtime.session.disposeAsync({ kernelSnapshot: false }),
+			};
+			const state = await daemon.addRuntime(runtime as unknown as AgentSessionRuntime);
 			const target = () => ({
 				activeSessionId: state.activeSessionId,
 				sessionId: live.session.sessionId,
@@ -11275,6 +11289,347 @@ describe("mesh worker persistence", () => {
 			};
 			return { ...fixture, daemon, state, target, due, job, turns, delivered, stop, marker, answer, saved, close };
 		}
+
+		it.each(["before the claim", "after the lookup, busy", "after the lookup, idle"])(
+			"peterkc/prime-agent#916 keeps a due job for the next session when its session is replaced %s",
+			async (moment) => {
+				const f = await jobsFixture();
+				const next = await jobsFixture();
+				const planned = createDeferred<void>();
+				const answered = createDeferred<void>();
+				const reached = createDeferred<void>();
+				try {
+					const session = f.live.session as unknown as { _refinePlanInFlight?: Promise<void> };
+					session._refinePlanInFlight = planned.promise.then(() => {
+						session._refinePlanInFlight = undefined;
+					});
+					let running: Promise<void> | undefined;
+					if (moment.endsWith("busy")) {
+						f.live.setResponses([
+							async () => {
+								reached.resolve();
+								await answered.promise;
+								return fauxAssistantMessage("busy answer");
+							},
+						]);
+						running = f.live.session.prompt("busy work");
+						await reached.promise;
+					}
+					await f.due("one time work", 90);
+					let closing: Promise<void> | undefined;
+					const replace = () => {
+						closing = f.live.session.disposeAsync({ kernelSnapshot: false });
+					};
+					if (moment === "before the claim") replace();
+					else {
+						const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+						vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async (...args) => {
+							const state = await lookup(...args);
+							replace();
+							return state;
+						});
+					}
+					const claims = vi.spyOn(f.daemon.cronStore, "recordDispatchResult");
+					expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+					expect(f.job("one time work")).toMatchObject({ status: "active", runCount: 0 });
+					expect(f.daemon.sampleRestartReadiness(Date.now()).flatMap(({ dueJobs }) => dueJobs)).toHaveLength(1);
+					// A job held before its claim is not claimed, so the scheduler does not repeat the check without end.
+					expect(claims).toHaveBeenCalledTimes(moment === "before the claim" ? 0 : 1);
+					claims.mockRestore();
+					answered.resolve();
+					planned.resolve();
+					await running?.catch(() => undefined);
+					await closing;
+					expect(f.delivered("one time work")).toBe(0);
+
+					// What the daemon does once the new session is in place.
+					next.answer();
+					const manager = next.live.sessionManager;
+					f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+					Object.assign(f.state.runtime, { session: next.live.session });
+					const result = f.saved(1);
+					f.daemon.cronScheduler.start();
+					await f.daemon.rebindCronJobsToState(f.state);
+					await result;
+					expect(f.job("one time work")).toMatchObject({ status: "completed", runCount: 1 });
+					await next.live.session.waitForIdle();
+					expect(next.delivered("one time work")).toBe(1);
+				} finally {
+					planned.resolve();
+					answered.resolve();
+					await next.close();
+					await f.close();
+				}
+			},
+		);
+
+		it("peterkc/prime-agent#916 runs a held job after the same session file is opened again", async () => {
+			const f = await jobsFixture();
+			const planned = createDeferred<void>();
+			let again: Awaited<ReturnType<typeof createHarness>> | undefined;
+			try {
+				const session = f.live.session as unknown as { _refinePlanInFlight?: Promise<void> };
+				session._refinePlanInFlight = planned.promise.then(() => {
+					session._refinePlanInFlight = undefined;
+				});
+				f.daemon.cronScheduler.start();
+				await f.daemon.cronScheduler.runDue();
+				const closing = f.live.session.disposeAsync({ kernelSnapshot: false });
+				await f.due("one time work", 90);
+				await f.daemon.cronScheduler.runDue();
+				// Nothing checks a held job again until something wakes the scheduler.
+				expect((f.daemon.cronScheduler as unknown as { timer?: unknown }).timer).toBeUndefined();
+				planned.resolve();
+				await closing;
+
+				again = await createHarness({ persistSession: true, existingSessionFile: f.live.session.sessionFile! });
+				again.setResponses([fauxAssistantMessage("ok")]);
+				expect(again.session.sessionId).toBe(f.live.session.sessionId);
+				Object.assign(f.state.runtime, { session: again.session });
+				const result = f.saved(1);
+				await f.daemon.refreshReplacedSessionState(f.state);
+				await result;
+				expect(f.job("one time work")).toMatchObject({ status: "completed", runCount: 1 });
+				await again.session.waitForIdle();
+				const prompts = again.session.messages.filter((message) => message.role === "user").map(getMessageText);
+				expect(prompts.filter((text) => text.includes("one time work"))).toHaveLength(1);
+			} finally {
+				planned.resolve();
+				await f.close();
+				again?.cleanup();
+			}
+		});
+
+		it("peterkc/prime-agent#916 keeps a job due when its input handler returns after the session was replaced", async () => {
+			const reached = createDeferred<void>();
+			const release = createDeferred<void>();
+			const f = await jobsFixture({
+				extensionFactories: [
+					(pi) => {
+						pi.on("input", async ({ text }) => {
+							if (text.includes("one time work")) {
+								reached.resolve();
+								await release.promise;
+							}
+							return { action: "continue" };
+						});
+					},
+				],
+			});
+			const next = await jobsFixture();
+			try {
+				await f.due("one time work", 90);
+				const running = f.daemon.cronScheduler.runDue();
+				await reached.promise;
+				await f.live.session.disposeAsync({ kernelSnapshot: false });
+				const manager = next.live.sessionManager;
+				f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+				Object.assign(f.state.runtime, { session: next.live.session });
+				await f.daemon.rebindCronJobsToState(f.state);
+				release.resolve();
+				expect(await running).toBe(0);
+				expect(f.job("one time work")).toMatchObject({ status: "active", runCount: 0 });
+				expect(f.delivered("one time work")).toBe(0);
+
+				next.answer();
+				expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+				expect(f.job("one time work")).toMatchObject({ status: "completed", runCount: 1 });
+				await next.live.session.waitForIdle();
+				expect(next.delivered("one time work")).toBe(1);
+			} finally {
+				release.resolve();
+				await next.close();
+				await f.close();
+			}
+		});
+
+		it("peterkc/prime-agent#916 still skips a job when its session closes for good", async () => {
+			const f = await jobsFixture();
+			try {
+				await f.due("one time work", 90);
+				const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+				let closing: Promise<void> | undefined;
+				vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async (...args) => {
+					const state = await lookup(...args);
+					closing = f.daemon.closeSession(f.state, "shutdown");
+					void f.live.session.disposeAsync({ kernelSnapshot: false });
+					expect(f.live.session.isClosing).toBe(true);
+					return state;
+				});
+				expect(await f.daemon.runCronJob(f.job("one time work"), new Date().toISOString())).toBe("skipped");
+				await closing;
+				expect(f.delivered("one time work")).toBe(0);
+			} finally {
+				await f.close();
+			}
+		});
+
+		it.each([
+			["closed for good", "skipped"],
+			["replaced, then closed for good", "held"],
+		] as const)(
+			"peterkc/prime-agent#916 settles a job whose session is %s before its input handler returns as %s",
+			async (end, outcome) => {
+				const reached = createDeferred<void>();
+				const release = createDeferred<void>();
+				const f = await jobsFixture({
+					extensionFactories: [
+						(pi) => {
+							pi.on("input", async ({ text }) => {
+								if (text.includes("one time work")) {
+									reached.resolve();
+									await release.promise;
+								}
+								return { action: "continue" };
+							});
+						},
+					],
+				});
+				const next = await jobsFixture();
+				try {
+					await f.due("one time work", 90);
+					const running = f.daemon.cronScheduler.runDue();
+					await reached.promise;
+					if (end !== "closed for good") {
+						await f.live.session.disposeAsync({ kernelSnapshot: false });
+						const manager = next.live.sessionManager;
+						f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+						Object.assign(f.state.runtime, { session: next.live.session });
+						await f.daemon.rebindCronJobsToState(f.state);
+					}
+					await f.daemon.closeSession(f.state, "shutdown");
+					expect((end === "closed for good" ? f : next).live.session.isClosing).toBe(true);
+					release.resolve();
+					expect(await running).toBe(0);
+					expect(f.job("one time work")).toMatchObject({
+						status: outcome === "held" ? "active" : "completed",
+						runCount: 0,
+					});
+					expect(f.delivered("one time work")).toBe(0);
+				} finally {
+					release.resolve();
+					await next.close();
+					await f.close();
+				}
+			},
+		);
+
+		it("peterkc/prime-agent#916 holds a due job until it has moved to the next session", async () => {
+			const f = await jobsFixture();
+			const next = await jobsFixture();
+			try {
+				await f.due("one time work", 90);
+				await f.live.session.disposeAsync({ kernelSnapshot: false });
+				// The next session is in place, and its extensions are still starting. The job still names the old one.
+				Object.assign(f.state.runtime, { session: next.live.session });
+				const open = vi
+					.spyOn(f.daemon as unknown as { createRuntime(): Promise<ActiveSessionState> }, "createRuntime")
+					.mockRejectedValue(new Error("opened the old session again"));
+				expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+				expect(open).not.toHaveBeenCalled();
+				expect(f.job("one time work")).toMatchObject({ status: "active", runCount: 0 });
+
+				next.answer();
+				const manager = next.live.sessionManager;
+				f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+				await f.daemon.rebindCronJobsToState(f.state);
+				expect(await f.daemon.cronScheduler.runDue()).toBe(1);
+				await next.live.session.waitForIdle();
+				expect(next.delivered("one time work")).toBe(1);
+			} finally {
+				await next.close();
+				await f.close();
+			}
+		});
+
+		it("peterkc/prime-agent#916 runs a due job after a failed replacement once a later one succeeds", async () => {
+			const faux = registerFauxProvider();
+			faux.setResponses([fauxAssistantMessage("saved history"), fauxAssistantMessage("ok")]);
+			let failure: (() => Promise<never>) | undefined;
+			const h = harness(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+				if (failure) await failure();
+				const authStorage = AuthStorage.inMemory();
+				authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
+				const services = await createAgentSessionServices({
+					cwd,
+					agentDir,
+					authStorage,
+					modelRegistry: ModelRegistry.inMemory(authStorage),
+					telemetryDisabled: true,
+					settingsManager: SettingsManager.inMemory({ enableBuiltinExtensions: false }),
+					resourceLoaderOptions: { noSkills: true, noPromptTemplates: true, noThemes: true, noExtensions: true },
+				});
+				const created = await createAgentSessionFromServices({
+					services,
+					sessionManager,
+					sessionStartEvent,
+					model: faux.getModel(),
+					prewarmIpythonKernel: false,
+				});
+				return { ...created, services, diagnostics: services.diagnostics };
+			});
+			h.internals.agentMessageTransport = "native";
+			const daemon = h.internals as unknown as JobsDaemon & {
+				createRuntime(command: { type: "create"; sessionPath?: string }): Promise<ActiveSessionState>;
+			};
+			let state: ActiveSessionState | undefined;
+			try {
+				state = await daemon.createRuntime({ type: "create" });
+				await state.runtime.session.prompt("keep this session");
+				const { session, cwd } = state.runtime;
+				const { activeSessionId } = state;
+				const sessionFile = session.sessionFile!;
+				daemon.cronScheduler.start();
+				await daemon.cronScheduler.runDue();
+				failure = async () => {
+					// The old session is closed here, so the job falls due during the replacement.
+					await daemon.cronStore.create({
+						activeSessionId,
+						sessionId: session.sessionId,
+						sessionFile,
+						cwd,
+						prompt: "one time work",
+						scheduleText: "in 1m",
+						now: new Date(Date.now() - 120_000),
+					});
+					throw new Error("build failed");
+				};
+				await expect(state.runtime.newSession()).rejects.toThrow("build failed");
+				failure = undefined;
+				const job = () => daemon.cronStore.list().find(({ prompt }) => prompt === "one time work");
+				const expectHeld = async () => {
+					expect(await daemon.cronScheduler.runDue()).toBe(0);
+					expect(job()).toMatchObject({ status: "active", runCount: 0, sessionId: session.sessionId });
+					expect((daemon.cronScheduler as unknown as { timer?: unknown }).timer).toBeUndefined();
+				};
+				await expectHeld();
+				// The closed session stays in its window, so opening its file again changes nothing.
+				expect(await daemon.createRuntime({ type: "create", sessionPath: sessionFile })).toBe(state);
+				await expectHeld();
+				expect(daemon.sampleRestartReadiness(Date.now()).flatMap(({ dueJobs }) => dueJobs)).toHaveLength(1);
+
+				const saved = createDeferred<void>();
+				const save = daemon.cronStore.recordDispatchResult.bind(daemon.cronStore);
+				vi.spyOn(daemon.cronStore, "recordDispatchResult").mockImplementation(async (...args) => {
+					const result = await save(...args);
+					saved.resolve();
+					return result;
+				});
+				await state.runtime.newSession();
+				await saved.promise;
+				const next = state.runtime.session;
+				await next.waitForIdle();
+				expect(next).not.toBe(session);
+				expect(job()).toMatchObject({ status: "completed", runCount: 1, sessionId: next.sessionId });
+				const prompts = next.messages.filter((message) => message.role === "user").map(getMessageText);
+				expect(prompts.filter((text) => text.includes("one time work"))).toHaveLength(1);
+			} finally {
+				daemon.cronScheduler.stop();
+				await waitForCronJobsStateLocks();
+				await state?.runtime.dispose({ kernelSnapshot: false });
+				faux.unregister();
+			}
+		});
 
 		it.each(["steer", "follow_up"] as const)(
 			"keeps due jobs while stopped and runs each once after the user's prompt (%s heartbeats)",
