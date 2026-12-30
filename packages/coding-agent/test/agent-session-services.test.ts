@@ -969,6 +969,45 @@ describe("createAgentSessionFromServices", () => {
 			},
 		);
 
+		it.each(["_refinePlanInFlight", "_autoRefineOperations"] as const)(
+			"holds queued input while closing waits for %s",
+			async (field) => {
+				const { faux, session } = await createExtensionSession(() => {});
+				faux.setResponses([fauxAssistantMessage("late")]);
+				const internals = session as unknown as {
+					_refinePlanInFlight?: Promise<void>;
+					_autoRefineOperations: Set<Promise<void>>;
+					_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
+				};
+				const refined = createDeferred<void>();
+				if (field === "_autoRefineOperations") internals._autoRefineOperations.add(refined.promise);
+				else {
+					internals._refinePlanInFlight = refined.promise.then(() => {
+						internals._refinePlanInFlight = undefined;
+					});
+				}
+				let attempts = 0;
+				session.subscribe((event) => {
+					if (event.type !== "session_action_update") return;
+					const actions = internals._actionStore.unfinishedActions();
+					if (!actions.some(({ lifecycle }) => lifecycle.state === "committing")) return;
+					// Endless attempts would block the timers, and with them the time limit of this test.
+					if (++attempts === 100) session.dispose();
+				});
+				const closing = session.disposeAsync();
+				await session.followUp("queued", undefined, { resumeIfIdle: true });
+				const idle = session.waitForIdle();
+				await new Promise((resolve) => setImmediate(resolve));
+				expect(attempts).toBe(0);
+				expect(session.unfinishedActionCount).toBe(1);
+				refined.resolve();
+				await closing;
+				await idle;
+				expect(session.unfinishedActionCount).toBe(0);
+				expect(faux.state.callCount).toBe(0);
+			},
+		);
+
 		it.each(["a compaction", "a branch summary"])("stops %s and saves no summary", async (kind) => {
 			const harness = await createHarness({
 				settings: { compaction: { enabled: false, reserveTokens: 1000, keepRecentTokens: 1 } },

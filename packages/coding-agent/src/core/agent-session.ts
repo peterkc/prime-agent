@@ -8755,7 +8755,8 @@ export class AgentSession {
 			return (
 				externalBusy ||
 				this._disposed ||
-				this._disposing ||
+				// Set before _disposing: closing first waits for a refinement.
+				this._disposeAsyncPromise !== undefined ||
 				this._sessionInputPumpSuspended ||
 				this._queuedWorkPauses.size > 0 ||
 				this._branchSummaryOperation !== undefined
