@@ -21,7 +21,10 @@ import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
 import { getSessionArtifactPathForFile } from "../src/core/session-manager.js";
-import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
+import {
+	type DaemonSocketClient,
+	daemonClientCapabilitiesForSession,
+} from "../src/modes/daemon/active-session-state.js";
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
 import { DaemonClient } from "../src/modes/daemon/daemon-client.js";
@@ -34,6 +37,7 @@ import {
 	createDaemonCommandEnvelope,
 	DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 	type DaemonAttachResult,
+	type DaemonClientCapability,
 	type DaemonCommand,
 	type DaemonResponse,
 	success,
@@ -55,6 +59,7 @@ import {
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
 	DAEMON_WORKER_STARTUP_GATE_COMMIT,
 	DAEMON_WORKER_SUPERVISOR_SOCKET_ENV,
+	type DaemonWorkerCommandBody,
 	type DaemonWorkerFrameHeader,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { MutationDrainLatch } from "../src/modes/daemon/mutation-drain-latch.js";
@@ -5538,7 +5543,8 @@ describe("daemon worker supervisor monitoring", () => {
 		});
 	});
 
-	it.each([false, true])("PR #155 delivers Questions after a snapshot cache miss (chunked=%s)", async (chunked) => {
+	/** A supervisor whose attach requests reach a real worker-side attach for one open session. */
+	function snapshotAttachFixture(attached: Array<{ id: string; capabilities: DaemonClientCapability[] }>) {
 		const activeSessionId = "active-1";
 		const summary: SessionSummary = {
 			id: activeSessionId,
@@ -5550,15 +5556,16 @@ describe("daemon worker supervisor monitoring", () => {
 			cwd: "/tmp/project",
 			isStreaming: false,
 			isCompacting: false,
-			attachedClients: 2,
+			attachedClients: attached.length,
 			messageCount: 0,
 			sessionActions: { queuedCount: 0, steering: [], followUps: [] },
 		};
-		const clients = [true, false].map((supported) => ({
-			id: supported ? "capable" : "legacy",
+		const clients = attached.map(({ id, capabilities }) => ({
+			id,
 			socket: { destroyed: false, write: vi.fn(() => true) },
 			attachedActiveSessionIds: new Set([activeSessionId]),
-			capabilities: new Set(supported ? ["deferred_questionnaires"] : ["questionnaire_ui"]),
+			supportsExtensionUi: capabilities.includes("extension_ui"),
+			capabilities: new Set(capabilities),
 		}));
 		const workerSocket = {
 			capabilities: new Set(),
@@ -5577,6 +5584,7 @@ describe("daemon worker supervisor monitoring", () => {
 				snapshot: { summary, messages: [] },
 			}),
 		}) as { handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse> };
+		const requestWorker = vi.fn(async (_command: DaemonWorkerCommandBody) => ({ success: true }));
 		const worker = {
 			descriptor: { workerId: "worker-1", lifecycle: "ready", pid: 1234 },
 			summaries: new Map([[activeSessionId, summary]]),
@@ -5584,22 +5592,39 @@ describe("daemon worker supervisor monitoring", () => {
 			snapshotLoads: new Map(),
 			client: {
 				request: (command: DaemonCommand) => daemon.handleCommand(workerSocket, command),
-				supportsServerCapability: (capability: string) => capability === "deferred_questionnaires",
+				requestWorker,
+				supportsServerCapability: (capability: string) =>
+					capability === "deferred_questionnaires" || capability === "questionnaire_ui",
 			},
 		};
-		const newcomer = { id: "newcomer", attachedActiveSessionIds: new Set<string>() };
+		const newcomer = {
+			id: "newcomer",
+			socket: { destroyed: false, writable: true, write: vi.fn(() => true) },
+			attachedActiveSessionIds: new Set<string>(),
+			capabilities: new Set<DaemonClientCapability>(),
+		};
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
-			clients: new Set(clients),
+			clients: new Set<object>(clients),
 			goalUiFlows: new Map(),
 			workers: new Map([[worker.descriptor.workerId, worker]]),
 			getOrCreateTranscriptCache: () => ({ retain: () => () => undefined }),
-			// Observe delivery before the worker subscription can be restored.
-			syncWorkerExtensionUi: () => undefined,
 		}) as {
+			clients: Set<object>;
+			syncWorkerExtensionUi(activeSessionId: string): Promise<void>;
 			attachClient(client: typeof newcomer, command: DaemonCommand): Promise<unknown>;
 			handleWorkerFrame(worker: object, frame: PrivateFrame<DaemonWorkerFrameHeader>): void;
 		};
 		seedSupervisorRoster(supervisor, worker);
+		return { activeSessionId, clients, workerSocket, requestWorker, worker, newcomer, supervisor };
+	}
+
+	it.each([false, true])("PR #155 delivers Questions after a snapshot cache miss (chunked=%s)", async (chunked) => {
+		const { activeSessionId, clients, workerSocket, worker, newcomer, supervisor } = snapshotAttachFixture([
+			{ id: "capable", capabilities: ["deferred_questionnaires"] },
+			{ id: "legacy", capabilities: ["questionnaire_ui"] },
+		]);
+		// Observe delivery before the worker subscription can be restored.
+		supervisor.syncWorkerExtensionUi = async () => undefined;
 		await supervisor.attachClient(newcomer, {
 			type: "attach",
 			activeSessionId,
@@ -5624,6 +5649,142 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 		expect(clients[0].socket.write).toHaveBeenCalledExactlyOnceWith(payload);
 		expect(clients[1].socket.write).not.toHaveBeenCalled();
+	});
+
+	const allUi: DaemonClientCapability[] = ["extension_ui", "questionnaire_ui"];
+	it.each([
+		["dialogs and Questions", allUi],
+		["dialogs", ["extension_ui"]],
+		["neither", []],
+	] as Array<[string, DaemonClientCapability[]]>)(
+		"#282 keeps what an open window can show during another attach: %s",
+		async (_case, open) => {
+			const { activeSessionId, clients, workerSocket, newcomer, supervisor } = snapshotAttachFixture([
+				// The window attached to another session later, with the opposite capabilities.
+				{ id: "open", capabilities: allUi.filter((name) => !open.includes(name)) },
+			]);
+			Object.assign(clients[0], { capabilitiesByActiveSessionId: new Map([[activeSessionId, new Set(open)]]) });
+			// Look at the worker before the subscription that follows the attach.
+			supervisor.syncWorkerExtensionUi = async () => undefined;
+			await supervisor.attachClient(newcomer, { type: "attach", activeSessionId, capabilities: [] });
+			const declared = daemonClientCapabilitiesForSession(workerSocket, activeSessionId);
+			expect(allUi.filter((name) => declared.has(name))).toEqual(open);
+			expect(declared.has("chunked_snapshot")).toBe(false);
+		},
+	);
+
+	it("#282 sends a new window's capabilities to the worker before its attach completes", async () => {
+		const { activeSessionId, requestWorker, newcomer, supervisor } = snapshotAttachFixture([]);
+		supervisor.clients.add(newcomer);
+		await supervisor.attachClient(newcomer, {
+			type: "attach",
+			activeSessionId,
+			capabilities: ["extension_ui", "questionnaire_ui", "runtime_reload_events", "deferred_questionnaires"],
+		});
+		expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				type: "worker_subscribe",
+				activeSessionId,
+				capabilities: expect.arrayContaining([
+					"extension_ui",
+					"questionnaire_ui",
+					"runtime_reload_events",
+					"deferred_questionnaires",
+				]),
+				supportsExtensionUi: true,
+			}),
+		);
+	});
+
+	it("#282 attaches with its own capabilities when another attach overlaps", async () => {
+		const { activeSessionId, worker, newcomer, supervisor } = snapshotAttachFixture([]);
+		const { request } = worker.client;
+		worker.client.request = async (command) => {
+			// An overlapping attach to another session replaces the connection-wide set.
+			newcomer.capabilities = new Set();
+			return request(command);
+		};
+		const capabilities: DaemonClientCapability[] = ["chunked_snapshot", "runtime_reload_events"];
+		expect(await supervisor.attachClient(newcomer, { type: "attach", activeSessionId, capabilities })).toMatchObject({
+			result: { client: { capabilities } },
+			transcript: expect.anything(),
+		});
+	});
+
+	it.each(["attach", "reattach"] as const)("#282 streams the snapshot of an overlapped %s", async (type) => {
+		const { activeSessionId, newcomer } = snapshotAttachFixture([]);
+		const streamSnapshot = vi.fn(async () => undefined);
+		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+			findWorkerForClient: async () => ({ worker: {}, summary: { id: activeSessionId } }),
+			reserveSnapshotStream: () => () => undefined,
+			createStreamedAttachResult: () => ({ activeSessionId }),
+			detachClient: () => undefined,
+			streamSnapshot,
+			attachClient: async () => {
+				Object.assign(newcomer, {
+					// An overlapping attach to another session replaced the connection-wide set.
+					capabilities: new Set(),
+					capabilitiesByActiveSessionId: new Map([[activeSessionId, new Set(["chunked_snapshot"])]]),
+				});
+				return { result: { activeSessionId }, transcript: {}, worker: {} };
+			},
+		}) as { handleCommand(client: typeof newcomer, command: DaemonCommand): Promise<DaemonResponse | undefined> };
+		await supervisor.handleCommand(
+			newcomer,
+			type === "attach"
+				? { type, activeSessionId }
+				: { type, activeSessionId: "active-0", targetActiveSessionId: activeSessionId },
+		);
+		expect(streamSnapshot).toHaveBeenCalledOnce();
+	});
+
+	it.each([
+		["a reload", "session_runtime_reloaded", {}, ["runtime_reload_events"]],
+		[
+			"a Questions count",
+			"session_event",
+			{ event: { type: "deferred_questionnaires_changed", count: 1 } },
+			["deferred_questionnaires"],
+		],
+		["a form", "extension_ui_request", { id: "form", method: "questionnaire", payload: {} }, allUi],
+		["a dialog", "extension_ui_request", { id: "dialog", method: "confirm", payload: {} }, ["extension_ui"]],
+		["a chunked replacement", "session_replaced", { snapshotFollows: true }, ["chunked_snapshot"]],
+	] as const)("#282 sends %s only for sessions attached with its capability", (_case, type, fields, needed) => {
+		const { clients, worker, supervisor } = snapshotAttachFixture([
+			{ id: "able last", capabilities: [...needed] },
+			{ id: "plain last", capabilities: [] },
+		]);
+		Object.assign(supervisor, {
+			streamReconstructor: { observe: () => undefined },
+			reloadRequesters: new Map(),
+			invalidateWorkerSnapshot: () => undefined,
+		});
+		for (const client of clients) {
+			client.attachedActiveSessionIds = new Set(["able", "plain"]);
+			Object.assign(client, {
+				capabilitiesByActiveSessionId: new Map([
+					["able", new Set(needed)],
+					["plain", new Set()],
+				]),
+			});
+		}
+		const send = (activeSessionId: string) => {
+			const payload = Buffer.from(`${JSON.stringify({ type, activeSessionId, ...fields })}\n`);
+			supervisor.handleWorkerFrame(worker, {
+				header: {
+					kind: "outbound",
+					outboundType: type,
+					activeSessionId,
+					...("event" in fields ? { sessionEventType: fields.event.type } : {}),
+				},
+				payload,
+			});
+			return payload;
+		};
+		send("plain");
+		for (const client of clients) expect(client.socket.write).not.toHaveBeenCalled();
+		const payload = send("able");
+		for (const client of clients) expect(client.socket.write).toHaveBeenCalledExactlyOnceWith(payload);
 	});
 
 	it("does not retain an attachment when snapshot loading fails", async () => {

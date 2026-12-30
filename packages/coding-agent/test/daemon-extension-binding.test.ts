@@ -199,6 +199,22 @@ describe("daemon extension binding", () => {
 		expect(state.extensionUiRequests.size).toBe(0);
 	});
 
+	it("#282 answers a dialog at once when only another session on the connection has a window", async () => {
+		const state = await questionnaireState();
+		const client = uiClient("supervisor");
+		client.capabilitiesByActiveSessionId = new Map([
+			["parent", new Set(["extension_ui"])],
+			[state.activeSessionId, new Set()],
+		]);
+		state.clients = new Set([client]);
+		const sent: DaemonOutbound[] = [];
+		await bindActiveSessionState(state, { shutdown: () => {}, broadcast: (_state, message) => sent.push(message) });
+		const answer = state.runtime.session.extensionRunner.createContext().ui.confirm("Continue?", "");
+		expect(sent).toEqual([]);
+		expect(state.extensionUiRequests.size).toBe(0);
+		expect(await answer).toBe(false);
+	});
+
 	it("reports window render-mode changes once with the previous mode", async () => {
 		const events: RenderModeChangeEvent[] = [];
 		const runtime = await createRuntimeForTest((pi) => {

@@ -310,5 +310,5 @@ function hasExtensionUiClientForMethod(state: ActiveSessionState, method: string
 	if (!isDaemonDialogExtensionUiRequest(method)) {
 		return state.clients.size > 0;
 	}
-	return [...state.clients].some((client) => client.supportsExtensionUi);
+	return [...state.clients].some((client) => daemonClientSupportsExtensionUi(client, state.activeSessionId));
 }
