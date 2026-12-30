@@ -1,0 +1,1 @@
+- Fixed mesh messages over 16,384 characters being dropped on arrival. The receiving session now gets a notice with the full length and the limit, then the start of the text within that limit ([#504](https://github.com/peterkc/prime-agent/issues/504)).

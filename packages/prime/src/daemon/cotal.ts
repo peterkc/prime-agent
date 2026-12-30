@@ -39,7 +39,7 @@ import {
 	type AgentMessageSchedulingOptions,
 	type AgentSessionMessageEndpoint,
 	agentMessageCanWait,
-	normalizeAgentSessionMessage,
+	cutReceivedAgentMessage,
 	parseAgentMessageScheduling,
 } from "./messages.ts";
 import { DaemonError, type Descriptor } from "./protocol.ts";
@@ -835,7 +835,7 @@ function parseDelivery(message: unknown) {
 		return item.text;
 	});
 	const marked = parts.length > 1 && parts[0] === CAN_WAIT;
-	const text = normalizeAgentSessionMessage(parts.slice(marked ? 1 : 0).join("\n"));
+	const text = cutReceivedAgentMessage(parts.slice(marked ? 1 : 0).join("\n"));
 	const scheduling = parseAgentMessageScheduling({ canWait: marked, replyTo: envelope.replyTo });
 	return { text, scheduling };
 }
