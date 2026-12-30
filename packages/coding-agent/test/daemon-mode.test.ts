@@ -11363,9 +11363,9 @@ describe("mesh worker persistence", () => {
 
 		it("peterkc/prime-agent#916 runs a held job after the same session file is opened again", async () => {
 			const f = await jobsFixture();
+			const planned = createDeferred<void>();
 			let again: Awaited<ReturnType<typeof createHarness>> | undefined;
 			try {
-				const planned = createDeferred<void>();
 				const session = f.live.session as unknown as { _refinePlanInFlight?: Promise<void> };
 				session._refinePlanInFlight = planned.promise.then(() => {
 					session._refinePlanInFlight = undefined;
@@ -11392,6 +11392,7 @@ describe("mesh worker persistence", () => {
 				const prompts = again.session.messages.filter((message) => message.role === "user").map(getMessageText);
 				expect(prompts.filter((text) => text.includes("one time work"))).toHaveLength(1);
 			} finally {
+				planned.resolve();
 				await f.close();
 				again?.cleanup();
 			}
