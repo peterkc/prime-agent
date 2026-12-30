@@ -177,29 +177,36 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
 		.replace("{{HIGHLIGHT_JS}}", hljsJs);
 }
 
-/** The start of template.html, which every page from an earlier export has too. */
-function isExportPage(start: string): boolean {
-	return start.startsWith("<!DOCTYPE html>") && start.includes("<title>Session Export</title>");
+/** Whether the file is empty or starts like template.html, as every page from an earlier export does. */
+function isReplaceable(file: number): boolean {
+	const buffer = Buffer.alloc(512);
+	const length = readSync(file, buffer, 0, buffer.length, 0);
+	const start = buffer.toString("utf8", 0, length);
+	return length === 0 || (start.startsWith("<!DOCTYPE html>") && start.includes("<title>Session Export</title>"));
 }
 
 /**
  * Writes the page, but never over another file, because the path can name a saved session.
  * An empty file or a page from an earlier export is replaced, so a repeated export refreshes it.
- * One handle serves the check and the write. A path that is not a regular file, such as /dev/null, is not checked.
+ * Each write uses the handle that was checked, because the path can change in between.
  */
 function writeExportPage(outputPath: string, html: string): void {
+	// Write-only, because a pipe that is also open for reading never reports that its reader has gone.
+	const output = openSync(outputPath, constants.O_WRONLY | constants.O_CREAT);
+	try {
+		if (!fstatSync(output).isFile()) {
+			writeFileSync(output, html, "utf8");
+			return;
+		}
+	} finally {
+		closeSync(output);
+	}
 	const file = openSync(outputPath, constants.O_RDWR | constants.O_CREAT);
 	try {
-		if (fstatSync(file).isFile()) {
-			const start = Buffer.alloc(512);
-			const length = readSync(file, start, 0, start.length, 0);
-			if (length > 0 && !isExportPage(start.toString("utf8", 0, length))) {
-				throw new Error(
-					`File already exists and is not an exported page: ${outputPath}. Choose another file name.`,
-				);
-			}
-			ftruncateSync(file);
+		if (!fstatSync(file).isFile() || !isReplaceable(file)) {
+			throw new Error(`File already exists and is not an exported page: ${outputPath}. Choose another file name.`);
 		}
+		ftruncateSync(file);
 		writeFileSync(file, html, "utf8");
 	} finally {
 		closeSync(file);
