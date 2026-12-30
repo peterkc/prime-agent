@@ -990,26 +990,33 @@ describe("AgentSession model and extension characterization", () => {
 			const started = createDeferred(),
 				release = createDeferred(),
 				requested = createDeferred();
-			let completed = false,
-				captured: unknown;
+			const order: string[] = [];
+			let captured: unknown;
 			const h = await secretHarness((pi) => {
 				pi.registerSecretValues([{ label: "fake", value: secret }]);
 				const hold = async () => {
 					started.resolve();
 					await release.promise;
-					completed = true;
+					order.push(kind);
 				};
 				if (kind === "message_end")
 					pi.on(kind, (event) => (event.message.role === "toolResult" ? hold() : undefined));
 				else pi.on(kind, hold);
 				if (rewrites)
-					pi.on("context", (event) => ({
-						messages: event.messages.map((m) =>
-							m.role === "toolResult"
-								? { ...m, content: [{ type: "text", text: `context ${secret}` }], details: { value: secret } }
-								: m,
-						),
-					}));
+					pi.on("context", (event) => {
+						if (event.messages.some((m) => m.role === "toolResult")) order.push("context");
+						return {
+							messages: event.messages.map((m) =>
+								m.role === "toolResult"
+									? {
+											...m,
+											content: [{ type: "text", text: `context ${secret}` }],
+											details: { value: secret },
+										}
+									: m,
+							),
+						};
+					});
 			});
 			const original = h.session;
 			const session = await secretSdkSession(h);
@@ -1018,6 +1025,7 @@ describe("AgentSession model and extension characterization", () => {
 			h.setResponses([
 				fauxAssistantMessage(fauxToolCall("echo", { required: "ok" }), { stopReason: "toolUse" }),
 				(ctx) => {
+					order.push("request");
 					captured = structuredClone(ctx.messages.filter((m) => m.role === "toolResult"));
 					requested.resolve();
 					return fauxAssistantMessage("done");
@@ -1027,18 +1035,16 @@ describe("AgentSession model and extension characterization", () => {
 			const running = h.session.prompt(secret);
 			try {
 				await started.promise;
-				// A context handler holds the request until the release. Otherwise it goes out now.
-				if (rewrites) await new Promise((resolve) => setImmediate(resolve));
-				else await requested.promise;
-				expect(completed).toBe(false);
-				expect(captured === undefined).toBe(rewrites);
+				// Without a context handler the request goes out now. With one, give a wrong early request time to show.
+				await (rewrites ? new Promise((resolve) => setImmediate(resolve)) : requested.promise);
 				const messages = await connection.getMessages();
 				expect(messages.filter((m) => m.role === "toolResult")).toMatchObject([
 					{ content: [{ text: "[fake]" }], details: { value: "[fake]" } },
 				]);
 				expect(getMessageText(messages.find((m) => m.role === "user"))).toBe(secret);
 				release.resolve();
-				await requested.promise;
+				await running;
+				expect(order).toEqual(rewrites ? [kind, "context", "request"] : ["request", kind]);
 				expect(captured).toMatchObject([
 					{ content: [{ text: rewrites ? "context [fake]" : "[fake]" }], details: { value: "[fake]" } },
 				]);

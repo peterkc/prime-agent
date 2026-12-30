@@ -802,7 +802,9 @@ pi.on("tool_execution_end", async (event, ctx) => {
 
 #### context
 
-Fired before each LLM call. Handlers of the session's earlier agent, turn, message and tool execution events finish first, so a slow one delays the call. Such a handler must not wait for something that happens during or after `context`, for example `before_provider_request`: the call then waits until the user stops the run. Modify messages non-destructively. See [Session Format](session-format.md) for message types.
+Fired before each LLM call of an agent run. Compaction and refinement make their own calls without it. Modify messages non-destructively. See [Session Format](session-format.md) for message types.
+
+In a session's main run, handlers of its earlier agent, turn, message and tool execution events finish first, so a slow one delays the call. Side questions and inline subagents do not wait for them. Such a handler must not wait for something that happens during or after `context`, for example `before_provider_request`. The call then waits, and after a stop the session's next prompt stays blocked too while the handler waits.
 
 ```typescript
 pi.on("context", async (event, ctx) => {

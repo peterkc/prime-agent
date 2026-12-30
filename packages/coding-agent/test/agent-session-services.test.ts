@@ -1316,12 +1316,15 @@ describe("createAgentSessionFromServices", () => {
 		it("sends the context event to the runner that a rebuild during the wait installed", async () => {
 			const controller = {} as AgentRlmHeartbeatController;
 			let rebuild: (() => void) | undefined;
+			let contextCalls = 0;
 			const { faux, session } = await createExtensionSession((pi) => {
 				pi.on("message_start", async () => {
 					await new Promise((resolve) => setImmediate(resolve));
 					rebuild?.();
 				});
-				pi.on("context", () => {});
+				pi.on("context", () => {
+					contextCalls++;
+				});
 			});
 			faux.setResponses([fauxAssistantMessage("answer")]);
 			const oldRunner = session.extensionRunner;
@@ -1331,6 +1334,7 @@ describe("createAgentSessionFromServices", () => {
 				await session.prompt("question");
 				expect(session.extensionRunner).not.toBe(oldRunner);
 				expect(oldContext).not.toHaveBeenCalled();
+				expect(contextCalls).toBe(1);
 				expect(faux.state.callCount).toBe(1);
 			} finally {
 				session.dispose();
