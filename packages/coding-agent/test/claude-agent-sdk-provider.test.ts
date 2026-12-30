@@ -1,7 +1,7 @@
 import { ChildProcess, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { HookInput, Options, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -4523,16 +4523,17 @@ it.each([
 it.each([
 	["FR-7 the routed profile", {}, 1, undefined, ["three", "three", "three"]],
 	["#283 the first query's profile", { modelProfiles: {} }, 0, undefined, ["two", "two", "two"]],
-	["#283 the first listed profile when that one is gone", { modelProfiles: {} }, 0, "removed", ["two", "two", "one"]],
-	["#283 the first listed profile when that one moved", { modelProfiles: {} }, 0, "moved", ["two", "two", "one"]],
-] as const)("replays without a session ID on %s", async (_case, keys, cooling, edit, names) => {
+	["#283 the first listed profile when that one is gone", { modelProfiles: {} }, 0, "", ["two", "two", "one"]],
+	["#283 the first listed profile when that one moved", { modelProfiles: {} }, 0, "elsewhere", ["two", "two", "one"]],
+	["#283 the first query's profile, also with a slash added", { modelProfiles: {} }, 0, "two/", ["two", "two", "two"]],
+] as const)("replays without a session ID on %s", async (_case, keys, cooling, newFolder, names) => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(fallbackNow);
 	const f = routeFixture(async function* ({ options }) {
 		if (options.resume) {
-			if (edit) {
+			if (newFolder !== undefined) {
 				const [one, two] = f.profiles;
-				const profiles = edit === "removed" ? [one] : [one, { ...two, config_dir: join(f.dir, "elsewhere") }];
+				const profiles = newFolder ? [one, { ...two, config_dir: join(f.dir, newFolder) }] : [one];
 				configure(f, { profiles, profileFallback: true });
 			}
 			throw Error("No conversation found with session ID fixture");
@@ -4555,7 +4556,7 @@ it.each([
 		})
 		.result();
 	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
-	expect(f.names()).toEqual(names);
+	expect(f.folders().map((folder) => folder && basename(folder))).toEqual(names);
 	expect(reply.stopReason).toBe("stop");
 });
 it.each([

@@ -579,8 +579,8 @@ export class ClaudeSdkProvider {
 													: { profile: replayOn.profile };
 											// With fallback, that profile can differ from the active one, which can be cooling.
 											if (!record && settings.profileFallback) {
-												const folder = claudeConfigDir(replayOn.profile);
-												const same = listedProfiles(settings).find((p) => claudeConfigDir(p) === folder);
+												const folder = claudeFolderKey(replayOn.profile);
+												const same = listedProfiles(settings).find((p) => claudeFolderKey(p) === folder);
 												if (same) return { profile: same };
 											}
 										}
