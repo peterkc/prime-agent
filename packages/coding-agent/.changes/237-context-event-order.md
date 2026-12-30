@@ -1,0 +1,1 @@
+- Fixed extension `context` handlers running before the `message_start` and `message_end` handlers of the same run ([#237](https://github.com/peterkc/prime-agent/issues/237)).

@@ -978,9 +978,15 @@ describe("AgentSession model and extension characterization", () => {
 		}
 	});
 
-	it.each(["message_end", "tool_execution_end"] as const)(
-		"TM-29 masks context requests and client snapshots while %s waits",
-		async (kind) => {
+	it.each([
+		["message_end", "request", "without"],
+		["tool_execution_end", "request", "without"],
+		["message_end", "later request", "with"],
+		["tool_execution_end", "later request", "with"],
+	] as const)(
+		"TM-29 while %s waits, masks client snapshots and the %s %s a context handler",
+		async (kind, _request, contextHandler) => {
+			const rewrites = contextHandler === "with";
 			const started = createDeferred(),
 				release = createDeferred(),
 				requested = createDeferred();
@@ -996,13 +1002,14 @@ describe("AgentSession model and extension characterization", () => {
 				if (kind === "message_end")
 					pi.on(kind, (event) => (event.message.role === "toolResult" ? hold() : undefined));
 				else pi.on(kind, hold);
-				pi.on("context", (event) => ({
-					messages: event.messages.map((m) =>
-						m.role === "toolResult"
-							? { ...m, content: [{ type: "text", text: `context ${secret}` }], details: { value: secret } }
-							: m,
-					),
-				}));
+				if (rewrites)
+					pi.on("context", (event) => ({
+						messages: event.messages.map((m) =>
+							m.role === "toolResult"
+								? { ...m, content: [{ type: "text", text: `context ${secret}` }], details: { value: secret } }
+								: m,
+						),
+					}));
 			});
 			const original = h.session;
 			const session = await secretSdkSession(h);
@@ -1020,14 +1027,21 @@ describe("AgentSession model and extension characterization", () => {
 			const running = h.session.prompt(secret);
 			try {
 				await started.promise;
-				await requested.promise;
+				// A context handler holds the request until the release. Otherwise it goes out now.
+				if (rewrites) await new Promise((resolve) => setImmediate(resolve));
+				else await requested.promise;
 				expect(completed).toBe(false);
-				expect(captured).toMatchObject([{ content: [{ text: "context [fake]" }], details: { value: "[fake]" } }]);
+				expect(captured === undefined).toBe(rewrites);
 				const messages = await connection.getMessages();
 				expect(messages.filter((m) => m.role === "toolResult")).toMatchObject([
 					{ content: [{ text: "[fake]" }], details: { value: "[fake]" } },
 				]);
 				expect(getMessageText(messages.find((m) => m.role === "user"))).toBe(secret);
+				release.resolve();
+				await requested.promise;
+				expect(captured).toMatchObject([
+					{ content: [{ text: rewrites ? "context [fake]" : "[fake]" }], details: { value: "[fake]" } },
+				]);
 			} finally {
 				release.resolve();
 				await running;

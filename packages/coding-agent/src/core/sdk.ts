@@ -357,7 +357,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			});
 		},
 		sessionId: sessionManager.getSessionId(),
-		transformContext: instrumentTransformContext(requestTimingEnabled, async (messages) => {
+		transformContext: instrumentTransformContext(requestTimingEnabled, async (messages, signal) => {
+			// Extensions see a run's earlier events before its context event. Side questions and inline subagents
+			// share this hook with their own signal; their events are not in this queue.
+			if (signal === agent.signal && extensionRunnerRef.current?.hasHandlers("context")) {
+				// A failed event write does not fail the request.
+				await Promise.allSettled([session.waitForAgentEventPublication()]);
+				if (signal?.aborted) return messages;
+			}
+			// Read after the wait: a runtime rebuild replaces the runner.
 			const runner = extensionRunnerRef.current;
 			if (!runner) return messages;
 			return runner.maskToolResultMessages(await runner.emitContext(messages));

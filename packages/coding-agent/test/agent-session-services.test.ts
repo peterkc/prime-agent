@@ -15,6 +15,7 @@ import { AGENT_OBSERVE_SKILL_NAME, type AgentObserveController } from "../src/co
 import type { AgentSession } from "../src/core/agent-session.js";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import type { AgentRlmHeartbeatController } from "../src/core/cron-jobs.js";
 import type { ExtensionFactory } from "../src/core/extensions/types.js";
 import { McpConnectionStore } from "../src/core/mcp/connection-store.js";
 import { McpManager } from "../src/core/mcp/mcp-manager.js";
@@ -22,6 +23,7 @@ import { ModelRegistry } from "../src/core/model-registry.js";
 import { digestReloadInputs } from "../src/core/reload-inputs.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { startSideQuestion } from "../src/core/side-question.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { createHarness } from "./suite/harness.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -1251,5 +1253,145 @@ describe("createAgentSessionFromServices", () => {
 				expect(saved).toMatchObject([{ stopReason: "stop", content: [{ type: "text", text: "answer" }] }]);
 			},
 		);
+	});
+
+	describe("#237 context handlers and queued message events", () => {
+		it("runs context after the handlers of the run's earlier events", async () => {
+			const log: string[] = [];
+			const slow = (entry: string) => async () => {
+				await new Promise((resolve) => setImmediate(resolve));
+				log.push(entry);
+			};
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.registerTool({
+					name: "echo",
+					label: "Echo",
+					description: "Echo",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text", text: "echo" }], details: {} }),
+				});
+				pi.on("message_start", ({ message }) =>
+					message.role === "custom" ? undefined : slow(`start ${message.role}`)(),
+				);
+				pi.on("message_end", async ({ message }) => {
+					if (message.role !== "custom") await slow(`end ${message.role}`)();
+				});
+				pi.on("tool_execution_end", slow("tool end"));
+				pi.on("context", () => {
+					log.push("context");
+				});
+			});
+			faux.setResponses([
+				fauxAssistantMessage(fauxToolCall("echo", {}), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			const reply = ["start assistant", "end assistant"];
+			try {
+				await session.prompt("run");
+				expect(log).toEqual([
+					...["start user", "end user", "context", ...reply],
+					...["tool end", "start toolResult", "end toolResult", "context", ...reply],
+				]);
+			} finally {
+				session.dispose();
+			}
+		});
+
+		it("sends the request when a message could not be saved", async () => {
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.on("context", () => {});
+			});
+			faux.setResponses([fauxAssistantMessage("answer")]);
+			vi.spyOn(session.sessionManager, "appendMessage").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+			try {
+				await session.prompt("question").catch(() => {});
+				expect(faux.state.callCount).toBe(1);
+			} finally {
+				session.dispose();
+			}
+		});
+
+		it("sends the context event to the runner that a rebuild during the wait installed", async () => {
+			const controller = {} as AgentRlmHeartbeatController;
+			let rebuild: (() => void) | undefined;
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.on("message_start", async () => {
+					await new Promise((resolve) => setImmediate(resolve));
+					rebuild?.();
+				});
+				pi.on("context", () => {});
+			});
+			faux.setResponses([fauxAssistantMessage("answer")]);
+			const oldRunner = session.extensionRunner;
+			const oldContext = vi.spyOn(oldRunner, "emitContext");
+			rebuild = () => session.setRlmHeartbeatController(controller);
+			try {
+				await session.prompt("question");
+				expect(session.extensionRunner).not.toBe(oldRunner);
+				expect(oldContext).not.toHaveBeenCalled();
+				expect(faux.state.callCount).toBe(1);
+			} finally {
+				session.dispose();
+			}
+		});
+
+		it("ends a stopped run without a late context call", async () => {
+			const blocked = createDeferred<void>();
+			const release = createDeferred<void>();
+			let contextCalls = 0;
+			const { session } = await createExtensionSession((pi) => {
+				pi.on("message_start", async () => {
+					blocked.resolve();
+					await release.promise;
+				});
+				pi.on("context", () => {
+					contextCalls++;
+				});
+			});
+			try {
+				const run = session.prompt("stop me");
+				await blocked.promise;
+				// Let the run reach its context step before the stop.
+				await new Promise((resolve) => setImmediate(resolve));
+				session.agent.abort();
+				await session.agent.waitForIdle();
+				release.resolve();
+				await run;
+				await session.waitForAgentEventPublication();
+				expect(contextCalls).toBe(0);
+			} finally {
+				release.resolve();
+				session.dispose();
+			}
+		});
+
+		it("answers a side question while a message handler of the session is still running", async () => {
+			const blocked = createDeferred<void>();
+			const release = createDeferred<void>();
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.on("message_start", async () => {
+					blocked.resolve();
+					await release.promise;
+				});
+				pi.on("context", () => {});
+			});
+			faux.setResponses([fauxAssistantMessage("answer"), fauxAssistantMessage("answer")]);
+			const answers: string[] = [];
+			try {
+				const run = session.prompt("main question");
+				await blocked.promise;
+				await startSideQuestion(session.agent, "side", "side question", (event) => {
+					if (event.status === "complete") answers.push(event.answer);
+				}).done;
+				expect(answers).toEqual(["answer"]);
+				release.resolve();
+				await run;
+			} finally {
+				release.resolve();
+				session.dispose();
+			}
+		});
 	});
 });
