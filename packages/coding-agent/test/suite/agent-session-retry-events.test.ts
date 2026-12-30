@@ -977,6 +977,22 @@ describe("AgentSession retry and event characterization", () => {
 		expect(readQuotaWakeJob(harness, jobId)?.status).toBe("active");
 	});
 
+	it("#673 lets the user's prompt replace a quota wake that fired during a stop", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
+		harness.setResponses([farReset(), fauxAssistantMessage("answered"), fauxAssistantMessage("continued")]);
+		await promptParked(harness, "do the work");
+		const jobId = quotaPark(harness)?.jobId;
+		harness.session.requestAbort({ userStop: true });
+		await fireQuotaWake(harness);
+
+		await harness.session.prompt("resume", { liftUserStop: true });
+		await harness.session.waitForSessionInputIdle();
+
+		expect(getUserTexts(harness).filter((text) => text.includes("<provider_quota_resumed>"))).toHaveLength(1);
+		expect(readQuotaWakeJob(harness, jobId)?.status).toBe("cancelled");
+		expect(harness.session.isQuotaParked).toBe(false);
+	});
+
 	it("parks a quota-blocked session until the provider reset and resumes automatically", async () => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 2_000 }), true);
 		harness.setResponses([farReset(), farReset(), fauxAssistantMessage("recovered")]);

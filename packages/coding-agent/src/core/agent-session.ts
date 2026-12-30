@@ -7359,8 +7359,7 @@ export class AgentSession {
 				);
 		const reportPreflight = oncePreflight(options?.preflightResult);
 		// Input that no user action sent waits for the resume, also when the stop arrives while it is on its way.
-		const automatic =
-			options?.internalPrompt === true || options?.source === "extension" || options?.source === "rpc";
+		const automatic = options?.internalPrompt === true || options?.source === "extension";
 		const isHeld = () => automatic && this._holdsForUserStop(options?.liftUserStop);
 		const run = async () => {
 			try {
@@ -10105,6 +10104,7 @@ export class AgentSession {
 			ticket.settleDelivered({ status: "not_applicable" });
 			ticket.settleCompleted();
 		}
+		this._emitQueueUpdate();
 	}
 
 	async abort(options: { userStop?: boolean } = {}): Promise<void> {

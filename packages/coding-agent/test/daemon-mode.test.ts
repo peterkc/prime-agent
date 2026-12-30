@@ -7682,7 +7682,7 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it("#673 queues an RPC prompt that a stop catches in an input handler", async () => {
+	it("#673 refuses an RPC prompt that a stop catches in an input handler", async () => {
 		const reached = createDeferred();
 		const gate = createDeferred();
 		const { live, h } = await liveFixture({
@@ -7711,8 +7711,8 @@ describe("mesh worker persistence", () => {
 			gate.resolve();
 			await answered.promise;
 
-			expect(h.frames().find((frame) => frame.id === "input")).toMatchObject({ success: true });
-			expect(live.session.queuedActionCount).toBe(1);
+			expect(h.frames().find((frame) => frame.id === "input")).toMatchObject({ success: false });
+			expect(live.session.queuedActionCount).toBe(0);
 			expect(live.session.isUserStopped).toBe(true);
 		} finally {
 			gate.resolve();
@@ -10934,6 +10934,53 @@ describe("mesh worker persistence", () => {
 				}
 			},
 		);
+
+		// Covers one order: the dispatch result is saved before the reply ends. In the other order the park queues
+		// its own marker too, so two reach the transcript, also without a user stop.
+		it("runs a quota wake that fired during a stop once when its result is saved before the reply ends", async () => {
+			const f = await jobsFixture({
+				settings: { retry: { provider: { waitForUsage: { maxPauseMs: 2_000 } } } },
+			});
+			try {
+				const session = f.live.session as unknown as {
+					_quotaPark: { resumeAtMs: number; jobId?: string } | undefined;
+					_resumeFromQuotaPark: () => Promise<void>;
+				};
+				const limit = fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 usage limit" });
+				const details = { kind: "rate_limit", status: 429, retryAfterMs: 3_600_000 };
+				f.live.setResponses([
+					{ ...limit, diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details }] },
+				]);
+				const parked = createDeferred<void>();
+				f.live.session.subscribe((event) => {
+					if (event.type === "auto_retry_end") parked.resolve();
+				});
+				await f.live.session.prompt("do the work");
+				await parked.promise;
+				const jobId = session._quotaPark!.jobId;
+				f.stop();
+				session._quotaPark!.resumeAtMs = Date.now() - 1;
+				await session._resumeFromQuotaPark();
+				const later = new Date(Date.now() + 3_700_000);
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(0);
+
+				f.live.session.resumeQueuedWork();
+				expect(f.delivered("<provider_quota_resumed>")).toBe(0);
+				const results = f.saved(1);
+				// The park sees that the job ran only once the scheduler has saved its dispatch.
+				f.live.setResponses([() => results.then(() => fauxAssistantMessage("ok"))]);
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(1);
+				await results;
+				await f.live.session.waitForSessionInputIdle();
+				expect(await f.daemon.cronScheduler.runDue(later)).toBe(0);
+
+				expect(f.delivered("<provider_quota_resumed>")).toBe(1);
+				expect(f.daemon.cronStore.list().find((job) => job.id === jobId)?.status).toBe("completed");
+				expect(f.live.session.isQuotaParked).toBe(false);
+			} finally {
+				await f.close();
+			}
+		});
 
 		it("keeps released jobs waiting through a second stop, and counts them once", async () => {
 			const f = await jobsFixture();

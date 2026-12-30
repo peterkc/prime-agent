@@ -3397,7 +3397,6 @@ describe("#673 automatic input while the user has stopped the session", () => {
 
 	const automatic: Array<[string, (session: Harness["session"]) => Promise<unknown>]> = [
 		["extension message", (session) => session.sendUserMessage("in flight")],
-		["RPC prompt", (session) => session.prompt("in flight", { source: "rpc" })],
 		["host continuation", (session) => session.prompt("in flight", { internalPrompt: true })],
 	];
 
@@ -3475,6 +3474,87 @@ describe("#673 automatic input while the user has stopped the session", () => {
 		expect(harness.session.isUserStopped).toBe(true);
 		expect(harness.session.queuedActionCount).toBe(1);
 		expect(harness.eventsOfType("agent_start")).toHaveLength(1);
+	});
+
+	it("refuses an RPC prompt that a stop catches in an input handler", async () => {
+		const reached = createDeferred();
+		const gate = createDeferred();
+		const harness = await create({
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", async () => {
+						reached.resolve();
+						await gate.promise;
+					}),
+			],
+		});
+		const submitted = harness.session.prompt("in flight", { source: "rpc" });
+		await reached.promise;
+
+		harness.session.requestAbort({ userStop: true });
+		gate.resolve();
+
+		await expect(submitted).rejects.toThrow("invalidated before admission");
+		expect(harness.session.queuedActionCount).toBe(0);
+	});
+
+	it.each(stoppedInputs)(
+		"keeps one transcript copy of a $name when the stop arrives before the transcript has it",
+		async ({ submit, delivered }) => {
+			const harness = await create();
+			const off = harness.session.agent.subscribe((event) => {
+				if (event.type !== "message_start" || harness.session.isUserStopped) return;
+				expect(harness.session.messages).not.toContain(event.message);
+				harness.session.requestAbort({ userStop: true });
+			});
+
+			await submit(harness);
+			await harness.session.waitForSessionInputIdle();
+			off();
+			expect(harness.session.isUserStopped).toBe(true);
+			await harness.session.prompt("resume", { liftUserStop: true });
+			await harness.session.waitForSessionInputIdle();
+
+			expect(delivered(harness)).toBe(1);
+			expect(harness.session.queuedActionCount).toBe(0);
+		},
+	);
+
+	it("reports the waiting item when a stop finds it queued and not yet visible", async () => {
+		const reached = createDeferred();
+		const gate = createDeferred();
+		const harness = await create();
+		vi.spyOn(harness.session.agent, "waitForIdle").mockImplementationOnce(() => {
+			reached.resolve();
+			return gate.promise;
+		});
+		const submitted = harness.session.sendUserMessage("held user message");
+		await reached.promise;
+		expect(harness.eventsOfType("session_action_update")).toHaveLength(0);
+
+		harness.session.requestAbort({ userStop: true });
+
+		const update = harness.eventsOfType("session_action_update").at(-1);
+		expect(JSON.stringify(update?.actions)).toContain("held user message");
+		gate.resolve();
+		await submitted;
+	});
+
+	it("runs what a typed extension command sends and what waited", async () => {
+		const harness = await create({
+			extensionFactories: [
+				(pi) =>
+					pi.registerCommand("say", { handler: async () => void (await pi.sendUserMessage("from the command")) }),
+			],
+		});
+		harness.session.requestAbort({ userStop: true });
+		await completeShell(harness);
+
+		await harness.session.prompt("/say", { liftUserStop: true });
+		await harness.session.waitForSessionInputIdle();
+
+		expect([countText(harness, "from the command"), shellMessages(harness).length]).toEqual([1, 1]);
+		expect(harness.session.isUserStopped).toBe(false);
 	});
 
 	it.each(["an extension command", "an input handler"])(
