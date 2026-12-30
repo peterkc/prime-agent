@@ -5559,6 +5559,7 @@ describe("daemon worker supervisor monitoring", () => {
 			attachedActiveSessionIds: new Set([activeSessionId]),
 			supportsExtensionUi: capabilities.includes("extension_ui"),
 			capabilities: new Set(capabilities),
+			capabilitiesByActiveSessionId: new Map([[activeSessionId, new Set(capabilities)]]),
 		}));
 		const workerSocket = {
 			capabilities: new Set(),
@@ -5706,20 +5707,41 @@ describe("daemon worker supervisor monitoring", () => {
 		});
 	});
 
-	it("#282 declares no dialogs for the target of a switch until the switch completes", async () => {
-		const { activeSessionId, worker, requestWorker, newcomer, supervisor } = snapshotAttachFixture([]);
+	it.each([
+		["without a window", []],
+		["with an open window", ["open"]],
+	])("#282 sends a switching window no dialogs of a target %s until the switch completes", async (_case, open) => {
+		const { activeSessionId, clients, worker, requestWorker, newcomer, supervisor } = snapshotAttachFixture(
+			open.map((id) => ({ id, capabilities: allUi })),
+		);
 		supervisor.clients.add(newcomer);
-		const capabilities: DaemonClientCapability[] = ["extension_ui", "questionnaire_ui"];
+		Object.assign(supervisor, {
+			streamReconstructor: { observe: () => undefined },
+			detachClient: () => undefined,
+			detachingInputPauseSessions: new Map(),
+		});
+		const ask = (id: string) => {
+			const message = { type: "extension_ui_request", activeSessionId, id, method: "confirm", payload: {} };
+			const payload = Buffer.from(`${JSON.stringify(message)}\n`);
+			supervisor.handleWorkerFrame(worker, {
+				header: { kind: "outbound", outboundType: "extension_ui_request", activeSessionId },
+				payload,
+			});
+			return [...clients, newcomer].filter(({ socket }) =>
+				(socket.write.mock.calls as unknown[][]).some(([written]) => written === payload),
+			);
+		};
 		const { request } = worker.client;
 		const loads: DaemonCommand[] = [];
-		let subscribedDuringLoad: number | undefined;
+		let askedDuringLoad: unknown[] | undefined;
 		worker.client.request = async (command) => {
 			loads.push(command);
 			const response = await request(command);
-			subscribedDuringLoad = requestWorker.mock.calls.length;
+			// Another window that closes, or a supervisor that reconnects, subscribes again meanwhile.
+			await supervisor.syncWorkerExtensionUi(activeSessionId);
+			askedDuringLoad = ask("during");
 			return response;
 		};
-		Object.assign(supervisor, { detachClient: () => undefined, detachingInputPauseSessions: new Map() });
 		const { handleCommand } = supervisor as unknown as {
 			handleCommand(client: typeof newcomer, command: DaemonCommand): Promise<unknown>;
 		};
@@ -5727,15 +5749,17 @@ describe("daemon worker supervisor monitoring", () => {
 			type: "reattach",
 			activeSessionId: "active-0",
 			targetActiveSessionId: activeSessionId,
-			capabilities,
+			capabilities: allUi,
 			supportsExtensionUi: true,
 		});
 		expect(loads).toMatchObject([{ type: "attach", activeSessionId, supportsExtensionUi: false }]);
 		expect(loads[0]).toMatchObject({ capabilities: expect.not.arrayContaining(["extension_ui"]) });
-		expect(subscribedDuringLoad).toBe(0);
-		expect(requestWorker).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ type: "worker_subscribe", activeSessionId, supportsExtensionUi: true }),
-		);
+		expect(askedDuringLoad).toEqual(clients);
+		expect(requestWorker.mock.calls).toMatchObject([
+			[{ type: "worker_subscribe", activeSessionId, supportsExtensionUi: open.length > 0 }],
+			[{ type: "worker_subscribe", activeSessionId, supportsExtensionUi: true }],
+		]);
+		expect(ask("after")).toEqual([...clients, newcomer]);
 	});
 
 	it.each(["attach", "reattach"] as const)("#282 streams the snapshot of an overlapped %s", async (type) => {

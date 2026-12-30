@@ -5260,25 +5260,16 @@ export class DaemonSupervisor {
 		const response = await worker.client.requestWorker({
 			type: "worker_subscribe",
 			activeSessionId,
-			capabilities: supportsExtensionUi
-				? [
-						"attach_snapshot",
-						"event_sequence",
-						"extension_ui",
-						...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
-						"slim_attach",
-						"chunked_snapshot",
-						"runtime_reload_events",
-						...deferredQuestionnaires,
-					]
-				: [
-						"attach_snapshot",
-						"event_sequence",
-						"slim_attach",
-						"chunked_snapshot",
-						"runtime_reload_events",
-						...deferredQuestionnaires,
-					],
+			capabilities: [
+				"attach_snapshot",
+				"event_sequence",
+				...(supportsExtensionUi ? (["extension_ui"] as const) : []),
+				...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
+				"slim_attach",
+				"chunked_snapshot",
+				"runtime_reload_events",
+				...deferredQuestionnaires,
+			],
 			supportsExtensionUi,
 		});
 		if (!response.success) {

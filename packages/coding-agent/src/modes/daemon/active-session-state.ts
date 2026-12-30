@@ -187,6 +187,7 @@ export function daemonClientCapabilitiesForSession(
 	return client.capabilitiesByActiveSessionId?.get(activeSessionId) ?? client.capabilities;
 }
 
+/** No connection-wide fallback: a window that is still switching may answer over its old connection. */
 export function daemonClientSupportsExtensionUi(client: DaemonSocketClient, activeSessionId: string): boolean {
-	return client.capabilitiesByActiveSessionId?.get(activeSessionId)?.has("extension_ui") ?? client.supportsExtensionUi;
+	return client.capabilitiesByActiveSessionId?.get(activeSessionId)?.has("extension_ui") ?? false;
 }

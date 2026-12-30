@@ -15,7 +15,11 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import type { QuestionnaireOutcome } from "../src/core/tools/questionnaire.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import { bindActiveSessionState } from "../src/modes/daemon/daemon-extension-binding.js";
-import type { DaemonExtensionUIResponse, DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
+import type {
+	DaemonClientCapability,
+	DaemonExtensionUIResponse,
+	DaemonOutbound,
+} from "../src/modes/daemon/daemon-protocol.js";
 import { configure, pair, record, recordPath, seedRecord } from "./helpers/claude-sdk-profile.js";
 
 type UiRequest = Extract<DaemonOutbound, { type: "extension_ui_request" }>;
@@ -112,6 +116,9 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 	}
 	async function daemon(form: boolean, answer: (message: UiRequest) => DaemonExtensionUIResponse) {
 		const socket = new Socket();
+		const capabilities = new Set<DaemonClientCapability>(
+			form ? ["extension_ui", "questionnaire_ui"] : ["extension_ui"],
+		);
 		const state: ActiveSessionState = {
 			runtime,
 			activeSessionId: "claude-sdk-command",
@@ -126,7 +133,8 @@ async function fixture(config: "available" | "unavailable" | "malformed" | "off"
 					attachedActiveSessionIds: new Set(["claude-sdk-command"]),
 					detachInput: () => {},
 					supportsExtensionUi: true,
-					capabilities: new Set(form ? ["extension_ui", "questionnaire_ui"] : ["extension_ui"]),
+					capabilities,
+					capabilitiesByActiveSessionId: new Map([["claude-sdk-command", capabilities]]),
 				},
 			]),
 		};

@@ -125,6 +125,7 @@ describe("daemon extension binding", () => {
 			detachInput: () => {},
 			supportsExtensionUi: true,
 			capabilities: new Set(["extension_ui", "questionnaire_ui"]),
+			capabilitiesByActiveSessionId: new Map([["questionnaire", new Set(["extension_ui", "questionnaire_ui"])]]),
 		};
 	}
 
@@ -240,6 +241,7 @@ describe("daemon extension binding", () => {
 			client.transport = "private-framed";
 			client.supportsExtensionUi = false;
 			client.capabilities = new Set();
+			client.capabilitiesByActiveSessionId = undefined;
 			client.attachedActiveSessionIds.clear();
 			const found = createDeferred();
 			const reading = createDeferred();

@@ -135,8 +135,12 @@ describe("deferred session frames during snapshot streams", () => {
 			});
 			const workerSocket = new PassThrough();
 			const supervisorSocket = new PassThrough();
-			const workerClient = socketClient(workerSocket, { supportsExtensionUi: true, transport: "private-framed" });
-			const supervisorClient = socketClient(supervisorSocket, { supportsExtensionUi: true });
+			const capabilitiesByActiveSessionId = new Map([[activeSessionId, new Set(["extension_ui"] as const)]]);
+			const workerClient = socketClient(workerSocket, {
+				capabilitiesByActiveSessionId,
+				transport: "private-framed",
+			});
+			const supervisorClient = socketClient(supervisorSocket, { capabilitiesByActiveSessionId });
 			for (const client of [workerClient, supervisorClient]) {
 				if (phase === "snapshot") client.snapshotActiveSessionIds = new Set([activeSessionId]);
 				if (phase === "backpressure") client.backpressured = true;
