@@ -5238,11 +5238,10 @@ export class DaemonSupervisor {
 		}
 	}
 
-	/** What a worker connection declares for a session: what the clients attached to it support. */
-	private workerSubscription(
-		workerClient: DaemonWorkerClient,
-		activeSessionId: string,
-	): { capabilities: DaemonClientCapability[]; supportsExtensionUi: boolean } {
+	private async subscribeWorker(worker: ResidentWorker, activeSessionId: string): Promise<void> {
+		if (!worker.client) {
+			throw new Error("Session worker is not connected");
+		}
 		const uiClients = [...this.clients].filter(
 			(client) =>
 				client.attachedActiveSessionIds.has(activeSessionId) &&
@@ -5250,36 +5249,37 @@ export class DaemonSupervisor {
 		);
 		const supportsExtensionUi = uiClients.length > 0;
 		const supportsQuestionnaireUi =
-			supportsExtensionUi &&
+			uiClients.length > 0 &&
 			uiClients.every((client) =>
 				daemonClientCapabilitiesForSession(client, activeSessionId).has("questionnaire_ui"),
 			) &&
-			workerClient.supportsServerCapability("questionnaire_ui");
-		return {
-			capabilities: [
-				"attach_snapshot",
-				"event_sequence",
-				...(supportsExtensionUi ? (["extension_ui"] as const) : []),
-				...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
-				"slim_attach",
-				"chunked_snapshot",
-				"runtime_reload_events",
-				...(workerClient.supportsServerCapability("deferred_questionnaires")
-					? (["deferred_questionnaires"] as const)
-					: []),
-			],
-			supportsExtensionUi,
-		};
-	}
-
-	private async subscribeWorker(worker: ResidentWorker, activeSessionId: string): Promise<void> {
-		if (!worker.client) {
-			throw new Error("Session worker is not connected");
-		}
+			worker.client.supportsServerCapability("questionnaire_ui");
+		const deferredQuestionnaires = worker.client.supportsServerCapability("deferred_questionnaires")
+			? (["deferred_questionnaires"] as const)
+			: [];
 		const response = await worker.client.requestWorker({
 			type: "worker_subscribe",
 			activeSessionId,
-			...this.workerSubscription(worker.client, activeSessionId),
+			capabilities: supportsExtensionUi
+				? [
+						"attach_snapshot",
+						"event_sequence",
+						"extension_ui",
+						...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
+						"slim_attach",
+						"chunked_snapshot",
+						"runtime_reload_events",
+						...deferredQuestionnaires,
+					]
+				: [
+						"attach_snapshot",
+						"event_sequence",
+						"slim_attach",
+						"chunked_snapshot",
+						"runtime_reload_events",
+						...deferredQuestionnaires,
+					],
+			supportsExtensionUi,
 		});
 		if (!response.success) {
 			throw new Error(response.error);
@@ -7214,15 +7214,21 @@ export class DaemonSupervisor {
 						match.worker.snapshotCache.get(activeSessionId)?.snapshotStream?.id;
 					loading = (async () => {
 						const workerClient = this.requireAvailableWorkerClient(match.worker);
-						// This attach replaces the worker connection's subscription, so keep what attached clients use.
-						const subscription = this.workerSubscription(workerClient, activeSessionId);
 						const response = await workerClient.request({
 							type: "attach",
 							activeSessionId,
-							capabilities: subscription.capabilities.filter(
-								(capability) => capability !== "chunked_snapshot" || capabilities.has(capability),
-							),
-							supportsExtensionUi: subscription.supportsExtensionUi,
+							capabilities: [
+								"attach_snapshot",
+								"event_sequence",
+								"slim_attach",
+								...(capabilities.has("chunked_snapshot") ? (["chunked_snapshot"] as const) : []),
+								"runtime_reload_events",
+								// The first snapshot attach of a session declares these until worker_subscribe does.
+								...(workerClient.supportsServerCapability("deferred_questionnaires")
+									? (["deferred_questionnaires"] as const)
+									: []),
+							],
+							supportsExtensionUi: false,
 							env: command.env ?? collectDaemonClientEnv(),
 						});
 						const loaded = attachResultFromResponse(response);

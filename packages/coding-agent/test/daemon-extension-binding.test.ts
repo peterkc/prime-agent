@@ -17,8 +17,20 @@ import type { QuestionnaireResult } from "../src/core/tools/questionnaire.js";
 import type { ExtensionAPI, ExtensionFactory, RenderModeChangeEvent } from "../src/index.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { bindActiveSessionState, reportRenderMode } from "../src/modes/daemon/daemon-extension-binding.js";
-import { detachClientFromActiveSession } from "../src/modes/daemon/daemon-mode.js";
-import type { DaemonOutbound } from "../src/modes/daemon/daemon-protocol.js";
+import {
+	AgentDaemon,
+	detachClientFromActiveSession,
+	setDaemonClientSessionCapabilities,
+} from "../src/modes/daemon/daemon-mode.js";
+import type {
+	DaemonAttachResult,
+	DaemonClientCapability,
+	DaemonCommand,
+	DaemonOutbound,
+	DaemonResponse,
+} from "../src/modes/daemon/daemon-protocol.js";
+import type { DaemonWorkerCommand } from "../src/modes/daemon/daemon-worker-protocol.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 describe("daemon extension binding", () => {
 	const cleanups: Array<() => Promise<void> | void> = [];
@@ -213,6 +225,181 @@ describe("daemon extension binding", () => {
 		expect(sent).toEqual([]);
 		expect(state.extensionUiRequests.size).toBe(0);
 		expect(await answer).toBe(false);
+	});
+
+	describe("#282 snapshot attach on a session worker", () => {
+		const plain: DaemonClientCapability[] = ["slim_attach", "chunked_snapshot"];
+		const dialogs: DaemonClientCapability[] = [...plain, "extension_ui"];
+
+		/** The real worker handlers for one session; a test releases the session lookup and the snapshot. */
+		async function attachFixture(connection: "supervisor" | "direct peer" = "supervisor") {
+			const state = await questionnaireState();
+			const { activeSessionId } = state;
+			state.clients.clear();
+			const client = uiClient(connection);
+			client.transport = "private-framed";
+			client.supportsExtensionUi = false;
+			client.capabilities = new Set();
+			client.attachedActiveSessionIds.clear();
+			const found = createDeferred();
+			const reading = createDeferred();
+			const snapshot = createDeferred<object>();
+			const loaded = (messages: object[] = [{ role: "user", content: "hi" }]) => ({
+				activeSessionId,
+				summary: {},
+				messages,
+				lastEventCursor: { generation: "form", sequence: 0 },
+			});
+			const daemon = Object.assign(Object.create(AgentDaemon.prototype), {
+				sessions: new Map([[activeSessionId, state]]),
+				bindingSessions: new Map(),
+				closingSessions: new Map(),
+				supervisorClaims: new Map(connection === "supervisor" ? [[client, {}]] : []),
+				adoptClientEnv: () => undefined,
+				write: () => true,
+				streamWorkerSnapshot: async () => undefined,
+				getOrHydrateBoundSessionState: async () => {
+					await found.promise;
+					return state;
+				},
+				createSessionSnapshot: () => {
+					reading.resolve();
+					return snapshot.promise;
+				},
+			}) as {
+				createSessionSnapshot(): Promise<object>;
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<DaemonResponse>;
+				handleWorkerCommand(client: DaemonSocketClient, command: DaemonWorkerCommand): Promise<void>;
+			};
+			const sent: DaemonOutbound[] = [];
+			await bindActiveSessionState(state, {
+				shutdown: () => {},
+				broadcast: (_state, message) => {
+					sent.push(message);
+					if (message.type === "extension_ui_request")
+						state.extensionUiRequests.get(message.id)?.resolve({ confirmed: true });
+				},
+			});
+			return {
+				state,
+				client,
+				found,
+				reading,
+				snapshot,
+				loaded,
+				readNext: (read: () => Promise<object>) => {
+					daemon.createSessionSnapshot = read;
+				},
+				subscribe: (capabilities: DaemonClientCapability[]) =>
+					daemon.handleWorkerCommand(client, { type: "worker_subscribe", activeSessionId, capabilities }),
+				attach: (capabilities: DaemonClientCapability[]) =>
+					daemon.handleCommand(client, { type: "attach", activeSessionId, capabilities }),
+				declared: () => {
+					const capabilities = client.capabilitiesByActiveSessionId?.get(activeSessionId);
+					return capabilities && [...capabilities];
+				},
+				/** Whether a dialog raised now is sent to a window; otherwise it gets its default at once. */
+				asks: async () => {
+					const before = sent.length;
+					const answer = await state.runtime.session.extensionRunner.createContext().ui.confirm("Continue?", "");
+					expect(answer).toBe(sent.length > before);
+					return answer;
+				},
+			};
+		}
+
+		it("keeps a newer subscription without dialogs", async () => {
+			const worker = await attachFixture();
+			await worker.subscribe(dialogs);
+			const attached = worker.attach(dialogs);
+			await worker.subscribe(plain);
+			worker.found.resolve();
+			await worker.reading.promise;
+			expect(await worker.asks()).toBe(false);
+			worker.snapshot.resolve(worker.loaded());
+			await attached;
+			expect(await worker.asks()).toBe(false);
+		});
+
+		it("still asks an open window", async () => {
+			const worker = await attachFixture();
+			await worker.subscribe(dialogs);
+			worker.found.resolve();
+			const attached = worker.attach(plain);
+			await worker.reading.promise;
+			expect(await worker.asks()).toBe(true);
+			worker.snapshot.resolve(worker.loaded());
+			await attached;
+			expect(await worker.asks()).toBe(true);
+		});
+
+		it.each([
+			["the snapshot", () => Promise.reject(new Error("no snapshot"))],
+			["the transcript", async (loaded: (messages: never) => object) => loaded(null as never)],
+		] as Array<[string, (loaded: (messages: never) => object) => Promise<object>]>)(
+			"leaves the subscription alone when %s fails",
+			async (_part, fail) => {
+				for (const subscribed of ["before", "meanwhile", "never"]) {
+					const worker = await attachFixture();
+					if (subscribed === "before") await worker.subscribe(dialogs);
+					worker.found.resolve();
+					const attached = worker.attach(plain);
+					await worker.reading.promise;
+					if (subscribed === "meanwhile") await worker.subscribe(dialogs);
+					worker.snapshot.resolve(fail(worker.loaded as (messages: never) => object));
+					await expect(attached).rejects.toThrow();
+					expect(worker.declared()).toEqual(subscribed === "never" ? undefined : dialogs);
+					expect(worker.state.clients.has(worker.client)).toBe(subscribed !== "never");
+				}
+			},
+		);
+
+		it("keeps the declaration of one load when an overlapping load fails later", async () => {
+			const worker = await attachFixture();
+			worker.found.resolve();
+			const failing = worker.attach(plain);
+			await worker.reading.promise;
+			worker.readNext(async () => worker.loaded());
+			await worker.attach(["slim_attach"]);
+			worker.snapshot.reject(new Error("no snapshot"));
+			await expect(failing).rejects.toThrow("no snapshot");
+			expect(worker.declared()).toEqual(["slim_attach"]);
+			expect(worker.state.clients.has(worker.client)).toBe(true);
+		});
+
+		it("declares a first attach, so that a window of another session does not count", async () => {
+			const worker = await attachFixture();
+			setDaemonClientSessionCapabilities(worker.client, "parent", new Set(dialogs));
+			worker.found.resolve();
+			worker.snapshot.resolve(worker.loaded());
+			await worker.attach(plain);
+			expect(worker.declared()).toEqual(plain);
+			expect(await worker.asks()).toBe(false);
+		});
+
+		it("answers in the form that the attach asked for", async () => {
+			const worker = await attachFixture();
+			await worker.subscribe(plain);
+			worker.found.resolve();
+			worker.snapshot.resolve(worker.loaded());
+			const response = await worker.attach([]);
+			const { snapshot, snapshotStream, messages } = (response as { data: DaemonAttachResult }).data;
+			expect(snapshotStream).toBeUndefined();
+			expect(snapshot.messages).toHaveLength(1);
+			expect(messages).toHaveLength(1);
+			expect(worker.declared()).toEqual(plain);
+		});
+
+		it("lets each attach of a direct peer replace what it declares", async () => {
+			const worker = await attachFixture("direct peer");
+			worker.found.resolve();
+			worker.snapshot.resolve(worker.loaded());
+			for (const capabilities of [dialogs, plain]) {
+				await worker.attach(capabilities);
+				expect(worker.declared()).toEqual(capabilities);
+				expect(await worker.asks()).toBe(capabilities === dialogs);
+			}
+		});
 	});
 
 	it("reports window render-mode changes once with the previous mode", async () => {

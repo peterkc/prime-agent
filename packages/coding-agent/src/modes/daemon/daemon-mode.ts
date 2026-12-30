@@ -4915,14 +4915,13 @@ export class AgentDaemon {
 				if (command.clientId) {
 					client.id = command.clientId;
 				}
-				setDaemonClientSessionCapabilities(
-					client,
-					state.activeSessionId,
-					normalizeClientCapabilities(command.capabilities, command.supportsExtensionUi),
-				);
-				const streamsSnapshot =
-					client.transport === "private-framed" &&
-					daemonClientCapabilitiesForSession(client, state.activeSessionId).has("chunked_snapshot");
+				const capabilities = normalizeClientCapabilities(command.capabilities, command.supportsExtensionUi);
+				// The supervisor declares its capabilities with worker_subscribe; its attach only loads a snapshot.
+				const declaresBySubscription = this.supervisorClaims.has(client);
+				if (!declaresBySubscription) {
+					setDaemonClientSessionCapabilities(client, state.activeSessionId, capabilities);
+				}
+				const streamsSnapshot = client.transport === "private-framed" && capabilities.has("chunked_snapshot");
 				// Attach is admitted during update-restart preparation as a read. Env
 				// adoption remains safe while mutations are only draining; after fencing,
 				// defer it until rollback so the checkpoint never omits a live identity.
@@ -4933,9 +4932,10 @@ export class AgentDaemon {
 					? markClientSnapshotStreaming(client, state.activeSessionId)
 					: undefined;
 				let result: DaemonAttachResult;
+				let stream: { id: string; transcript: SnapshotTranscriptChunkSource } | undefined;
 				state.pendingAttaches++;
 				try {
-					result = await this.createAttachResult(client, state, command);
+					result = await this.createAttachResult(client, state, command, capabilities);
 					if (
 						this.sessions.get(state.activeSessionId) !== state ||
 						this.closingSessions.has(state.activeSessionId)
@@ -4944,8 +4944,21 @@ export class AgentDaemon {
 							`Active session ${state.activeSessionId} closed during attach`,
 						);
 					}
+					if (streamsSnapshot) {
+						const id = snapshotTransferId(result.snapshot);
+						stream = {
+							id,
+							transcript: createSnapshotTranscriptChunks({
+								activeSessionId: state.activeSessionId,
+								snapshotId: id,
+								messages: result.snapshot.messages,
+								targetChunkBytes: SNAPSHOT_TARGET_CHUNK_BYTES,
+								signal: snapshotSignal,
+							}),
+						};
+					}
 				} catch (error) {
-					removeDaemonClientSessionCapabilities(client, state.activeSessionId);
+					if (!declaresBySubscription) removeDaemonClientSessionCapabilities(client, state.activeSessionId);
 					if (streamsSnapshot) {
 						finishClientSnapshotStreaming(client, state.activeSessionId);
 					}
@@ -4954,6 +4967,9 @@ export class AgentDaemon {
 					state.pendingAttaches--;
 				}
 				if (!state.clients.has(client)) cancelPendingQuestionnaireRequests(state);
+				if (declaresBySubscription && !client.capabilitiesByActiveSessionId?.has(state.activeSessionId)) {
+					setDaemonClientSessionCapabilities(client, state.activeSessionId, capabilities);
+				}
 				state.clients.add(client);
 				client.attachedActiveSessionIds.add(state.activeSessionId);
 				// Carrier-less mutation: a direct viewer changes directAttachedClients with no session event.
@@ -4965,24 +4981,8 @@ export class AgentDaemon {
 						env: clientEnv,
 					});
 				}
-				if (streamsSnapshot) {
-					const snapshotId = snapshotTransferId(result.snapshot);
-					let transcript: SnapshotTranscriptChunkSource;
-					try {
-						transcript = createSnapshotTranscriptChunks({
-							activeSessionId: state.activeSessionId,
-							snapshotId,
-							messages: result.snapshot.messages,
-							targetChunkBytes: SNAPSHOT_TARGET_CHUNK_BYTES,
-							signal: snapshotSignal,
-						});
-					} catch (error) {
-						state.clients.delete(client);
-						client.attachedActiveSessionIds.delete(state.activeSessionId);
-						removeDaemonClientSessionCapabilities(client, state.activeSessionId);
-						finishClientSnapshotStreaming(client, state.activeSessionId);
-						throw error;
-					}
+				if (stream) {
+					const { id: snapshotId, transcript } = stream;
 					const streamedResult: DaemonAttachResult = {
 						...result,
 						messages: result.messages ? [] : undefined,
@@ -6238,6 +6238,7 @@ export class AgentDaemon {
 		client: DaemonSocketClient,
 		state: ActiveSessionState,
 		command: Extract<DaemonCommand, { type: "attach" }>,
+		capabilities = daemonClientCapabilitiesForSession(client, state.activeSessionId),
 	): Promise<DaemonAttachResult> {
 		const snapshot = await this.createSessionSnapshot(state);
 		const replay =
@@ -6258,7 +6259,6 @@ export class AgentDaemon {
 				: createDaemonReplayInfo(command.resumeCursor, state.lastEventSequence, state.eventGeneration);
 		// Slim clients read summary/messages from the snapshot; duplicating them at
 		// the top level would serialize the full history twice more per attach.
-		const capabilities = daemonClientCapabilitiesForSession(client, state.activeSessionId);
 		const slim = capabilities.has("slim_attach");
 		return {
 			protocol: DAEMON_PROTOCOL_INFO,
