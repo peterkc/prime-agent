@@ -8400,7 +8400,8 @@ export class AgentDaemon {
 		}
 		this.recordWorkerRecoveryState(state, `closed:${reason}`, false);
 		state.unsubscribe?.();
-		// "closed" is a kill or a completion of this session or its parent, not a shutdown or an update restart.
+		// "closed" is a kill or a completion of this session or its parent, also from `prime-agent shutdown`,
+		// which archives its sessions. It is not a restart, an update or a worker's own exit.
 		// Here, because a step above can fail and leave the session open.
 		const { session } = state.runtime;
 		if (messageDropReason === "closed" && session.isUserStopped) session.discardUserStopInput();
