@@ -3754,6 +3754,127 @@ describe("daemon worker supervisor monitoring", () => {
 		}
 	});
 
+	describe("peterkc/prime-agent#445 session worker recovery", () => {
+		function recoverySetup(overrides: Record<string, unknown> = {}) {
+			vi.useFakeTimers();
+			const client = {};
+			const worker = {
+				descriptor: {
+					workerId: "worker-445",
+					pid: process.pid,
+					rootActiveSessionId: "active-445",
+					ownerClientId: undefined as string | undefined,
+					lifecycle: "ready",
+					consecutiveFailures: 0,
+				},
+				client: client as object | undefined,
+				snapshotCache: new Map(),
+				incomingTranscriptActiveSessionIds: new Set(),
+				transcriptCaches: new Map(),
+				duplicateIncomingTranscriptChunkIndexes: new Map(),
+				snapshotTransferFrames: new Map(),
+				intentionalStop: false,
+				stopRevision: 0,
+				recovery: undefined as Promise<void> | undefined,
+				deferredRecovery: undefined as Promise<void> | undefined,
+				deferredRecoveryRounds: 0,
+			};
+			const admission = { active: false };
+			const markWorkerRosterEntries = vi.fn();
+			const log = vi.fn();
+			const stopWorker = vi.fn(async () => undefined);
+			const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
+				...createSupervisorSnapshotState(),
+				workers: new Map([[worker.descriptor.workerId, worker]]),
+				shuttingDown: false,
+				startupComplete: true,
+				assertRecoveryAllowed: vi.fn(async () => {
+					if (admission.active) throw recoveryDeniedError("supervisor_recovery_cancelled");
+				}),
+				processIdentity: () => "gone",
+				recoverUncertainWorkerOperations: vi.fn(async () => undefined),
+				dropPassiveRowsCoveredByWorkers: vi.fn(async () => undefined),
+				scheduleScheduledSessionWakeRecompute: vi.fn(),
+				notifyHeartbeatsChanged: vi.fn(),
+				persistWorker: vi.fn(),
+				markWorkerRosterEntries,
+				stopWorker,
+				log,
+				...overrides,
+			}) as {
+				clients: Set<object>;
+				handleWorkerClose(target: typeof worker, client: object, error: Error): Promise<void>;
+				recoverWorker(target: typeof worker): Promise<void>;
+			};
+			return { admission, client, log, markWorkerRosterEntries, stopWorker, supervisor, worker };
+		}
+
+		it.each([
+			{ name: "an immediate", deferred: false },
+			{ name: "a deferred", deferred: true },
+		])("finishes $name recovery while every descriptor write fails", async ({ deferred }) => {
+			const persistWorker = vi.fn(() => {
+				throw new Error("disk full");
+			});
+			const { admission, client, log, markWorkerRosterEntries, supervisor, worker } = recoverySetup({
+				persistWorker,
+			});
+			admission.active = deferred;
+
+			await supervisor.handleWorkerClose(worker, client, new Error("worker disconnected"));
+			expect(worker.deferredRecovery !== undefined).toBe(deferred);
+			admission.active = false;
+			await vi.advanceTimersByTimeAsync(20_000);
+
+			expect(worker.descriptor.lifecycle).toBe("failed");
+			expect(markWorkerRosterEntries).toHaveBeenLastCalledWith(worker, "failed");
+			expect(persistWorker).toHaveBeenCalledTimes(2);
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+			expect(worker.recovery).toBeUndefined();
+			expect(worker.deferredRecovery).toBeUndefined();
+		});
+
+		it.each([
+			{ name: "stops a recovered worker after the grace time if its owner is gone", returns: false, stops: 1 },
+			{ name: "keeps a recovered worker if its owner returns within the grace time", returns: true, stops: 0 },
+		])("$name", async ({ returns, stops }) => {
+			const { client, stopWorker, supervisor, worker } = recoverySetup({
+				processIdentity: () => "current",
+				connectWorker: vi.fn(async () => undefined),
+				subscribeWorker: vi.fn(async () => undefined),
+				refreshWorkerSummaries: vi.fn(async () => undefined),
+				protocolClientId: (owner: { id: string }) => owner.id,
+			});
+			worker.descriptor.ownerClientId = "owner";
+
+			await supervisor.handleWorkerClose(worker, client, new Error("worker disconnected"));
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(worker.descriptor.lifecycle).toBe("ready");
+			expect(stopWorker).not.toHaveBeenCalled();
+			if (returns) supervisor.clients.add({ id: "owner" });
+			await vi.advanceTimersByTimeAsync(30_000);
+
+			expect(stopWorker).toHaveBeenCalledTimes(stops);
+		});
+
+		it("does not count the wait for a shutdown admission as a probe round", async () => {
+			const { admission, client, supervisor, worker } = recoverySetup();
+			worker.deferredRecoveryRounds = 10;
+			admission.active = true;
+
+			await supervisor.handleWorkerClose(worker, client, new Error("worker disconnected"));
+
+			expect(worker.descriptor.lifecycle).toBe("ready");
+			expect(worker.deferredRecoveryRounds).toBe(10);
+			expect(worker.deferredRecovery).toBeDefined();
+			admission.active = false;
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(worker.descriptor.lifecycle).toBe("recovering");
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(worker.recovery).toBeUndefined();
+		});
+	});
+
 	it("parks an unresponsive worker failed after the bounded probe rounds", () => {
 		const worker = {
 			descriptor: { workerId: "worker-stuck", pid: process.pid, rootActiveSessionId: "active-1" },
