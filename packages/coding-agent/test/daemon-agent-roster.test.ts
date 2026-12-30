@@ -964,7 +964,7 @@ describe("supervisor roster ledger", () => {
 		const owned = makeWorker("owned", {
 			descriptor: {
 				workerId: "owned",
-				pid: 1,
+				pid: 2_147_483_647,
 				rootActiveSessionId: "owned-root-active",
 				lifecycle: "ready",
 				ownerClientId: "owner-client",
@@ -1525,7 +1525,7 @@ describe("saved-session delete paths", () => {
 		const failed = makeWorker("w-failed");
 		Object.assign(failed.descriptor, {
 			sessionFile: "/tmp/owned-failed.jsonl",
-			pid: 0,
+			pid: 2_147_483_647,
 			createCommand: { type: "create" },
 			lifecycle: "failed",
 		});

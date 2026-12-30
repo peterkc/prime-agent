@@ -16,6 +16,7 @@ import {
 } from "../src/core/kernel/bootstrap.js";
 import { snapshotPathIn } from "../src/core/kernel/state-snapshot.js";
 import { IpythonKernelProvisioner } from "../src/core/tools/ipython.js";
+import { canSignalPid } from "../src/utils/child-process.js";
 
 const renameFault = vi.hoisted(() => ({ remaining: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -778,7 +779,8 @@ exit 2`,
 			await expect(failSetup(uv)).resolves.toContain(`python install 3.14 failed with ${end}\nFirst-time setup`);
 		} finally {
 			const pidFile = join(tempDir, "grandchild");
-			if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, "utf8")));
+			const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+			if (canSignalPid(pid)) process.kill(pid);
 		}
 	});
 

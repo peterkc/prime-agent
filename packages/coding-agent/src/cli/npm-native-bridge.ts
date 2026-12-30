@@ -84,7 +84,7 @@ function runInstaller(command: string, version: string, environment: NodeJS.Proc
 		let timeout: NodeJS.Timeout | undefined;
 		let settled = false;
 		const terminate = (signal: NodeJS.Signals) => {
-			if (!child?.pid) return;
+			if (!child?.pid || child.pid < 2) return;
 			try {
 				process.kill(-child.pid, signal);
 			} catch {

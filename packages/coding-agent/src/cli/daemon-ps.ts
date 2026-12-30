@@ -1381,6 +1381,8 @@ function removeSocketFile(socketPath: string): boolean {
 }
 
 function signalDaemon(socketPath: string, pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): void {
+	// Sent to one process, never to a group. A service that is the first process of a container has number 1.
+	if (!Number.isInteger(pid) || pid < 1) return;
 	withCheckedDaemonSocketDir(socketPath, () => {
 		try {
 			process.kill(pid, signal);

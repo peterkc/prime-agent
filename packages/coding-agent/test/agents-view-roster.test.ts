@@ -426,7 +426,13 @@ describe("subscriber push transitions", () => {
 
 	function pushWorker(workerId: string, ownerClientId?: string) {
 		return {
-			descriptor: { workerId, pid: 1, rootActiveSessionId: `${workerId}-root`, lifecycle: "ready", ownerClientId },
+			descriptor: {
+				workerId,
+				pid: 2_147_483_647,
+				rootActiveSessionId: `${workerId}-root`,
+				lifecycle: "ready",
+				ownerClientId,
+			},
 			client: {},
 			intentionalStop: false,
 		};

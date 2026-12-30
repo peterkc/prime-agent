@@ -27,6 +27,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 });
 
 import { execCommand } from "../src/core/exec.js";
+import { killOrphanProcess } from "../src/core/orphan-process-journal.js";
 import {
 	execFileHidden,
 	execFileSyncHidden,
@@ -41,6 +42,7 @@ import {
 	spawnSyncHidden,
 	waitForChildProcess,
 } from "../src/utils/child-process.js";
+import { killProcessTree } from "../src/utils/shell.js";
 import { spawnZombieProcess } from "./fixtures/zombie-process.js";
 
 const SIGKILL_EXIT_CODE = 128 + constants.signals.SIGKILL;
@@ -233,6 +235,57 @@ describe("process lifecycle", () => {
 			expect(signalProcessGroupIfHeld(childless.pid!, "SIGKILL")).toBe(false);
 		} finally {
 			signalProcessGroupOrProcess(pgid, "SIGKILL");
+		}
+	});
+
+	const signalers = [
+		["signalProcessGroupOrProcess", (pid: number) => signalProcessGroupOrProcess(pid, "SIGKILL")],
+		["signalProcessGroupIfHeld", (pid: number) => signalProcessGroupIfHeld(pid, "SIGKILL")],
+		["killProcessTree", killProcessTree],
+		["killOrphanProcess", killOrphanProcess],
+	] as const;
+
+	it.each(signalers)("peterkc/prime-agent#914 %s sends no signal for an invalid process number", (_name, signal) => {
+		// Never a real signal: -1 would reach every process of the user. The probe with signal 0 always succeeds.
+		vi.spyOn(process, "platform", "get").mockReturnValue("linux");
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		try {
+			for (const pid of [1, 0, -1, -4321, 1.5, Number.NaN]) signal(pid);
+			expect(kill.mock.calls.filter(([, name]) => name !== 0)).toEqual([]);
+			signal(4321);
+			expect(kill.mock.calls.filter(([, name]) => name !== 0)).toEqual([[-4321, "SIGKILL"]]);
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("peterkc/prime-agent#914 signalProcessGroupIfHeld reports an invalid process number as not held", () => {
+		// The probe would succeed, so only the number check can refuse.
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		try {
+			for (const pid of [1, 0, -1, -4321, 1.5, Number.NaN]) {
+				expect(signalProcessGroupIfHeld(pid, "SIGKILL")).toBe(false);
+			}
+			expect(kill).not.toHaveBeenCalled();
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("peterkc/prime-agent#914 falls back to the process number only when it is valid", () => {
+		const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("ESRCH");
+		});
+		try {
+			for (const pid of [1, 0, -4321]) signalProcessGroupOrProcess(pid, "SIGTERM");
+			expect(kill).not.toHaveBeenCalled();
+			signalProcessGroupOrProcess(4321, "SIGTERM");
+			expect(kill.mock.calls).toEqual([
+				[-4321, "SIGTERM"],
+				[4321, "SIGTERM"],
+			]);
+		} finally {
+			vi.restoreAllMocks();
 		}
 	});
 

@@ -154,7 +154,7 @@ function makeWorker(id: string, summaries: SessionSummary[]): WorkerFixture {
 			lifecycle: "ready",
 			rootActiveSessionId: `${id}-descriptor-root`,
 			rootSessionId: `${id}-root-session`,
-			pid: 1,
+			pid: 2_147_483_647,
 			createCommand: { type: "create" },
 		},
 		client,

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { canSignalPid } from "../src/utils/child-process.js";
 import { createSilentRunReporter } from "./silent-run-watchdog.js";
 
 const vitestCli = fileURLToPath(new URL("../../../node_modules/vitest/vitest.mjs", import.meta.url));
@@ -56,7 +57,7 @@ describe("silent run watchdog", () => {
 			expect(run.code).toBe(1);
 			expect(pids.filter(isAlive)).toEqual([]);
 		} finally {
-			for (const pid of pids) {
+			for (const pid of pids.filter(canSignalPid)) {
 				try {
 					process.kill(pid, "SIGKILL");
 				} catch {

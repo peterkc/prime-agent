@@ -14,7 +14,7 @@ import {
 } from "../core/orphan-process-journal.js";
 import { SESSION_LEASE_OWNER_ID_ENV, SESSION_LEASES_ENABLED_ENV } from "../core/session-lease.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../modes/rpc/jsonl.js";
-import { spawnHidden } from "../utils/child-process.js";
+import { canSignalPid, spawnHidden } from "../utils/child-process.js";
 import { PUBLIC_COMMAND_NAMES, REMOVED_COMMAND_NAMES } from "./command-registry.js";
 import { extractHelpCommandPath, rotateGlobalFlagsBeforeCommand } from "./global-flags.js";
 import { type CliSubprocessLaunchSpec, createCliSubprocessLaunchSpec } from "./subprocess-launch.js";
@@ -322,7 +322,7 @@ export async function runOwnedSessionWorkerFrontend(
 		}
 	};
 	const reapWorkerResources = (workerPid: number | undefined) => {
-		if (!workerPid) {
+		if (!canSignalPid(workerPid)) {
 			return;
 		}
 		if (process.platform !== "win32") {
@@ -566,7 +566,7 @@ export function installOwnedSessionWorkerOwnerWatch(): void {
 		ownerGone = true;
 		closeOwnerWatch = undefined;
 		const forceTimer = setTimeout(() => {
-			if (process.platform !== "win32") {
+			if (process.platform !== "win32" && canSignalPid(process.pid)) {
 				try {
 					process.kill(-process.pid, "SIGKILL");
 					return;

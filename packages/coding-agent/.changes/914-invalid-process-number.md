@@ -1,0 +1,1 @@
+- Fixed stop and cleanup code being able to signal every process of the user when a recorded process number was invalid, such as 1 ([#914](https://github.com/peterkc/prime-agent/issues/914)).
