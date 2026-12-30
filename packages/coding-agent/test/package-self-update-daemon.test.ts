@@ -2049,6 +2049,8 @@ describe("self-update daemon restart", () => {
 					hasRunningRlmChildren: () => false,
 					getNextTurnRecoverySnapshot: () => ({ ordinary: [], recovered: [] }),
 					getSessionActionRecoverySnapshot: () => held,
+					// The record holds no saved input, so the whole queue is unsaved.
+					unsavedUserStopInput: (queue: unknown) => queue,
 				},
 			},
 		});
