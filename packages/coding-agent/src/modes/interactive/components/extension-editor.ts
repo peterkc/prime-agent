@@ -109,6 +109,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		try {
 			fs.writeFileSync(tmpFile, currentText, "utf-8");
 			await this.tui.releaseNative();
+			// A late terminal reply or key release must not reach the editor as typed input
+			await this.tui.terminal.drainInput();
 			this.tui.stop();
 
 			const [editor, ...editorArgs] = editorCmd.split(" ");

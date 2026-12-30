@@ -330,7 +330,11 @@ function nativeTerminal(t: TestContext, gate: string | undefined, term = "tern",
 	Reflect.set(nativeConnection, "probe", new NativeProbe());
 	const inputs: string[] = [];
 	const writes: string[] = [];
-	t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => writes.push(String(chunk)) > 0);
+	const write = process.stdout.write.bind(process.stdout);
+	t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) =>
+		// The test runner reports results as bytes on the same stream.
+		typeof chunk === "string" ? writes.push(chunk) > 0 : write(chunk),
+	);
 	t.mock.method(process.stdin, "resume", () => process.stdin);
 	t.mock.method(process.stdin, "pause", () => process.stdin);
 	t.mock.method(process.stdin, "setEncoding", () => process.stdin);
@@ -556,4 +560,42 @@ describe("ProcessTerminal keyboard protocol ownership", () => {
 			assert.deepEqual(inputs, ["x"]);
 		});
 	}
+
+	for (const [name, drainAt, replyAt, endsAt] of [
+		["a late reply arrives", 0, 200, 250],
+		["the terminal never replies", 0, undefined, 500],
+		["the reply came before the drain", 50, 0, 100],
+		["the time for a reply is over", 500, undefined, 550],
+	] as const) {
+		it(`#292 drains until ${endsAt} ms when ${name}`, async (t) => {
+			let now = 0;
+			t.mock.method(Date, "now", () => now);
+			const { terminal, inputs, writes } = nativeTerminal(t, "0");
+			let endedAt: number | undefined;
+			for (; now <= 600; now += 50) {
+				if (now > 0) t.mock.timers.tick(50);
+				await setImmediate();
+				if (now === replyAt) process.stdin.emit("data", "\x1b[?0u");
+				if (now === drainAt) void terminal.drainInput().then(() => (endedAt = now));
+				await setImmediate();
+			}
+			assert.equal(endedAt, endsAt);
+			assert.deepEqual(inputs, []);
+			assert.equal(writes.filter((write) => write === "\x1b[>7u").length, replyAt === 0 ? 1 : 0);
+		});
+	}
+
+	it("#292 still reads keys after two overlapping drains", async (t) => {
+		let now = 0;
+		t.mock.method(Date, "now", () => now);
+		const { terminal, inputs } = nativeTerminal(t, "0");
+		const drains = [terminal.drainInput(50), terminal.drainInput(100)];
+		for (now = 50; now <= 100; now += 50) {
+			t.mock.timers.tick(50);
+			await setImmediate();
+		}
+		await Promise.all(drains);
+		process.stdin.emit("data", "x");
+		assert.deepEqual(inputs, ["x"]);
+	});
 });

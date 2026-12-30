@@ -17,6 +17,8 @@ import { replaceControlCharacters } from "./utils.js";
 const cjsRequire = createRequire(import.meta.url);
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
+// How long after the Kitty query a drain still waits for the terminal's reply.
+const KEYBOARD_PROTOCOL_REPLY_WAIT_MS = 500;
 const TERMINAL_PROGRESS_ACTIVE_SEQUENCE = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0;\x07";
 
@@ -93,7 +95,8 @@ export interface Terminal {
 	 * Drain stdin before exiting to prevent Kitty key release events from
 	 * leaking to the parent shell over slow SSH connections.
 	 * @param maxMs - Maximum time to drain (default: 1000ms)
-	 * @param idleMs - Exit early if no input arrives within this time (default: 50ms)
+	 * @param idleMs - Exit early if no input arrives within this time (default: 50ms),
+	 *   unless the terminal may still answer the Kitty query sent by start()
 	 */
 	drainInput(maxMs?: number, idleMs?: number): Promise<void>;
 
@@ -163,6 +166,7 @@ export class ProcessTerminal implements Terminal {
 	private nativeConnection?: NativeConnection;
 	private stdinDataHandler?: (data: string) => void;
 	private keyboardProtocolQueryPending = false;
+	private keyboardProtocolReplyDeadline = 0;
 	private keyboardProtocolFallbackTimer?: ReturnType<typeof setTimeout>;
 	private progressInterval?: ReturnType<typeof setInterval>;
 	private defaultColorProbe?: {
@@ -255,6 +259,7 @@ export class ProcessTerminal implements Terminal {
 
 			const match = sequence.match(kittyResponsePattern);
 			if (match) {
+				this.keyboardProtocolReplyDeadline = 0;
 				// Ignore duplicate replies and replies arriving after input draining began.
 				if (!this.keyboardProtocolQueryPending) return;
 				this.keyboardProtocolQueryPending = false;
@@ -309,6 +314,7 @@ export class ProcessTerminal implements Terminal {
 		process.stdin.on("data", this.stdinDataHandler!);
 		this.queryDefaultTerminalColors();
 		this.keyboardProtocolQueryPending = true;
+		this.keyboardProtocolReplyDeadline = Date.now() + KEYBOARD_PROTOCOL_REPLY_WAIT_MS;
 		process.stdout.write("\x1b[?u");
 		this.clearKeyboardProtocolFallbackTimer();
 		this.keyboardProtocolFallbackTimer = setTimeout(() => {
@@ -433,12 +439,13 @@ export class ProcessTerminal implements Terminal {
 				const now = Date.now();
 				const timeLeft = endTime - now;
 				if (timeLeft <= 0) break;
-				if (now - lastDataTime >= idleMs) break;
+				if (now - lastDataTime >= idleMs && now >= this.keyboardProtocolReplyDeadline) break;
 				await new Promise((resolve) => setTimeout(resolve, Math.min(idleMs, timeLeft)));
 			}
 		} finally {
 			process.stdin.removeListener("data", onData);
-			this.inputHandler = previousHandler;
+			// An overlapping drain saved no handler, so it must not remove the one restored before it.
+			this.inputHandler ??= previousHandler;
 		}
 	}
 
