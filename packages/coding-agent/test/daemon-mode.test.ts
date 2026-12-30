@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	appendFileSync,
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -7777,40 +7778,59 @@ describe("mesh worker persistence", () => {
 		{ storage: "saved", stopped: true },
 		{ storage: "no-session", stopped: false },
 		{ storage: "no-session", stopped: true },
-	])("preserves the stop across update preparation ($storage, stopped=$stopped)", async ({ storage, stopped }) => {
-		const fixture = await liveFixture({ persistSession: storage === "saved" });
-		const { live, h, state } = fixture;
-		state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
-		try {
-			live.setResponses([fauxAssistantMessage("saved history")]);
-			await live.session.prompt("keep this session");
-			const pause = live.session.acquireQueuedWorkPause();
+		{ storage: "saved", stopped: true, failedSave: true },
+		{ storage: "saved", stopped: true, cancelFirst: true },
+	])(
+		"preserves the stop across update preparation ($storage, stopped=$stopped, failedSave=$failedSave, cancelFirst=$cancelFirst)",
+		async ({ storage, stopped, failedSave, cancelFirst }) => {
+			const fixture = await liveFixture({ persistSession: storage === "saved" });
+			const { live, h, state } = fixture;
+			state.runtime.dispose = async () => live.session.disposeAsync({ kernelSnapshot: false });
 			try {
-				await live.session.followUp("work queued for update");
-				if (stopped) await stopThrough(fixture, "abort");
-				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
-				expect(h.frames().at(-1)).toMatchObject({
-					command: "worker_prepare_update",
-					success: true,
-					data: {
-						sessions: [{ queue: { actions: { actions: [{ payload: { text: "work queued for update" } }] } } }],
-					},
-				});
-				const stopPath = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
-				const stopRecord = existsSync(stopPath) ? readFileSync(stopPath, "utf8") : undefined;
-				await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
-				expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
-				expect(stopRecord).toBe(stopped ? "stopped\n" : undefined);
-				expect(readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>")).toBe(
-					!stopped,
-				);
+				live.setResponses([fauxAssistantMessage("saved history")]);
+				await live.session.prompt("keep this session");
+				const pause = live.session.acquireQueuedWorkPause();
+				try {
+					await live.session.followUp("work queued for update");
+					if (stopped) await stopThrough(fixture, "abort");
+					const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+					const artifactDir = live.sessionManager.getSessionArtifactDir();
+					if (failedSave) {
+						chmodSync(artifactDir!, 0o500);
+						await live.session.followUp("work not saved");
+					}
+					if (cancelFirst) {
+						await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+						await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_cancel_update" }));
+						expect(live.session.queuedActionCount).toBe(1);
+					}
+					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+					if (failedSave) chmodSync(artifactDir!, 0o700);
+					warn.mockRestore();
+					const queued = [{ payload: { text: "work queued for update" } }];
+					const inManifest = stopped && !failedSave ? [] : failedSave ? [...queued, {}] : queued;
+					expect(h.frames().at(-1)).toMatchObject({
+						command: "worker_prepare_update",
+						success: true,
+						data: { sessions: [{ queue: { actions: { actions: inManifest } } }] },
+					});
+					const stopPath = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+					const stopRecord = existsSync(stopPath) ? readFileSync(stopPath, "utf8") : undefined;
+					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_commit_update" }));
+					expect(h.frames().at(-1)).toMatchObject({ command: "worker_commit_update", success: true });
+					if (stopped) expect(stopRecord).toContain("work queued for update");
+					else expect(stopRecord).toBeUndefined();
+					expect(
+						readFileSync(live.session.sessionFile!, "utf8").includes("<prime_agent_update_interrupted>"),
+					).toBe(!stopped);
+				} finally {
+					pause.release();
+				}
 			} finally {
-				pause.release();
+				live.cleanup();
 			}
-		} finally {
-			live.cleanup();
-		}
-	});
+		},
+	);
 
 	function blockStopRecordWrite(live: Harness): () => void {
 		const artifactDir = live.sessionManager.getSessionArtifactDir()!;
@@ -8123,7 +8143,7 @@ describe("mesh worker persistence", () => {
 			await h.internals.handleLine(h.client, JSON.stringify({ type: "resume_queue", activeSessionId: "target" }));
 			expect(h.frames().at(-1)).toMatchObject({ command: "resume_queue", success: false, error });
 			expect(session.isQueuedWorkSuspended).toBe(true);
-			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			expect(readFileSync(marker, "utf8")).toMatch(/^stopped\n/);
 		} finally {
 			pause?.release();
 			live.cleanup();

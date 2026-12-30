@@ -378,7 +378,14 @@ import {
 	transitionSessionAction,
 	type WakePolicy,
 } from "./session-action-store.js";
-import { clearUserStop, persistUserStop, readUserStop, readUserStopLift } from "./session-input-stop.js";
+import {
+	clearUserStop,
+	persistUserStop,
+	readUserStop,
+	readUserStopInput,
+	readUserStopLift,
+	saveUserStopInput,
+} from "./session-input-stop.js";
 import type {
 	BranchSummaryEntry,
 	ChildUsageAttributionEntry,
@@ -1882,6 +1889,11 @@ export class AgentSession {
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	private _nextTurnRecovery?: { fingerprint: string; context: NextTurnContext };
 	private _recoveredNextTurnMessages: CustomMessage[] = [];
+	/** False while the session opens, and while a stop record that could not be read must stay as it is. */
+	private _stopInputWritable = false;
+	private _savedStopInput: string | undefined = "";
+	/** Action IDs and next-turn messages restored from the stop record, so another restore does not repeat them. */
+	private readonly _restoredStopInput = new Set<string>();
 
 	private _goalState: GoalState = emptyGoalState();
 	private _pendingGoalDraft?: GoalDraftAttempt;
@@ -2293,6 +2305,7 @@ export class AgentSession {
 			this._surfaceSessionInputError(error);
 		}
 		this._ensureHarnessDigestContext();
+		if (savedStop.status !== "unreadable") this._restoreStopInput();
 	}
 
 	/** Refreshes MCP provider registrations without rebuilding the session runtime. */
@@ -2556,6 +2569,7 @@ export class AgentSession {
 	}
 
 	private _emitQueueUpdate(): void {
+		this.saveUserStopInput();
 		const actions = this.getSessionActionSnapshot();
 		const serialized = JSON.stringify(actions);
 		if (serialized === this._lastSessionActionSnapshot) return;
@@ -6581,7 +6595,10 @@ export class AgentSession {
 
 	materializeSessionFile(sessionDir?: string): string {
 		const sessionFile = this.sessionManager.materializeSessionFile(sessionDir);
-		if (this._sessionInputSuspendedForUserStop) this._persistUserStop();
+		if (this._sessionInputSuspendedForUserStop) {
+			this._persistUserStop();
+			this.saveUserStopInput();
+		}
 		return sessionFile;
 	}
 
@@ -7741,11 +7758,16 @@ export class AgentSession {
 	}
 
 	async restoreSessionActions(snapshot: SessionActionRecoverySnapshot): Promise<number> {
+		return this._restoreSessionActions(snapshot);
+	}
+
+	private _restoreSessionActions(snapshot: SessionActionRecoverySnapshot): number {
 		if (snapshot.formatVersion !== SESSION_ACTION_RECOVERY_FORMAT_VERSION) {
 			throw new Error(`Unsupported session action recovery format version: ${snapshot.formatVersion}`);
 		}
 		const actionIds = new Set(this._actionStore.ownedActions().map((action) => action.id));
-		const actions = snapshot.actions.map((recovered): QueuedSessionAction => {
+		const unrestored = snapshot.actions.filter((recovered) => !this._restoredStopInput.has(recovered.id));
+		const actions = unrestored.map((recovered): QueuedSessionAction => {
 			if (actionIds.has(recovered.id)) throw new Error(`Duplicate session action id: ${recovered.id}`);
 			actionIds.add(recovered.id);
 			if (
@@ -9038,6 +9060,7 @@ export class AgentSession {
 		} satisfies CustomMessage<T>;
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
+			this.saveUserStopInput();
 		} else if (this.isStreaming) {
 			const normalized = normalizeMessageContent(message.content);
 			await this._queuePreparedPrompt(
@@ -9555,6 +9578,7 @@ export class AgentSession {
 	}
 
 	private _notifySessionInputCheckpointChange(): void {
+		this.saveUserStopInput();
 		const waiters = [...this._sessionInputCheckpointWaiters];
 		this._sessionInputCheckpointWaiters.clear();
 		for (const resolve of waiters) resolve();
@@ -9794,13 +9818,22 @@ export class AgentSession {
 	private _resumeSessionInputAdmission(): void {
 		if (!this._sessionInputPumpSuspended) return;
 		if (this._sessionInputSuspendedForUserStop) {
-			this._userStopLiftedAt = Date.now();
-			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), this._userStopLiftedAt);
+			const liftedAt = Date.now();
+			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), liftedAt);
+			// Input left on disk would be delivered again at the next open, so nothing runs while it cannot be removed.
+			if (failure?.keptInput && this._savedStopInput !== "") {
+				throw new Error(
+					`Cannot resume: the stop record with waiting input could not be removed at ${failure.path}. ${this._asError(failure.error).message}`,
+				);
+			}
+			this._userStopLiftedAt = liftedAt;
 			if (failure) {
 				console.warn(
 					`Warning: Could not clear user stop record at ${failure.path}. A later reopen may start stopped. ${this._asError(failure.error).message}`,
 				);
 			}
+			this._stopInputWritable = true;
+			this._savedStopInput = "";
 		}
 		this._sessionInputPumpSuspended = false;
 		this._sessionInputSuspendedForUserStop = false;
@@ -9969,7 +10002,7 @@ export class AgentSession {
 		}
 		this._nextTurnRecovery = {
 			fingerprint,
-			context: classifyNextTurnContext([...ordinary, ...messages].map(cloneCustomMessage)),
+			context: this._unrestoredNextTurn([...ordinary, ...messages]),
 		};
 	}
 
@@ -9985,10 +10018,16 @@ export class AgentSession {
 	}
 
 	restorePendingNextTurnMessages(messages: readonly CustomMessage[]): void {
-		const { ordinary, recovered } = classifyNextTurnContext(messages.map(cloneCustomMessage));
+		const { ordinary, recovered } = this._unrestoredNextTurn(messages);
 		this._pendingNextTurnMessages.push(...ordinary);
 		this._recoveredNextTurnMessages.push(...recovered);
 		this._flushDeferredRlmTerminalNotices();
+		this.saveUserStopInput();
+	}
+
+	private _unrestoredNextTurn(messages: readonly CustomMessage[]): NextTurnContext {
+		const unrestored = messages.filter((message) => !this._restoredStopInput.has(JSON.stringify(message)));
+		return classifyNextTurnContext(unrestored.map(cloneCustomMessage));
 	}
 
 	removeQueuedFollowUp(queueKey: string): boolean {
@@ -10006,6 +10045,64 @@ export class AgentSession {
 
 	get resourceLoader(): ResourceLoader {
 		return this._resourceLoader;
+	}
+
+	/**
+	 * Keeps the waiting input of a stopped session in its stop record. True when the record holds it.
+	 * Teardown never saves, so the emptied queue of a closing session does not replace it.
+	 */
+	saveUserStopInput(): boolean {
+		const artifactDir = this.sessionManager.getSessionArtifactDir();
+		if (!this._stopInputWritable || !this._sessionInputSuspendedForUserStop || !artifactDir) return false;
+		if (this._disposed || this._disposing) return false;
+		const snapshot = this.getSessionActionRecoverySnapshot();
+		// The Cotal broker delivers an unpersisted message again, and a closed session must not bring back one it dropped.
+		const brokered = this.settingsManager.getAgentMessageTransport() === "cotal";
+		const actions = snapshot.actions.filter(
+			({ payload }) =>
+				!(brokered && payload.kind === "turn" && payload.customMessage?.customType === AGENT_MESSAGE_CUSTOM_TYPE),
+		);
+		const { ordinary, recovered } = this.getNextTurnRecoverySnapshot();
+		const input =
+			actions.length + ordinary.length + recovered.length === 0
+				? ""
+				: `${JSON.stringify({ actions: { ...snapshot, actions }, nextTurn: recovered, ordinaryNextTurn: ordinary })}\n`;
+		if (input === this._savedStopInput) return true;
+		try {
+			if (!saveUserStopInput(artifactDir, input)) return false;
+		} catch (error) {
+			console.warn(
+				`Warning: Could not save waiting input: ${this._asError(error).message}. A crash or close can lose unsaved input, and removed input can come back.`,
+			);
+			return false;
+		}
+		this._savedStopInput = input;
+		return true;
+	}
+
+	/** Restores the input saved in the stop record, all of it or none, and allows saving again only when it did. */
+	private _restoreStopInput(): void {
+		const artifactDir = this.sessionManager.getSessionArtifactDir();
+		try {
+			const input =
+				artifactDir && this._sessionInputSuspendedForUserStop ? readUserStopInput(artifactDir) : undefined;
+			if (input) {
+				const messages = [...(input.ordinaryNextTurn ?? []), ...input.nextTurn];
+				const context = this._unrestoredNextTurn(messages);
+				// Both throw before they keep anything, so a bad item leaves nothing half restored.
+				this._restoreSessionActions(input.actions);
+				this._pendingNextTurnMessages.push(...context.ordinary);
+				this._recoveredNextTurnMessages.push(...context.recovered);
+				for (const message of messages) this._restoredStopInput.add(JSON.stringify(message));
+				for (const action of input.actions.actions) this._restoredStopInput.add(action.id);
+				this._savedStopInput = undefined;
+			}
+			this._stopInputWritable = true;
+		} catch (error) {
+			console.warn(
+				`Warning: Could not restore waiting input: ${this._asError(error).message}. The stop record is kept as it is.`,
+			);
+		}
 	}
 
 	private _persistUserStop(): void {

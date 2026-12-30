@@ -1,5 +1,6 @@
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { DaemonUpdateRestartQueue } from "../modes/daemon/daemon-protocol.js";
 import { writeFileAtomicSync } from "../utils/atomic-file.js";
 import type { InputSource } from "./extensions/types.js";
 
@@ -27,7 +28,8 @@ export function readUserStop(artifactDir: string | undefined): UserStopRecord {
 	try {
 		const entry = lstatSync(path, { throwIfNoEntry: false });
 		if (!entry) return { status: "missing" };
-		if (!entry.isFile() || readFileSync(path, "utf8") !== contents) {
+		// Waiting input may follow the first line. Only the session that opens it reads that.
+		if (!entry.isFile() || !readFileSync(path, "utf8").startsWith(contents)) {
 			return { status: "unreadable", error: new Error(`Incomplete or invalid stop record at ${path}`) };
 		}
 		return { status: "stopped" };
@@ -47,10 +49,26 @@ export function persistUserStop(artifactDir: string | undefined): void {
 	}
 }
 
+/** The waiting input of a record that reads as stopped. Throws when that part is not usable. */
+export function readUserStopInput(artifactDir: string): DaemonUpdateRestartQueue | undefined {
+	const text = readFileSync(join(artifactDir, filename), "utf8").slice(contents.length);
+	if (!text) return;
+	// The restore throws on a wrong shape, version or item.
+	return JSON.parse(text) as DaemonUpdateRestartQueue;
+}
+
+/** Replaces the waiting input in an existing stop record. False when there is no record, which is never created here. */
+export function saveUserStopInput(artifactDir: string, input: string): boolean {
+	const path = join(artifactDir, filename);
+	if (!existsSync(path)) return false;
+	writeFileAtomicSync(path, `${contents}${input}`, { mode: 0o600, fsync: true });
+	return true;
+}
+
 export function clearUserStop(
 	artifactDir: string | undefined,
 	liftedAt: number,
-): { path: string; error: unknown } | undefined {
+): { path: string; error: unknown; keptInput: boolean } | undefined {
 	if (!artifactDir) return;
 	const path = join(artifactDir, filename);
 	// Saved before the removal: an exit between the two leaves the session stopped.
@@ -63,7 +81,13 @@ export function clearUserStop(
 	try {
 		rmSync(path, { force: true });
 	} catch (error) {
-		return { path, error };
+		// The record stays. Drop its input, so that a later open does not deliver it again.
+		try {
+			writeFileSync(path, contents, { flush: true });
+			return { path, error, keptInput: false };
+		} catch {
+			return { path, error, keptInput: true };
+		}
 	}
 }
 

@@ -7929,7 +7929,10 @@ export class AgentDaemon {
 			},
 			runtimeMetadata: isSubagent && metadata.sessionDir ? { ...metadata, sessionDir } : metadata,
 			...(state.clientEnv ? { clientEnv: { ...state.clientEnv } } : {}),
-			queue,
+			// A stopped session's record holds the queue, so the successor must not restore it from here too.
+			queue: session.saveUserStopInput()
+				? { actions: { ...queue.actions, actions: [] }, nextTurn: [], ordinaryNextTurn: [] }
+				: queue,
 			shouldResume,
 			wasStreaming,
 			wasCompacting,

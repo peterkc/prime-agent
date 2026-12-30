@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
@@ -923,7 +923,7 @@ describe("AgentSession queue characterization", () => {
 					: { status: "fulfilled", value: undefined },
 			]);
 			expect(session.queuedActionCount).toBe(input === "prompt" ? 0 : 1);
-			expect(readFileSync(marker, "utf8")).toBe("stopped\n");
+			expect(readFileSync(marker, "utf8")).toMatch(/^stopped\n/);
 			expect(harness.eventsOfType("agent_start")).toHaveLength(0);
 		},
 	);
@@ -986,7 +986,7 @@ describe("AgentSession queue characterization", () => {
 				expect(session.isStreaming).toBe(true);
 				await session.sendCustomMessage({ customType: "notice", content: "FYI", display: false }, { deliverAs });
 				const savedStop = existsSync(marker) ? readFileSync(marker, "utf8") : undefined;
-				expect(savedStop).toBe(userStop ? "stopped\n" : undefined);
+				expect(savedStop?.split("\n")[0]).toBe(userStop ? "stopped" : undefined);
 			} finally {
 				finish.resolve();
 				await activeTurn;
@@ -3655,4 +3655,322 @@ describe("#673 automatic input while the user has stopped the session", () => {
 			expect(harness.session.isUserStopped).toBe(false);
 		}
 	});
+});
+
+describe("#673 saved waiting input of a user-stopped session", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	const open = async (options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> => {
+		const harness = await createHarness({ persistSession: true, ...options });
+		harnesses.push(harness);
+		harness.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
+		return harness;
+	};
+	/** A second session over the same files, as after a crash, a reopen or a daemon restart. */
+	const reopen = (harness: Harness): Promise<Harness> => open({ existingSessionFile: harness.session.sessionFile! });
+	const create = async (options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> => {
+		const harness = await open(options);
+		await harness.session.prompt("history");
+		return harness;
+	};
+	const record = (harness: Harness): string => join(harness.sessionManager.getSessionArtifactDir()!, "user-stop");
+	const saved = (harness: Harness): string => readFileSync(record(harness), "utf8");
+	const stop = (harness: Harness): void => harness.session.requestAbort({ userStop: true });
+	const resume = async (harness: Harness): Promise<void> => {
+		await harness.session.prompt("user resumes", { liftUserStop: true });
+		await harness.session.waitForSessionInputIdle();
+	};
+	const texts = (harness: Harness): string[] =>
+		harness.session.messages.filter((message) => message.role !== "assistant").map(getMessageText);
+	const times = (harness: Harness, text: string): number =>
+		texts(harness).filter((each) => each.includes(text)).length;
+	const note = (content: string) => ({ customType: "note", content, display: false });
+	const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+
+	it("keeps each waiting item through two reopens and delivers it once, in order", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.followUp("first waiting", [image]);
+		await first.session.sendUserMessage("second waiting");
+		await first.session.sendCustomMessage(note("next turn note"), { deliverAs: "nextTurn" });
+		await first.session.sendCustomMessage(
+			{ customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: "kernel notice", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+
+		expect(saved(first).startsWith("stopped\n{")).toBe(true);
+		expect(statSync(record(first)).mode & 0o777).toBe(0o600);
+		const second = await reopen(first);
+		const third = await reopen(second);
+		expect([third.session.isUserStopped, third.session.queuedActionCount]).toEqual([true, 2]);
+		expect(third.eventsOfType("agent_start")).toHaveLength(0);
+		await resume(third);
+
+		const all = ["first waiting", "second waiting", "next turn note", "kernel notice"];
+		expect(all.map((text) => times(third, text))).toEqual([1, 1, 1, 1]);
+		const order = texts(third).filter((text) => text.includes("waiting"));
+		expect(order.map((text) => text.split(" ")[0])).toEqual(["first", "second"]);
+		expect(JSON.stringify(third.session.messages)).toContain(image.data);
+		expect(existsSync(record(third))).toBe(false);
+		const fourth = await reopen(third);
+		expect([fourth.session.isUserStopped, fourth.session.queuedActionCount]).toEqual([false, 0]);
+	});
+
+	it("saves what arrives after the stop and drops what is removed", async () => {
+		const first = await create();
+		stop(first);
+		expect(saved(first)).toBe("stopped\n");
+		await first.session.followUp("kept item");
+		await first.session.followUp("withdrawn item", undefined, { queueKey: "withdraw" });
+		expect(saved(first)).toContain("withdrawn item");
+
+		first.session.removeQueuedFollowUp("withdraw");
+
+		expect(saved(first)).not.toContain("withdrawn item");
+		expect(saved(first)).toContain("kept item");
+		first.session.clearQueue();
+		expect(saved(first)).toBe("stopped\n");
+	});
+
+	it("drops an input from the record that the stop itself cancels", async () => {
+		const harness = await create();
+		stop(harness);
+		await harness.session.followUp("hidden item");
+		const snapshot = harness.session.getSessionActionRecoverySnapshot();
+		harness.session.clearQueue();
+		(snapshot.actions[0].payload as { queueVisible: boolean }).queueVisible = false;
+		await harness.session.restoreSessionActions(snapshot);
+		expect(saved(harness)).toContain("hidden item");
+
+		stop(harness);
+
+		expect(saved(harness)).toBe("stopped\n");
+	});
+
+	it("saves next-turn context that a restore adds and keeps it through a second stop", async () => {
+		const harness = await create();
+		stop(harness);
+		harness.session.restorePendingNextTurnMessages([{ role: "custom", ...note("restored note"), timestamp: 1 }]);
+		expect(saved(harness)).toContain("restored note");
+
+		harness.session.resumeQueuedWork();
+		stop(harness);
+
+		expect(saved(harness)).toContain("restored note");
+	});
+
+	it("does not rewrite an unchanged record, and saves nothing from a disposed session", async () => {
+		const harness = await create();
+		stop(harness);
+		await harness.session.sendCustomMessage(note("next turn note"), { deliverAs: "nextTurn" });
+		const written = statSync(record(harness)).ino;
+
+		harness.session.materializeSessionFile();
+		expect(statSync(record(harness)).ino).toBe(written);
+		harness.session.dispose();
+		harness.session.clearQueue();
+
+		expect(saved(harness)).toContain("next turn note");
+	});
+
+	it("saves an emptied queue after a reopen, also for a record that had none", async () => {
+		const first = await create();
+		stop(first);
+		const second = await reopen(first);
+		await second.session.followUp("removed item");
+		expect(saved(second)).toContain("removed item");
+		const third = await reopen(second);
+
+		third.session.clearQueue();
+
+		expect(saved(third)).toBe("stopped\n");
+	});
+
+	it("leaves a partly written record as it is", async () => {
+		const first = await create();
+		stop(first);
+		writeFileSync(record(first), "stop");
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const second = await reopen(first);
+		await second.session.followUp("arrives later");
+
+		expect(saved(second)).toBe("stop");
+	});
+
+	it("saves no input for a stop that is kept in memory only", async () => {
+		const harness = await create();
+		harness.session.requestAbort({ userStop: true, persistUserStop: false });
+
+		await harness.session.followUp("waiting");
+
+		expect(existsSync(record(harness))).toBe(false);
+	});
+
+	it("saves the input of a stop that came before the session file", async () => {
+		const harness = await open({ persistSession: false });
+		stop(harness);
+		await harness.session.followUp("early item");
+
+		harness.session.materializeSessionFile(harness.tempDir);
+
+		expect(saved(harness)).toContain("early item");
+	});
+
+	it("keeps the last saved text and warns when a save fails", async () => {
+		const harness = await create();
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		stop(harness);
+		await harness.session.followUp("withdrawn item", undefined, { queueKey: "withdraw" });
+		const artifactDir = harness.sessionManager.getSessionArtifactDir()!;
+		chmodSync(artifactDir, 0o500);
+		try {
+			harness.session.removeQueuedFollowUp("withdraw");
+			await harness.session.followUp("unsaved item");
+		} finally {
+			chmodSync(artifactDir, 0o700);
+		}
+
+		expect(harness.session.queuedActionCount).toBe(1);
+		expect(saved(harness)).toContain("withdrawn item");
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("removed input can come back"));
+		await harness.session.followUp("saved again");
+		expect(saved(harness)).toContain("unsaved item");
+		expect(saved(harness)).not.toContain("withdrawn item");
+	});
+
+	it.each([
+		["unparsable", "{"],
+		["a wrong shape", "{}\n"],
+	])("stays stopped and keeps a record whose input is %s", async (_name, input) => {
+		const first = await create();
+		stop(first);
+		writeFileSync(record(first), `stopped\n${input}`);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const second = await reopen(first);
+		await second.session.followUp("arrives later");
+
+		expect(second.session.isUserStopped).toBe(true);
+		expect(saved(second)).toBe(`stopped\n${input}`);
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not restore waiting input"));
+		await resume(second);
+		expect(existsSync(record(second))).toBe(false);
+		stop(second);
+		await second.session.followUp("saved after the lift");
+		expect(saved(second)).toContain("saved after the lift");
+	});
+
+	it("restores none of the input when one item cannot be restored", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.sendCustomMessage(note("next turn note"), { deliverAs: "nextTurn" });
+		await first.session.followUp("good item");
+		await first.session.followUp("bad item");
+		const [head, line] = saved(first).split("\n");
+		const input = JSON.parse(line) as { actions: { actions: unknown[] } };
+		(input.actions.actions[1] as { payload?: unknown }).payload = null;
+		const broken = `${head}\n${JSON.stringify(input)}\n`;
+		writeFileSync(record(first), broken);
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const second = await reopen(first);
+
+		expect([second.session.queuedActionCount, second.session.getPendingNextTurnMessageSnapshots().length]).toEqual([
+			0, 0,
+		]);
+		await second.session.followUp("arrives later");
+		expect(saved(second)).toBe(broken);
+	});
+
+	it("does not restore from another source what the record restored", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.followUp("waiting item");
+		await first.session.sendCustomMessage(note("next turn note"), { deliverAs: "nextTurn" });
+		const actions = first.session.getSessionActionRecoverySnapshot();
+		const context = first.session.getNextTurnRecoverySnapshot();
+
+		const second = await reopen(first);
+		second.session.restorePendingNextTurnMessages(context.ordinary);
+		second.session.stagePendingNextTurnMessages(context.recovered, context.ordinary);
+		await expect(second.session.restoreSessionActions(actions)).resolves.toBe(0);
+		await resume(second);
+
+		expect([times(second, "waiting item"), times(second, "next turn note")]).toEqual([1, 1]);
+	});
+
+	it("empties a record that the lift cannot remove", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.followUp("waiting item");
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const artifactDir = first.sessionManager.getSessionArtifactDir()!;
+		chmodSync(artifactDir, 0o500);
+		try {
+			await resume(first);
+		} finally {
+			chmodSync(artifactDir, 0o700);
+		}
+
+		expect(times(first, "waiting item")).toBe(1);
+		await first.session.sendCustomMessage(note("after the resume"), { deliverAs: "nextTurn" });
+		expect(saved(first)).toBe("stopped\n");
+	});
+
+	it("stays stopped when the input can be neither removed nor emptied", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.followUp("waiting item");
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		const artifactDir = first.sessionManager.getSessionArtifactDir()!;
+		chmodSync(record(first), 0o400);
+		chmodSync(artifactDir, 0o500);
+		try {
+			await expect(resume(first)).rejects.toThrow("Cannot resume");
+			expect(() => first.session.resumeQueuedWork({ requireQueuedWork: true })).toThrow("Cannot resume");
+			await first.session.waitForSessionInputIdle();
+
+			expect([first.session.isUserStopped, first.session.userStopLiftedAt]).toEqual([true, undefined]);
+			expect(times(first, "waiting item")).toBe(0);
+		} finally {
+			chmodSync(artifactDir, 0o700);
+			chmodSync(record(first), 0o600);
+		}
+		await resume(first);
+		expect(times(first, "waiting item")).toBe(1);
+	});
+
+	it.each(["native", "cotal"] as const)(
+		"saves a waiting agent message only for the %s transport",
+		async (transport) => {
+			const first = await create();
+			vi.spyOn(first.settingsManager, "getAgentMessageTransport").mockReturnValue(transport);
+			stop(first);
+			const message = createAgentSessionMessage({
+				id: "agentmsg_saved",
+				source: AGENT_MESSAGE_SOURCE,
+				message: "from a peer",
+				from: { sessionName: "peer" },
+				target: { activeSessionId: "target", sessionId: first.session.sessionId },
+				deliveryMode: "steer",
+			} as unknown as AgentSessionMessagePayload);
+
+			await first.session.acceptAgentMessagePrompt(message.content as string, {
+				expandPromptTemplates: false,
+				streamingBehavior: "steer",
+				queueIfBusy: true,
+				customMessage: message,
+				agentMessageId: "agentmsg_saved",
+			});
+
+			expect(first.session.queuedActionCount).toBe(1);
+			expect(saved(first).includes("from a peer")).toBe(transport === "native");
+		},
+	);
 });
