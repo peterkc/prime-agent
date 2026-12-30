@@ -935,36 +935,50 @@ describe("createAgentSessionFromServices", () => {
 			},
 		);
 
-		it.each(["dispose", "disposeAsync"] as const)(
-			"sends no request when a queue listener calls %s before the run starts",
-			async (method) => {
+		it.each([
+			["dispose", "followUp"],
+			["dispose", "prompt"],
+			["disposeAsync", "followUp"],
+			["disposeAsync", "prompt"],
+		] as const)(
+			"sends no request when a queue listener calls %s before the run of a %s starts",
+			async (method, input) => {
 				const { faux, session } = await createExtensionSession(() => {});
 				faux.setResponses([fauxAssistantMessage("late")]);
 				let closing: void | Promise<void> | undefined;
 				const closed = createDeferred<void>();
+				const internals = session as unknown as {
+					_refineInFlight?: Promise<void>;
+					_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
+				};
 				const refined = createDeferred<void>();
-				session.subscribe((event) => {
-					if (event.type !== "session_action_update" || session.unfinishedActionCount === 0) return;
-					const states = (
-						session as unknown as {
-							_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
-						}
-					)._actionStore.unfinishedActions();
-					if (closing || !states.some(({ lifecycle }) => lifecycle.state === "committing")) return;
+				const update = () => {
+					const actions = internals._actionStore.unfinishedActions();
+					if (closing || !actions.some(({ lifecycle }) => lifecycle.state === "committing")) return;
 					// A refinement in progress delays the abort of disposeAsync().
-					const internals = session as unknown as { _refineInFlight?: Promise<void> };
 					internals._refineInFlight = refined.promise.then(() => {
 						internals._refineInFlight = undefined;
 					});
 					closing = session[method]() ?? Promise.resolve();
 					closed.resolve();
-				});
-				await session.followUp("queued", undefined, { resumeIfIdle: true });
+				};
+				session.subscribeSessionInputCheckpoint(update);
+				const sent =
+					input === "prompt"
+						? session.prompt("direct")
+						: session.followUp("queued", undefined, { resumeIfIdle: true });
+				const settled = sent.then(
+					() => undefined,
+					() => undefined,
+				);
 				await closed.promise;
+				const idle = session.waitForIdle();
 				await new Promise((resolve) => setImmediate(resolve));
-				await session.agent.waitForIdle();
 				refined.resolve();
 				await closing;
+				await settled;
+				await idle;
+				expect(session.unfinishedActionCount).toBe(0);
 				expect(faux.state.callCount).toBe(0);
 			},
 		);
@@ -1057,6 +1071,23 @@ describe("createAgentSessionFromServices", () => {
 			expect(session.messages.filter((message) => message.role === "assistant")).toMatchObject([
 				{ stopReason: "stop" },
 			]);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
+			harness.cleanup();
+		});
+
+		it("completes the prompt when dispose() follows a final answer over the compaction threshold", async () => {
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 10_000 }],
+				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage(`done ${"x".repeat(9_000)}`), fauxAssistantMessage("summary")]);
+			session.subscribe((event) => {
+				if (event.type === "agent_end") session.dispose();
+			});
+			await session.prompt("work");
+			const messages = harness.sessionManager.getEntries().filter((entry) => entry.type === "message");
+			expect(messages.map(({ message }) => message.role)).toEqual(["user", "assistant"]);
 			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
 			harness.cleanup();
 		});

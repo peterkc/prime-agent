@@ -2285,11 +2285,17 @@ export class AgentDaemon {
 
 	/** A user-stopped session's jobs stay due. An unreadable stop record counts as stopped. */
 	private isCronJobHeld(job: AgentCronJob): boolean {
-		for (const { runtime } of this.sessions.values()) {
-			if (runtime.session.sessionId === job.sessionId) return runtime.session.isUserStopped;
+		for (const state of this.sessions.values()) {
+			const { session } = state.runtime;
+			if (session.sessionId === job.sessionId) return session.isUserStopped || this.isBeingReplaced(state);
 		}
 		const artifactDir = getSessionArtifactPathForFile(resolve(job.sessionFile), job.sessionId);
 		return readUserStop(artifactDir).status !== "missing";
+	}
+
+	/** The old session drops queued input while it closes. Its due jobs wait and move to the session that follows. */
+	private isBeingReplaced(state: ActiveSessionState): boolean {
+		return state.runtime.session.isClosing && !this.closingSessions.has(state.activeSessionId);
 	}
 
 	private wakeForLiftedUserStop(session: AgentSession): void {
@@ -2355,7 +2361,7 @@ export class AgentDaemon {
 		if (state) {
 			const before = claim.stopArrived;
 			const returned = this.watchUserStop(state.runtime.session);
-			claim.stopArrived = () => before?.() || returned();
+			claim.stopArrived = () => before?.() || returned() || this.isBeingReplaced(state);
 		}
 		const runnableJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : dueJob;
 		if (!state || !runnableJob || !this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {

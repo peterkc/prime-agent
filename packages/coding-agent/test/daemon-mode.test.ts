@@ -11195,6 +11195,7 @@ describe("mesh worker persistence", () => {
 			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
 			closeSession(state: ActiveSessionState, reason: "shutdown" | "killed"): Promise<void>;
 			getOrCreateCronJobSession(job: AgentCronJob, persisted: boolean): Promise<ActiveSessionState | undefined>;
+			rebindCronJobsToState(state: ActiveSessionState): Promise<void>;
 			runCronJob(job: AgentCronJob, scheduledFor: string): Promise<unknown>;
 			sampleRestartReadiness(dueBefore: number): Array<{ dueJobs: unknown[] }>;
 			createRlmHeartbeatForState(
@@ -11275,6 +11276,78 @@ describe("mesh worker persistence", () => {
 			};
 			return { ...fixture, daemon, state, target, due, job, turns, delivered, stop, marker, answer, saved, close };
 		}
+
+		it.each(["before the claim", "after the lookup, busy", "after the lookup, idle"])(
+			"peterkc/prime-agent#916 keeps a due job for the next session when its session is replaced %s",
+			async (moment) => {
+				const f = await jobsFixture();
+				const next = await jobsFixture();
+				const planned = createDeferred<void>();
+				const answered = createDeferred<void>();
+				const reached = createDeferred<void>();
+				try {
+					const session = f.live.session as unknown as { _refinePlanInFlight?: Promise<void> };
+					session._refinePlanInFlight = planned.promise.then(() => {
+						session._refinePlanInFlight = undefined;
+					});
+					let running: Promise<void> | undefined;
+					if (moment.endsWith("busy")) {
+						f.live.setResponses([
+							async () => {
+								reached.resolve();
+								await answered.promise;
+								return fauxAssistantMessage("busy answer");
+							},
+						]);
+						running = f.live.session.prompt("busy work");
+						await reached.promise;
+					}
+					await f.due("one time work", 90);
+					let closing: Promise<void> | undefined;
+					const replace = () => {
+						closing = f.live.session.disposeAsync({ kernelSnapshot: false });
+					};
+					if (moment === "before the claim") replace();
+					else {
+						const lookup = f.daemon.getOrCreateCronJobSession.bind(f.daemon);
+						vi.spyOn(f.daemon, "getOrCreateCronJobSession").mockImplementationOnce(async (...args) => {
+							const state = await lookup(...args);
+							replace();
+							return state;
+						});
+					}
+					const claims = vi.spyOn(f.daemon.cronStore, "recordDispatchResult");
+					expect(await f.daemon.cronScheduler.runDue()).toBe(0);
+					expect(f.job("one time work")).toMatchObject({ status: "active", runCount: 0 });
+					// A job held before its claim is not claimed, so the scheduler does not repeat the check without end.
+					expect(claims).toHaveBeenCalledTimes(moment === "before the claim" ? 0 : 1);
+					claims.mockRestore();
+					answered.resolve();
+					planned.resolve();
+					await running?.catch(() => undefined);
+					await closing;
+					expect(f.delivered("one time work")).toBe(0);
+
+					// What the daemon does once the new session is in place.
+					next.answer();
+					const manager = next.live.sessionManager;
+					f.daemon.cronStore.registerSessionArtifact(manager.getSessionId(), manager.getSessionArtifactDir()!);
+					Object.assign(f.state.runtime, { session: next.live.session });
+					const result = f.saved(1);
+					f.daemon.cronScheduler.start();
+					await f.daemon.rebindCronJobsToState(f.state);
+					await result;
+					expect(f.job("one time work")).toMatchObject({ status: "completed", runCount: 1 });
+					await next.live.session.waitForIdle();
+					expect(next.delivered("one time work")).toBe(1);
+				} finally {
+					planned.resolve();
+					answered.resolve();
+					await next.close();
+					await f.close();
+				}
+			},
+		);
 
 		it.each(["steer", "follow_up"] as const)(
 			"keeps due jobs while stopped and runs each once after the user's prompt (%s heartbeats)",

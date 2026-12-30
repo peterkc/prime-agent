@@ -5462,10 +5462,13 @@ export class AgentSession {
 		const endedRun =
 			event.type === "agent_end" && !clearedDispatchEnded ? this._takeEndedRun(event.messages) : undefined;
 		const canRetry = endedRun?.retryable === true && this.settingsManager.getRetrySettings().enabled;
-		// After any stop, also one that arrives while the ended run waits here, no retry, compaction or continuation starts.
+		// After any stop or close, also one that arrives while the ended run waits here, no retry, compaction or
+		// continuation starts.
 		// abortRetry() alone stops only a run that would be retried.
 		const isStopped = () =>
 			aborted ||
+			this._disposing ||
+			this._disposed ||
 			abortEpoch !== this._sessionInputAbortEpoch ||
 			(canRetry && retryAbortCount !== this._retryAbortCount);
 		const stopped = isStopped();
@@ -8624,6 +8627,8 @@ export class AgentSession {
 								this._actionStore.rollback(action);
 							}
 						}
+						// dispose() already cancelled what was queued, and nothing else would settle these.
+						if (this._disposed) this._cancelSessionActions(() => true, terminalError);
 						if (undelivered.length > 0) this._emitQueueUpdate();
 						blocked = epoch !== this._sessionInputPumpEpoch || this._isBusyForSessionInput("pump");
 						if (blocked) return;
@@ -8951,9 +8956,7 @@ export class AgentSession {
 					this._notifySessionInputCheckpointChange();
 					this._emitQueueUpdate();
 					// A listener of these updates can close the session.
-					if (this._disposed || this._disposeAsyncPromise) {
-						throw new DeferredSessionInputError("Session closed before session input handoff");
-					}
+					if (this.isClosing) throw new DeferredSessionInputError("Session closed before session input handoff");
 					// Re-evaluate image routing for the exact message set being sent:
 					// before_agent_start injections land after the earlier per-turn
 					// decision and may carry images the session model cannot serve.
@@ -9500,6 +9503,11 @@ export class AgentSession {
 
 	get isQueuedWorkSuspended(): boolean {
 		return this._sessionInputPumpSuspended;
+	}
+
+	/** True from the start of a close, also while it still waits for a refinement. */
+	get isClosing(): boolean {
+		return this._disposed || this._disposeAsyncPromise !== undefined;
 	}
 
 	get isUserStopped(): boolean {
