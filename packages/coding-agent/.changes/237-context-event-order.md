@@ -1,0 +1,1 @@
+- Fixed extension `context` handlers running before the `message_start` and `message_end` handlers of the same run. A slow handler of an earlier event now delays the model request ([#237](https://github.com/peterkc/prime-agent/issues/237)).
