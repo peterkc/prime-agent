@@ -598,7 +598,7 @@ Response:
 
 #### export_html
 
-Export session to an HTML file.
+Export session to an HTML file. The export replaces only an empty file or a page from an earlier export. It refuses any other existing file.
 
 ```json
 {"type": "export_html"}
