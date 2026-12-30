@@ -2821,9 +2821,11 @@ export class DaemonAgentConnection implements AgentConnection {
 			}
 			if (!this.latestSnapshotIsFresh && sessionRevision === this.sessionRevision) {
 				// An event arrived during the read, so the parts can be older than what listeners already saw. Read once
-				// more; another event during that read, or its failure, can still leave an old copy.
+				// more; another event during that read, or its failure, can still leave an old copy. This extra read is not
+				// recoverable, so a daemon that shuts down cannot keep the recovery waiting.
 				const first = snapshot;
-				snapshot = await this.getInitialSnapshot().catch(() => first);
+				// If it fails, another resync may have stored a newer copy than the first one meanwhile.
+				snapshot = await this.getInitialSnapshot({ recoverable: false }).catch(() => this.latestSnapshot ?? first);
 				if (this.disposed || this.terminalCloseEmitted) {
 					return;
 				}

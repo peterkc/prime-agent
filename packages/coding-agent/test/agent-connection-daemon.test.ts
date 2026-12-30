@@ -4828,7 +4828,7 @@ describe("DaemonAgentConnection deferred session events", () => {
 			const fakeClient = new FakeDaemonClient();
 			const connection = new DaemonAgentConnection(asDaemonClient(fakeClient), "active-1");
 			await connection.attach();
-			const run = { streaming: true, reads: 0, sequence: 14 };
+			const run = { streaming: true, reads: 0, sequence: 14, recoverable: [] as (boolean | undefined)[] };
 			fakeClient.connectionStateFactory = (activeSessionId) => ({
 				...createConnectionState(activeSessionId, "session-next"),
 				isStreaming: run.streaming,
@@ -4854,7 +4854,10 @@ describe("DaemonAgentConnection deferred session events", () => {
 			vi.spyOn(fakeClient, "request").mockImplementation(async (...args) => {
 				const response = await request(...args);
 				// The state was read before this part of the snapshot.
-				if (args[0].type === "get_session_context") await duringRead(++run.reads, emitRunEnd);
+				if (args[0].type === "get_session_context") {
+					run.recoverable.push(args[2]?.recoverable);
+					await duringRead(++run.reads, emitRunEnd);
+				}
 				return response;
 			});
 			const shown: string[] = [];
@@ -4872,8 +4875,14 @@ describe("DaemonAgentConnection deferred session events", () => {
 				inline: purpose === "replacement",
 				fail: "lost",
 			});
-			return { connection, run, settled, shown };
+			return { connection, fakeClient, run, settled, shown };
 		};
+
+		const recoveries = (connection: DaemonAgentConnection): Promise<void>[] => [
+			...(
+				connection as unknown as { snapshotRecoveryPromises: Map<string, Promise<void>> }
+			).snapshotRecoveryPromises.values(),
+		];
 
 		it.each(["replacement", "resync"] as const)("shows the ended run after a %s", async (purpose) => {
 			const { connection, run, settled, shown } = await recover(purpose, (read, emitRunEnd) => {
@@ -4908,6 +4917,42 @@ describe("DaemonAgentConnection deferred session events", () => {
 			await connection.dispose();
 		});
 
+		it("sends only the second read as not recoverable", async () => {
+			const { connection, run, settled } = await recover("resync", (read, emitRunEnd) => {
+				if (read === 1) emitRunEnd();
+			});
+			await settled.promise;
+			// The client does not keep such a request waiting for a daemon that has shut down.
+			expect(run.recoverable).toEqual([undefined, false]);
+			await connection.dispose();
+		});
+
+		it("keeps the newer copy of another resync when the second read fails", async () => {
+			const reading = createDeferred<void>();
+			const release = createDeferred<void>();
+			const { connection, fakeClient, run, settled, shown } = await recover("resync", async (read, emitRunEnd) => {
+				if (read === 1) return emitRunEnd();
+				reading.resolve();
+				await release.promise;
+				throw new Error("read failed");
+			});
+			await reading.promise;
+			const recovery = recoveries(connection);
+			fakeClient.emitMessage({
+				type: "session_resynced",
+				activeSessionId: "active-1",
+				snapshot: createAttachResult("active-1", "client-1", undefined, run.sequence, {
+					state: createConnectionState("active-1", "session-next"),
+				}).snapshot,
+			});
+			await settled.promise;
+			release.resolve();
+			await Promise.all(recovery);
+			expect(recovery).toHaveLength(1);
+			expect({ shown, reads: run.reads }).toEqual({ shown: ["agent_end", "idle", "idle"], reads: 2 });
+			await connection.dispose();
+		});
+
 		it("reads and shows nothing more after a close during the first read", async () => {
 			const reading = createDeferred<void>();
 			const release = createDeferred<void>();
@@ -4917,11 +4962,7 @@ describe("DaemonAgentConnection deferred session events", () => {
 				await release.promise;
 			});
 			await reading.promise;
-			const recovery = [
-				...(
-					connection as unknown as { snapshotRecoveryPromises: Map<string, Promise<void>> }
-				).snapshotRecoveryPromises.values(),
-			];
+			const recovery = recoveries(connection);
 			await connection.dispose();
 			release.resolve();
 			await Promise.all(recovery);
