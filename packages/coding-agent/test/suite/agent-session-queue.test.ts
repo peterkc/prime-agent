@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, type ToolResultMessage } from "@earendil-works/pi-ai";
@@ -4181,6 +4182,106 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 
 		expect(prompt).toHaveBeenCalledTimes(1);
 	});
+
+	const nodeGate = (script: string): string => `"${process.execPath}" -e "${script}"`;
+	const markerGate = (name: string): string => nodeGate(`require('node:fs').writeFileSync('${name}', '')`);
+
+	it("starts no gate command when a stop arrives during the workspace snapshot", async () => {
+		const harness = await open({ autonomous: { enabled: true, gates: { commands: [markerGate("first")] } } });
+
+		const refreshing = harness.session.refreshAutonomousGates();
+		stop(harness);
+		await refreshing;
+
+		expect(existsSync(join(harness.tempDir, "first"))).toBe(false);
+	});
+
+	it.each([true, false])(
+		"starts the second gate command only without a stop during the first (stop: %s)",
+		async (stopped) => {
+			let harness: Harness | undefined;
+			let connected = false;
+			// The first command runs until the server ends its connection.
+			const server = createServer((socket) => {
+				connected = true;
+				if (stopped) stop(harness!);
+				socket.end();
+			});
+			await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+			const { port } = server.address() as AddressInfo;
+			const first = nodeGate(`require('node:net').connect(${port}, '127.0.0.1').resume()`);
+			harness = await open({ autonomous: { enabled: true, gates: { commands: [first, markerGate("second")] } } });
+
+			await harness.session.refreshAutonomousGates();
+			server.close();
+
+			expect([connected, existsSync(join(harness.tempDir, "second"))]).toEqual([true, !stopped]);
+		},
+	);
+
+	it.each(["gate continuation", "backoff"])(
+		"waits for a running child when the stop arrives during the %s",
+		async (when) => {
+			const parent = await create();
+			const child = await create();
+			expect(parent.session.registerRlmChildSession("child", child.session)).toBe(true);
+			let release = () => {};
+			const reply = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			child.setResponses([
+				async () => {
+					await reply;
+					return fauxAssistantMessage("child done");
+				},
+			]);
+			let running: Promise<unknown> | undefined;
+			const stopWhileChildRuns = () => {
+				running = child.session.prompt("new turn");
+				stop(parent);
+			};
+			const status = parent.session.getAutonomousStatus();
+			const failing = {
+				...status,
+				enabled: true,
+				gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
+				lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
+			};
+			let checks = 0;
+			vi.spyOn(parent.session, "getAutonomousStatus").mockImplementation(() => {
+				// The second check finds no new progress, so a backoff follows it.
+				if (++checks === 2 && when === "backoff") queueMicrotask(stopWhileChildRuns);
+				return failing;
+			});
+			const refresh = vi.spyOn(parent.session, "refreshAutonomousGates").mockResolvedValue(undefined);
+			const prompt = vi.spyOn(parent.session, "prompt").mockImplementation(async () => {
+				if (when === "gate continuation") stopWhileChildRuns();
+			});
+			let waitedAgain = () => {};
+			const rewait = new Promise<void>((resolve) => {
+				waitedAgain = resolve;
+			});
+			const wait = parent.session.waitForRlmQuiescence.bind(parent.session);
+			vi.spyOn(parent.session, "waitForRlmQuiescence").mockImplementation((...args) => {
+				if (parent.session.isUserStopped) waitedAgain();
+				return wait(...args);
+			});
+			let childRepliedByTheEnd: boolean | undefined;
+
+			const waiting = waitForHeadlessCompletion(parent.session, { waitForRlmQuiescence: true }).then(() => {
+				childRepliedByTheEnd = child.session.messages.map(getMessageText).includes("child done");
+			});
+			await Promise.race([rewait, waiting]);
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+			expect(childRepliedByTheEnd).toBeUndefined();
+			release();
+			await Promise.all([waiting, running]);
+			expect(childRepliedByTheEnd).toBe(true);
+			// The stop leaves no gate command and no further prompt.
+			expect([refresh.mock.calls.length, prompt.mock.calls.length]).toEqual([when === "backoff" ? 1 : 0, 1]);
+		},
+	);
 
 	// The two kinds are restored into different arrays.
 	it.each(["note", IPYTHON_STATE_RESTORED_CUSTOM_TYPE])(

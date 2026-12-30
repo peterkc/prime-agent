@@ -8249,6 +8249,13 @@ export class AgentDaemon {
 				closeError = error;
 				closeFailed = true;
 			}
+			// The close that was joined decided on its input before this kill or completion arrived.
+			// No await before this: the file is released, so a reopened session can save new input to it.
+			for (const { runtime } of existingClose.messageDropReason === "closed"
+				? [state, ...existingClose.descendants]
+				: []) {
+				if (runtime.session.isUserStopped) runtime.session.discardUserStopInput();
+			}
 			const reasonUpgrade = (existingClose.reasonUpgrade ?? Promise.resolve()).then(async () => {
 				if (!this.isStrongerCloseReason(requestedReason, existingClose.reason)) return;
 				try {
@@ -8260,12 +8267,6 @@ export class AgentDaemon {
 			existingClose.reasonUpgrade = reasonUpgrade.catch(() => undefined);
 			try {
 				await reasonUpgrade;
-				// The close that was joined decided on its input before this kill or completion arrived.
-				for (const { runtime } of existingClose.messageDropReason === "closed"
-					? [state, ...existingClose.descendants]
-					: []) {
-					if (runtime.session.isUserStopped) runtime.session.discardUserStopInput();
-				}
 			} finally {
 				descendantCollector?.add(state);
 				for (const descendant of existingClose.descendants) descendantCollector?.add(descendant);

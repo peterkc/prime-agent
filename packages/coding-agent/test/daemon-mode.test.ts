@@ -5649,6 +5649,41 @@ describe("mesh worker persistence", () => {
 		live.cleanup();
 	});
 
+	it("#673 drops the input of a joined close before the kill cancels its jobs", async () => {
+		const { live, h, state, record, close } = await stoppedWithInput();
+		const reached = createDeferred();
+		const release = createDeferred();
+		const dispose = async () => {
+			live.session.dispose();
+			reached.resolve();
+			await release.promise;
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		const cancelling = createDeferred();
+		const cancelled = createDeferred();
+		let atCancel = "";
+		vi.spyOn(
+			h.internals as unknown as { cancelScheduledJobsForSession(state: ActiveSessionState): Promise<void> },
+			"cancelScheduledJobsForSession",
+		).mockImplementation(async () => {
+			// A session reopened from here on keeps what it saves.
+			atCancel = readFileSync(record, "utf8");
+			cancelling.resolve();
+			await cancelled.promise;
+		});
+		const shutdown = close(state, "shutdown");
+		await reached.promise;
+
+		const kill = close(state, "killed");
+		release.resolve();
+		await cancelling.promise;
+		cancelled.resolve();
+		await Promise.all([shutdown, kill]);
+
+		expect(atCancel).toBe("stopped\n");
+		live.cleanup();
+	});
+
 	it("#673 closes a killed session and keeps its input dropped when the disposal fails", async () => {
 		const { live, h, state } = await liveFixture();
 		const dispose = async () => {

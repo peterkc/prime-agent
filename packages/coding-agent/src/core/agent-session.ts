@@ -6643,6 +6643,7 @@ export class AgentSession {
 	async refreshAutonomousGates(): Promise<void> {
 		await refreshAutonomousQualityGates(this._autonomousState, {
 			cwd: this._cwd,
+			isCurrent: () => !this.isUserStopped,
 		});
 	}
 
@@ -10035,16 +10036,12 @@ export class AgentSession {
 			const broker =
 				this._sessionInputSuspendedForUserStop && this._brokerOwnedMessageIds.has(action.agentMessageId ?? "");
 			if (!broker && !(action.payload.acceptedAgentMessage && primaryDeliveryRecord(action).started)) continue;
-			(broker ? attached : messages).push(
-				...action.payload.records
-					.filter(
-						(record): record is DeliveryRecord & { message: CustomMessage } =>
-							(record.role === "next_turn" || record.role === "prefix") &&
-							record.message.role === "custom" &&
-							!record.durable,
-					)
-					.map((record) => cloneCustomMessage(record.message)),
-			);
+			// One push per note: a very long list is too many arguments for one call.
+			const target = broker ? attached : messages;
+			for (const { role, message, durable } of action.payload.records) {
+				if ((role !== "next_turn" && role !== "prefix") || message.role !== "custom" || durable) continue;
+				target.push(cloneCustomMessage(message));
+			}
 		}
 		return classifyNextTurnContext([...attached, ...messages]);
 	}
