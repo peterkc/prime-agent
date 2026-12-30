@@ -513,7 +513,7 @@ type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "ac
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
 
-/** "cancelled": stopped after it was saved. "stopped": no progress. */
+/** "cancelled": stopped after it was saved. "stopped": no progress, or the session closes. */
 type AutoCompactionResult = "retry" | "no-retry" | "cancelled" | "stopped";
 
 const MAX_NO_PROGRESS_COMPACTION_EPOCHS = 3;
@@ -12647,6 +12647,11 @@ export class AgentSession {
 		// (overflow recovery can fire first and take the request with it).
 		const pending = this._pendingRequestedCompaction;
 		this._pendingRequestedCompaction = undefined;
+		// A closing session starts no compaction. A refinement that is due still runs.
+		if (this.isClosing) {
+			this._dropThresholdContinuation();
+			return "stopped";
+		}
 		const customInstructions = pending?.customInstructions;
 		const shouldContinueAfterCompaction =
 			(reason === "threshold" || reason === "requested") && this._continueAfterThresholdCompaction;

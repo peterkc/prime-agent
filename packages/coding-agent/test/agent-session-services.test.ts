@@ -1075,6 +1075,52 @@ describe("createAgentSessionFromServices", () => {
 			harness.cleanup();
 		});
 
+		it.each(["requested", "threshold"])(
+			"starts no %s compaction when disposeAsync() is called at the end of the run, and still refines",
+			async (reason) => {
+				const harness = await createHarness({
+					models: [{ id: "faux-1", contextWindow: reason === "threshold" ? 10_000 : 100_000 }],
+					settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+				});
+				const { session } = harness;
+				// The close runs a requested refinement itself; a finished run would call refine().
+				const refine = vi.spyOn(session, "refine").mockResolvedValue({} as never);
+				const refineAtClose = vi.fn(async () => {});
+				Object.assign(session, { _runSerializedRefine: refineAtClose });
+				let requests = 0;
+				const answer = (text: string, act?: () => void) => () => {
+					requests++;
+					act?.();
+					return fauxAssistantMessage(`${text} ${"x".repeat(9_000)}`);
+				};
+				if (reason === "requested") {
+					harness.setResponses([fauxAssistantMessage("x".repeat(9_000))]);
+					await session.prompt("earlier work");
+				}
+				harness.setResponses([
+					answer("done", () => {
+						expect(session.handleRefineHostRequest("refine.run").scheduled).toBe(true);
+						if (reason === "requested") {
+							expect(session.handleCompactHostRequest("compact.run").scheduled).toBe(true);
+						}
+					}),
+					answer("summary"),
+				]);
+				let closing: Promise<void> | undefined;
+				session.subscribe((event) => {
+					if (event.type === "agent_end") closing ??= session.disposeAsync();
+				});
+				await session.prompt("work");
+				await closing;
+				expect(closing).toBeDefined();
+				const refinements = refine.mock.calls.length + refineAtClose.mock.calls.length;
+				expect({ requests, refinements }).toEqual({ requests: 1, refinements: 1 });
+				expect(harness.eventsOfType("compaction_start")).toEqual([]);
+				expect(session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+				harness.cleanup();
+			},
+		);
+
 		it("completes the prompt when dispose() follows a final answer over the compaction threshold", async () => {
 			const harness = await createHarness({
 				models: [{ id: "faux-1", contextWindow: 10_000 }],

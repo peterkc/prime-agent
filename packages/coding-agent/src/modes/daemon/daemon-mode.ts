@@ -1978,6 +1978,8 @@ export class AgentDaemon {
 		}
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
+		// A job held during the replacement has no timer, and the same session file changes no job above.
+		this.cronScheduler.wake();
 	}
 
 	private async registerCronStoreForState(state: ActiveSessionState): Promise<void> {
@@ -2284,13 +2286,20 @@ export class AgentDaemon {
 	}
 
 	/** A user-stopped session's jobs stay due. An unreadable stop record counts as stopped. */
-	private isCronJobHeld(job: AgentCronJob): boolean {
-		for (const state of this.sessions.values()) {
-			const { session } = state.runtime;
-			if (session.sessionId === job.sessionId) return session.isUserStopped || this.isBeingReplaced(state);
+	private isCronJobUserStopped(job: AgentCronJob): boolean {
+		for (const { runtime } of this.sessions.values()) {
+			if (runtime.session.sessionId === job.sessionId) return runtime.session.isUserStopped;
 		}
 		const artifactDir = getSessionArtifactPathForFile(resolve(job.sessionFile), job.sessionId);
 		return readUserStop(artifactDir).status !== "missing";
+	}
+
+	private isCronJobHeld(job: AgentCronJob): boolean {
+		const state = this.sessions.get(job.activeSessionId);
+		// Until the job moves, it names the old session. Running it then would open that session again.
+		const waitsForMove =
+			state !== undefined && (this.isBeingReplaced(state) || state.runtime.session.sessionId !== job.sessionId);
+		return waitsForMove || this.isCronJobUserStopped(job);
 	}
 
 	/** The old session drops queued input while it closes. Its due jobs wait and move to the session that follows. */
@@ -2360,8 +2369,11 @@ export class AgentDaemon {
 		// The lookup can open or replace the session. A stop of the one it returns counts, besides one seen before.
 		if (state) {
 			const before = claim.stopArrived;
-			const returned = this.watchUserStop(state.runtime.session);
-			claim.stopArrived = () => before?.() || returned() || this.isBeingReplaced(state);
+			const { session } = state.runtime;
+			const returned = this.watchUserStop(session);
+			// An input handler can wait until the next session is in place.
+			claim.stopArrived = () =>
+				before?.() || returned() || state.runtime.session !== session || this.isBeingReplaced(state);
 		}
 		const runnableJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : dueJob;
 		if (!state || !runnableJob || !this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
@@ -4461,7 +4473,7 @@ export class AgentDaemon {
 		}
 		try {
 			for (const job of this.cronStore.listForRestartReadiness()) {
-				if (!this.isCronJobHeld(job)) addDueRestartJob(sessions, job, dueBefore);
+				if (!this.isCronJobUserStopped(job)) addDueRestartJob(sessions, job, dueBefore);
 			}
 			for (const { sessionId } of this.cronStore.listClaimed()) {
 				const session = sessions.get(sessionId) ?? emptyRestartReadinessSession(sessionId);
