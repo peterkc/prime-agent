@@ -94,6 +94,7 @@ let root: string;
 let meshRoot: string;
 let bin: string;
 let cleanups: (() => void | Promise<void>)[];
+let brokerFailed: Promise<never>;
 let bodyAt: number;
 let setupAt: number;
 beforeEach(() => {
@@ -208,8 +209,14 @@ async function receivePatched(patch: Partial<CotalMessage>) {
 	await mesh.register(session("receiver"), owner, handoff);
 	cleanups.push(() => intake.resolve());
 	const { id } = await mesh.send("source", owner, "receiver", "replaced on arrival", {});
-	await first.promise;
-	return { id, events, handoff, acked: acked.promise, finishIntake: () => intake.resolve() };
+	await Promise.race([first.promise, brokerFailed]);
+	return {
+		id,
+		events,
+		handoff,
+		acked: Promise.race([acked.promise, brokerFailed]),
+		finishIntake: () => intake.resolve(),
+	};
 }
 
 const textParts = (...texts: string[]) => texts.map((text) => ({ kind: "text" as const, text }));
@@ -443,7 +450,7 @@ describe("authenticated standalone broker", () => {
 		port = await reserveLoopback();
 		server = `nats://127.0.0.1:${port}`;
 		auth = await createSpaceAuth("prime");
-		({ stop: stopBroker } = await startBroker(root, auth, port, cleanups));
+		({ stop: stopBroker, failed: brokerFailed } = await startBroker(root, auth, port, cleanups));
 		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();
@@ -2990,6 +2997,14 @@ process.disconnect();`,
 		const delivery = handoff.mock.calls[0]![0];
 		expect(delivery.message).toBe(text);
 		expect(delivery.canWait).toBe(header.length === 1);
+	});
+
+	it("#504 measures the joined and trimmed text, not the raw parts", async () => {
+		const [start, end] = [numbered(10_000), numbered(6_383)];
+		const parts = textParts(canWaitHeader, `  ${start}`, `${end}  `);
+		const { events, handoff } = await receivePatched({ parts });
+		expect(events).toEqual(["handoff"]);
+		expect(handoff.mock.calls[0]![0]).toMatchObject({ message: `${start}\n${end}`, canWait: true });
 	});
 
 	it("skips a deleted root's stale name and parses only header and name entries", async () => {
