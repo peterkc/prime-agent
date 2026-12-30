@@ -3866,7 +3866,10 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		expect(saved(second)).toContain("saved after the lift");
 	});
 
-	it("restores none of the input when one item cannot be restored", async () => {
+	it.each([
+		["has no payload", { payload: null }],
+		["has no primary record", { records: [] }],
+	])("restores none of the input when one item %s", async (_name, damage) => {
 		const first = await create();
 		stop(first);
 		await first.session.sendCustomMessage(note("next turn note"), { deliverAs: "nextTurn" });
@@ -3874,7 +3877,8 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		await first.session.followUp("bad item");
 		const [head, line] = saved(first).split("\n");
 		const input = JSON.parse(line) as { actions: { actions: unknown[] } };
-		(input.actions.actions[1] as { payload?: unknown }).payload = null;
+		const bad = input.actions.actions[1] as { payload: object | null };
+		bad.payload = "records" in damage ? { ...bad.payload, ...damage } : damage.payload;
 		const broken = `${head}\n${JSON.stringify(input)}\n`;
 		writeFileSync(record(first), broken);
 		vi.spyOn(console, "warn").mockImplementation(() => {});

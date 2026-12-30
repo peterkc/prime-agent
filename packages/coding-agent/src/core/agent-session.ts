@@ -7834,6 +7834,10 @@ export class AgentSession {
 						};
 			const primaryMessage =
 				payload.kind === "turn" ? payload.records.find((record) => record.role === "primary")?.message : undefined;
+			// Refused here: admission needs it, and a throw there would leave the earlier items queued.
+			if (payload.kind === "turn" && !primaryMessage) {
+				throw new Error(`Session action ${recovered.id} has no primary delivery record`);
+			}
 			return {
 				id: recovered.id,
 				source: recovered.source,
