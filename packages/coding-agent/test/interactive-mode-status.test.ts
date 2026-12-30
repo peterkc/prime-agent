@@ -1,8 +1,12 @@
+import { EventEmitter } from "node:events";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import { type Component, Container, type OverlayHandle, Text, TUI } from "@earendil-works/pi-tui";
 import stripAnsi from "strip-ansi";
-import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, onTestFinished, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.js";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
@@ -37,7 +41,17 @@ import type { ToolExecutionComponent } from "../src/modes/interactive/components
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { QueueSelection } from "../src/modes/interactive/queue-selection.js";
 import { getEditorTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
+import { spawnHidden, spawnSyncHidden } from "../src/utils/child-process.js";
 import { createDeferred } from "./suite/scheduling.js";
+
+vi.mock("../src/utils/child-process.js", async (importOriginal) => {
+	const original = await importOriginal<typeof import("../src/utils/child-process.js")>();
+	return {
+		...original,
+		spawnHidden: vi.fn(original.spawnHidden),
+		spawnSyncHidden: vi.fn(original.spawnSyncHidden),
+	};
+});
 
 function renderAll(container: Container, width = 120): string {
 	return container.children.flatMap((child) => child.render(width)).join("\n");
@@ -2824,6 +2838,97 @@ describe("InteractiveMode extension dialog ownership", () => {
 		expect(visible(context)).toBe(questionnaire);
 		context.terminal.sendInput("\x1b");
 		await expect(answer).resolves.toEqual({ status: "cancelled", answers: {} });
+	});
+});
+
+describe("InteractiveMode /share", () => {
+	function useTempFolder(): string {
+		const dir = mkdtempSync(join(tmpdir(), "share-test-"));
+		vi.stubEnv("TMPDIR", dir);
+		onTestFinished(() => {
+			vi.unstubAllEnvs();
+			rmSync(dir, { recursive: true, force: true });
+		});
+		return dir;
+	}
+
+	/** Starts /share up to the upload; `upload()` is what gh does with the file it was given. */
+	async function startShare(html: string) {
+		const started = createDeferred<string>();
+		const gh = Object.assign(new EventEmitter(), {
+			stdout: new EventEmitter(),
+			stderr: new EventEmitter(),
+			kill: vi.fn(),
+		});
+		vi.mocked(spawnSyncHidden).mockReturnValueOnce({ status: 0 } as ReturnType<typeof spawnSyncHidden>);
+		vi.mocked(spawnHidden).mockImplementationOnce((_command, args) => {
+			started.resolve(args.at(-1) ?? "");
+			return gh as unknown as ReturnType<typeof spawnHidden>;
+		});
+		const setFocus = vi.fn();
+		const showStatus = vi.fn();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			agentConnection: { exportToHtml: async (file: string) => writeFileSync(file, html) },
+			ui: { requestRender: vi.fn(), setFocus },
+			editorContainer: new Container(),
+			editor: new Text(""),
+			showError: vi.fn(),
+			showStatus,
+		}) as { handleShareCommand(): Promise<void> };
+		const done = mode.handleShareCommand();
+		const file = await started.promise;
+		return {
+			showStatus,
+			upload: async () => {
+				const uploaded = readFileSync(file, "utf8");
+				gh.stdout.emit("data", "https://gist.github.com/user/id");
+				gh.emit("close", 0);
+				await done;
+				return uploaded;
+			},
+			cancel: () => (setFocus.mock.calls[0]?.[0] as { handleInput(data: string): void }).handleInput("\x1b"),
+		};
+	}
+
+	beforeAll(() => initTheme("dark"));
+
+	test("gives each share its own file and leaves other files alone", async () => {
+		const dir = useTempFolder();
+		const saved = join(dir, "saved.jsonl");
+		writeFileSync(saved, "saved");
+		symlinkSync(saved, join(dir, "session.html"));
+
+		const first = await startShare("first");
+		const second = await startShare("second");
+
+		expect([await first.upload(), await second.upload()]).toEqual(["first", "second"]);
+		expect(readFileSync(saved, "utf8")).toBe("saved");
+		expect(readdirSync(dir).sort()).toEqual(["saved.jsonl", "session.html"]);
+	});
+
+	test("removes its folder when the share is cancelled", async () => {
+		const dir = useTempFolder();
+		const share = await startShare("page");
+
+		share.cancel();
+
+		expect(share.showStatus).toHaveBeenCalledWith("Share cancelled");
+		expect(readdirSync(dir)).toEqual([]);
+	});
+
+	test("removes its folder when the export fails", async () => {
+		const dir = useTempFolder();
+		vi.mocked(spawnSyncHidden).mockReturnValueOnce({ status: 0 } as ReturnType<typeof spawnSyncHidden>);
+		const showError = vi.fn();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			agentConnection: { exportToHtml: vi.fn().mockRejectedValue(new Error("no space left")) },
+			showError,
+		}) as { handleShareCommand(): Promise<void> };
+
+		await mode.handleShareCommand();
+
+		expect(showError).toHaveBeenCalledWith("Failed to export session: no space left");
+		expect(readdirSync(dir)).toEqual([]);
 	});
 });
 
