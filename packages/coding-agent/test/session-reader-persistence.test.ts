@@ -1,5 +1,6 @@
 import {
 	appendFileSync,
+	chmodSync,
 	existsSync,
 	lstatSync,
 	mkdtempSync,
@@ -24,8 +25,8 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
-import { exportFromFile } from "../src/core/export-html/index.js";
-import { readSessionInfo } from "../src/core/session-manager.js";
+import { exportFromFile, exportSessionToHtml } from "../src/core/export-html/index.js";
+import { readSessionInfo, SessionManager } from "../src/core/session-manager.js";
 
 const header = { type: "session", version: 3, id: "export-session", timestamp: "2026-01-01T00:00:00Z", cwd: "/tmp" };
 const usage = {
@@ -123,4 +124,72 @@ describe("session catalog cache and standalone export", () => {
 			expect(readFileSync(path, "utf8"), "standalone export must not repair its input").toBe(original);
 		},
 	);
+
+	describe.each([
+		[
+			"an open session",
+			(input: string, output: string) => exportSessionToHtml(SessionManager.open(input), undefined, output),
+		],
+		["a session file", exportFromFile],
+	])("the HTML export of %s (#900)", (_name, exportTo) => {
+		let input: string;
+		beforeEach(() => {
+			input = join(dir, "input.jsonl");
+			writeFileSync(input, initial());
+		});
+
+		it.each([
+			["another session", initial()],
+			["a session with a damaged header", `{"type":"sess\n${initial()}`],
+			["a session that mentions the page title", line({ ...header, cwd: "/<title>Session Export</title>" })],
+			["another HTML page", "<!DOCTYPE html>\n<title>Notes</title>"],
+		])("refuses to replace %s, also through a link", async (_target, content) => {
+			const target = join(dir, "target");
+			const link = join(dir, "link.html");
+			writeFileSync(target, content);
+			symlinkSync(target, link);
+
+			for (const output of [target, link]) {
+				await expect(exportTo(input, output)).rejects.toThrow(`not an exported page: ${output}`);
+			}
+
+			expect(readFileSync(target, "utf8")).toBe(content);
+		});
+
+		it("refuses to replace its own input", async () => {
+			await expect(exportTo(input, input)).rejects.toThrow("not an exported page");
+
+			expect(readFileSync(input, "utf8")).toBe(initial());
+		});
+
+		it("refuses a file that it cannot check", async () => {
+			const output = join(dir, "write-only.html");
+			writeFileSync(output, "kept");
+			chmodSync(output, 0o200);
+
+			try {
+				await expect(exportTo(input, output)).rejects.toThrow(output);
+			} finally {
+				chmodSync(output, 0o600);
+			}
+			expect(readFileSync(output, "utf8")).toBe("kept");
+		});
+
+		it("refreshes an earlier page and fills an empty file", async () => {
+			const output = join(dir, "page.html");
+			writeFileSync(output, "");
+			await exportTo(input, output);
+			const page = readFileSync(output, "utf8");
+			expect(page).toContain("<title>Session Export</title>");
+			writeFileSync(output, `${page}<!-- longer than the new page -->`);
+
+			await exportTo(input, output);
+
+			expect(readFileSync(output, "utf8")).toBe(page);
+		});
+
+		it("writes to a device as before", async () => {
+			await expect(exportTo(input, "/dev/null")).resolves.toBe("/dev/null");
+		});
+	});
 });

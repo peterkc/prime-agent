@@ -1,0 +1,1 @@
+- Fixed HTML exports replacing a saved session or another file; an export now replaces only an empty file or an earlier exported page ([#900](https://github.com/peterkc/prime-agent/issues/900)).

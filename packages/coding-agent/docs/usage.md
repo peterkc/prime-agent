@@ -165,6 +165,8 @@ Use `/export [file]` to write a session to HTML. With a path that ends in `.json
 
 Use `/share` to upload a private GitHub gist with a shareable HTML link.
 
+An HTML export replaces only an empty file or a page from an earlier export. It refuses any other existing file.
+
 ## CLI Reference
 
 ```bash
