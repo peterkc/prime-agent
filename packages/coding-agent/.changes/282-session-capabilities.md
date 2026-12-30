@@ -1,3 +1,3 @@
-- Fixed extension dialogs and Questions forms being skipped in an open window while another window attached to the same session ([#282](https://github.com/peterkc/prime-agent/issues/282)).
+- Fixed new extension dialogs and Questions forms being skipped in an open window while another window attached to the same session ([#282](https://github.com/peterkc/prime-agent/issues/282)).
 - Fixed an extension dialog in a session without an open window waiting for an answer that nobody could give, when another session of the same worker had one ([#282](https://github.com/peterkc/prime-agent/issues/282)).
 - Fixed a client attached to several sessions receiving daemon events by the capabilities of the session it attached to last ([#282](https://github.com/peterkc/prime-agent/issues/282)).
