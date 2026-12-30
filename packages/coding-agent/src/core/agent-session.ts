@@ -7437,6 +7437,8 @@ export class AgentSession {
 					!(parseSessionCommands && parseSessionSlashCommand(text)) &&
 					this._extensionRunner.getCommand(commandName)
 				) {
+					// The callbacks above can take a pause.
+					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {

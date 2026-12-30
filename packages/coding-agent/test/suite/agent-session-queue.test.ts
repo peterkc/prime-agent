@@ -4667,6 +4667,25 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		await running;
 	});
 
+	it("refuses an extension command when admissionCommitted takes a pause, and keeps the stop", async () => {
+		const handler = vi.fn(async () => {});
+		const harness = await create({ extensionFactories: [(pi) => pi.registerCommand("say", { handler })] });
+		stop(harness);
+		expect([harness.session.isStreaming, existsSync(record(harness))]).toEqual([false, true]);
+		let pause: { release(): void } | undefined;
+		const admissionCommitted = () => {
+			pause ??= harness.session.acquireSessionInputPause();
+		};
+
+		await expect(harness.session.prompt("/say", { liftUserStop: true, admissionCommitted })).rejects.toThrow(
+			"paused",
+		);
+
+		expect([harness.session.isUserStopped, handler.mock.calls.length]).toEqual([true, 0]);
+		expect(existsSync(record(harness))).toBe(true);
+		pause?.release();
+	});
+
 	it("still runs an extension command under a pause during a run that is not stopped", async () => {
 		const handler = vi.fn(async () => {});
 		const harness = await create({ extensionFactories: [(pi) => pi.registerCommand("say", { handler })] });
