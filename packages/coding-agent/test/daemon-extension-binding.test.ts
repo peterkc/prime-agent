@@ -402,6 +402,16 @@ describe("daemon extension binding", () => {
 				expect(await worker.asks()).toBe(capabilities === dialogs);
 			}
 		});
+
+		it("still asks an attached direct peer after its next attach fails", async () => {
+			const worker = await attachFixture("direct peer");
+			worker.found.resolve();
+			worker.snapshot.resolve(worker.loaded());
+			await worker.attach(dialogs);
+			worker.readNext(() => Promise.reject(new Error("no snapshot")));
+			await expect(worker.attach(plain)).rejects.toThrow("no snapshot");
+			expect(await worker.asks()).toBe(true);
+		});
 	});
 
 	it("reports window render-mode changes once with the previous mode", async () => {

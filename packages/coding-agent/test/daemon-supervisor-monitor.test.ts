@@ -5815,7 +5815,8 @@ describe("daemon worker supervisor monitoring", () => {
 			Object.assign(client, {
 				capabilitiesByActiveSessionId: new Map([
 					["able", new Set(needed)],
-					["plain", new Set()],
+					// A form needs both capabilities, so this session lacks only the last one.
+					["plain", new Set(needed.slice(0, -1))],
 				]),
 			});
 		}

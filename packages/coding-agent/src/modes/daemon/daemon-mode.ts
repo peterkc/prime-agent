@@ -4918,9 +4918,6 @@ export class AgentDaemon {
 				const capabilities = normalizeClientCapabilities(command.capabilities, command.supportsExtensionUi);
 				// The supervisor declares its capabilities with worker_subscribe; its attach only loads a snapshot.
 				const declaresBySubscription = this.supervisorClaims.has(client);
-				if (!declaresBySubscription) {
-					setDaemonClientSessionCapabilities(client, state.activeSessionId, capabilities);
-				}
 				const streamsSnapshot = client.transport === "private-framed" && capabilities.has("chunked_snapshot");
 				// Attach is admitted during update-restart preparation as a read. Env
 				// adoption remains safe while mutations are only draining; after fencing,
@@ -4958,7 +4955,6 @@ export class AgentDaemon {
 						};
 					}
 				} catch (error) {
-					if (!declaresBySubscription) removeDaemonClientSessionCapabilities(client, state.activeSessionId);
 					if (streamsSnapshot) {
 						finishClientSnapshotStreaming(client, state.activeSessionId);
 					}
@@ -4967,7 +4963,7 @@ export class AgentDaemon {
 					state.pendingAttaches--;
 				}
 				if (!state.clients.has(client)) cancelPendingQuestionnaireRequests(state);
-				if (declaresBySubscription && !client.capabilitiesByActiveSessionId?.has(state.activeSessionId)) {
+				if (!declaresBySubscription || !client.capabilitiesByActiveSessionId?.has(state.activeSessionId)) {
 					setDaemonClientSessionCapabilities(client, state.activeSessionId, capabilities);
 				}
 				state.clients.add(client);
