@@ -103,7 +103,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		}
 
 		const currentText = this.editor.getText();
-		const tmpFile = path.join(os.tmpdir(), `pi-extension-editor-${Date.now()}.md`);
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prime-agent-editor-"));
+		const tmpFile = path.join(tmpDir, "pi-extension-editor.md");
 
 		try {
 			fs.writeFileSync(tmpFile, currentText, "utf-8");
@@ -122,7 +123,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 			}
 		} finally {
 			try {
-				fs.unlinkSync(tmpFile);
+				fs.rmSync(tmpDir, { recursive: true, force: true });
 			} catch {
 				// Ignore cleanup errors
 			}

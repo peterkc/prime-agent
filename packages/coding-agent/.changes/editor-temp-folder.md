@@ -1,0 +1,1 @@
+- Changed the external editor to use a temporary folder of its own for each edit.

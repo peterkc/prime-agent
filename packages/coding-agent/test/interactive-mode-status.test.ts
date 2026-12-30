@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ServiceTier } from "@earendil-works/pi-ai";
 import { type Component, Container, type OverlayHandle, Text, TUI } from "@earendil-works/pi-tui";
@@ -36,6 +36,7 @@ import type {
 } from "../src/modes/agent-connection/types.js";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.js";
 import { DeferredQuestionsPanel } from "../src/modes/interactive/components/deferred-questions.js";
+import { ExtensionEditorComponent } from "../src/modes/interactive/components/extension-editor.js";
 import { SubagentSummaryLine } from "../src/modes/interactive/components/subagent-summary-line.js";
 import type { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
@@ -52,6 +53,16 @@ vi.mock("../src/utils/child-process.js", async (importOriginal) => {
 		spawnSyncHidden: vi.fn(original.spawnSyncHidden),
 	};
 });
+
+function useTempFolder(): string {
+	const dir = mkdtempSync(join(tmpdir(), "interactive-mode-test-"));
+	vi.stubEnv("TMPDIR", dir);
+	onTestFinished(() => {
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true });
+	});
+	return dir;
+}
 
 function renderAll(container: Container, width = 120): string {
 	return container.children.flatMap((child) => child.render(width)).join("\n");
@@ -2842,16 +2853,6 @@ describe("InteractiveMode extension dialog ownership", () => {
 });
 
 describe("InteractiveMode /share", () => {
-	function useTempFolder(): string {
-		const dir = mkdtempSync(join(tmpdir(), "share-test-"));
-		vi.stubEnv("TMPDIR", dir);
-		onTestFinished(() => {
-			vi.unstubAllEnvs();
-			rmSync(dir, { recursive: true, force: true });
-		});
-		return dir;
-	}
-
 	/** Starts /share up to the upload; `upload()` is what gh does with the file it was given. */
 	async function startShare(html: string) {
 		const started = createDeferred<string>();
@@ -2984,5 +2985,58 @@ describe("InteractiveMode /export (#840)", () => {
 
 		expect(exportToHtml).toHaveBeenCalledWith("copy.html");
 		expect(exportToJsonl).not.toHaveBeenCalled();
+	});
+});
+
+describe("external editor", () => {
+	beforeAll(() => initTheme("dark"));
+
+	const ui = () => ({
+		releaseNative: vi.fn(async () => undefined),
+		stop: vi.fn(),
+		start: vi.fn(),
+		requestRender: vi.fn(),
+		terminal: { rows: 24 },
+	});
+
+	test.each(["prompt", "extension dialog"])("edits the %s in a folder of its own and removes it", async (place) => {
+		const tools = useTempFolder();
+		const seen = join(tools, "seen.json");
+		const script = join(tools, "editor.cjs");
+		// Like some editors, it leaves a backup file next to the text.
+		writeFileSync(
+			script,
+			`const fs = require("node:fs"); const file = process.argv[2];
+fs.writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ file, text: fs.readFileSync(file, "utf8") }));
+fs.writeFileSync(file + "~", "backup"); fs.writeFileSync(file, "after\\n");`,
+		);
+		vi.stubEnv("VISUAL", `${process.execPath} ${script}`);
+		const temp = useTempFolder();
+
+		let component: { openExternalEditor(): Promise<void>; editor: { getText(): string } };
+		if (place === "prompt") {
+			const editor = { text: "before", getText: () => editor.text, setText: (text: string) => (editor.text = text) };
+			component = Object.assign(Object.create(InteractiveMode.prototype), {
+				ui: ui(),
+				editor,
+				fullscreenEnabled: false,
+			});
+		} else {
+			component = new ExtensionEditorComponent(
+				ui() as unknown as TUI,
+				new KeybindingsManager(),
+				"Title",
+				"before",
+				vi.fn(),
+				vi.fn(),
+			) as unknown as typeof component;
+		}
+		await component.openExternalEditor();
+
+		const { file, text } = JSON.parse(readFileSync(seen, "utf8")) as { file: string; text: string };
+		expect(text).toBe("before");
+		expect(dirname(dirname(file))).toBe(temp);
+		expect(component.editor.getText()).toBe("after");
+		expect(readdirSync(temp)).toEqual([]);
 	});
 });

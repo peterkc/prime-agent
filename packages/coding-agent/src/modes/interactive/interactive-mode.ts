@@ -8729,7 +8729,8 @@ export class InteractiveMode {
 		}
 
 		const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
-		const tmpFile = path.join(os.tmpdir(), `pi-editor-${Date.now()}.pi.md`);
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "prime-agent-editor-"));
+		const tmpFile = path.join(tmpDir, "pi-editor.pi.md");
 
 		try {
 			// Write current content to temp file
@@ -8755,9 +8756,9 @@ export class InteractiveMode {
 			}
 			// On non-zero exit, keep original text (no action needed)
 		} finally {
-			// Clean up temp file
+			// Clean up the temp folder
 			try {
-				fs.unlinkSync(tmpFile);
+				fs.rmSync(tmpDir, { recursive: true, force: true });
 			} catch {
 				// Ignore cleanup errors
 			}
