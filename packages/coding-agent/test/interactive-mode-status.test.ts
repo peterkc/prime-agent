@@ -2850,3 +2850,34 @@ describe("InteractiveMode /import refusal (#834)", () => {
 		expect(handleFatalRuntimeError).not.toHaveBeenCalled();
 	});
 });
+
+describe("InteractiveMode /export (#840)", () => {
+	async function runExport(path: string) {
+		const exportToJsonl = vi.fn().mockRejectedValue(new Error(`File already exists: ${path}`));
+		const exportToHtml = vi.fn().mockResolvedValue(path);
+		const showError = vi.fn();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			agentConnection: { exportToJsonl, exportToHtml },
+			showError,
+			showStatus: vi.fn(),
+		}) as { handleExportCommand(text: string): Promise<void> };
+		await mode.handleExportCommand(`/export ${path}`);
+		return { exportToJsonl, exportToHtml, showError };
+	}
+
+	// Where the file system ignores case, this path can name a saved session, and the HTML export replaces files.
+	test("uses the JSONL export for copy.JSONL and shows its refusal", async () => {
+		const { exportToJsonl, exportToHtml, showError } = await runExport("copy.JSONL");
+
+		expect(exportToJsonl).toHaveBeenCalledWith("copy.JSONL");
+		expect(exportToHtml).not.toHaveBeenCalled();
+		expect(showError).toHaveBeenCalledWith("Failed to export session: File already exists: copy.JSONL");
+	});
+
+	test("uses the HTML export for another path", async () => {
+		const { exportToJsonl, exportToHtml } = await runExport("copy.html");
+
+		expect(exportToHtml).toHaveBeenCalledWith("copy.html");
+		expect(exportToJsonl).not.toHaveBeenCalled();
+	});
+});

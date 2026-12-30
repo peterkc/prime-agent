@@ -1,16 +1,27 @@
 import { Buffer } from "node:buffer";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { UserBashEventResult } from "../../src/core/extensions/types.js";
+import { loadEntriesFromFile } from "../../src/core/session-manager.js";
 import type { BashOperations } from "../../src/core/tools/bash.js";
 import { createHarness, getMessageText, type Harness } from "./harness.js";
 
 function getEntryTypes(harness: Harness): string[] {
 	return harness.sessionManager.getEntries().map((entry) => entry.type);
+}
+
+async function savedSession() {
+	const harness = await createHarness({ persistSession: true });
+	onTestFinished(harness.cleanup);
+	harness.setResponses([fauxAssistantMessage("the answer")]);
+	await harness.session.prompt("the question");
+	const file = harness.session.sessionFile;
+	if (!file || !existsSync(file)) throw new Error("The session was not saved");
+	return { ...harness, file };
 }
 
 describe("AgentSession bash and persistence characterization", () => {
@@ -794,5 +805,61 @@ describe("AgentSession bash and persistence characterization", () => {
 		harness.session.abortBash();
 		expect((await first).cancelled).toBe(true);
 		expect((await second).cancelled).toBe(true);
+	});
+});
+
+describe("AgentSession.exportToJsonl (#840)", () => {
+	it("refuses its own session file", async () => {
+		const { session, file } = await savedSession();
+		const before = readFileSync(file);
+
+		expect(() => session.exportToJsonl(file)).toThrow(`File already exists: ${file}`);
+
+		expect(readFileSync(file)).toEqual(before);
+	});
+
+	it("refuses another saved session, also through a link", async () => {
+		const { session, tempDir } = await savedSession();
+		const { file: other } = await savedSession();
+		const before = readFileSync(other);
+		const link = join(tempDir, "link.jsonl");
+		symlinkSync(other, link);
+
+		expect(() => session.exportToJsonl(other)).toThrow("File already exists");
+		expect(() => session.exportToJsonl(link)).toThrow("File already exists");
+
+		expect(readFileSync(other)).toEqual(before);
+	});
+
+	it("refuses a broken link and creates nothing behind it", async () => {
+		const { session, tempDir } = await savedSession();
+		const target = join(tempDir, "gone.jsonl");
+		const link = join(tempDir, "link.jsonl");
+		symlinkSync(target, link);
+
+		expect(() => session.exportToJsonl(link)).toThrow("File already exists");
+
+		expect([existsSync(target), lstatSync(link).isSymbolicLink()]).toEqual([false, true]);
+	});
+
+	it("writes a new file in a new folder, and refuses to write it again", async () => {
+		const { session, tempDir } = await savedSession();
+		const target = join(tempDir, "exports", "copy.jsonl");
+
+		expect(session.exportToJsonl(target)).toBe(target);
+
+		const exported = readFileSync(target, "utf8");
+		expect(loadEntriesFromFile(target)[0]).toMatchObject({ type: "session", id: session.sessionId });
+		expect([exported.includes("the question"), exported.includes("the answer")]).toEqual([true, true]);
+		expect(() => session.exportToJsonl(target)).toThrow("File already exists");
+		expect(readFileSync(target, "utf8")).toBe(exported);
+	});
+
+	it("reports another write error as it is", async () => {
+		const { session, tempDir } = await savedSession();
+		const notAFolder = join(tempDir, "file");
+		writeFileSync(notAFolder, "");
+
+		expect(() => session.exportToJsonl(join(notAFolder, "copy.jsonl"))).toThrow("ENOTDIR");
 	});
 });
