@@ -187,8 +187,9 @@ describe("InteractiveMode.handleCtrlZ", () => {
 describe("late terminal reply (#292)", () => {
 	let terminal: ProcessTerminal | undefined;
 	beforeAll(() => initTheme("dark"));
-	afterEach(() => {
-		// Also after a failed assertion, and while its output is still mocked.
+	afterEach(async () => {
+		// After a failed assertion, let the handover end and remove its handlers while output is still mocked.
+		await vi.advanceTimersByTimeAsync(1250);
 		terminal?.stop();
 		terminal = undefined;
 		vi.restoreAllMocks();
