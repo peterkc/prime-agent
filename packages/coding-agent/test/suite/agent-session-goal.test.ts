@@ -3236,10 +3236,17 @@ except RuntimeError as error:
 			});
 			harness.setResponses([fauxAssistantMessage("summary"), fauxAssistantMessage("must not run")]);
 
-			await harness.session.compact(undefined, { source: "extension" });
+			await expect(harness.session.compact(undefined, { source: "extension" })).rejects.toThrow(
+				"the user has stopped the session",
+			);
 			await harness.session.waitForSessionInputIdle();
 
 			expect(harness.session.isUserStopped).toBe(true);
+			expect(harness.getPendingResponseCount()).toBe(2);
+			// The session must still record what happens after the refusal.
+			await harness.session.prompt("after the refusal", { liftUserStop: true });
+			await harness.session.waitForSessionInputIdle();
+			expect(JSON.stringify(harness.sessionManager.getEntries())).toContain("after the refusal");
 		});
 
 		it("pi-9waqh still stops active work if goal-pause persistence fails", async () => {

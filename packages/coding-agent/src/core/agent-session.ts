@@ -45,6 +45,7 @@ import {
 	supportsServiceTier,
 } from "@earendil-works/pi-ai";
 import { getAgentDir as getDefaultAgentDir } from "../config.js";
+import type { DaemonUpdateRestartQueue } from "../modes/daemon/daemon-protocol.js";
 import { theme } from "../modes/interactive/theme/theme.js";
 import { stripFrontmatter } from "../utils/frontmatter.js";
 import { sleep } from "../utils/sleep.js";
@@ -2041,6 +2042,8 @@ export class AgentSession {
 		| undefined = undefined;
 	private _agentMessageClearEpoch = 0;
 	private readonly _replacingAgentMessageIds = new Set<string>();
+	/** Messages that the broker delivers again, so the stop record leaves them out. */
+	private readonly _brokerOwnedMessageIds = new Set<string>();
 	private _agentMessageOutcomes = new Map<string, AgentMessageOutcome>();
 	private _lateIpythonSentAgentMessages = new Map<string, KernelSentAgentMessage[]>();
 	/** Outcome disclosures whose session-file append failed; retained for context rebuilds. */
@@ -7018,10 +7021,11 @@ export class AgentSession {
 		}
 	}
 
-	async acceptAgentMessagePrompt(text: string, options?: PromptOptions): Promise<void> {
+	async acceptAgentMessagePrompt(text: string, options?: PromptOptions & { brokerOwned?: boolean }): Promise<void> {
 		if (this._pendingStopNote) await this._pendingStopNote;
 		const customMessage =
 			options?.customMessage && isAgentSessionMessage(options.customMessage) ? options.customMessage : undefined;
+		if (customMessage && options?.brokerOwned) this._brokerOwnedMessageIds.add(customMessage.details.id);
 		if (
 			customMessage?.details.deliveryMode === "follow_up" &&
 			!this.isStreaming &&
@@ -7139,6 +7143,8 @@ export class AgentSession {
 	}
 
 	private _flushDeferredRlmTerminalNotices(options: { wake?: boolean } = {}): void {
+		// Callers add next-turn context and then flush. A stopped session stops here, so the record needs it now.
+		this.saveUserStopInput();
 		if (
 			this._sessionInputAdmissionPauses.size > 0 ||
 			this._sessionInputPumpSuspended ||
@@ -7401,6 +7407,12 @@ export class AgentSession {
 				}
 				const isInternalPrompt = options?.internalPrompt === true;
 				const expandPromptTemplates = isInternalPrompt ? false : (options?.expandPromptTemplates ?? true);
+				// An extension command starts its handler below, so a refused lift has to come first.
+				const commandName =
+					expandPromptTemplates && text.startsWith("/") ? parseSlashCommand(text)?.name : undefined;
+				if (options?.liftUserStop && commandName && this._extensionRunner.getCommand(commandName)) {
+					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch, true);
+				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
 					parseSessionCommands: !isInternalPrompt && !options?.skipPrePromptWork,
 					extensionCommands: expandPromptTemplates ? "execute" : "ignore",
@@ -8312,11 +8324,18 @@ export class AgentSession {
 				action.payload.kind === "session_command" ||
 				action.wake === "immediate")
 		) {
-			this._commitSessionInputAdmission(
-				options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate"),
-				userStopEpoch,
-				options.liftUserStop,
-			);
+			try {
+				this._commitSessionInputAdmission(
+					options.resumeSuspendedInput === true || (action.payload.kind === "turn" && action.wake === "immediate"),
+					userStopEpoch,
+					options.liftUserStop,
+				);
+			} catch (error) {
+				// The caller gets the refusal, so the input must not run after a later resume.
+				this._cancelSessionActions((candidate) => candidate === action, this._asError(error));
+				this._emitQueueUpdate();
+				throw error;
+			}
 			this._scheduleSessionInputPump();
 		}
 		return { accepted: true, disposition, ticket: controller.ticket };
@@ -9354,6 +9373,8 @@ export class AgentSession {
 		if (!item || queuedAgentMessagePreview(item) !== expectedText) return "rejected";
 		if (mutation.type === "delete") {
 			const error = new AgentMessageClearedError("Queued prompt was deleted before delivery.");
+			// A resume can be refused, and then the queue must stay as it is, so the lift comes first.
+			this._resumeSessionInputAdmission();
 			this._rejectAgentMessage(item.agentMessageId, error);
 			this._cancelSessionActions((candidate) => candidate === item, error);
 			this._emitQueueUpdate();
@@ -9380,10 +9401,12 @@ export class AgentSession {
 			if (stamp && stamp.text !== mutation.text) return "rejected";
 			const command = parseSessionSlashCommand(mutation.text);
 			if (!command) return "invalid";
+			this._resumeSessionInputAdmission();
 			item.payload.text = mutation.text;
 			item.payload.command = command;
 			if (mutation.images !== undefined) item.payload.images = images?.length ? images : undefined;
 		} else {
+			this._resumeSessionInputAdmission();
 			item.payload.text = mutation.text;
 			const text = { type: "text" as const, text: mutation.text };
 			if (mutation.images !== undefined) {
@@ -9443,7 +9466,7 @@ export class AgentSession {
 		return this._hasLiveBackgroundBashHandles() || this._hasActivityBesidesBackgroundBash();
 	}
 
-	private _hasActivityBesidesBackgroundBash(): boolean {
+	private _hasActivityBesidesBackgroundBash(countQueued = true): boolean {
 		return (
 			this.isStreaming ||
 			this.isCompacting ||
@@ -9452,7 +9475,7 @@ export class AgentSession {
 			this._refineInFlight !== undefined ||
 			this._branchSummaryOperation !== undefined ||
 			this._postCompactionContinuationSettlement !== undefined ||
-			this.unfinishedActionCount > 0
+			(countQueued && this.unfinishedActionCount > 0)
 		);
 	}
 
@@ -9511,10 +9534,10 @@ export class AgentSession {
 		);
 	}
 
-	getSessionActionRecoverySnapshot(): SessionActionRecoverySnapshot {
+	getSessionActionRecoverySnapshot(actions = this._actionStore.snapshotActions()): SessionActionRecoverySnapshot {
 		return {
 			formatVersion: SESSION_ACTION_RECOVERY_FORMAT_VERSION,
-			actions: this._actionStore.snapshotActions().map((action) => ({
+			actions: actions.map((action) => ({
 				id: action.id,
 				source: action.source,
 				delivery: action.delivery,
@@ -9891,8 +9914,9 @@ export class AgentSession {
 		}
 	}
 
-	async waitForIdle(): Promise<void> {
-		await this._waitForIdleOrSettlement();
+	/** `headless` is internal: the wait also ends at a user stop, where a headless caller cannot go on. */
+	async waitForIdle(options?: { headless?: boolean }): Promise<void> {
+		await this._waitForIdleOrSettlement(undefined, undefined, options?.headless);
 	}
 
 	/**
@@ -9904,6 +9928,7 @@ export class AgentSession {
 	private async _waitForIdleOrSettlement(
 		settlement?: PostCompactionContinuationSettlement,
 		signal?: AbortSignal,
+		headless = false,
 	): Promise<void> {
 		while (
 			!signal?.aborted &&
@@ -9914,6 +9939,13 @@ export class AgentSession {
 				// a blocked pump completes on already-resolved promises, so looping here
 				// would spin on the microtask queue and starve the IO that ends the busy state.
 				if (this._isBusyForSessionInput("pump")) {
+					// A headless caller cannot lift a stop, so it waits for the run and not for the held queue.
+					const running = this.isCompacting || this.isRetrying || this.isBashRunning;
+					if (headless && this._sessionInputSuspendedForUserStop && !running) {
+						await Promise.all([this.agent.waitForIdle(), this._pendingStopNote]);
+						await this._agentEventQueue;
+						return;
+					}
 					let wake = () => {};
 					const changed = new Promise<void>((resolve) => {
 						wake = resolve;
@@ -9950,7 +9982,7 @@ export class AgentSession {
 	/** Waits out any owned post-compaction continuation and rejects when one cannot start; {@link waitForIdle} never rejects. */
 	async waitForHeadlessIdle(): Promise<void> {
 		while (true) {
-			await this.waitForIdle();
+			await this._waitForIdleOrSettlement(undefined, undefined, true);
 			const postCompactionContinuation = this._postCompactionContinuationSettlement?.promise;
 			if (!postCompactionContinuation) return;
 			await postCompactionContinuation;
@@ -10008,6 +10040,7 @@ export class AgentSession {
 			fingerprint,
 			context: this._unrestoredNextTurn([...ordinary, ...messages]),
 		};
+		this.saveUserStopInput();
 	}
 
 	releaseStagedNextTurnMessages(options: { wake?: boolean } = {}): boolean {
@@ -10026,7 +10059,6 @@ export class AgentSession {
 		this._pendingNextTurnMessages.push(...ordinary);
 		this._recoveredNextTurnMessages.push(...recovered);
 		this._flushDeferredRlmTerminalNotices();
-		this.saveUserStopInput();
 	}
 
 	private _unrestoredNextTurn(messages: readonly CustomMessage[]): NextTurnContext {
@@ -10059,44 +10091,85 @@ export class AgentSession {
 		const artifactDir = this.sessionManager.getSessionArtifactDir();
 		if (!this._stopInputWritable || !this._sessionInputSuspendedForUserStop || !artifactDir) return false;
 		if (this._disposed || this._disposing) return false;
-		const snapshot = this.getSessionActionRecoverySnapshot();
-		// The Cotal broker delivers an unpersisted message again, and a closed session must not bring back one it dropped.
-		const brokered = this.settingsManager.getAgentMessageTransport() === "cotal";
-		const actions = snapshot.actions.filter(
-			({ payload }) =>
-				!(brokered && payload.kind === "turn" && payload.customMessage?.customType === AGENT_MESSAGE_CUSTOM_TYPE),
-		);
-		const { ordinary, recovered } = this.getNextTurnRecoverySnapshot();
-		const input =
-			actions.length + ordinary.length + recovered.length === 0
-				? ""
-				: `${JSON.stringify({ actions: { ...snapshot, actions }, nextTurn: recovered, ordinaryNextTurn: ordinary })}\n`;
-		if (input === this._savedStopInput) return true;
+		// Everything here can throw, for example on an item that cannot be serialized. A stop must still work.
 		try {
+			// A stop keeps an item that was being prepared. It is queued again only when the preparation returns.
+			const preparing = this._actionStore.activeActions().filter(({ lifecycle: { state }, payload }) => {
+				return (state === "selected" || state === "preparing") && payload.kind === "turn" && payload.queueVisible;
+			});
+			const snapshot = this.getSessionActionRecoverySnapshot([...preparing, ...this._actionStore.snapshotActions()]);
+			// A closed session must not bring back a message that the broker dropped.
+			const actions = snapshot.actions.filter(
+				({ agentMessageId }) => !(agentMessageId && this._brokerOwnedMessageIds.has(agentMessageId)),
+			);
+			const { ordinary, recovered } = this.getNextTurnRecoverySnapshot();
+			const input =
+				actions.length + ordinary.length + recovered.length === 0
+					? ""
+					: `${JSON.stringify({ actions: { ...snapshot, actions }, nextTurn: recovered, ordinaryNextTurn: ordinary })}\n`;
+			if (input === this._savedStopInput) return true;
 			if (!saveUserStopInput(artifactDir, input)) return false;
+			this._savedStopInput = input;
+			return true;
 		} catch (error) {
 			console.warn(
 				`Warning: Could not save waiting input: ${this._asError(error).message}. A crash or close can lose unsaved input, and removed input can come back.`,
 			);
 			return false;
 		}
-		this._savedStopInput = input;
-		return true;
 	}
 
-	/** Restores the input saved in the stop record, all of it or none, and allows saving again only when it did. */
+	/** The part of an update restart queue that a stopped session's record does not hold. */
+	unsavedUserStopInput(queue: DaemonUpdateRestartQueue): DaemonUpdateRestartQueue {
+		this.saveUserStopInput();
+		if (!this._sessionInputSuspendedForUserStop) return queue;
+		// Undefined: nothing was saved since the restore, so the record still holds what it restored.
+		let held = this._savedStopInput === undefined ? this._restoredStopInput : new Set<string>();
+		if (this._savedStopInput) {
+			const saved = JSON.parse(this._savedStopInput) as DaemonUpdateRestartQueue;
+			const notes = [...(saved.ordinaryNextTurn ?? []), ...saved.nextTurn].map((note) => JSON.stringify(note));
+			held = new Set([...saved.actions.actions.map((action) => action.id), ...notes]);
+		}
+		if (readUserStop(this.sessionManager.getSessionArtifactDir()).status !== "stopped") held = new Set();
+		const unsaved = (note: CustomMessage) => !held.has(JSON.stringify(note));
+		// The broker delivers its own messages again, saved or not.
+		const actions = queue.actions.actions.filter(
+			({ id, agentMessageId }) => !held.has(id) && !this._brokerOwnedMessageIds.has(agentMessageId ?? ""),
+		);
+		return {
+			actions: { ...queue.actions, actions },
+			nextTurn: queue.nextTurn.filter(unsaved),
+			ordinaryNextTurn: (queue.ordinaryNextTurn ?? []).filter(unsaved),
+		};
+	}
+
+	/** A killed or completed session drops its waiting input, as without a stop. The stop itself stays. */
+	discardUserStopInput(): void {
+		const artifactDir = this.sessionManager.getSessionArtifactDir();
+		// Also keeps the close that follows from saving the queue again.
+		this._stopInputWritable = false;
+		if (!artifactDir) return;
+		try {
+			saveUserStopInput(artifactDir, "");
+		} catch (error) {
+			console.warn(`Warning: Could not drop waiting input: ${this._asError(error).message}`);
+		}
+	}
+
+	/** Restores the input saved in the stop record, and allows saving again only when it did. */
 	private _restoreStopInput(): void {
 		const artifactDir = this.sessionManager.getSessionArtifactDir();
 		try {
 			const input =
 				artifactDir && this._sessionInputSuspendedForUserStop ? readUserStopInput(artifactDir) : undefined;
-			if (input) {
+			if (input !== undefined) {
 				const messages = [...(input.ordinaryNextTurn ?? []), ...input.nextTurn];
 				const context = this._unrestoredNextTurn(messages);
 				// Both throw before they keep anything, so a bad item leaves nothing half restored.
 				this._restoreSessionActions(input.actions);
-				this._pendingNextTurnMessages.push(...context.ordinary);
-				this._recoveredNextTurnMessages.push(...context.recovered);
+				// Not push(...): that throws on a very large array, after the actions are admitted.
+				for (const message of context.ordinary) this._pendingNextTurnMessages.push(message);
+				for (const message of context.recovered) this._recoveredNextTurnMessages.push(message);
 				for (const message of messages) this._restoredStopInput.add(JSON.stringify(message));
 				for (const action of input.actions.actions) this._restoredStopInput.add(action.id);
 				this._savedStopInput = undefined;
@@ -10824,6 +10897,10 @@ export class AgentSession {
 		});
 
 		try {
+			// The stop can arrive during the abort above.
+			if (options.source === "extension" && this._sessionInputSuspendedForUserStop) {
+				throw new Error("Cannot compact while the user has stopped the session.");
+			}
 			if (!this.model) {
 				throw new Error(formatNoModelSelectedMessage());
 			}
@@ -15097,6 +15174,10 @@ export class AgentSession {
 						? this._waitForIdleOrSettlement(undefined, cancellation.signal)
 						: this.waitForHeadlessIdle(),
 				);
+				// A headless caller cannot lift a stop, so held input is not waited for.
+				const stopped = mode === "execution" && this._sessionInputSuspendedForUserStop;
+				const running = [...this._unsettledRlmChildRuns].some((run) => !run.settled);
+				if (stopped && !running && !this._hasActivityBesidesBackgroundBash(false)) return;
 				// Strong RLM quiescence also owns work that interactive waitForIdle ignores.
 				const active = oneShot ? this._hasActivityBesidesBackgroundBash() : this.isSessionActive;
 				if (active || this._hasDeferredRlmTerminalNotices()) {
@@ -16717,6 +16798,8 @@ export class AgentSession {
 			// Cancelled by this timer or gone: the timer owns the resume.
 		}
 		park.waking = true;
+		// A marker that waits already, for example one a stop kept, owns the wake.
+		if (this._hasQueuedQuotaResumeMarker()) return;
 		try {
 			await this._queuePreparedPrompt("followUp", QUOTA_RESUME_MARKER_TEXT, undefined, {
 				source: "internal",

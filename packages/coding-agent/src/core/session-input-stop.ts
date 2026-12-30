@@ -53,7 +53,7 @@ export function persistUserStop(artifactDir: string | undefined): void {
 export function readUserStopInput(artifactDir: string): DaemonUpdateRestartQueue | undefined {
 	const text = readFileSync(join(artifactDir, filename), "utf8").slice(contents.length);
 	if (!text) return;
-	// The restore throws on a wrong shape, version or item.
+	// Only the JSON syntax is checked here. The restore does not check every field.
 	return JSON.parse(text) as DaemonUpdateRestartQueue;
 }
 

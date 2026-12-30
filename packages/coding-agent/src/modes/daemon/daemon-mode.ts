@@ -7757,6 +7757,7 @@ export class AgentDaemon {
 			streamingBehavior: payload.deliveryMode === "follow_up" ? "followUp" : "steer",
 			queueIfBusy: true,
 			customMessage: message,
+			brokerOwned: this.agentMessageTransport === "cotal",
 			admissionCommitted: () => {
 				if (this.unsafeMeshSessions.has(recipientSession)) throw new Error("Mesh session is held for replacement");
 				if (this.agentMessagesPaused) {
@@ -7929,10 +7930,8 @@ export class AgentDaemon {
 			},
 			runtimeMetadata: isSubagent && metadata.sessionDir ? { ...metadata, sessionDir } : metadata,
 			...(state.clientEnv ? { clientEnv: { ...state.clientEnv } } : {}),
-			// A stopped session's record holds the queue, so the successor must not restore it from here too.
-			queue: session.saveUserStopInput()
-				? { actions: { ...queue.actions, actions: [] }, nextTurn: [], ordinaryNextTurn: [] }
-				: queue,
+			// What a stopped session's record holds must not be restored from here too.
+			queue: session.unsavedUserStopInput(queue),
 			shouldResume,
 			wasStreaming,
 			wasCompacting,
@@ -8392,6 +8391,10 @@ export class AgentDaemon {
 		}
 		this.recordWorkerRecoveryState(state, `closed:${reason}`, false);
 		state.unsubscribe?.();
+		// "closed" is a kill or a completion of this session or its parent, not a shutdown or an update restart.
+		// Here, because a step above can fail and leave the session open.
+		const { session } = state.runtime;
+		if (messageDropReason === "closed" && session.isUserStopped) session.discardUserStopInput();
 		let disposeError: unknown;
 		try {
 			await state.runtime.dispose(disposal);

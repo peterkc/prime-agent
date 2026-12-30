@@ -14,10 +14,12 @@ import {
 } from "../../src/core/agent-messages.js";
 import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import { type AgentCronJob, shouldDeferHeartbeatCronJob } from "../../src/core/cron-jobs.js";
+import { emptyGoalState } from "../../src/core/goals.js";
 import type { HostRequestHandlers, KernelSentAgentMessage } from "../../src/core/kernel/index.js";
 import {
 	ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
 	type CustomMessage,
+	createRlmChildTerminalNoticeMessage,
 	createSessionSlashCommandMessage,
 	HEARTBEAT_PROMPT_CUSTOM_TYPE,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
@@ -3942,39 +3944,503 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 
 			expect([first.session.isUserStopped, first.session.userStopLiftedAt]).toEqual([true, undefined]);
 			expect(times(first, "waiting item")).toBe(0);
+			// The refused prompt is not queued, hidden or shown.
+			expect([first.session.queuedActionCount, first.session.unfinishedActionCount]).toEqual([1, 1]);
 		} finally {
 			chmodSync(artifactDir, 0o700);
 			chmodSync(record(first), 0o600);
 		}
 		await resume(first);
-		expect(times(first, "waiting item")).toBe(1);
+		expect([times(first, "waiting item"), times(first, "user resumes")]).toEqual([1, 1]);
 	});
 
-	it.each(["native", "cotal"] as const)(
-		"saves a waiting agent message only for the %s transport",
-		async (transport) => {
+	it.each(["an extension command", "a queued edit", "a queued delete"] as const)(
+		"refuses %s before it has an effect when the lift fails",
+		async (action) => {
+			const handler = vi.fn(async () => {});
+			const first = await create({ extensionFactories: [(pi) => pi.registerCommand("run", { handler })] });
+			stop(first);
+			await first.session.followUp("waiting item");
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			const artifactDir = first.sessionManager.getSessionArtifactDir()!;
+			chmodSync(record(first), 0o400);
+			chmodSync(artifactDir, 0o500);
+			try {
+				const act = async () => {
+					if (action === "an extension command") await first.session.prompt("/run", { liftUserStop: true });
+					else
+						first.session.mutateQueuedMessage(
+							"followUp",
+							0,
+							"waiting item",
+							action === "a queued delete"
+								? { type: "delete" }
+								: { type: "replace", text: "edited", lane: "followUp" },
+						);
+				};
+
+				await expect(act()).rejects.toThrow("Cannot resume");
+
+				expect(handler).not.toHaveBeenCalled();
+				expect(first.session.getFollowUpMessages()).toEqual(["waiting item"]);
+			} finally {
+				chmodSync(artifactDir, 0o700);
+				chmodSync(record(first), 0o600);
+			}
+		},
+	);
+
+	it("moves an item to the follow-up lane ahead of an owed goal continuation", async () => {
+		// A goal continues only in a session that has the ipython tool.
+		const ipython = {
+			name: "ipython",
+			label: "ipython",
+			description: "fixture",
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [], details: {} }),
+		};
+		const harness = await create({ tools: [ipython] });
+		const internals = harness.session as unknown as {
+			_goalState: object;
+			_goalContinuationAwaitsRlmWork: boolean;
+		};
+		harness.session.acquireQueuedWorkPause();
+		await harness.session.steer("moved item");
+		internals._goalState = {
+			...emptyGoalState(),
+			active: true,
+			status: "active",
+			objective: "the goal",
+			contract: { revision: "1", doneCondition: "done", criteria: [], exclusions: [], stopAndAsk: [] },
+		};
+		internals._goalContinuationAwaitsRlmWork = true;
+
+		harness.session.mutateQueuedMessage("steering", 0, "moved item", {
+			type: "replace",
+			text: "moved item",
+			lane: "followUp",
+		});
+
+		const followUps = harness.session
+			.getSessionActionRecoverySnapshot()
+			.actions.filter((action) => action.delivery === "when_run_idle");
+		expect(followUps.map((action) => JSON.stringify(action).includes("moved item"))).toEqual([true, false]);
+	});
+
+	it("stops the run when the waiting input cannot be saved", async () => {
+		const gate = gatedHook();
+		const harness = await open({ extensionFactories: [gate.factory] });
+		const submitted = harness.session.prompt("typed by the user").catch(() => undefined);
+		await gate.reached;
+		await harness.session.sendCustomMessage({ ...note("big"), details: { size: 1n } }, { deliverAs: "nextTurn" });
+		const abort = vi.spyOn(harness.session.agent, "abort");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		expect(() => stop(harness)).not.toThrow();
+		gate.release();
+		await submitted;
+
+		expect(abort).toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not save waiting input"));
+		expect(harness.session.isUserStopped).toBe(true);
+	});
+
+	it("warns about a null payload and keeps the record", async () => {
+		const first = await create();
+		stop(first);
+		writeFileSync(record(first), "stopped\nnull\n");
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const second = await reopen(first);
+		await second.session.followUp("arrives later");
+
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("Could not restore waiting input"));
+		expect(saved(second)).toBe("stopped\nnull\n");
+	});
+
+	it.each([false, true])(
+		"ends a headless wait while a message is held (RLM wait: %s)",
+		async (waitForRlmQuiescence) => {
+			const harness = await create();
+			stop(harness);
+			await harness.session.sendUserMessage("held");
+
+			await waitForHeadlessCompletion(harness.session, { waitForRlmQuiescence });
+
+			expect(harness.session.queuedActionCount).toBe(1);
+		},
+	);
+
+	it("ends a headless RLM wait while a child's notice is held", async () => {
+		const harness = await create();
+		stop(harness);
+		const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "c", sessionName: "child" });
+		await (
+			harness.session as unknown as { _deferRlmTerminalNotice(message: typeof notice): Promise<void> }
+		)._deferRlmTerminalNotice(notice);
+
+		await waitForHeadlessCompletion(harness.session, { waitForRlmQuiescence: true });
+
+		expect(harness.session.getPendingNextTurnMessageSnapshots()).toHaveLength(1);
+	});
+
+	it("ends a headless wait when the stop arrives during a gate continuation", async () => {
+		const harness = await create();
+		const status = harness.session.getAutonomousStatus();
+		vi.spyOn(harness.session, "getAutonomousStatus").mockReturnValue({
+			...status,
+			enabled: true,
+			gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
+			lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
+		});
+		vi.spyOn(harness.session, "refreshAutonomousGates").mockResolvedValue(undefined as never);
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			stop(harness);
+			await harness.session.followUp("held");
+		});
+
+		await waitForHeadlessCompletion(harness.session);
+
+		expect(harness.session.queuedActionCount).toBe(1);
+	});
+
+	it("still waits for a child run that has not ended after a stop", async () => {
+		const harness = await create();
+		stop(harness);
+		let end = () => {};
+		const run = {
+			settled: false,
+			settlement: {
+				promise: new Promise<void>((resolve) => {
+					end = resolve;
+				}),
+			},
+		};
+		const runs = (harness.session as unknown as { _unsettledRlmChildRuns: Set<typeof run> })._unsettledRlmChildRuns;
+		runs.add(run);
+		let done = false;
+
+		const waiting = harness.session.waitForRlmQuiescence().then(() => {
+			done = true;
+		});
+		await harness.session.waitForHeadlessIdle();
+		await new Promise((resolve) => setImmediate(resolve));
+
+		expect(done).toBe(false);
+		run.settled = true;
+		runs.delete(run);
+		end();
+		await waiting;
+	});
+
+	it("returns the status of a failed gate continuation without its pending compaction continuation", async () => {
+		const harness = await create();
+		const status = harness.session.getAutonomousStatus();
+		const failing = {
+			...status,
+			enabled: true,
+			gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
+			lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
+		};
+		const spent = { ...failing, lastGateFailure: undefined };
+		const read = vi.spyOn(harness.session, "getAutonomousStatus").mockReturnValue(failing);
+		vi.spyOn(harness.session, "refreshAutonomousGates").mockResolvedValue(undefined as never);
+		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
+			read.mockReturnValue(spent);
+			harness.session.state.messages.push(fauxAssistantMessage("", { stopReason: "error", errorMessage: "boom" }));
+			// A continuation that cannot start: it rejects whoever waits for it.
+			const promise = Promise.reject(new Error("cannot start"));
+			promise.catch(() => undefined);
+			Object.assign(harness.session, { _postCompactionContinuationSettlement: { promise, settled: true } });
+		});
+
+		await expect(waitForHeadlessCompletion(harness.session)).resolves.toBe(spent);
+	});
+
+	it("starts no gate continuation when the stop arrives during the backoff", async () => {
+		const harness = await create();
+		const status = harness.session.getAutonomousStatus();
+		const failing = {
+			...status,
+			enabled: true,
+			gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
+			lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
+		};
+		let checks = 0;
+		vi.spyOn(harness.session, "getAutonomousStatus").mockImplementation(() => {
+			// The second check finds no new progress, so a backoff follows it. The stop arrives during that wait.
+			if (++checks === 2) queueMicrotask(() => stop(harness));
+			return failing;
+		});
+		vi.spyOn(harness.session, "refreshAutonomousGates").mockResolvedValue(undefined as never);
+		const prompt = vi.spyOn(harness.session, "prompt").mockResolvedValue(undefined);
+
+		await waitForHeadlessCompletion(harness.session);
+
+		expect(prompt).toHaveBeenCalledTimes(1);
+	});
+
+	// The two kinds are restored into different arrays.
+	it.each(["note", IPYTHON_STATE_RESTORED_CUSTOM_TYPE])(
+		"restores 150,000 saved %s entries with the item that waits",
+		async (kind) => {
 			const first = await create();
-			vi.spyOn(first.settingsManager, "getAgentMessageTransport").mockReturnValue(transport);
+			stop(first);
+			await first.session.sendCustomMessage(
+				{ ...note("next turn note"), customType: kind },
+				{ deliverAs: "nextTurn" },
+			);
+			await first.session.followUp("good item");
+			const [head, line] = saved(first).split("\n");
+			const input = JSON.parse(line) as { ordinaryNextTurn: unknown[]; nextTurn: unknown[] };
+			const notes = [...input.ordinaryNextTurn, ...input.nextTurn];
+			expect(notes).toHaveLength(1);
+			input.nextTurn = [];
+			input.ordinaryNextTurn = Array.from({ length: 150_000 }, () => notes[0]);
+			writeFileSync(record(first), `${head}\n${JSON.stringify(input)}\n`);
+			const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+			const second = await reopen(first);
+
+			expect(warn).not.toHaveBeenCalled();
+			expect([second.session.queuedActionCount, second.session.getPendingNextTurnMessageSnapshots().length]).toEqual(
+				[1, 150_000],
+			);
+		},
+	);
+
+	it("saves an item that a stop catches while it is being prepared", async () => {
+		const gate = gatedHook();
+		const harness = await open({ extensionFactories: [gate.factory] });
+		const count = () => {
+			const line = saved(harness).split("\n")[1];
+			const input = line ? (JSON.parse(line) as { actions: { actions: unknown[] } }) : undefined;
+			return input?.actions.actions.filter((action) => JSON.stringify(action).includes("from extension")).length;
+		};
+		const sent = harness.session.sendUserMessage("from extension").catch(() => undefined);
+		await gate.reached;
+
+		stop(harness);
+
+		expect(count()).toBe(1);
+		gate.release();
+		await sent;
+		await harness.session.waitForHeadlessIdle();
+		expect(count()).toBe(1);
+	});
+
+	it("leaves an item that already reached the model out of the record", async () => {
+		const harness = await create();
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let asked = () => {};
+		const request = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		harness.setResponses([
+			async () => {
+				asked();
+				await reply;
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		const sent = harness.session.sendUserMessage("handed off").catch(() => undefined);
+		await request;
+		expect(times(harness, "handed off")).toBe(1);
+
+		stop(harness);
+		release();
+		await sent;
+
+		expect(saved(harness)).not.toContain("handed off");
+	});
+
+	it("keeps a child's result that arrives during the stop through a close and reopen", async () => {
+		const first = await create();
+		stop(first);
+		const notice = createRlmChildTerminalNoticeMessage({ kind: "cancelled", childId: "c", sessionName: "child" });
+		await (
+			first.session as unknown as { _deferRlmTerminalNotice(message: typeof notice): Promise<void> }
+		)._deferRlmTerminalNotice(notice);
+		first.session.dispose();
+
+		const second = await reopen(first);
+		await resume(second);
+
+		expect(times(second, "child-exited")).toBe(1);
+	});
+
+	it("saves next-turn context that is staged during the stop", async () => {
+		const harness = await create();
+		stop(harness);
+
+		harness.session.stagePendingNextTurnMessages([{ role: "custom", ...note("staged note"), timestamp: 1 }]);
+
+		expect(saved(harness)).toContain("staged note");
+	});
+
+	/** The queue as the daemon collects it before an update restart. */
+	const restartQueue = (harness: Harness) => {
+		const { ordinary, recovered } = harness.session.getNextTurnRecoverySnapshot();
+		const actions = harness.session.getSessionActionRecoverySnapshot();
+		return { actions, nextTurn: recovered, ordinaryNextTurn: ordinary };
+	};
+	const manifest = (harness: Harness) => harness.session.unsavedUserStopInput(restartQueue(harness));
+	const held = (queue: ReturnType<typeof manifest>) =>
+		JSON.stringify([queue.actions.actions, queue.nextTurn, queue.ordinaryNextTurn]);
+	/** Runs while the stop record can be read but not replaced. */
+	const whileSavesFail = async (harness: Harness, run: () => Promise<void>) => {
+		const artifactDir = harness.sessionManager.getSessionArtifactDir()!;
+		vi.spyOn(console, "warn").mockImplementation(() => {});
+		chmodSync(artifactDir, 0o500);
+		try {
+			await run();
+		} finally {
+			chmodSync(artifactDir, 0o700);
+		}
+	};
+
+	it.each(["a saved record", "a record that was only restored"] as const)(
+		"carries in the update manifest only what %s does not hold",
+		async (state) => {
+			const first = await create();
+			stop(first);
+			await first.session.followUp("item A");
+			await first.session.sendCustomMessage(note("note A"), { deliverAs: "nextTurn" });
+			const second = state === "a saved record" ? first : await reopen(first);
+			let queue!: ReturnType<typeof manifest>;
+			await whileSavesFail(second, async () => {
+				await second.session.followUp("item B");
+				await second.session.sendCustomMessage(note("note B"), { deliverAs: "nextTurn" });
+				queue = manifest(second);
+			});
+
+			expect(["item A", "note A", "item B", "note B"].map((text) => held(queue).includes(text))).toEqual([
+				false,
+				false,
+				true,
+				true,
+			]);
+			// The order that delivered twice: resume, reopen, then the manifest step.
+			const third = await reopen(second);
+			await resume(third);
+			const fourth = await reopen(third);
+			await fourth.session.restoreSessionActions(queue.actions);
+			fourth.session.resumeQueuedWork();
+			await fourth.session.waitForSessionInputIdle();
+			expect([times(fourth, "item A"), times(fourth, "item B")]).toEqual([1, 1]);
+		},
+	);
+
+	it.each(["succeeds", "fails"] as const)(
+		"leaves a broker's message out of the update manifest when the save %s",
+		async (save) => {
+			const first = await create();
 			stop(first);
 			const message = createAgentSessionMessage({
-				id: "agentmsg_saved",
+				id: "agentmsg_broker",
 				source: AGENT_MESSAGE_SOURCE,
-				message: "from a peer",
+				message: "from the broker",
 				from: { sessionName: "peer" },
 				target: { activeSessionId: "target", sessionId: first.session.sessionId },
 				deliveryMode: "steer",
 			} as unknown as AgentSessionMessagePayload);
+			let queue!: ReturnType<typeof manifest>;
+			const run = async () => {
+				await first.session.acceptAgentMessagePrompt(message.content as string, {
+					expandPromptTemplates: false,
+					streamingBehavior: "steer",
+					queueIfBusy: true,
+					customMessage: message,
+					brokerOwned: true,
+				});
+				queue = manifest(first);
+			};
 
-			await first.session.acceptAgentMessagePrompt(message.content as string, {
-				expandPromptTemplates: false,
-				streamingBehavior: "steer",
-				queueIfBusy: true,
-				customMessage: message,
-				agentMessageId: "agentmsg_saved",
-			});
+			await (save === "fails" ? whileSavesFail(first, run) : run());
 
 			expect(first.session.queuedActionCount).toBe(1);
-			expect(saved(first).includes("from a peer")).toBe(transport === "native");
+			expect(queue.actions.actions).toEqual([]);
 		},
 	);
+
+	it("carries the whole queue in the update manifest when the record is unreadable", async () => {
+		const harness = await create();
+		stop(harness);
+		await harness.session.followUp("item A");
+		chmodSync(record(harness), 0o000);
+		try {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			expect(held(manifest(harness))).toContain("item A");
+		} finally {
+			chmodSync(record(harness), 0o600);
+		}
+	});
+
+	it("keeps the update manifest of a session that is not stopped", async () => {
+		const harness = await create();
+		const queue = restartQueue(harness);
+
+		expect(harness.session.unsavedUserStopInput(queue)).toBe(queue);
+	});
+
+	// The setting is what a later edit left: native -> cotal and cotal -> native before the restart.
+	it.each([
+		["native", "cotal"],
+		["cotal", "native"],
+	] as const)("saves a waiting agent message by who delivers it (%s, setting now %s)", async (transport, setting) => {
+		const first = await create();
+		vi.spyOn(first.settingsManager, "getAgentMessageTransport").mockReturnValue(setting);
+		stop(first);
+		const message = createAgentSessionMessage({
+			id: "agentmsg_saved",
+			source: AGENT_MESSAGE_SOURCE,
+			message: "from a peer",
+			from: { sessionName: "peer" },
+			target: { activeSessionId: "target", sessionId: first.session.sessionId },
+			deliveryMode: "steer",
+		} as unknown as AgentSessionMessagePayload);
+
+		await first.session.acceptAgentMessagePrompt(message.content as string, {
+			expandPromptTemplates: false,
+			streamingBehavior: "steer",
+			queueIfBusy: true,
+			customMessage: message,
+			agentMessageId: "agentmsg_saved",
+			brokerOwned: transport === "cotal",
+		});
+
+		expect(first.session.queuedActionCount).toBe(1);
+		expect(saved(first).includes("from a peer")).toBe(transport === "native");
+	});
+	it("saves the task a parent gives a new child, which has no broker copy", async () => {
+		const child = await create();
+		vi.spyOn(child.settingsManager, "getAgentMessageTransport").mockReturnValue("cotal");
+		stop(child);
+		const task = createAgentSessionMessage({
+			id: "spawn:1",
+			source: AGENT_MESSAGE_SOURCE,
+			message: "the task",
+			from: { sessionName: "parent" },
+			fromRelationship: "parent",
+			target: { activeSessionId: "target", sessionId: child.session.sessionId },
+		} as unknown as AgentSessionMessagePayload);
+
+		const kept = new Promise<void>((resolve) => {
+			child.session.subscribe((event) => {
+				if (event.type === "session_action_update" && saved(child).includes("the task")) resolve();
+			});
+		});
+
+		const running = child.session.promptAndWait(task.content as string, {
+			expandPromptTemplates: false,
+			source: "extension",
+			customMessage: task,
+		});
+		void running.catch(() => undefined);
+
+		await kept;
+	});
 });

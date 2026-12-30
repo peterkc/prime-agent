@@ -220,13 +220,13 @@ await session.prompt("Stop and do this instead", { streamingBehavior: "steer" })
 await session.prompt("After you're done, also check X", { streamingBehavior: "followUp" });
 ```
 
-**After a user stop** (`session.abort({ userStop: true })`, or a stop from the UI), `prompt()` is refused until you pass `liftUserStop: true`. Set it only for an explicit user action:
+**After a user stop** (`session.abort({ userStop: true })`, or a stop from the UI), a user prompt (the default `source: "interactive"`) is refused until you pass `liftUserStop: true`, and a prompt with `source: "extension"` waits in the queue. With `liftUserStop: true`, both lift the stop, so set it only for an explicit user action and never for automatic input:
 
 ```typescript
 await session.prompt("Continue", { liftUserStop: true });
 ```
 
-`steer()`, `followUp()`, and messages from extensions do not lift a stop. They wait in the queue.
+`steer()`, `followUp()`, and messages from extensions do not lift a stop by default. They wait in the queue. `steer()` and `followUp()` with `liftUserStop: true` and `resumeIfIdle: true` do lift it.
 
 **Behavior:**
 - **Extension commands** (e.g., `/mycommand`): Execute immediately, even during streaming. They manage their own LLM interaction via `pi.sendMessage()`.

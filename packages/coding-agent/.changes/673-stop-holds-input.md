@@ -1,3 +1,3 @@
 - Fixed background notices, quota-park resume, and extension messages lifting a user stop; they now wait in the queue until you resume ([#673](https://github.com/peterkc/prime-agent/issues/673)).
-- Changed SDK `prompt()` to refuse a session the user stopped unless `liftUserStop: true` is passed ([#673](https://github.com/peterkc/prime-agent/issues/673)).
-- Added saving of the input that waits for a stopped session, so that it survives a reopen, a daemon restart or a crash. It is stored unmasked in the session's stop record until you resume ([#673](https://github.com/peterkc/prime-agent/issues/673)).
+- Changed SDK `prompt()` on a session the user stopped: a user prompt is refused and an extension prompt waits, unless `liftUserStop: true` is passed ([#673](https://github.com/peterkc/prime-agent/issues/673)).
+- Added saving of the input that waits for a stopped session, so that it can survive a reopen, a daemon restart or a crash, within the limits in the long-running agents docs. It is stored unmasked in the session's stop record until you resume ([#673](https://github.com/peterkc/prime-agent/issues/673)).

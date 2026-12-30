@@ -92,6 +92,7 @@ import {
 	type DaemonAttachResult,
 	type DaemonCommand,
 	type DaemonOutbound,
+	type DaemonSessionClosedReason,
 } from "../src/modes/daemon/daemon-protocol.js";
 import {
 	isEvictableEmptySessionSummary,
@@ -5552,6 +5553,116 @@ describe("mesh worker persistence", () => {
 		return { live, h, state, started, release, aborted, receive };
 	}
 
+	it("#673 keeps a mesh message out of the stop record", async () => {
+		const { live, receive } = await liveFixture();
+		live.session.requestAbort({ userStop: true });
+
+		await receive({ message: "from the mesh", cotal: { id: "stopped", attemptToken: "a", deliveryCount: 1 } });
+
+		expect(live.session.queuedActionCount).toBe(1);
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		live.cleanup();
+	});
+
+	it.each([
+		["killed", "stopped\n"],
+		["completed", "stopped\n"],
+		["shutdown", "waiting"],
+		["update", "waiting"],
+		["replaced", "waiting"],
+	] as const)("#673 keeps or drops the waiting input of a stopped session on a %s close", async (reason, kept) => {
+		const { live, h, state } = await liveFixture();
+		const dispose = async () => {
+			// Input that arrives while the session closes.
+			await live.session.followUp("late");
+			live.session.dispose();
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		// Not an empty draft, which a close deletes.
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+
+		await (
+			h.internals as unknown as {
+				closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+			}
+		).closeSession(state, reason);
+
+		const text = readFileSync(record, "utf8");
+		if (kept === "stopped\n") expect(text).toBe(kept);
+		else expect(text).toContain(kept);
+		live.cleanup();
+	});
+
+	it("#673 closes a killed session and keeps its input dropped when the disposal fails", async () => {
+		const { live, h, state } = await liveFixture();
+		const dispose = async () => {
+			throw new Error("disposal failed");
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+
+		await expect(
+			(
+				h.internals as unknown as {
+					closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+				}
+			).closeSession(state, "killed"),
+		).rejects.toThrow("disposal failed");
+		await live.session.followUp("arrives later");
+
+		expect(h.internals.sessions.has("target")).toBe(false);
+		const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		live.cleanup();
+	});
+
+	it("#673 keeps the waiting input when a kill fails and the session stays open", async () => {
+		const { live, h, state } = await liveFixture();
+		live.setResponses([fauxAssistantMessage("ok")]);
+		await live.session.prompt("history");
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+		const internals = h.internals as unknown as {
+			cancelScheduledJobsForSession(state: ActiveSessionState): Promise<void>;
+			closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+		};
+		internals.cancelScheduledJobsForSession = async () => {
+			throw new Error("jobs cannot be cancelled");
+		};
+
+		await expect(internals.closeSession(state, "killed")).rejects.toThrow("jobs cannot be cancelled");
+		await live.session.followUp("arrives later");
+
+		expect(h.internals.sessions.get("target")).toBe(state);
+		const record = readFileSync(join(live.sessionManager.getSessionArtifactDir()!, "user-stop"), "utf8");
+		expect(record).toContain("waiting");
+		expect(record).toContain("arrives later");
+		live.cleanup();
+	});
+
+	it("#673 puts into the update manifest only what the stop record does not hold", async () => {
+		const { live, h, state } = await liveFixture();
+		live.session.requestAbort({ userStop: true });
+		await live.session.followUp("waiting");
+
+		const { queue } = (
+			h.internals as unknown as {
+				createUpdateRestartSession(state: ActiveSessionState): { queue: { actions: { actions: unknown[] } } };
+			}
+		).createUpdateRestartSession(state);
+
+		expect(queue.actions.actions).toEqual([]);
+		live.cleanup();
+	});
+
 	it("#208 idle eviction stays blocked after terminal failure of a recovered prefix", async () => {
 		const { live, state } = await liveFixture();
 		Object.assign(state.runtime, { diagnostics: [] });
@@ -7808,7 +7919,8 @@ describe("mesh worker persistence", () => {
 					if (failedSave) chmodSync(artifactDir!, 0o700);
 					warn.mockRestore();
 					const queued = [{ payload: { text: "work queued for update" } }];
-					const inManifest = stopped && !failedSave ? [] : failedSave ? [...queued, {}] : queued;
+					// After a failed save, the record still holds the first item.
+					const inManifest = failedSave ? [{ payload: { text: "work not saved" } }] : stopped ? [] : queued;
 					expect(h.frames().at(-1)).toMatchObject({
 						command: "worker_prepare_update",
 						success: true,
