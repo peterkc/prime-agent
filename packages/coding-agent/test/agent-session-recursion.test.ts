@@ -1429,7 +1429,8 @@ describe("AgentSession rlm recursion", () => {
 			internals._ipythonKernelProvisioner = { manager };
 			try {
 				await stopWithHeldMessage(child);
-				const onWaitForBash = vi.fn();
+				const handedOver = deferred<void>();
+				const onWaitForBash = vi.fn(() => handedOver.resolve());
 				let done = false;
 
 				const waiting = root
@@ -1437,6 +1438,7 @@ describe("AgentSession rlm recursion", () => {
 					.then(() => {
 						done = true;
 					});
+				await handedOver.promise;
 				await settle();
 				expect([done, onWaitForBash.mock.calls[0]]).toEqual([false, [41]]);
 				manager.backgroundBashPid = undefined;

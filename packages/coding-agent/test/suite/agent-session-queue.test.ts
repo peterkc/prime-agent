@@ -4402,13 +4402,25 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 							vi.spyOn(internal, "_canStartSessionActionImmediately").mockReturnValue(false),
 						]
 					: [];
+			let admit = () => {};
+			const admitted = new Promise<void>((resolve) => {
+				admit = resolve;
+			});
+			// A hidden action emits no queue event, so wait for its admission.
+			const admission = session as unknown as { _admitSessionInput(...args: unknown[]): unknown };
+			const admitSessionInput = admission._admitSessionInput.bind(session);
+			vi.spyOn(admission, "_admitSessionInput").mockImplementation((...args) => {
+				const result = admitSessionInput(...args);
+				admit();
+				return result;
+			});
 			const sent = (
 				state === "queued"
 					? session.sendCustomMessage(note("automatic"), { triggerTurn: true })
 					: session.sendUserMessage("automatic")
 			).catch(() => undefined);
 			if (state === "preparing") await gate.reached;
-			else for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+			else await admitted;
 			const actions = (session as unknown as CommitFenceInternals)._actionStore.unfinishedActions();
 			expect(
 				actions.map((action) => [
@@ -4423,19 +4435,15 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			} as unknown as AgentSessionRuntime);
 
 			const cleared = await connection.abortAndClearQueue();
-			let idle = false;
-			const waiting = connection.waitForIdle().then(() => {
-				idle = true;
-			});
+			const waiting = connection.waitForIdle();
 			gate.release();
 			for (const stall of stalls) stall.mockRestore();
 			await sent;
 			await session.waitForHeadlessIdle();
-			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-
-			expect([idle, session.unfinishedActionCount, cleared]).toEqual([true, 0, { steering: [], followUp: [] }]);
-			expect(saved(harness)).toBe("stopped\n");
 			await waiting;
+
+			expect([session.unfinishedActionCount, cleared]).toEqual([0, { steering: [], followUp: [] }]);
+			expect(saved(harness)).toBe("stopped\n");
 		},
 	);
 
@@ -4569,6 +4577,81 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		await running;
 	});
 
+	it.each(["an extension command", "handled input", "input whose handler waits when the pause starts"])(
+		"refuses %s under a pause while the stopped run unwinds and keeps the stop",
+		async (kind) => {
+			const late = kind === "input whose handler waits when the pause starts";
+			const handler = vi.fn(async () => {});
+			let handling = () => {};
+			const held = new Promise<void>((resolve) => {
+				handling = resolve;
+			});
+			let answer = () => {};
+			const answered = new Promise<void>((resolve) => {
+				answer = resolve;
+			});
+			const { harness, release, running } = await unwinding({
+				extensionFactories: [
+					(pi) => {
+						pi.registerCommand("say", { handler });
+						pi.on("input", async (event) => {
+							if (event.text !== "typed") return;
+							handling();
+							if (late) await answered;
+							return { action: "handled" };
+						});
+					},
+				],
+			});
+			const text = kind === "an extension command" ? "/say" : "typed";
+			let pause = late ? undefined : harness.session.acquireSessionInputPause();
+			const refused = expect(harness.session.prompt(text, { liftUserStop: true })).rejects.toThrow("paused");
+			if (late) {
+				await held;
+				pause = harness.session.acquireSessionInputPause();
+				answer();
+			}
+
+			await refused;
+
+			expect([harness.session.isUserStopped, handler.mock.calls.length]).toEqual([true, 0]);
+			expect(existsSync(record(harness))).toBe(true);
+			pause?.release();
+			release();
+			await running;
+		},
+	);
+
+	it("still runs an extension command under a pause during a run that is not stopped", async () => {
+		const handler = vi.fn(async () => {});
+		const harness = await create({ extensionFactories: [(pi) => pi.registerCommand("say", { handler })] });
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let asked = () => {};
+		const request = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		harness.setResponses([
+			async () => {
+				asked();
+				await reply;
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		const running = harness.session.prompt("running");
+		await request;
+		const pause = harness.session.acquireSessionInputPause();
+
+		await harness.session.prompt("/say", { liftUserStop: true });
+
+		expect(handler).toHaveBeenCalledTimes(1);
+		pause.release();
+		release();
+		await running;
+	});
+
 	it("still refuses a prompt that names no queue while the stopped run unwinds", async () => {
 		const { harness, release, running } = await unwinding();
 
@@ -4672,10 +4755,9 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		expect(done).toBe(false);
 
 		stop(harness);
-		await turns();
+		await waiting;
 
 		expect(done).toBe(true);
-		await waiting;
 	});
 
 	it.each([false, true])(
@@ -4690,12 +4772,24 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 				_notifySessionInputCheckpointChange(): void;
 			};
 			if (summarizing) session._branchSummaryOperation = new Promise(() => {});
-			const passes = vi.spyOn(session, "_hasSelectableSessionInput");
+			let pass = () => {};
+			const passed = new Promise<void>((resolve) => {
+				pass = resolve;
+			});
+			const hasSelectableInput = session._hasSelectableSessionInput.bind(session);
+			const passes = vi.spyOn(session, "_hasSelectableSessionInput").mockImplementation(() => {
+				pass();
+				return hasSelectableInput();
+			});
 			let done = false;
 			const waiting = harness.session.waitForHeadlessIdle().then(() => {
 				done = true;
 			});
-			await turns();
+			// Without a summary the wait returns; with one it has passed the queue and must still be parked.
+			if (summarizing) {
+				await passed;
+				await turns();
+			} else await waiting;
 
 			expect([done, passes.mock.calls.length]).toEqual([!summarizing, 1]);
 			session._branchSummaryOperation = undefined;
@@ -4765,7 +4859,6 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		} as unknown as AgentSessionRuntime);
 
 		await connection[method]("sent", undefined, source);
-		await turns();
 		await harness.session.waitForHeadlessIdle();
 
 		const waits = source === "extension";
@@ -4796,18 +4889,10 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			}
 			stop(harness);
 			await session.followUp("held");
-			let done = false;
 
-			const waiting = session.extensionRunner
-				.createCommandContext()
-				.waitForIdle()
-				.then(() => {
-					done = true;
-				});
-			await turns();
+			await session.extensionRunner.createCommandContext().waitForIdle();
 
-			expect([done, session.queuedActionCount]).toEqual([true, 1]);
-			await waiting;
+			expect(session.queuedActionCount).toBe(1);
 		},
 	);
 

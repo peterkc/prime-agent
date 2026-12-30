@@ -5681,6 +5681,18 @@ describe("mesh worker persistence", () => {
 							vi.spyOn(internal, "_canStartSessionActionImmediately").mockReturnValue(false),
 						]
 					: [];
+			let admit = () => {};
+			const admitted = new Promise<void>((resolve) => {
+				admit = resolve;
+			});
+			// A hidden action emits no queue event, so wait for its admission.
+			const admission = session as unknown as { _admitSessionInput(...args: unknown[]): unknown };
+			const admitSessionInput = admission._admitSessionInput.bind(session);
+			vi.spyOn(admission, "_admitSessionInput").mockImplementation((...args) => {
+				const result = admitSessionInput(...args);
+				admit();
+				return result;
+			});
 			const sent = (
 				when === "queued"
 					? session.sendCustomMessage(
@@ -5690,7 +5702,7 @@ describe("mesh worker persistence", () => {
 					: session.sendUserMessage("automatic")
 			).catch(() => undefined);
 			if (when === "preparing") await reached.promise;
-			else for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+			else await admitted;
 			expect(session.unfinishedActionCount).toBe(1);
 			expect(session.queuedActionCount).toBe(0);
 			const internals = h.internals as unknown as {
@@ -5698,20 +5710,16 @@ describe("mesh worker persistence", () => {
 			};
 
 			await internals.handleCommand(h.client, { type: "abort_and_clear_queue", activeSessionId: "target" });
-			let idle = false;
-			const waiting = session.waitForIdle().then(() => {
-				idle = true;
-			});
+			const waiting = session.waitForIdle();
 			prepare.resolve();
 			for (const stall of stalls) stall.mockRestore();
 			await sent;
 			await session.waitForHeadlessIdle();
-			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+			await waiting;
 
-			expect([idle, session.unfinishedActionCount]).toEqual([true, 0]);
+			expect(session.unfinishedActionCount).toBe(0);
 			const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
 			expect(readFileSync(record, "utf8")).toBe("stopped\n");
-			await waiting;
 			live.cleanup();
 		},
 	);
@@ -5762,7 +5770,9 @@ describe("mesh worker persistence", () => {
 			.then(() => {
 				answered = true;
 			});
-		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		// A stopped session answers while its input waits; a running one must not have answered yet.
+		if (stopped) await waiting;
+		else for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
 
 		expect([answered, live.session.queuedActionCount]).toEqual([stopped, 1]);
 		release.resolve();

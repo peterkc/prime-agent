@@ -7435,6 +7435,7 @@ export class AgentSession {
 					!(parseSessionCommands && parseSessionSlashCommand(text)) &&
 					this._extensionRunner.getCommand(commandName)
 				) {
+					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
@@ -7461,7 +7462,7 @@ export class AgentSession {
 				) {
 					throw new Error("Session input was invalidated before admission");
 				}
-				if (commitFence) this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
+				if (commitFence || liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
 				if (normalized.kind === "extensionCommand") {
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 					commitFence?.release();

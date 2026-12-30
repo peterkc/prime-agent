@@ -380,9 +380,8 @@ describe("RPC at the end of its input", () => {
 		await attached;
 		const [end] = process.stdin.listeners("end").filter((listener) => !earlier.includes(listener));
 		return {
-			async endInput() {
+			endInput: () => {
 				end?.();
-				for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve));
 			},
 			isShutDown: () => shutDown,
 			shutdown,
@@ -398,13 +397,10 @@ describe("RPC at the end of its input", () => {
 		const second = await open({ existingSessionFile: first.session.sessionFile! });
 		const rpc = await startRpc(second.session);
 
-		await rpc.endInput();
+		rpc.endInput();
+		await rpc.shutdown;
 
-		expect([rpc.isShutDown(), second.session.isUserStopped, second.session.queuedActionCount]).toEqual([
-			true,
-			true,
-			1,
-		]);
+		expect([second.session.isUserStopped, second.session.queuedActionCount]).toEqual([true, 1]);
 	});
 
 	it("finishes the queue before it shuts down a session that is not stopped", async () => {
@@ -417,22 +413,36 @@ describe("RPC at the end of its input", () => {
 		const request = new Promise<void>((resolve) => {
 			asked = resolve;
 		});
+		let releaseSecond = () => {};
+		const secondReply = new Promise<void>((resolve) => {
+			releaseSecond = resolve;
+		});
+		let askedSecond = () => {};
+		const secondRequest = new Promise<void>((resolve) => {
+			askedSecond = resolve;
+		});
 		harness.setResponses([
 			async () => {
 				asked();
 				await reply;
 				return createAssistantMessage("first") as never;
 			},
-			createAssistantMessage("second") as never,
+			async () => {
+				askedSecond();
+				await secondReply;
+				return createAssistantMessage("second") as never;
+			},
 		]);
 		const running = harness.session.prompt("running");
 		await request;
 		await harness.session.followUp("queued");
 		const rpc = await startRpc(harness.session);
 
-		await rpc.endInput();
-		expect(rpc.isShutDown()).toBe(false);
+		rpc.endInput();
 		release();
+		await secondRequest;
+		expect(rpc.isShutDown()).toBe(false);
+		releaseSecond();
 		await running;
 
 		await rpc.shutdown;

@@ -237,18 +237,14 @@ describe("ACP mode end to end", () => {
 				requestAbort(options);
 				stopped();
 			});
-			let closed = false;
-			const closing = client.request("session/close", { sessionId }).then(() => {
-				closed = true;
-			});
+			const closing = client.request("session/close", { sessionId });
 			await stopping;
 			release();
 			await sent;
 			await h.session.waitForHeadlessIdle();
-			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
-
-			expect([closed, h.session.unfinishedActionCount]).toEqual([true, 0]);
 			await closing;
+
+			expect(h.session.unfinishedActionCount).toBe(0);
 		} finally {
 			release();
 			close();
