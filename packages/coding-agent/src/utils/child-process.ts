@@ -82,6 +82,14 @@ export function shouldUseWindowsShell(command: string): boolean {
 	return commandName.endsWith(".cmd") || commandName.endsWith(".bat") || WINDOWS_SHELL_COMMANDS.has(commandName);
 }
 
+/**
+ * False for 0, 1, negative and fractional numbers. As kill(2) targets, sent directly or negated,
+ * they reach this process group, every process of the user, or PID 1.
+ */
+export function canSignalPid(pid: number | undefined): pid is number {
+	return Number.isInteger(pid) && Number(pid) > 1;
+}
+
 /** Cheap kill(0) existence probe; counts zombies as existing. */
 export function processIdExists(pid: number): boolean {
 	try {
@@ -160,7 +168,7 @@ export function processGroupHasLiveMember(pgid: number): boolean {
  * signal time, narrowing reuse exposure to the inherent kill() TOCTOU of any single-pid signal.
  */
 export function signalProcessGroupIfHeld(pgid: number, signal: NodeJS.Signals): boolean {
-	if (!processIdExists(pgid) && !processGroupHasLiveMember(pgid)) {
+	if (!canSignalPid(pgid) || (!processIdExists(pgid) && !processGroupHasLiveMember(pgid))) {
 		return false;
 	}
 	signalProcessGroupOrProcess(pgid, signal);
@@ -168,6 +176,7 @@ export function signalProcessGroupIfHeld(pgid: number, signal: NodeJS.Signals): 
 }
 
 export function signalProcessGroupOrProcess(pid: number, signal: NodeJS.Signals): void {
+	if (!canSignalPid(pid)) return;
 	try {
 		process.kill(-pid, signal);
 		return;

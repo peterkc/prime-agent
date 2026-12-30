@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { delimiter, win32 } from "node:path";
 import { getBinDir } from "../config.js";
 import { recordOrphanProcessState } from "../core/orphan-process-journal.js";
-import { processGroupExists, spawnHidden, spawnSyncHidden } from "./child-process.js";
+import { canSignalPid, processGroupExists, spawnHidden, spawnSyncHidden } from "./child-process.js";
 
 export interface ShellConfig {
 	shell: string;
@@ -255,6 +255,7 @@ export function killTrackedDetachedChildren(): void {
 
 /** Kills a detached process and all its children (cross-platform). Its number must still be its own. */
 export function killProcessTree(pid: number): void {
+	if (!canSignalPid(pid)) return;
 	if (process.platform === "win32") {
 		// Use taskkill on Windows to kill process tree
 		try {

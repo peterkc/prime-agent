@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../../config.js";
-import { spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
+import { canSignalPid, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 
 const COMMAND_LIMIT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -108,7 +108,7 @@ function runDirenv(command: string, args: string[], cwd: string, env: NodeJS.Pro
 		}
 		function stop(reason: string) {
 			if (settled) return;
-			if (child.pid && child.exitCode === null && child.signalCode === null) {
+			if (canSignalPid(child.pid) && child.exitCode === null && child.signalCode === null) {
 				for (const signal of ["SIGINT", "SIGKILL"] as const) {
 					try {
 						process.kill(-child.pid, signal);

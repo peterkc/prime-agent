@@ -29,6 +29,7 @@ import { readPersistedDaemonFolders } from "../modes/daemon/daemon-supervisor.js
 import { acquireDaemonShutdownAdmission } from "../modes/daemon/daemon-supervisor-ownership.js";
 import type { DaemonWorkerDescriptor } from "../modes/daemon/daemon-worker-protocol.js";
 import {
+	canSignalPid,
 	isProcessAlive,
 	processGroupHasLiveMember,
 	processIdExists,
@@ -1381,6 +1382,7 @@ function removeSocketFile(socketPath: string): boolean {
 }
 
 function signalDaemon(socketPath: string, pid: number, signal: "SIGINT" | "SIGTERM" | "SIGKILL"): void {
+	if (!canSignalPid(pid)) return;
 	withCheckedDaemonSocketDir(socketPath, () => {
 		try {
 			process.kill(pid, signal);

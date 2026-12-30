@@ -88,7 +88,7 @@ function worker(workerId: string, summaries: SessionSummary[] = []): WorkerFixtu
 			lifecycle: "ready",
 			rootActiveSessionId: `${workerId}-root-active`,
 			rootSessionId: `${workerId}-root-session`,
-			pid: 1,
+			pid: 2_147_483_647,
 			authenticationToken: `${workerId}-token`,
 			createCommand: { config: { cwd: "/tmp/project" } },
 		},
