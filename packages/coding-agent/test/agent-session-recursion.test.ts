@@ -3358,6 +3358,7 @@ describe("AgentSession RLM session dir", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		session?.dispose();
 		session = undefined;
 		rmSync(tempDir, { recursive: true, force: true });
@@ -3408,6 +3409,9 @@ describe("AgentSession RLM session dir", () => {
 	}
 
 	it("does not create a /tmp dir or set RLM_SESSION_DIR for a non-persisted session", () => {
+		// Other processes also make these folders in the shared temp folder.
+		vi.stubEnv("TMPDIR", tempDir);
+		vi.stubEnv("TEMP", tempDir);
 		const root = createSession(SessionManager.inMemory(tempDir));
 		const inspectable = root as unknown as InspectableRlmDirSession;
 
