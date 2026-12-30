@@ -887,6 +887,141 @@ describe("createAgentSessionFromServices", () => {
 			expect(faux.state.callCount).toBe(1);
 		});
 
+		it.each(["dispose", "disposeAsync"] as const)(
+			"still aborts the run and closes with %s when the end of a backup-model retry cannot be saved",
+			async (method) => {
+				const harness = await createHarness({
+					models: [{ id: "faux-1" }, { id: "faux-backup" }],
+					settings: {
+						providerBackupModel: "faux/faux-backup",
+						retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
+					},
+				});
+				const { session } = harness;
+				const reached = createDeferred<AbortSignal | undefined>();
+				const release = createDeferred<void>();
+				harness.setResponses([
+					{
+						...fauxAssistantMessage("", {
+							stopReason: "error",
+							errorMessage: "429 You have hit your ChatGPT usage limit",
+						}),
+						diagnostics: [
+							{ type: "provider_stream_failure", timestamp: 0, details: { kind: "rate_limit", status: 429 } },
+						],
+					},
+					async (_context, options) => {
+						reached.resolve(options?.signal);
+						await release.promise;
+						return fauxAssistantMessage("late");
+					},
+				]);
+				const run = session.prompt("old").catch(() => {});
+				const signal = await reached.promise;
+				expect(session.model?.id).toBe("faux-backup");
+				vi.spyOn(session.sessionManager, "appendModelChange").mockImplementation(() => {
+					throw new Error("disk full");
+				});
+				const saved = vi.fn(async () => {});
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: saved } });
+				const cleared = vi.spyOn(session.agent, "clearAllQueues");
+				await session[method]();
+				release.resolve();
+				await run;
+				expect(signal?.aborted).toBe(true);
+				expect(cleared).toHaveBeenCalled();
+				if (method === "disposeAsync") expect(saved).toHaveBeenCalledTimes(1);
+				harness.cleanup();
+			},
+		);
+
+		it.each(["dispose", "disposeAsync"] as const)(
+			"sends no request when a queue listener calls %s before the run starts",
+			async (method) => {
+				const { faux, session } = await createExtensionSession(() => {});
+				faux.setResponses([fauxAssistantMessage("late")]);
+				let closing: void | Promise<void> | undefined;
+				const closed = createDeferred<void>();
+				const refined = createDeferred<void>();
+				session.subscribe((event) => {
+					if (event.type !== "session_action_update" || session.unfinishedActionCount === 0) return;
+					const states = (
+						session as unknown as {
+							_actionStore: { unfinishedActions(): Array<{ lifecycle: { state: string } }> };
+						}
+					)._actionStore.unfinishedActions();
+					if (closing || !states.some(({ lifecycle }) => lifecycle.state === "committing")) return;
+					// A refinement in progress delays the abort of disposeAsync().
+					const internals = session as unknown as { _refineInFlight?: Promise<void> };
+					internals._refineInFlight = refined.promise.then(() => {
+						internals._refineInFlight = undefined;
+					});
+					closing = session[method]() ?? Promise.resolve();
+					closed.resolve();
+				});
+				await session.followUp("queued", undefined, { resumeIfIdle: true });
+				await closed.promise;
+				await new Promise((resolve) => setImmediate(resolve));
+				await session.agent.waitForIdle();
+				refined.resolve();
+				await closing;
+				expect(faux.state.callCount).toBe(0);
+			},
+		);
+
+		it.each(["a compaction", "a branch summary"])("stops %s and saves no summary", async (kind) => {
+			const harness = await createHarness({
+				settings: { compaction: { enabled: false, reserveTokens: 1000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+			await session.prompt("first");
+			await session.prompt("second");
+			const reached = createDeferred<AbortSignal | undefined>();
+			const release = createDeferred<void>();
+			harness.setResponses([
+				async (_context, options) => {
+					reached.resolve(options?.signal);
+					await release.promise;
+					return fauxAssistantMessage("summary");
+				},
+			]);
+			const first = harness.sessionManager.getEntries().find((entry) => entry.type === "message")!;
+			const work = (
+				kind === "a compaction" ? session.compact() : session.navigateTree(first.id, { summarize: true })
+			).catch(() => undefined);
+			const signal = await reached.promise;
+			session.dispose();
+			release.resolve();
+			await work;
+			expect(signal?.aborted).toBe(true);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain(
+				kind === "a compaction" ? "compaction" : "branch_summary",
+			);
+			harness.cleanup();
+		});
+
+		it("keeps the final answer when the session closes during the compaction after it", async () => {
+			const harness = await createHarness({
+				models: [{ id: "faux-1", contextWindow: 10_000 }],
+				settings: { compaction: { enabled: true, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			});
+			const { session } = harness;
+			harness.setResponses([fauxAssistantMessage(`done ${"x".repeat(9_000)}`), fauxAssistantMessage("summary")]);
+			let closing: Promise<void> | undefined;
+			session.subscribe((event) => {
+				if (event.type === "compaction_start") closing = session.disposeAsync();
+			});
+			await session.prompt("work");
+			await closing;
+			expect(closing).toBeDefined();
+			expect(session.messages.filter((message) => message.role === "assistant")).toMatchObject([
+				{ stopReason: "stop" },
+			]);
+			expect(harness.sessionManager.getEntries().map((entry) => entry.type)).not.toContain("compaction");
+			harness.cleanup();
+		});
+
 		it.each(["message_end", "turn_end", "agent_end"] as const)(
 			"keeps a finished answer when the session closes at its final %s",
 			async (event) => {

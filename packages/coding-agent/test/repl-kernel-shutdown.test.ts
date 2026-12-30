@@ -208,6 +208,38 @@ describe("ReplKernelManager graceful shutdown", () => {
 		}
 	});
 
+	it.each([
+		["an abort", true],
+		["no abort", false],
+	] as const)("interrupts a running cell once before the final snapshot, after %s (#916)", async (_name, aborted) => {
+		const requests: unknown[] = [];
+		const { manager } = configuredManager(
+			(request, state) => {
+				requests.push(request.type);
+				if (request.type === "execute") return;
+				if (request.type === "interrupt") {
+					// The cell ends only after the shutdown has had its chance to interrupt it again.
+					setImmediate(() => state.handleEvent({ event: "done", id: request.id, status: "error" }));
+					return;
+				}
+				state.handleEvent({ event: "done", id: request.id, status: "ok", saved: ["kept"] });
+				if (request.type === "shutdown") {
+					state.child.exitCode = 0;
+					state.child.emit("exit", 0, null);
+				}
+			},
+			undefined,
+			true,
+		);
+		const abort = new AbortController();
+		const cell = manager.execute("await work()", { signal: abort.signal }).catch(() => undefined);
+		await new Promise((resolve) => setImmediate(resolve));
+		if (aborted) abort.abort();
+		await expect(manager.shutdown({ snapshot: true })).resolves.toBe(true);
+		await cell;
+		expect(requests.filter((type) => type !== "execute")).toEqual(["interrupt", "snapshot", "shutdown"]);
+	});
+
 	it("does not finish shutdown before the stdin write settles", async () => {
 		let finishSend: (() => void) | undefined;
 		const sendBlocked = new Promise<void>((resolve) => {

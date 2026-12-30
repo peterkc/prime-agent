@@ -5975,8 +5975,18 @@ export class AgentSession {
 
 	/** A closed session must not send further requests or run further tools. */
 	private _stopRunForDisposal(): void {
-		this.abortRetry();
+		// A provider can report the abort as an error; that must not end the goal.
+		this._goalAbortInProgress = this._goalState.status === "active";
 		this.agent.abort();
+		this.abortCompaction();
+		this.abortBranchSummary();
+		try {
+			this.abortRetry();
+		} catch (error) {
+			// Returning from a backup model writes to the session file.
+			this._resolveRetry();
+			console.warn(`Warning: Could not finish the retry of a closed session: ${this._asError(error).message}`);
+		}
 	}
 
 	private async _disposeAsyncOnce(kernelSnapshot: boolean): Promise<void> {
@@ -8939,6 +8949,10 @@ export class AgentSession {
 					for (const action of turns) transitionSessionAction(action, { state: "committing" });
 					this._notifySessionInputCheckpointChange();
 					this._emitQueueUpdate();
+					// A listener of these updates can close the session.
+					if (this._disposed || this._disposeAsyncPromise) {
+						throw new DeferredSessionInputError("Session closed before session input handoff");
+					}
 					// Re-evaluate image routing for the exact message set being sent:
 					// before_agent_start injections land after the earlier per-turn
 					// decision and may carry images the session model cannot serve.

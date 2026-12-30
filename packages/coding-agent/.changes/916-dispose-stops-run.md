@@ -1,1 +1,1 @@
-- Fixed a replaced or closed session continuing its active run or waiting retry, which could send more model requests and run more tools ([#916](https://github.com/peterkc/prime-agent/issues/916)).
+- Fixed a replaced or closed session continuing its active run, waiting retry, compaction or branch summary, which could send more model requests and run more tools ([#916](https://github.com/peterkc/prime-agent/issues/916)).
