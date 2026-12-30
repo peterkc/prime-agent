@@ -10024,9 +10024,11 @@ export class AgentSession {
 	}
 
 	getNextTurnRecoverySnapshot(): NextTurnContext {
+		// A preparation puts its notes back unless it delivers them. Only a stop record is saved before that.
+		const held = this._sessionInputSuspendedForUserStop ? this._preparingNextTurn : undefined;
 		const messages = [
-			...(this._preparingNextTurn?.ordinary ?? []),
-			...(this._preparingNextTurn?.recovered ?? []),
+			...(held?.ordinary ?? []),
+			...(held?.recovered ?? []),
 			...this._pendingNextTurnMessages,
 			...(this._nextTurnRecovery?.context.ordinary ?? []),
 			...this._recoveredNextTurnMessages,
