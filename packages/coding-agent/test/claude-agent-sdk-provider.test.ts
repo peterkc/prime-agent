@@ -1,7 +1,7 @@
 import { ChildProcess, fork } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { HookInput, Options, SDKMessage, SDKRateLimitInfo, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
@@ -4520,30 +4520,97 @@ it.each([
 		expect(m.stopReason).toBe("stop");
 	}
 });
-it("FR-7 replays on the routed profile without a session ID when the list head is cooling", async () => {
+const usesFolder = (folder: string) => (f: ReturnType<typeof routeFixture>) => {
+	const [one, two] = f.profiles;
+	configure(f, { profiles: [one, { ...two, config_dir: join(f.dir, folder) }], profileFallback: true });
+};
+it.each([
+	["FR-7 on the routed profile", { keys: {}, cooling: 1, folders: ["three", "three", "three"] }],
+	["#283 on the first query's profile", { folders: ["two", "two", "two"] }],
+	[
+		"#283 on the first listed profile when that one is gone",
+		{
+			edit: (f) => configure(f, { profiles: [f.profiles[0]], profileFallback: true }),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
+		"#283 on the first listed profile when that one moved",
+		{
+			edit: usesFolder("elsewhere"),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
+		"#283 on the first query's profile, also with a slash added",
+		{
+			edit: usesFolder("two/"),
+			folders: ["two", "two", "two"],
+		},
+	],
+	[
+		"#283 on a new active profile when fallback was off at the start",
+		{
+			keys: { modelProfiles: {}, profileFallback: false },
+			edit: (f) => configure(f, { profiles: f.profiles, profileFallback: true, active: "two" }),
+			folders: ["one", "one", "two"],
+		},
+	],
+	[
+		"#283 on the first listed profile when fallback was switched off",
+		{
+			edit: (f) => configure(f, { profiles: f.profiles, profileFallback: false }),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
+		"#283 on the saved profile when that changed",
+		{
+			saved: true,
+			edit: (f) => seedRecord(f.dir, f.id, "one"),
+			folders: ["two", "two", "one"],
+		},
+	],
+] as Array<
+	[
+		string,
+		{
+			keys?: Record<string, unknown>;
+			cooling?: number;
+			saved?: boolean;
+			edit?: (f: ReturnType<typeof routeFixture>) => void;
+			folders: string[];
+		},
+	]
+>)("replays %s", async (_case, { keys = { modelProfiles: {} }, cooling = 0, saved, edit, folders }) => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(fallbackNow);
 	const f = routeFixture(async function* ({ options }) {
-		if (options.resume) throw Error("No conversation found with session ID fixture");
+		if (options.resume) {
+			edit?.(f);
+			throw Error("No conversation found with session ID fixture");
+		}
 		yield finishCheckpoint(fable);
 		yield* normalTurn();
-	});
-	profileExhaustion.mark(f.profiles[1], {
+	}, keys);
+	profileExhaustion.mark(f.profiles[cooling], {
 		until: fallbackNow + hour,
 		reportedReset: fallbackNow + hour,
 		reason: "five_hour",
 	});
-	const routed = { ...model, id: fable };
-	const checkpoint = await f.provider.streamSimple(routed, context).result();
+	const target = { ...model, id: fable };
+	const options = saved ? { sessionId: f.id } : undefined;
+	const checkpoint = await f.provider.streamSimple(target, context, options).result();
 	expect(checkpoint.stopReason).toBe("stop");
 	const reply = await f.provider
-		.streamSimple(routed, {
-			...context,
-			messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
-		})
+		.streamSimple(
+			target,
+			{ ...context, messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }] },
+			options,
+		)
 		.result();
 	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
-	expect(f.names()).toEqual(["three", "three", "three"]);
+	expect(f.folders().map((folder) => folder && basename(folder))).toEqual(folders);
 	expect(reply.stopReason).toBe("stop");
 });
 it.each([

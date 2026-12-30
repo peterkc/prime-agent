@@ -1,0 +1,1 @@
+- Fixed a Claude call without a session ID moving to a usage-limited profile when its conversation could not be resumed ([#283](https://github.com/peterkc/prime-agent/issues/283)).
