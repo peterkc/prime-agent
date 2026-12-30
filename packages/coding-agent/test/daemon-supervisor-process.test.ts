@@ -2085,7 +2085,7 @@ export default (pi) => {
 			{},
 			resolve(__dirname, "fixtures/supervisor-fast-roster-timer.ts"),
 		);
-		const client = await connectEventually(socketPath, supervisor);
+		const client = new DaemonClient(socketPath);
 		const config = { cwd: projectDir, agentDir, sessionDir, noTools: true, noExtensions: true };
 
 		async function open(sessionPath: string): Promise<SessionSummary & { workerPid: number }> {
@@ -2103,31 +2103,54 @@ export default (pi) => {
 			return sessionManager.getSessionFile()!;
 		}
 
-		const sessionFile = savedSession("hang me");
-		const hung = await open(sessionFile);
-		const other = await open(savedSession("leave me"));
+		try {
+			await waitForSupervisorReady(supervisor, socketPath);
+			await client.connect();
+			const sessionFile = savedSession("hang me");
+			const hung = await open(sessionFile);
+			const other = await open(savedSession("leave me"));
+			const hungId = hung.activeSessionId ?? hung.id;
+			const otherId = other.activeSessionId ?? other.id;
+			const pendingBytes = 8 * 1024 * 1024;
 
-		process.kill(hung.workerPid, "SIGSTOP");
-		let killed = false;
-		const kill = client
-			.request({ type: "kill", activeSessionId: hung.activeSessionId ?? hung.id }, 30_000)
-			.finally(() => {
-				killed = true;
+			process.kill(hung.workerPid, "SIGSTOP");
+			const prompt = client.request({ type: "prompt", activeSessionId: hungId, message: "x".repeat(pendingBytes) });
+			void prompt.catch(() => undefined);
+			await waitForSupervisorLog(supervisor, "worker prompt backpressured");
+
+			let stopped = false;
+			const kill = client.request({ type: "kill", activeSessionId: hungId }, 30_000).finally(() => {
+				stopped = true;
 			});
-		const state = await client.request({ type: "get_state", activeSessionId: other.activeSessionId ?? other.id });
-		expect(state.success).toBe(true);
-		expect(killed).toBe(false);
-		await expect(kill).resolves.toMatchObject({ success: false, error: expect.stringContaining("did not stop") });
+			void kill.catch(() => undefined);
+			await waitForSupervisorLog(supervisor, "worker archive queued behind prompt");
+			const queued = childDiagnostics
+				.get(supervisor)
+				?.stderr.match(/worker archive queued behind prompt \((\d+) bytes\)/);
+			expect(Number(queued?.[1])).toBeGreaterThanOrEqual(pendingBytes);
+			const otherState = () => client.request({ type: "get_state", activeSessionId: otherId });
+			await expect(otherState()).resolves.toMatchObject({ success: true });
+			expect(stopped).toBe(false);
+			await expect(kill).resolves.toMatchObject({ success: false, error: expect.stringContaining("did not stop") });
+			await waitForSupervisorLog(supervisor, "Finalized timed-out stop for worker");
+			workerPids.delete(hung.workerPid);
+			await expect(otherState()).resolves.toMatchObject({
+				success: true,
+				data: { sessionId: other.sessionId },
+			});
+			await expect(prompt).resolves.toMatchObject({ success: false });
 
-		await waitForProcessGone(hung.workerPid);
-		workerPids.delete(hung.workerPid);
-		const reopened = await open(sessionFile);
-		expect(reopened.sessionId).toBe(hung.sessionId);
-		expect(reopened.workerPid).not.toBe(hung.workerPid);
-
-		await client.request({ type: "shutdown" });
-		client.close();
-		await waitForSocketGone(socketPath);
+			const reopened = await open(sessionFile);
+			expect(reopened.sessionId).toBe(hung.sessionId);
+			expect(reopened.workerPid).not.toBe(hung.workerPid);
+			await client.request({ type: "shutdown" });
+			await waitForExit(supervisor);
+			expect(supervisor.exitCode).toBe(0);
+			workerPids.delete(other.workerPid);
+			workerPids.delete(reopened.workerPid);
+		} finally {
+			client.close();
+		}
 	});
 
 	it("resumes a saved session immediately after a worker stop fails and the process dies", {
