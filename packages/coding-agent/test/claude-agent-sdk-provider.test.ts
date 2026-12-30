@@ -4520,22 +4520,67 @@ it.each([
 		expect(m.stopReason).toBe("stop");
 	}
 });
+const usesFolder = (folder: string) => (f: ReturnType<typeof routeFixture>) => {
+	const [one, two] = f.profiles;
+	configure(f, { profiles: [one, { ...two, config_dir: join(f.dir, folder) }], profileFallback: true });
+};
 it.each([
-	["FR-7 the routed profile", {}, 1, undefined, ["three", "three", "three"]],
-	["#283 the first query's profile", { modelProfiles: {} }, 0, undefined, ["two", "two", "two"]],
-	["#283 the first listed profile when that one is gone", { modelProfiles: {} }, 0, "", ["two", "two", "one"]],
-	["#283 the first listed profile when that one moved", { modelProfiles: {} }, 0, "elsewhere", ["two", "two", "one"]],
-	["#283 the first query's profile, also with a slash added", { modelProfiles: {} }, 0, "two/", ["two", "two", "two"]],
-] as const)("replays without a session ID on %s", async (_case, keys, cooling, newFolder, names) => {
+	["FR-7 on the routed profile", { keys: {}, cooling: 1, folders: ["three", "three", "three"] }],
+	["#283 on the first query's profile", { folders: ["two", "two", "two"] }],
+	[
+		"#283 on the first listed profile when that one is gone",
+		{
+			edit: (f) => configure(f, { profiles: [f.profiles[0]], profileFallback: true }),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
+		"#283 on the first listed profile when that one moved",
+		{
+			edit: usesFolder("elsewhere"),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
+		"#283 on the first query's profile, also with a slash added",
+		{
+			edit: usesFolder("two/"),
+			folders: ["two", "two", "two"],
+		},
+	],
+	[
+		"#283 on a new active profile when fallback was off at the start",
+		{
+			keys: { modelProfiles: {}, profileFallback: false },
+			edit: (f) => configure(f, { profiles: f.profiles, profileFallback: true, active: "two" }),
+			folders: ["one", "one", "two"],
+		},
+	],
+	[
+		"#283 on the saved profile when that changed",
+		{
+			saved: true,
+			edit: (f) => seedRecord(f.dir, f.id, "one"),
+			folders: ["two", "two", "one"],
+		},
+	],
+] as Array<
+	[
+		string,
+		{
+			keys?: Record<string, unknown>;
+			cooling?: number;
+			saved?: boolean;
+			edit?: (f: ReturnType<typeof routeFixture>) => void;
+			folders: string[];
+		},
+	]
+>)("replays %s", async (_case, { keys = { modelProfiles: {} }, cooling = 0, saved, edit, folders }) => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(fallbackNow);
 	const f = routeFixture(async function* ({ options }) {
 		if (options.resume) {
-			if (newFolder !== undefined) {
-				const [one, two] = f.profiles;
-				const profiles = newFolder ? [one, { ...two, config_dir: join(f.dir, newFolder) }] : [one];
-				configure(f, { profiles, profileFallback: true });
-			}
+			edit?.(f);
 			throw Error("No conversation found with session ID fixture");
 		}
 		yield finishCheckpoint(fable);
@@ -4547,16 +4592,18 @@ it.each([
 		reason: "five_hour",
 	});
 	const target = { ...model, id: fable };
-	const checkpoint = await f.provider.streamSimple(target, context).result();
+	const options = saved ? { sessionId: f.id } : undefined;
+	const checkpoint = await f.provider.streamSimple(target, context, options).result();
 	expect(checkpoint.stopReason).toBe("stop");
 	const reply = await f.provider
-		.streamSimple(target, {
-			...context,
-			messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
-		})
+		.streamSimple(
+			target,
+			{ ...context, messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }] },
+			options,
+		)
 		.result();
 	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
-	expect(f.folders().map((folder) => folder && basename(folder))).toEqual(names);
+	expect(f.folders().map((folder) => folder && basename(folder))).toEqual(folders);
 	expect(reply.stopReason).toBe("stop");
 });
 it.each([
