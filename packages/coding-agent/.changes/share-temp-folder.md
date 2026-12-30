@@ -1,0 +1,1 @@
+- Changed `/share` to use a temporary folder of its own for each upload.

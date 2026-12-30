@@ -12140,11 +12140,22 @@ export class InteractiveMode {
 			return;
 		}
 
-		// Export to a temp file
-		const tmpFile = path.join(os.tmpdir(), "session.html");
+		// Export to a temp folder of its own
+		let shareDir: string | undefined;
+		let tmpFile: string;
+		const removeShareDir = () => {
+			try {
+				if (shareDir) fs.rmSync(shareDir, { recursive: true, force: true });
+			} catch {
+				// Ignore cleanup errors
+			}
+		};
 		try {
+			shareDir = fs.mkdtempSync(path.join(os.tmpdir(), "prime-agent-share-"));
+			tmpFile = path.join(shareDir, "session.html");
 			await this.agentConnection.exportToHtml(tmpFile);
 		} catch (error: unknown) {
+			removeShareDir();
 			this.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 			return;
 		}
@@ -12161,11 +12172,7 @@ export class InteractiveMode {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
 			this.ui.setFocus(this.editor);
-			try {
-				fs.unlinkSync(tmpFile);
-			} catch {
-				// Ignore cleanup errors
-			}
+			removeShareDir();
 		};
 
 		// Create a secret gist asynchronously
