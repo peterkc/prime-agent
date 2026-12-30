@@ -11234,7 +11234,7 @@ describe("mesh worker persistence", () => {
 				live.setResponses([fauxAssistantMessage("saved history")]);
 				await live.session.prompt("keep this session");
 			}
-			const state = await daemon.addRuntime({
+			const runtime = {
 				session: live.session,
 				metadata: { kind: "top-level", createdAt: 1 },
 				cwd: live.tempDir,
@@ -11242,8 +11242,10 @@ describe("mesh worker persistence", () => {
 				setRebindSession: () => {},
 				setRuntimeEnvScope: () => {},
 				setSubagentRuntimeHost: () => {},
-				dispose: () => live.session.disposeAsync({ kernelSnapshot: false }),
-			} as unknown as AgentSessionRuntime);
+				// Closes the session in the window, also after a replacement.
+				dispose: () => runtime.session.disposeAsync({ kernelSnapshot: false }),
+			};
+			const state = await daemon.addRuntime(runtime as unknown as AgentSessionRuntime);
 			const target = () => ({
 				activeSessionId: state.activeSessionId,
 				sessionId: live.session.sessionId,
@@ -11496,6 +11498,7 @@ describe("mesh worker persistence", () => {
 						await f.daemon.rebindCronJobsToState(f.state);
 					}
 					await f.daemon.closeSession(f.state, "shutdown");
+					expect((end === "closed for good" ? f : next).live.session.isClosing).toBe(true);
 					release.resolve();
 					expect(await running).toBe(0);
 					expect(f.job("one time work")).toMatchObject({
