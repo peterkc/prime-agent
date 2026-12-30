@@ -8251,10 +8251,12 @@ export class AgentDaemon {
 			}
 			// The close that was joined decided on its input before this kill or completion arrived.
 			// No await before this: the file is released, so a reopened session can save new input to it.
-			for (const { runtime } of existingClose.messageDropReason === "closed"
+			for (const target of existingClose.messageDropReason === "closed"
 				? [state, ...existingClose.descendants]
 				: []) {
-				if (runtime.session.isUserStopped) runtime.session.discardUserStopInput();
+				// A target that is still here keeps its input: that close failed and it stayed open.
+				if (this.sessions.get(target.activeSessionId) === target) continue;
+				if (target.runtime.session.isUserStopped) target.runtime.session.discardUserStopInput();
 			}
 			const reasonUpgrade = (existingClose.reasonUpgrade ?? Promise.resolve()).then(async () => {
 				if (!this.isStrongerCloseReason(requestedReason, existingClose.reason)) return;

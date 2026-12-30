@@ -4283,6 +4283,88 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		},
 	);
 
+	it("starts no gate command for an owed continuation when a stop arrives during its workspace snapshot", async () => {
+		const parent = await open({ autonomous: { enabled: true, gates: { commands: [markerGate("first")] } } });
+		const child = await create();
+		expect(parent.session.registerRlmChildSession("child", child.session)).toBe(true);
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		child.setResponses([
+			async () => {
+				await reply;
+				return fauxAssistantMessage("child done");
+			},
+		]);
+		const session = parent.session as unknown as { _resumeOwedAutonomousContinuation(): Promise<void> };
+		const resume = session._resumeOwedAutonomousContinuation.bind(session);
+		let entered: (task: Promise<void>) => void = () => {};
+		const owed = new Promise<{ task: Promise<void> }>((resolve) => {
+			entered = (task) => resolve({ task });
+		});
+		vi.spyOn(session, "_resumeOwedAutonomousContinuation").mockImplementation(() => {
+			const task = resume();
+			// The workspace snapshot of the gate still runs here.
+			queueMicrotask(() => stop(parent));
+			entered(task);
+			return task;
+		});
+		const running = child.session.prompt("child work");
+		await parent.session.promptAndWait("Start work.");
+
+		release();
+		await running;
+		parent.session.resumeQueuedWork();
+		await (await owed).task;
+		await parent.session.waitForHeadlessIdle();
+
+		expect(existsSync(join(parent.tempDir, "first"))).toBe(false);
+		expect(getAssistantTexts(parent)).toEqual(["ok"]);
+	});
+
+	it("starts no gate command after agent_end when a stop arrives during the threshold snapshot", async () => {
+		let parent: Harness | undefined;
+		parent = await open({
+			autonomous: { enabled: true, gates: { commands: [markerGate("first")] } },
+			settings: { compaction: { enabled: false, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			models: [{ id: "faux-1", contextWindow: 10_000 }],
+			// The turn ends before compaction is on, so only the check after agent_end asks for a continuation.
+			// The agent does not wait for that check: the handler lets the run end first, so no run signal is left.
+			extensionFactories: [
+				(pi) =>
+					void pi.on("agent_end", async () => {
+						await new Promise((resolve) => setImmediate(resolve));
+						parent!.settingsManager.setCompactionEnabled(true);
+					}),
+			],
+		});
+		const answer = fauxAssistantMessage("ok");
+		parent.setResponses([{ ...answer, usage: { ...answer.usage, input: 3_000, totalTokens: 3_000 } }]);
+		const session = parent.session as unknown as {
+			_queueAutonomousContinuationForThresholdCompaction(message: unknown): Promise<unknown>;
+		};
+		const queue = session._queueAutonomousContinuationForThresholdCompaction.bind(session);
+		const asked = vi
+			.spyOn(session, "_queueAutonomousContinuationForThresholdCompaction")
+			.mockImplementation((message) => {
+				const task = queue(message);
+				// The workspace snapshot of the gate still runs here.
+				stop(parent!);
+				return task;
+			});
+
+		await parent.session.prompt("Start work.", { suppressAutonomousContinuation: true });
+		await parent.session.waitForHeadlessIdle();
+
+		expect(asked).toHaveBeenCalledTimes(1);
+		expect(existsSync(join(parent.tempDir, "first"))).toBe(false);
+		expect(parent.session.queuedActionCount).toBe(0);
+		expect(saved(parent)).not.toContain("autonomous-continuation");
+		expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(0);
+		expect(getAssistantTexts(parent)).toEqual(["ok"]);
+	});
+
 	// The two kinds are restored into different arrays.
 	it.each(["note", IPYTHON_STATE_RESTORED_CUSTOM_TYPE])(
 		"restores 150,000 saved %s entries with the item that waits",

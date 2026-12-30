@@ -5720,11 +5720,21 @@ describe("mesh worker persistence", () => {
 			cancelScheduledJobsForSession(state: ActiveSessionState): Promise<void>;
 			closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
 		};
+		const cancelling = createDeferred();
 		internals.cancelScheduledJobsForSession = async () => {
+			await cancelling.promise;
 			throw new Error("jobs cannot be cancelled");
 		};
 
-		await expect(internals.closeSession(state, "killed")).rejects.toThrow("jobs cannot be cancelled");
+		const first = internals.closeSession(state, "killed");
+		// This kill joins the first one before that one fails.
+		const joined = internals.closeSession(state, "killed");
+		const rejected = Promise.all([
+			expect(first).rejects.toThrow("jobs cannot be cancelled"),
+			expect(joined).rejects.toThrow("jobs cannot be cancelled"),
+		]);
+		cancelling.resolve();
+		await rejected;
 		await live.session.followUp("arrives later");
 
 		expect(h.internals.sessions.get("target")).toBe(state);

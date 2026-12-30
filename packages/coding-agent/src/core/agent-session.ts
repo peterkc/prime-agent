@@ -3499,7 +3499,7 @@ export class AgentSession {
 			const decision = await shouldAutonomouslyContinue(this._autonomousState, lastAssistantMessage, {
 				cwd: this._cwd,
 				signal: this.agent.signal,
-				isCurrent: () => this._autonomousHold === hold,
+				isCurrent: () => this._autonomousHold === hold && this._sessionInputAbortEpoch === beforeGates.abortEpoch,
 			});
 			if (
 				this._disposed ||
@@ -4515,9 +4515,12 @@ export class AgentSession {
 		}
 		const snapshot = this._snapshotAutonomousRuntimeState();
 		const arrivalEpoch = this._sessionInputArrivalEpoch;
+		const abortEpoch = this._sessionInputAbortEpoch;
 		const autonomousMessage = await nextAutonomousContinuation(this._autonomousState, message, {
 			cwd: this._cwd,
 			signal: this.agent.signal,
+			// The check after agent_end can have no run signal, so a stop shows only in the epoch.
+			isCurrent: () => this._sessionInputAbortEpoch === abortEpoch,
 		});
 		if (!autonomousMessage) {
 			return undefined;
