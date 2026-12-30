@@ -5834,6 +5834,8 @@ export class AgentSession {
 			}
 			this._disposing = true;
 			this._sessionActionCommitDisposeAbortController.abort();
+			// Closing the children and saving the Python state takes time; no run may go on meanwhile.
+			this._stopRunForDisposal();
 			await this._disposeAsyncOnce(kernelSnapshot);
 		})();
 		return this._disposeAsyncPromise;
@@ -5971,6 +5973,12 @@ export class AgentSession {
 		}
 	}
 
+	/** A closed session must not send further requests or run further tools. */
+	private _stopRunForDisposal(): void {
+		this.abortRetry();
+		this.agent.abort();
+	}
+
 	private async _disposeAsyncOnce(kernelSnapshot: boolean): Promise<void> {
 		// Flush kernels/traces for both still-running and retained children; the sync
 		// dispose() below only tears them down synchronously.
@@ -6086,6 +6094,7 @@ export class AgentSession {
 				if (outcome.completion) this._settleAgentMessage(agentMessageId, "completion", completionError);
 			}
 			this._cancelSessionActions(() => true, deliveryError);
+			this._stopRunForDisposal();
 			this.agent.clearAllQueues();
 			this._extensionRunner.invalidate(
 				"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",

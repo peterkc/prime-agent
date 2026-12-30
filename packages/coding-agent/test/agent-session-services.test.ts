@@ -1,13 +1,21 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registerFauxProvider, type ToolResultMessage } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	registerFauxProvider,
+	type ToolResultMessage,
+} from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
 import { AGENT_MESSAGE_SKILL_NAME, type AgentSessionMessageController } from "../src/core/agent-messages.js";
 import { AGENT_OBSERVE_SKILL_NAME, type AgentObserveController } from "../src/core/agent-observe.js";
+import type { AgentSession } from "../src/core/agent-session.js";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import type { ExtensionFactory } from "../src/core/extensions/types.js";
 import { McpConnectionStore } from "../src/core/mcp/connection-store.js";
 import { McpManager } from "../src/core/mcp/mcp-manager.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
@@ -16,6 +24,7 @@ import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { createHarness } from "./suite/harness.js";
+import { createDeferred } from "./suite/scheduling.js";
 
 describe("createAgentSessionFromServices", () => {
 	const cleanupPaths: string[] = [];
@@ -772,5 +781,136 @@ describe("createAgentSessionFromServices", () => {
 		} finally {
 			withMessageController.dispose();
 		}
+	});
+
+	const createExtensionSession = async (extension: ExtensionFactory) => {
+		const root = mkdtempSync(join(tmpdir(), "context-order-"));
+		cleanupPaths.push(root);
+		const faux = registerFauxProvider();
+		unregisters.push(() => faux.unregister());
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
+		const services = await createAgentSessionServices({
+			cwd: root,
+			agentDir: root,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			telemetryDisabled: true,
+			settingsManager: SettingsManager.inMemory({ enableBuiltinExtensions: false }),
+			resourceLoaderOptions: { ...noResources, extensionFactories: [extension] },
+		});
+		const { session } = await createAgentSessionFromServices({
+			services,
+			sessionManager: SessionManager.inMemory(root),
+			model: faux.getModel(),
+			prewarmIpythonKernel: false,
+		});
+		await session.bindExtensions({});
+		return { faux, session };
+	};
+
+	describe("#916 a closed session stops its run", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const close = {
+			"dispose()": async (session: AgentSession, _duringSave: () => Promise<void>) => session.dispose(),
+			"disposeAsync() while it saves the Python state": async (
+				session: AgentSession,
+				duringSave: () => Promise<void>,
+			) => {
+				Object.assign(session, { _ipythonKernelProvisioner: { dispose: duringSave } });
+				await session.disposeAsync();
+			},
+		};
+
+		it.each(Object.entries(close))("stops a run that waits in a tool: %s", async (_name, closeSession) => {
+			const reached = createDeferred<void>();
+			const release = createDeferred<void>();
+			let tools = 0;
+			let toolSignal: AbortSignal | undefined;
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.registerTool({
+					name: "echo",
+					label: "Echo",
+					description: "Echo",
+					parameters: Type.Object({}),
+					execute: async (_id, _params, signal) => {
+						tools++;
+						toolSignal = signal;
+						reached.resolve();
+						await release.promise;
+						return { content: [{ type: "text", text: "echo" }], details: {} };
+					},
+				});
+			});
+			const useTool = () => fauxAssistantMessage(fauxToolCall("echo", {}), { stopReason: "toolUse" });
+			faux.setResponses([useTool(), useTool(), fauxAssistantMessage("done")]);
+			const finishRun = async () => {
+				release.resolve();
+				await session.agent.waitForIdle();
+			};
+			const run = session.prompt("old").catch(() => {});
+			await reached.promise;
+			await closeSession(session, finishRun);
+			await finishRun();
+			await run;
+			expect({ requests: faux.state.callCount, tools, aborted: toolSignal?.aborted }).toEqual({
+				requests: 1,
+				tools: 1,
+				aborted: true,
+			});
+		});
+
+		it.each(Object.entries(close))("drops a retry that waits: %s", async (_name, closeSession) => {
+			const { faux, session } = await createExtensionSession(() => {});
+			session.settingsManager.applyOverrides({ retry: { enabled: true, maxRetries: 2, baseDelayMs: 1000 } });
+			faux.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 overloaded_error" }),
+				fauxAssistantMessage("late"),
+			]);
+			const waiting = createDeferred<number>();
+			session.subscribe((event) => {
+				if (event.type === "auto_retry_start") waiting.resolve(event.delayMs);
+			});
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const run = session.prompt("old").catch(() => {});
+			const delayMs = await waiting.promise;
+			const passDelay = async () => {
+				await vi.advanceTimersByTimeAsync(delayMs + 1);
+				await session.agent.waitForIdle();
+			};
+			await closeSession(session, passDelay);
+			await passDelay();
+			await run;
+			expect(faux.state.callCount).toBe(1);
+		});
+
+		it.each(["message_end", "turn_end", "agent_end"] as const)(
+			"keeps a finished answer when the session closes at its final %s",
+			async (event) => {
+				let closing: Promise<void> | undefined;
+				const { faux, session } = await createExtensionSession((pi) => {
+					const closeNow = () => {
+						closing = session.disposeAsync();
+					};
+					if (event === "message_end")
+						pi.on(event, ({ message }) => (message.role === "assistant" ? closeNow() : undefined));
+					else if (event === "turn_end") pi.on(event, closeNow);
+					else pi.on(event, closeNow);
+				});
+				faux.setResponses([fauxAssistantMessage("answer")]);
+				await session.prompt("question").catch(() => {});
+				await closing;
+				const saved = session.sessionManager
+					.getEntries()
+					.flatMap((entry) =>
+						entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+					);
+				expect(closing).toBeDefined();
+				expect(saved).toMatchObject([{ stopReason: "stop", content: [{ type: "text", text: "answer" }] }]);
+			},
+		);
 	});
 });
