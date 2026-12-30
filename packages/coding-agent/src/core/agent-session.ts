@@ -10873,6 +10873,7 @@ export class AgentSession {
 		// classifyNextTurnContext() never puts a restore notice in the recovered messages.
 		const staged = this._nextTurnRecovery?.context;
 		if (staged) staged.ordinary = staged.ordinary.filter(keepUnlessRestoreNotice);
+		this.saveUserStopInput();
 
 		if (!result) return;
 		const emptyRestore = result.restored.length === 0 && result.failed.length === 0;

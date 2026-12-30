@@ -5591,4 +5591,28 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 
 		await kept;
 	});
+
+	it("#240: removes a dropped restore notice from the record of a stopped session", async () => {
+		const harness = await create();
+		stop(harness);
+		const staged = (customType: string, content: string) => ({
+			role: "custom" as const,
+			customType,
+			content,
+			display: false,
+			timestamp: 1,
+		});
+		harness.session.stagePendingNextTurnMessages(
+			[staged("note", "other context")],
+			[staged(IPYTHON_STATE_RESTORED_CUSTOM_TYPE, "old restore notice")],
+		);
+		expect(saved(harness)).toContain("old restore notice");
+
+		(harness.session as unknown as { _onIpythonStateRestored(result: undefined): void })._onIpythonStateRestored(
+			undefined,
+		);
+
+		expect(saved(harness)).not.toContain("old restore notice");
+		expect(saved(harness)).toContain("other context");
+	});
 });
