@@ -4520,30 +4520,42 @@ it.each([
 		expect(m.stopReason).toBe("stop");
 	}
 });
-it("FR-7 replays on the routed profile without a session ID when the list head is cooling", async () => {
+it.each([
+	["FR-7 the routed profile", {}, 1, undefined, ["three", "three", "three"]],
+	["#283 the first query's profile", { modelProfiles: {} }, 0, undefined, ["two", "two", "two"]],
+	["#283 the first listed profile when that one is gone", { modelProfiles: {} }, 0, "removed", ["two", "two", "one"]],
+	["#283 the first listed profile when that one moved", { modelProfiles: {} }, 0, "moved", ["two", "two", "one"]],
+] as const)("replays without a session ID on %s", async (_case, keys, cooling, edit, names) => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	vi.setSystemTime(fallbackNow);
 	const f = routeFixture(async function* ({ options }) {
-		if (options.resume) throw Error("No conversation found with session ID fixture");
+		if (options.resume) {
+			if (edit) {
+				const [one, two] = f.profiles;
+				const profiles = edit === "removed" ? [one] : [one, { ...two, config_dir: join(f.dir, "elsewhere") }];
+				configure(f, { profiles, profileFallback: true });
+			}
+			throw Error("No conversation found with session ID fixture");
+		}
 		yield finishCheckpoint(fable);
 		yield* normalTurn();
-	});
-	profileExhaustion.mark(f.profiles[1], {
+	}, keys);
+	profileExhaustion.mark(f.profiles[cooling], {
 		until: fallbackNow + hour,
 		reportedReset: fallbackNow + hour,
 		reason: "five_hour",
 	});
-	const routed = { ...model, id: fable };
-	const checkpoint = await f.provider.streamSimple(routed, context).result();
+	const target = { ...model, id: fable };
+	const checkpoint = await f.provider.streamSimple(target, context).result();
 	expect(checkpoint.stopReason).toBe("stop");
 	const reply = await f.provider
-		.streamSimple(routed, {
+		.streamSimple(target, {
 			...context,
 			messages: [...context.messages, checkpoint, { role: "user", content: "next", timestamp: 1 }],
 		})
 		.result();
 	expect(f.query.mock.calls.map(([{ options }]) => options.resume)).toEqual([undefined, sourceSession, undefined]);
-	expect(f.names()).toEqual(["three", "three", "three"]);
+	expect(f.names()).toEqual(names);
 	expect(reply.stopReason).toBe("stop");
 });
 it.each([
