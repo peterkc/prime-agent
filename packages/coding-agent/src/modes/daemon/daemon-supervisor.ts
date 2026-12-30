@@ -5344,7 +5344,7 @@ export class DaemonSupervisor {
 			worker.descriptor.lifecycle = "ready";
 			worker.descriptor.consecutiveFailures = 0;
 			worker.deferredRecoveryRounds = 0;
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			this.onWorkerResidencyGained(worker);
 		} catch (error) {
 			if (isSupervisorRecoveryCancelled(error)) {
@@ -5367,7 +5367,7 @@ export class DaemonSupervisor {
 			if (isDaemonWorkerProbeTimeout(error) && (identityNow === "current" || identityNow === "unknown")) {
 				worker.descriptor.lifecycle = "recovering";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
-				this.persistWorker(worker);
+				this.persistRecoveryState(worker);
 				this.recoverWorkerInBackground(worker);
 				return;
 			}
@@ -5488,6 +5488,8 @@ export class DaemonSupervisor {
 	}
 
 	private async retryWorkerRecovery(worker: ResidentWorker): Promise<void> {
+		const { intentionalStop, deferredRecoveryRounds } = worker;
+		const descriptor = { ...worker.descriptor };
 		worker.intentionalStop = false;
 		worker.descriptor.stopRequestedAt = undefined;
 		worker.descriptor.stopRequestedBySigterm = undefined;
@@ -5495,7 +5497,14 @@ export class DaemonSupervisor {
 		worker.descriptor.lifecycle = "recovering";
 		worker.descriptor.consecutiveFailures = 0;
 		worker.deferredRecoveryRounds = 0;
-		this.persistWorker(worker);
+		try {
+			// Must be saved: a restart would otherwise finish the stop that this retry cancels.
+			this.persistWorker(worker);
+		} catch (error) {
+			Object.assign(worker, { intentionalStop, deferredRecoveryRounds });
+			Object.assign(worker.descriptor, descriptor);
+			throw error;
+		}
 		await this.recoverWorker(worker);
 	}
 

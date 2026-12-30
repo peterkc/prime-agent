@@ -1339,7 +1339,7 @@ describe("daemon worker supervisor monitoring", () => {
 		expect(existing.descriptor).toBe(previousDescriptor);
 		expect(workers.get(existing.descriptor.workerId)).toBe(existing);
 		expect(deferWorkerRecovery).toHaveBeenCalledOnce();
-		expect(deferWorkerRecovery).toHaveBeenCalledWith(existing, cancellation);
+		expect(deferWorkerRecovery).toHaveBeenCalledWith(existing, cancellation, false);
 		const child = workerLaunchTestState.spawned.at(-1)?.child;
 		expect(child?.exitCode !== null || child?.signalCode !== null).toBe(true);
 	});
@@ -3803,8 +3803,11 @@ describe("daemon worker supervisor monitoring", () => {
 				...overrides,
 			}) as {
 				clients: Set<object>;
+				adoptOrRecoverWorker(target: typeof worker): Promise<void>;
 				handleWorkerClose(target: typeof worker, client: object, error: Error): Promise<void>;
 				recoverWorker(target: typeof worker): Promise<void>;
+				retryWorkerRecovery(target: typeof worker): Promise<void>;
+				forwardToWorker(target: typeof worker, command: object): Promise<object>;
 			};
 			return { admission, client, log, markWorkerRosterEntries, stopWorker, supervisor, worker };
 		}
@@ -3855,6 +3858,80 @@ describe("daemon worker supervisor monitoring", () => {
 			await vi.advanceTimersByTimeAsync(30_000);
 
 			expect(stopWorker).toHaveBeenCalledTimes(stops);
+		});
+
+		it.each([
+			{ name: "answers at once", silent: false },
+			{ name: "answers only later", silent: true },
+		])("adopts a live worker that $name while no descriptor can be written", async ({ silent }) => {
+			const connectWorker = vi.fn(async () => {
+				if (silent && connectWorker.mock.calls.length === 1) throw new DaemonWorkerProbeTimeoutError("silent");
+			});
+			const { log, supervisor, worker } = recoverySetup({
+				processIdentity: () => "current",
+				connectWorker,
+				subscribeWorker: vi.fn(async () => undefined),
+				refreshWorkerSummaries: vi.fn(async () => undefined),
+				persistWorker: vi.fn(() => {
+					throw new Error("disk full");
+				}),
+			});
+			worker.client = undefined;
+
+			await supervisor.adoptOrRecoverWorker(worker);
+			expect(worker.descriptor.lifecycle).toBe(silent ? "recovering" : "ready");
+			await vi.advanceTimersByTimeAsync(1000);
+
+			expect(worker.descriptor.lifecycle).toBe("ready");
+			expect(connectWorker).toHaveBeenCalledTimes(silent ? 2 : 1);
+			expect(log).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		});
+
+		it("recovers a parked worker on the next command after a retry whose write failed", async () => {
+			const persistWorker = vi.fn(() => {
+				if (persistWorker.mock.calls.length === 1) throw new Error("disk full");
+			});
+			const answer = { success: true };
+			const { supervisor, worker } = recoverySetup({
+				processIdentity: () => "current",
+				connectWorker: vi.fn(async () => {
+					worker.client = { request: async () => answer };
+				}),
+				subscribeWorker: vi.fn(async () => undefined),
+				refreshWorkerSummaries: vi.fn(async () => undefined),
+				persistWorker,
+			});
+			worker.client = undefined;
+			worker.descriptor.lifecycle = "failed";
+
+			await expect(supervisor.forwardToWorker(worker, { type: "get_state" })).rejects.toThrow("disk full");
+			const next = supervisor.forwardToWorker(worker, { type: "get_state" });
+			const settled = expect(next).resolves.toMatchObject(answer);
+			await vi.advanceTimersByTimeAsync(1000);
+
+			await settled;
+			expect(worker.descriptor.lifecycle).toBe("ready");
+		});
+
+		it("keeps a worker stopped when the write of an explicit retry fails", async () => {
+			const { supervisor, worker } = recoverySetup({
+				persistWorker: vi.fn(() => {
+					throw new Error("disk full");
+				}),
+			});
+			Object.assign(worker, { client: undefined, intentionalStop: true, deferredRecoveryRounds: 4 });
+			Object.assign(worker.descriptor, {
+				lifecycle: "failed",
+				consecutiveFailures: 3,
+				stopRequestedAt: "2026-01-01T00:00:00.000Z",
+				stopRequestedBySigterm: true,
+				archiveOnStop: true,
+			});
+			const before = { ...worker, descriptor: { ...worker.descriptor } };
+
+			await expect(supervisor.retryWorkerRecovery(worker)).rejects.toThrow("disk full");
+
+			expect(worker).toEqual(before);
 		});
 
 		it("does not count the wait for a shutdown admission as a probe round", async () => {
