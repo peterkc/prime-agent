@@ -11,6 +11,5 @@ Rules:
 
 Organization:
 - Put broad lifecycle and characterization tests directly under `test/suite/`
-- Put issue-specific regression tests under `test/suite/regressions/`
-- Name regression tests as `<issue-number>-<short-slug>.test.ts`
-- Example: `test/suite/regressions/2023-queued-slash-command-followup.test.ts`
+- Put a regression test in the existing suite for the module that broke, with the issue number in the test name
+- Do not create one file per issue; the files under `test/suite/regressions/` are older than this rule

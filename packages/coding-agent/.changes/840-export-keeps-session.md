@@ -1,0 +1,1 @@
+- Fixed `/export` to a `.jsonl` path replacing a saved session; it now refuses a path that already exists ([#840](https://github.com/peterkc/prime-agent/issues/840)).
