@@ -1868,7 +1868,7 @@ it.for(["loss", "kill", "stop"] as const)("cancels an unanswered native startup 
 	writeFileSync(witness, "pending");
 	const settled = Promise.withResolvers<void>();
 	const observed = watch(witness, () => {
-		if (readFileSync(witness, "utf8") !== "pending") settled.resolve();
+		if (!["", "pending"].includes(readFileSync(witness, "utf8"))) settled.resolve();
 	});
 	try {
 		writeFileSync(
@@ -3570,7 +3570,7 @@ it.for(["answer", "lose window"])(
 		writeFileSync(witness, "pending");
 		const settled = Promise.withResolvers<void>();
 		const observe = watch(witness, () => {
-			if (readFileSync(witness, "utf8") !== "pending") settled.resolve();
+			if (!["", "pending"].includes(readFileSync(witness, "utf8"))) settled.resolve();
 		});
 		f.cleanups.push(() => observe.close());
 		writeFileSync(

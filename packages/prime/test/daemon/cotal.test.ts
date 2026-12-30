@@ -94,6 +94,7 @@ let root: string;
 let meshRoot: string;
 let bin: string;
 let cleanups: (() => void | Promise<void>)[];
+let brokerFailed: Promise<never>;
 let bodyAt: number;
 let setupAt: number;
 beforeEach(() => {
@@ -174,6 +175,59 @@ async function flushDeliveryAck(endpoint: CotalEndpoint) {
 	const state: { nc: Awaited<ReturnType<typeof connect>> } = Reflect.get(endpoint, "conn");
 	await state.nc.flush();
 }
+
+/** Replaces fields of one message as it arrives, and returns at its handoff or at an acknowledgement without one. */
+async function receivePatched(patch: Partial<CotalMessage>) {
+	const mesh = createMesh("long-text");
+	const owner = {};
+	const on = CotalEndpoint.prototype.on;
+	const events: string[] = [];
+	const first = Promise.withResolvers<void>();
+	const acked = Promise.withResolvers<void>();
+	const intake = Promise.withResolvers<void>();
+	vi.spyOn(console, "warn").mockImplementation((line) => {
+		if (String(line).startsWith("Rejected mesh delivery")) events.push(String(line));
+	});
+	vi.spyOn(CotalEndpoint.prototype, "on").mockImplementation(function (this: CotalEndpoint, name, listener) {
+		if (name !== "message") return on.call(this, name, listener);
+		return on.call(this, name, (msg: CotalMessage, delivery: Delivery, meta: MessageMeta) => {
+			const ack = () => {
+				events.push("ack");
+				delivery.ack();
+				first.resolve();
+				acked.resolve();
+			};
+			listener({ ...msg, ...patch }, { ...delivery, ack }, meta);
+		});
+	});
+	const handoff = vi.fn(async (_: AgentMessageDelivery, _id: string, _mode: "steer" | "follow_up") => {
+		events.push("handoff");
+		first.resolve();
+		await intake.promise;
+	});
+	await mesh.register(session("source"), owner, receiveNothing);
+	await mesh.register(session("receiver"), owner, handoff);
+	cleanups.push(() => intake.resolve());
+	const { id } = await mesh.send("source", owner, "receiver", "replaced on arrival", {});
+	await Promise.race([first.promise, brokerFailed]);
+	return {
+		id,
+		events,
+		handoff,
+		acked: Promise.race([acked.promise, brokerFailed]),
+		finishIntake: () => intake.resolve(),
+	};
+}
+
+const textParts = (...texts: string[]) => texts.map((text) => ({ kind: "text" as const, text }));
+const canWaitHeader = "[prime-agent-message v1 can_wait=true]";
+const cutNotice = (length: number) =>
+	`[This message was cut: it was ${length} characters and the limit is 16384. Ask the sender to resend it in smaller messages before you act on it.]\n\n`;
+// Every five characters differ, so only the true start of the text matches.
+const numbered = (length: number) =>
+	Array.from({ length: Math.ceil(length / 5) }, (_, i) => String(i).padStart(5, "0"))
+		.join("")
+		.slice(0, length);
 
 it("reports native startup without a cotal executable", () => {
 	expect(selectMessageTransport(root, bin)).toMatchObject({ kind: "native", notice: expect.stringContaining("PATH") });
@@ -396,7 +450,7 @@ describe("authenticated standalone broker", () => {
 		port = await reserveLoopback();
 		server = `nats://127.0.0.1:${port}`;
 		auth = await createSpaceAuth("prime");
-		({ stop: stopBroker } = await startBroker(root, auth, port, cleanups));
+		({ stop: stopBroker, failed: brokerFailed } = await startBroker(root, auth, port, cleanups));
 		await bootstrapBroker(server, auth);
 		configure(auth, server);
 		bodyAt = performance.now();
@@ -2838,7 +2892,6 @@ process.disconnect();`,
 	it.each([
 		["non-text part", { parts: [{ kind: "image" }] }],
 		["empty text", { parts: [{ kind: "text", text: " " }] }],
-		["overlong text", { parts: [{ kind: "text", text: "x".repeat(16_385) }] }],
 		["bad reply", { replyTo: "!!" }],
 		["bad ID", { id: "!!" }],
 	])("records and acknowledges a permanent rejection: %s", async (_, patch) => {
@@ -2883,6 +2936,75 @@ process.disconnect();`,
 		expect(events).toEqual(["record", "ack"]);
 		for (const id of expectedIds) expect(rejectedLog).toContain(JSON.stringify(id));
 		expect(handoff).not.toHaveBeenCalled();
+	});
+
+	it("#504 hands over an over-long text as a notice and its exact start", async () => {
+		const text = numbered(20_000);
+		const { events, handoff } = await receivePatched({ parts: textParts(`  ${text}  `) });
+		expect(events).toEqual(["handoff"]);
+		const { message } = handoff.mock.calls[0]![0];
+		expect(message).toBe(cutNotice(20_000) + text.slice(0, 16_384 - cutNotice(20_000).length));
+		expect(message).toHaveLength(16_384);
+	});
+
+	it.each([
+		["an even", ""],
+		["an odd", "a"],
+	])("#504 never cuts a surrogate pair of an over-long text at %s offset", async (_, offset) => {
+		const text = offset + "\u{1F600}".repeat(10_000);
+		const { events, handoff } = await receivePatched({ parts: textParts(text) });
+		expect(events).toEqual(["handoff"]);
+		const { message } = handoff.mock.calls[0]![0];
+		const notice = cutNotice(text.length);
+		expect(message).not.toMatch(/\p{Surrogate}/u);
+		expect(message.startsWith(notice)).toBe(true);
+		expect(text.startsWith(message.slice(notice.length))).toBe(true);
+		// One unit short of the limit when the limit falls inside a pair.
+		expect(message).toHaveLength((16_384 - notice.length - offset.length) % 2 ? 16_383 : 16_384);
+	});
+
+	it("#504 keeps the can-wait mark, reply link, sender and ID of an over-long text", async () => {
+		const text = numbered(20_000);
+		const parts = textParts(canWaitHeader, text);
+		const { id, events, handoff } = await receivePatched({ parts, replyTo: "abc" });
+		expect(events).toEqual(["handoff"]);
+		expect(handoff.mock.calls[0]![0]).toMatchObject({
+			id,
+			from: { sessionId: "source" },
+			message: cutNotice(20_000) + text.slice(0, 16_384 - cutNotice(20_000).length),
+			canWait: true,
+			replyTo: "abc",
+		});
+	});
+
+	it("#504 acknowledges an over-long text once, only after the session took it in", async () => {
+		const { events, acked, finishIntake } = await receivePatched({ parts: textParts(numbered(20_000)) });
+		expect(events).toEqual(["handoff"]);
+		await nextTurn();
+		expect(events).toEqual(["handoff"]);
+		finishIntake();
+		await acked;
+		expect(events).toEqual(["handoff", "ack"]);
+	});
+
+	it.each([
+		["plain", []],
+		["marked as can-wait", [canWaitHeader]],
+	])("#504 hands over a text of exactly the limit unchanged, %s", async (_, header) => {
+		const text = numbered(16_384);
+		const { events, handoff } = await receivePatched({ parts: textParts(...header, text) });
+		expect(events).toEqual(["handoff"]);
+		const delivery = handoff.mock.calls[0]![0];
+		expect(delivery.message).toBe(text);
+		expect(delivery.canWait).toBe(header.length === 1);
+	});
+
+	it("#504 measures the joined and trimmed text, not the raw parts", async () => {
+		const [start, end] = [numbered(10_000), numbered(6_383)];
+		const parts = textParts(canWaitHeader, `  ${start}`, `${end}  `);
+		const { events, handoff } = await receivePatched({ parts });
+		expect(events).toEqual(["handoff"]);
+		expect(handoff.mock.calls[0]![0]).toMatchObject({ message: `${start}\n${end}`, canWait: true });
 	});
 
 	it("skips a deleted root's stale name and parses only header and name entries", async () => {

@@ -194,6 +194,17 @@ export function normalizeAgentSessionMessage(message: string, maxChars = DEFAULT
 	return trimmed;
 }
 
+/** Received text is cut, not refused: a refused mesh delivery is acknowledged, so its text would be lost. */
+export function cutReceivedAgentMessage(message: string): string {
+	const text = message.trim();
+	if (text.length <= DEFAULT_AGENT_MESSAGE_MAX_CHARS) return normalizeAgentSessionMessage(text);
+	const notice = `[This message was cut: it was ${text.length} characters and the limit is ${DEFAULT_AGENT_MESSAGE_MAX_CHARS}. Ask the sender to resend it in smaller messages before you act on it.]\n\n`;
+	let end = DEFAULT_AGENT_MESSAGE_MAX_CHARS - notice.length;
+	const last = text.charCodeAt(end - 1);
+	if (last >= 0xd800 && last <= 0xdbff) end--;
+	return notice + text.slice(0, end);
+}
+
 export interface AgentSessionMessageRateLimiterOptions {
 	capacity?: number;
 	refillMs?: number;
