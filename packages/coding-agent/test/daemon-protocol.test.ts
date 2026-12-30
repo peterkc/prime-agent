@@ -540,6 +540,7 @@ describe("daemon protocol helpers", () => {
 				const oldClient = {
 					supportsExtensionUi: true,
 					capabilities: new Set(["extension_ui"]),
+					capabilitiesByActiveSessionId: new Map([["form-session", new Set(["extension_ui"])]]),
 				} as DaemonSocketClient;
 				expect(shouldSendDaemonOutboundToClient(oldClient, formRequest)).toBe(false);
 				expect(shouldSendDaemonOutboundToClient(oldClient, { ...formRequest, method: "select" })).toBe(true);

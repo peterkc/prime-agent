@@ -15,6 +15,7 @@ import { AgentDaemon, markClientSnapshotStreaming } from "../src/modes/daemon/da
 import {
 	DAEMON_PROTOCOL_INFO,
 	type DaemonAttachResult,
+	type DaemonClientCapability,
 	type DaemonCommand,
 	type DaemonOutbound,
 	type DaemonResponse,
@@ -134,8 +135,12 @@ describe("deferred session frames during snapshot streams", () => {
 			});
 			const workerSocket = new PassThrough();
 			const supervisorSocket = new PassThrough();
-			const workerClient = socketClient(workerSocket, { supportsExtensionUi: true, transport: "private-framed" });
-			const supervisorClient = socketClient(supervisorSocket, { supportsExtensionUi: true });
+			const capabilitiesByActiveSessionId = new Map([[activeSessionId, new Set(["extension_ui"] as const)]]);
+			const workerClient = socketClient(workerSocket, {
+				capabilitiesByActiveSessionId,
+				transport: "private-framed",
+			});
+			const supervisorClient = socketClient(supervisorSocket, { capabilitiesByActiveSessionId });
 			for (const client of [workerClient, supervisorClient]) {
 				if (phase === "snapshot") client.snapshotActiveSessionIds = new Set([activeSessionId]);
 				if (phase === "backpressure") client.backpressured = true;
@@ -1079,6 +1084,52 @@ describe("deferred session frames during snapshot streams", () => {
 			socket.resume();
 			await drained;
 			expect(socket.writableLength).toBe(0);
+		} finally {
+			socket.destroy();
+		}
+	});
+
+	it("#282 supervisor: a catch-up keeps the capabilities of each session", async () => {
+		const supervisor = new DaemonSupervisor(join(tmpdir(), "catchup-capabilities.sock"), {
+			defaultSessionConfig: { agentDir: "/tmp", cwd: "/tmp" },
+			descriptorDir: join(tmpdir(), "catchup-capabilities-state"),
+		});
+		const socket = new PassThrough();
+		const capabilitiesByActiveSessionId = new Map<string, Set<DaemonClientCapability>>([
+			["dialogs", new Set(["extension_ui", "questionnaire_ui", "chunked_snapshot"])],
+			["plain", new Set(["event_sequence"])],
+		]);
+		const sessions = [...capabilitiesByActiveSessionId.keys()];
+		const client = socketClient(socket, {
+			capabilities: new Set(["event_sequence"]),
+			capabilitiesByActiveSessionId,
+			attachedActiveSessionIds: new Set(sessions),
+			catchupActiveSessionIds: new Set(sessions),
+		});
+		const internals = supervisor as unknown as {
+			attachClient(
+				client: DaemonSocketClient,
+				command: { activeSessionId: string; capabilities: DaemonClientCapability[] },
+			): Promise<{ result: DaemonAttachResult; transcript: object }>;
+			catchUpClient(client: DaemonSocketClient): Promise<void>;
+			createStreamedAttachResult(): DaemonAttachResult;
+			streamSnapshot(): Promise<void>;
+		};
+		const attach = vi.spyOn(internals, "attachClient").mockImplementation(async () => ({
+			result: streamedResult(),
+			transcript: {},
+		}));
+		const streamSnapshot = vi.spyOn(internals, "streamSnapshot").mockImplementation(async () => undefined);
+		vi.spyOn(internals, "createStreamedAttachResult").mockImplementation(() => streamedResult());
+		try {
+			await internals.catchUpClient(client);
+			expect(
+				attach.mock.calls.map(([, { activeSessionId, capabilities }]) => [activeSessionId, capabilities]),
+			).toEqual([
+				["dialogs", ["extension_ui", "questionnaire_ui", "chunked_snapshot"]],
+				["plain", ["event_sequence"]],
+			]);
+			expect(streamSnapshot).toHaveBeenCalledOnce();
 		} finally {
 			socket.destroy();
 		}

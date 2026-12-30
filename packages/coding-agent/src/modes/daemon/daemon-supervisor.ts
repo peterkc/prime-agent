@@ -109,7 +109,13 @@ import type {
 } from "../agent-connection/types.js";
 import { attachJsonlLineReader, serializeJsonLine } from "../rpc/jsonl.js";
 import type { PrivateFrame } from "../session-worker/private-framing.js";
-import { createActiveSessionId, type DaemonSocketClient, writeToClientSocket } from "./active-session-state.js";
+import {
+	createActiveSessionId,
+	type DaemonSocketClient,
+	daemonClientCapabilitiesForSession,
+	daemonClientSupportsExtensionUi,
+	writeToClientSocket,
+} from "./active-session-state.js";
 import {
 	AgentRoster,
 	type AgentRosterEntry,
@@ -2938,7 +2944,7 @@ export class DaemonSupervisor {
 					client.tracksHeartbeats = true;
 				}
 				const attached = await this.attachClient(client, command);
-				if (client.capabilities.has("chunked_snapshot")) {
+				if (daemonClientCapabilitiesForSession(client, attached.result.activeSessionId).has("chunked_snapshot")) {
 					const transcript = attached.transcript;
 					if (!transcript) {
 						throw new Error("Session worker did not provide a snapshot transcript");
@@ -2993,7 +2999,7 @@ export class DaemonSupervisor {
 					detachingSessions?.delete(command.activeSessionId);
 					detachingSessions?.delete(command.targetActiveSessionId);
 					detachingSessions?.delete(targetActiveSessionId);
-					if (client.capabilities.has("chunked_snapshot")) {
+					if (daemonClientCapabilitiesForSession(client, targetActiveSessionId).has("chunked_snapshot")) {
 						const transcript =
 							attached.transcript ?? this.getOrCreateTranscriptCache(attached.worker, attached.result);
 						releaseTranscript = attached.releaseTranscript;
@@ -5236,15 +5242,17 @@ export class DaemonSupervisor {
 		if (!worker.client) {
 			throw new Error("Session worker is not connected");
 		}
-		const supportsExtensionUi = [...this.clients].some(
-			(client) => client.attachedActiveSessionIds.has(activeSessionId) && client.supportsExtensionUi,
-		);
 		const uiClients = [...this.clients].filter(
-			(client) => client.attachedActiveSessionIds.has(activeSessionId) && client.supportsExtensionUi,
+			(client) =>
+				client.attachedActiveSessionIds.has(activeSessionId) &&
+				daemonClientSupportsExtensionUi(client, activeSessionId),
 		);
+		const supportsExtensionUi = uiClients.length > 0;
 		const supportsQuestionnaireUi =
 			uiClients.length > 0 &&
-			uiClients.every((client) => client.capabilities.has("questionnaire_ui")) &&
+			uiClients.every((client) =>
+				daemonClientCapabilitiesForSession(client, activeSessionId).has("questionnaire_ui"),
+			) &&
 			worker.client.supportsServerCapability("questionnaire_ui");
 		const deferredQuestionnaires = worker.client.supportsServerCapability("deferred_questionnaires")
 			? (["deferred_questionnaires"] as const)
@@ -5252,25 +5260,16 @@ export class DaemonSupervisor {
 		const response = await worker.client.requestWorker({
 			type: "worker_subscribe",
 			activeSessionId,
-			capabilities: supportsExtensionUi
-				? [
-						"attach_snapshot",
-						"event_sequence",
-						"extension_ui",
-						...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
-						"slim_attach",
-						"chunked_snapshot",
-						"runtime_reload_events",
-						...deferredQuestionnaires,
-					]
-				: [
-						"attach_snapshot",
-						"event_sequence",
-						"slim_attach",
-						"chunked_snapshot",
-						"runtime_reload_events",
-						...deferredQuestionnaires,
-					],
+			capabilities: [
+				"attach_snapshot",
+				"event_sequence",
+				...(supportsExtensionUi ? (["extension_ui"] as const) : []),
+				...(supportsQuestionnaireUi ? (["questionnaire_ui"] as const) : []),
+				"slim_attach",
+				"chunked_snapshot",
+				"runtime_reload_events",
+				...deferredQuestionnaires,
+			],
 			supportsExtensionUi,
 		});
 		if (!response.success) {
@@ -7190,13 +7189,13 @@ export class DaemonSupervisor {
 		let result = match.worker.snapshotCache.get(activeSessionId);
 		if (
 			result &&
-			!client.capabilities.has("chunked_snapshot") &&
+			!capabilities.has("chunked_snapshot") &&
 			result.snapshot.messages.length < result.snapshot.summary.messageCount
 		) {
 			result = undefined;
 		}
 		if (!result) {
-			const snapshotLoadKey = `${activeSessionId}:${client.capabilities.has("chunked_snapshot") ? "chunked" : "full"}`;
+			const snapshotLoadKey = `${activeSessionId}:${capabilities.has("chunked_snapshot") ? "chunked" : "full"}`;
 			let retryInvalidatedLoad = true;
 			while (!result) {
 				let loading = match.worker.snapshotLoads.get(snapshotLoadKey);
@@ -7213,9 +7212,9 @@ export class DaemonSupervisor {
 								"attach_snapshot",
 								"event_sequence",
 								"slim_attach",
-								...(client.capabilities.has("chunked_snapshot") ? (["chunked_snapshot"] as const) : []),
+								...(capabilities.has("chunked_snapshot") ? (["chunked_snapshot"] as const) : []),
 								"runtime_reload_events",
-								// Snapshot attach replaces the worker socket's subscription capabilities.
+								// The first snapshot attach of a session declares these until worker_subscribe does.
 								...(workerClient.supportsServerCapability("deferred_questionnaires")
 									? (["deferred_questionnaires"] as const)
 									: []),
@@ -7274,7 +7273,7 @@ export class DaemonSupervisor {
 		this.requireAvailableWorkerClient(match.worker);
 		const wasAttached = client.attachedActiveSessionIds.has(activeSessionId);
 		let transcript: SnapshotTranscriptCache | undefined;
-		if (client.capabilities.has("chunked_snapshot")) {
+		if (capabilities.has("chunked_snapshot")) {
 			while (true) {
 				const validation = this.currentSnapshotGeneration(match.worker, activeSessionId)?.validation;
 				if (validation) {
@@ -7305,7 +7304,7 @@ export class DaemonSupervisor {
 				...result,
 				state: result.state ? publicSummary : undefined,
 				snapshot: { ...result.snapshot, summary: publicSummary },
-				client: { id: client.id, capabilities: [...client.capabilities] },
+				client: { id: client.id, capabilities: [...capabilities] },
 			};
 			if (publicResult.state && publicResult.messages) {
 				this.write(client, {
@@ -8132,29 +8131,27 @@ export class DaemonSupervisor {
 			if (!client.attachedActiveSessionIds.has(activeSessionId)) {
 				continue;
 			}
+			const capabilities = daemonClientCapabilitiesForSession(client, activeSessionId);
 			if (
 				sessionEventType === "deferred_questionnaires_changed" &&
-				!client.capabilities.has(DAEMON_SESSION_EVENT_COMPATIBILITY[sessionEventType].capability)
+				!capabilities.has(DAEMON_SESSION_EVENT_COMPATIBILITY[sessionEventType].capability)
 			)
 				continue;
 			if (outboundType === "session_runtime_reloaded") {
-				if (
-					!client.capabilities.has("runtime_reload_events") ||
-					this.reloadRequesters.get(activeSessionId)?.has(client)
-				)
+				if (!capabilities.has("runtime_reload_events") || this.reloadRequesters.get(activeSessionId)?.has(client))
 					continue;
 				this.writeSerialized(client, publicPayload);
 				continue;
 			}
-			if (replacementSnapshotFollows && !client.capabilities.has("chunked_snapshot")) {
+			if (replacementSnapshotFollows && !capabilities.has("chunked_snapshot")) {
 				continue;
 			}
 			if (
 				outboundType === "extension_ui_request" &&
-				(!client.supportsExtensionUi ||
+				(!daemonClientSupportsExtensionUi(client, activeSessionId) ||
 					(decodedOutbound?.type === "extension_ui_request" &&
 						decodedOutbound.method === "questionnaire" &&
-						!client.capabilities.has("questionnaire_ui")))
+						!capabilities.has("questionnaire_ui")))
 			) {
 				continue;
 			}
@@ -8385,11 +8382,10 @@ export class DaemonSupervisor {
 				const attached = await this.attachClient(client, {
 					type: "attach",
 					activeSessionId,
-					capabilities: [...client.capabilities],
-					supportsExtensionUi: client.supportsExtensionUi,
+					capabilities: [...daemonClientCapabilitiesForSession(client, activeSessionId)],
 				});
 				releaseTranscript = attached.releaseTranscript;
-				if (client.capabilities.has("chunked_snapshot")) {
+				if (daemonClientCapabilitiesForSession(client, activeSessionId).has("chunked_snapshot")) {
 					const transcript = attached.transcript;
 					if (!transcript) {
 						throw new Error("Session worker did not provide a snapshot transcript");
