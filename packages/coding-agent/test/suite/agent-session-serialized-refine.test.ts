@@ -12,6 +12,7 @@ import {
 import { RefinementOutcomeMessageComponent } from "../../src/modes/interactive/components/refinement-outcome-message.js";
 import { initTheme } from "../../src/modes/interactive/theme/theme.js";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.js";
+import { createDeferred } from "./scheduling.js";
 
 type SerializedInternals = {
 	_shouldStopAfterTurn(context: {
@@ -267,6 +268,75 @@ describe("Serialized refine", () => {
 
 		await internals._runSerializedRefineCheckpoint();
 		expect(applySpy).not.toHaveBeenCalled();
+	});
+
+	it("a stop while refine_complete extensions run still ends the run for listeners (#825)", async () => {
+		const hookStarted = createDeferred<void>();
+		const releaseHook = createDeferred<void>();
+		const { harness, internals } = await serialized({
+			extensionFactories: [
+				(pi) => {
+					pi.on("refine_complete", async () => {
+						hookStarted.resolve();
+						await releaseHook.promise;
+					});
+				},
+			],
+		});
+		vi.spyOn(internals, "_planRefine").mockResolvedValue({
+			id: "refine_stopped",
+			proposal: proposedEdits([{ action: "create", kind: "memory", id: "kept", title: "Kept", content: "Kept" }]),
+		});
+		harness.setResponses([fauxAssistantMessage("answer")]);
+
+		const run = harness.session.prompt("go");
+		await hookStarted.promise;
+		const stop = harness.session.abort();
+		await harness.session.agent.waitForIdle();
+		releaseHook.resolve();
+		await Promise.all([run, stop]);
+
+		expect(harness.eventsOfType("agent_end")).toHaveLength(1);
+		expect(harness.eventsOfType("refine_complete")).toHaveLength(1);
+		expect(localEntries(harness).memory.kept?.content).toBe("Kept");
+		expect(harness.session.isStreaming).toBe(false);
+	});
+
+	it("a message that an extension sends on agent_end after such a stop waits for the user (#825)", async () => {
+		const hookStarted = createDeferred<void>();
+		const releaseHook = createDeferred<void>();
+		const sent = createDeferred<void>();
+		const { harness, internals } = await serialized({
+			extensionFactories: [
+				(pi) => {
+					pi.on("refine_complete", async () => {
+						hookStarted.resolve();
+						await releaseHook.promise;
+					});
+					pi.on("agent_end", () => {
+						pi.sendUserMessage("from the extension", { deliverAs: "followUp" });
+						sent.resolve();
+					});
+				},
+			],
+		});
+		vi.spyOn(internals, "_planRefine").mockResolvedValue({
+			id: "refine_stopped",
+			proposal: proposedEdits([{ action: "create", kind: "memory", id: "kept", title: "Kept", content: "Kept" }]),
+		});
+		harness.setResponses([fauxAssistantMessage("answer"), fauxAssistantMessage("unwanted")]);
+
+		const run = harness.session.prompt("go");
+		await hookStarted.promise;
+		harness.session.requestAbort({ userStop: true });
+		await harness.session.agent.waitForIdle();
+		await sent.promise;
+		releaseHook.resolve();
+		await run;
+		await harness.session.waitForIdle({ headless: true });
+
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.session.getFollowUpMessages()).toEqual(["from the extension"]);
 	});
 
 	it("non-mocked apply pipeline: harness state persisted, prompt untouched, notice emitted", async () => {

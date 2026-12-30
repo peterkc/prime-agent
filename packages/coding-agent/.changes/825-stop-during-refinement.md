@@ -1,0 +1,1 @@
+- Fixed clients still showing a run as working after it was stopped while a serialized refinement was finishing ([#825](https://github.com/peterkc/prime-agent/issues/825)).

@@ -4371,8 +4371,7 @@ export class AgentSession {
 	 * Direct serialized plan+apply. Calls _planRefine and _applyRefine with
 	 * proper in-flight guards but NEVER agent.waitForIdle or agent.abort.
 	 * The caller (shouldStopAfterTurn) is already at the quiescent boundary,
-	 * so the agent is between turns and _applyRefine's disconnect/reconnect
-	 * is safe.
+	 * so the agent is between turns.
 	 */
 	private async _runSerializedRefine(
 		options: {
@@ -4435,7 +4434,7 @@ export class AgentSession {
 		}
 
 		// Do NOT call agent.waitForIdle() — we are at the quiescent boundary
-		// already (shouldStopAfterTurn). _applyRefine handles disconnect/reconnect internally.
+		// already (shouldStopAfterTurn).
 		let resolveApplySettled: () => void = () => {};
 		const applySettled = new Promise<void>((resolve) => {
 			resolveApplySettled = resolve;
@@ -12030,8 +12029,8 @@ export class AgentSession {
 		this._refineInFlight = applySettled;
 		try {
 			// Wait for the session to become quiescent before applying. Planning is
-			// allowed to overlap active user work, but application must not disconnect
-			// event handling until that work and its queued events have completed.
+			// allowed to overlap active user work, but application must not start
+			// until that work and its queued events have completed.
 			await this.agent.waitForIdle();
 			while (true) {
 				const eventQueue = this._agentEventQueue;
@@ -12071,8 +12070,8 @@ export class AgentSession {
 
 	/**
 	 * Block a new agent turn until any in-flight refine application phase has
-	 * reattached event handling; otherwise the turn's messages are never
-	 * persisted or rendered.
+	 * settled: the refinement is applied and its `refine_complete` extensions
+	 * have finished.
 	 *
 	 * The idle-wait and application phase (`_refineInFlight`) block here. The
 	 * background planning phase (`_refinePlanInFlight`) does NOT block turns.
@@ -12211,9 +12210,8 @@ export class AgentSession {
 	}
 
 	/**
-	 * Synchronous application phase: disconnects from the agent, aborts any
-	 * in-flight agent run, applies the refinement plan to disk and memory, then
-	 * reconnects. This is the only phase that blocks turn entry points.
+	 * Application phase: applies the refinement plan to disk and memory, then
+	 * tells listeners and extensions. This is the only phase that blocks turn entry points.
 	 */
 	private async _applyRefine(
 		plan: RefinementPlan,
@@ -12224,10 +12222,9 @@ export class AgentSession {
 		if (this._disposed) {
 			throw new Error("Cannot refine a disposed session.");
 		}
-		// The caller has already set _refineInFlight and waited for agent idle.
-		// Disconnect only for the brief apply + save + reconnect critical section.
-		this._disconnectFromAgent();
-
+		// The caller has already set _refineInFlight. It waited for agent idle or a turn boundary,
+		// except when disposal applies a finished background plan.
+		// Stay connected: a stop can end the run while refine_complete extensions run.
 		try {
 			const globalHarnessStateDir = getGlobalHarnessStateDir();
 			const localHarnessStateDir = this._localHarnessStateDir();
@@ -12320,9 +12317,6 @@ export class AgentSession {
 		} finally {
 			if (this._refineAbortController === refineAbort) {
 				this._refineAbortController = undefined;
-			}
-			if (!this._disposed) {
-				this._reconnectToAgent();
 			}
 		}
 	}
