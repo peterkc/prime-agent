@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { getSessionsDir } from "../src/config.js";
 import { type AgentCronJob, AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
+import { persistUserStop } from "../src/core/session-input-stop.js";
 import { getSessionArtifactPathForFile, type SessionInfo } from "../src/core/session-manager.js";
 import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { success } from "../src/modes/daemon/daemon-protocol.js";
@@ -85,6 +86,7 @@ interface SupervisorInternals {
 	collectPassiveScheduledJobs(): Promise<unknown[]>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
+	sampleRestartReadiness(horizonMinutes: number): Promise<{ sessions: Array<{ dueJobs: unknown[] }> }>;
 	shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true }): Promise<never>;
 	handleCommand(client: object, command: object): Promise<unknown>;
 	writeRosterEntry(entry: object, worker?: object): unknown;
@@ -1159,6 +1161,33 @@ describe("daemon supervisor scheduled-session wake", () => {
 			sessionPath: root.sessionFile,
 		});
 	});
+
+	it.each(["stopped", "unreadable", "not stopped"] as const)(
+		"#673 wakes a closed session for a due job only without a saved stop: %s",
+		async (record) => {
+			const supervisor = makeSupervisor();
+			supervisor.createOrReuseWorker = vi.fn(async () => makeWorker("woken", []));
+			const { sessionFile, store } = makeScheduledSessionFile("held-root");
+			await armHeartbeat(store, "held-root", sessionFile, now - 10 * 60_000);
+			const artifactDir = getSessionArtifactPathForFile(sessionFile, "held-root");
+			if (record === "stopped") persistUserStop(artifactDir);
+			if (record === "unreadable") writeFileSync(join(artifactDir, "user-stop"), "stop");
+			supervisor.rlmSpawnLedgerInstance = {
+				family: vi.fn(async () => [makeSavedInfo(sessionFile, "held-root")]),
+				liveEdges: vi.fn(async () => []),
+			};
+			const wakes = record === "not stopped";
+
+			await supervisor.recomputeScheduledSessionWake();
+			expect(supervisor.scheduledWakeTimer !== undefined).toBe(wakes);
+			await supervisor.wakeDueScheduledSessions(now);
+			expect(supervisor.createOrReuseWorker).toHaveBeenCalledTimes(wakes ? 1 : 0);
+			const readiness = await supervisor.sampleRestartReadiness(60);
+			expect(readiness.sessions.flatMap(({ dueJobs }) => dueJobs)).toHaveLength(wakes ? 1 : 0);
+			// The catalog still lists the job.
+			expect(await supervisor.collectPassiveScheduledJobs()).toHaveLength(1);
+		},
+	);
 
 	it("does not wake a crash-failed root after three recovery failures", async () => {
 		const supervisor = makeSupervisor();

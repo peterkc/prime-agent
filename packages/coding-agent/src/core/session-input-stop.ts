@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeFileAtomicSync } from "../utils/atomic-file.js";
 import type { InputSource } from "./extensions/types.js";
 
 export function assertRpcInputAllowed(
@@ -15,6 +16,8 @@ export function assertRpcInputAllowed(
 
 const filename = "user-stop";
 const contents = "stopped\n";
+/** The time of the last lift. A reopened session needs it for the jobs that waited. */
+const liftFilename = "user-stop-lifted";
 
 type UserStopRecord = { status: "missing" } | { status: "stopped" } | { status: "unreadable"; error: unknown };
 
@@ -44,12 +47,34 @@ export function persistUserStop(artifactDir: string | undefined): void {
 	}
 }
 
-export function clearUserStop(artifactDir: string | undefined): { path: string; error: unknown } | undefined {
+export function clearUserStop(
+	artifactDir: string | undefined,
+	liftedAt: number,
+): { path: string; error: unknown } | undefined {
 	if (!artifactDir) return;
 	const path = join(artifactDir, filename);
+	// Saved before the removal: an exit between the two leaves the session stopped.
+	try {
+		mkdirSync(artifactDir, { recursive: true });
+		writeFileAtomicSync(join(artifactDir, liftFilename), `${liftedAt}\n`, { mode: 0o600, fsync: true });
+	} catch (error) {
+		console.warn(`Warning: Could not save the stop lift time: ${String(error)}`);
+	}
 	try {
 		rmSync(path, { force: true });
 	} catch (error) {
 		return { path, error };
+	}
+}
+
+export function readUserStopLift(artifactDir: string | undefined): number | undefined {
+	if (!artifactDir) return;
+	try {
+		const text = readFileSync(join(artifactDir, liftFilename), "utf8");
+		if (/^\d+\n$/.test(text)) return Number(text);
+		throw new Error("invalid content");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+			console.warn(`Warning: Could not read stop lift record: ${String(error)}`);
 	}
 }

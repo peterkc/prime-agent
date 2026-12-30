@@ -1342,6 +1342,423 @@ describe("AgentCronScheduler", () => {
 		await run;
 	});
 
+	it("#673 claims one job of a session at a time, the earliest, and the next when that one ends", async () => {
+		vi.useFakeTimers({ now: new Date("2026-01-01T12:37:00.000Z"), toFake: ["Date"] });
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const create = (prompt: string, scheduleText: string) => createSessionJob(store, prompt, scheduleText);
+		const later = await create("later", "in 2m");
+		await create("earlier", "in 1m");
+		const started = createDeferred<void>();
+		const release = createDeferred<void>();
+		const nextSaved = createDeferred<void>();
+		const save = store.recordDispatchResult.bind(store);
+		let saves = 0;
+		vi.spyOn(store, "recordDispatchResult").mockImplementation(async (...args) => {
+			const saved = await save(...args);
+			if (++saves === 2) nextSaved.resolve();
+			return saved;
+		});
+		const ran: string[] = [];
+		const scheduler = new AgentCronScheduler(store, {
+			runJob: async (job) => {
+				ran.push(job.prompt);
+				if (job.prompt === "earlier") {
+					started.resolve();
+					await release.promise;
+				}
+				return undefined;
+			},
+		});
+		try {
+			scheduler.start();
+			await started.promise;
+			expect(store.getClaimedJob(later.id)).toBeUndefined();
+			expect(store.list().find(({ id }) => id === later.id)?.nextRunAt).toBe(later.nextRunAt);
+			release.resolve();
+			await nextSaved.promise;
+			expect(ran).toEqual(["earlier", "later"]);
+		} finally {
+			release.resolve();
+			scheduler.stop();
+			await waitForCronJobsStateLocks();
+		}
+	});
+
+	it("#673 waits for the running job's own next time, not for other jobs of its session", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		await createSessionJob(store, "running", "every 10s");
+		await createSessionJob(store, "waiting", "in 1m");
+		await store.claimDue(new Date("2026-01-01T12:35:00.000Z"));
+		expect(store.nextActiveRunAt()).toEqual(new Date("2026-01-01T12:35:10.000Z"));
+		expect(await store.claimDue(new Date("2026-01-01T12:35:10.000Z"))).toEqual([]);
+	});
+
+	it("#673 leaves a held job due and arms no timer for it, only for later jobs", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const held = await createSessionJob(store, "held", "in 1m");
+		const runJob = vi.fn(async () => undefined);
+		const due = new Date("2026-01-01T12:36:00.000Z");
+		const scheduler = new AgentCronScheduler(store, { now: () => due, runJob, isHeld: () => true });
+		try {
+			scheduler.start();
+			await scheduler.runDue(due);
+			await scheduler.runDue(due);
+			expect(runJob).not.toHaveBeenCalled();
+			expect(store.list()).toEqual([held]);
+			expect(vi.getTimerCount()).toBe(0);
+			await createSessionJob(store, "future", "in 5m");
+			await scheduler.runDue(due);
+			expect(vi.getTimerCount()).toBe(1);
+		} finally {
+			scheduler.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each(["in 1m", "every 30s"])(
+		"#673 runs a held %s job again at its old due time, also when the hold ended before the save",
+		async (scheduleText) => {
+			vi.useFakeTimers({ now: new Date("2026-01-01T12:36:00.000Z"), toFake: ["Date"] });
+			const store = new AgentCronJobStore(makeStorePath(tempDirs));
+			const job = await createSessionJob(store, "held once", scheduleText);
+			const savedTwice = createDeferred<void>();
+			const save = store.recordDispatchResult.bind(store);
+			let saves = 0;
+			vi.spyOn(store, "recordDispatchResult").mockImplementation(async (...args) => {
+				const saved = await save(...args);
+				if (++saves === 2) savedTwice.resolve();
+				return saved;
+			});
+			const seen: AgentCronJob[] = [];
+			const scheduledFor: string[] = [];
+			const runJob = vi.fn(async (_job: AgentCronJob, time: string) => {
+				scheduledFor.push(time);
+				if (scheduledFor.length === 1) return "held" as const;
+				seen.push(...store.list());
+				return undefined;
+			});
+			const scheduler = new AgentCronScheduler(store, { runJob });
+			try {
+				scheduler.start();
+				await savedTwice.promise;
+				expect(scheduledFor).toEqual([job.nextRunAt, job.nextRunAt]);
+				expect(seen[0]).toMatchObject({ status: "active", runCount: 0 });
+				expect(seen[0]).not.toHaveProperty("lastSkippedAt");
+			} finally {
+				scheduler.stop();
+				await waitForCronJobsStateLocks();
+			}
+		},
+	);
+
+	const everyMinute = {
+		scheduleText: "every 1m",
+		edited: "every 5m",
+		created: start,
+		claimed: new Date("2026-01-01T12:36:00.000Z"),
+		changedAt: new Date("2026-01-01T12:36:10.000Z"),
+	};
+	const dailyCron = {
+		scheduleText: "0 9 * * *",
+		edited: "0 10 * * *",
+		created: new Date(2026, 0, 1, 8, 0, 0),
+		claimed: new Date(2026, 0, 1, 9, 0, 1),
+		changedAt: new Date(2026, 0, 1, 9, 0, 5),
+	};
+	it.each([
+		["an interval", "a schedule edit", "the newer time", everyMinute],
+		["an interval", "the same schedule again", "the held time", everyMinute],
+		["an interval", "a pause and resume", "the held time", everyMinute],
+		["an interval", "a label edit", "the held time", everyMinute],
+		["a cron schedule", "a schedule edit", "the newer time", dailyCron],
+		["a cron schedule", "a label edit", "the held time", dailyCron],
+		["a cron schedule", "a prompt edit", "the held time", dailyCron],
+		["a cron schedule", "a pause and resume", "the held time", dailyCron],
+	] as const)("#673 handles a held run of %s after %s with %s", async (_kind, change, result, times) => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await store.createRlmHeartbeat({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/session.jsonl",
+			cwd: "/tmp/project",
+			prompt: "held heartbeat",
+			scheduleText: times.scheduleText,
+			now: times.created,
+		});
+		const [dispatch] = await store.claimDue(times.claimed);
+		const update = (changes: Partial<Parameters<typeof store.updateRlmHeartbeat>[2]>) =>
+			store.updateRlmHeartbeat("active-1", job.id, { ...changes, now: times.changedAt });
+		if (change === "a schedule edit") await update({ scheduleText: times.edited });
+		if (change === "the same schedule again") await update({ scheduleText: times.scheduleText });
+		if (change === "a label edit") await update({ label: "renamed" });
+		if (change === "a prompt edit") await update({ prompt: "new instruction" });
+		if (change === "a pause and resume") {
+			await update({ status: "pause" });
+			await update({ status: "resume" });
+		}
+		const changed = store.list()[0]!.nextRunAt;
+		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+		expect(store.list()[0]!.nextRunAt).toBe(result === "the held time" ? job.nextRunAt : changed);
+	});
+
+	it("#673 restores a held run whose job fell due again while it waited", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await createSessionJob(store, "held heartbeat", "every 1m");
+		const [dispatch] = await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		await store.claimDue(new Date("2026-01-01T12:38:00.000Z"));
+		expect(store.list()[0]!.lastSkippedAt).toBeDefined();
+		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+		expect(store.list()[0]!.nextRunAt).toBe(job.nextRunAt);
+	});
+
+	it("#673 keeps a claimed job due when its claim cannot be read back", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await createSessionJob(store, "unread", "in 1m");
+		const due = new Date("2026-01-01T12:36:00.000Z");
+		vi.spyOn(store, "getClaimedJob").mockImplementationOnce(() => {
+			throw new Error("unreadable jobs file");
+		});
+		const runJob = vi.fn(async () => undefined);
+		const scheduler = new AgentCronScheduler(store, { now: () => due, runJob });
+		await expect(scheduler.runDue(due)).rejects.toThrow("unreadable jobs file");
+		expect(runJob).not.toHaveBeenCalled();
+		expect(store.list()[0]).toMatchObject({ status: "active", runCount: 0, nextRunAt: job.nextRunAt });
+		expect(await scheduler.runDue(due)).toBe(1);
+		expect(runJob).toHaveBeenCalledOnce();
+	});
+
+	/** One due claim per session, each in its own jobs file. */
+	async function claimInSessionArtifacts(sessionIds: string[]) {
+		const root = makeTempDir(tempDirs);
+		const store = AgentCronJobStore.forSessionArtifacts();
+		const paths = [];
+		for (const sessionId of sessionIds) {
+			const folder = join(root, sessionId);
+			store.registerSessionArtifact(sessionId, folder);
+			paths.push(join(folder, SESSION_SCHEDULED_JOBS_FILENAME));
+			await store.create({
+				activeSessionId: sessionId,
+				sessionId,
+				sessionFile: join(root, `${sessionId}.jsonl`),
+				cwd: root,
+				prompt: sessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		return { store, paths };
+	}
+
+	it("#673 holds a claim at exit without waiting for another claim's locked file", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["locked", "open"]);
+		const release = await lock(paths[0]!, { realpath: false, lockfilePath: `${paths[0]}.lock`, stale: 30_000 });
+		const events: string[] = [];
+		const save = store.recordDispatchResult.bind(store);
+		vi.spyOn(store, "recordDispatchResult").mockImplementation(async (...args) => {
+			const saved = await save(...args);
+			events.push("saved");
+			return saved;
+		});
+		try {
+			await store.holdUnacceptedClaims(() => events.push("failed"));
+		} finally {
+			await release();
+		}
+		expect(events).toEqual(["saved", "failed"]);
+	});
+
+	it("#673 holds several claims of one jobs file at exit", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		for (const activeSessionId of ["one", "two", "three", "four"]) {
+			await store.create({
+				activeSessionId,
+				sessionId: activeSessionId,
+				sessionFile: "/tmp/session.jsonl",
+				cwd: "/tmp/project",
+				prompt: activeSessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		const onError = vi.fn();
+		await store.holdUnacceptedClaims(onError);
+		expect(onError).not.toHaveBeenCalled();
+		expect(store.list().filter((job) => job.nextRunAt !== undefined)).toHaveLength(4);
+		expect(store.listClaimed()).toEqual([]);
+	});
+
+	it("#673 counts a session's own unaccepted claim as a waiting job, and nothing else", async () => {
+		const path = makeStorePath(tempDirs);
+		const store = new AgentCronJobStore(path);
+		const job = await createSessionJob(store, "claimed once", "in 1m");
+		const due = new Date("2026-01-01T12:36:00.000Z");
+		expect(store.hasWaitingJob("session-1", start)).toBe(false);
+		await store.claimDue(due);
+		expect(store.hasWaitingJob("session-1", due)).toBe(true);
+		expect(store.hasWaitingJob("session-2", due)).toBe(false);
+		// A claim that another process left is not this store's to run.
+		expect(new AgentCronJobStore(path).hasWaitingJob("session-1", due)).toBe(false);
+		await store.cancel(job.id);
+		expect(store.hasWaitingJob("session-1", due)).toBe(false);
+		expect(AgentCronJobStore.forSessionArtifacts().hasWaitingJob("unknown")).toBe(false);
+	});
+
+	it.each(["held", "ran"] as const)(
+		"#673 saves a %s result although another session's jobs file is broken",
+		async (outcome) => {
+			const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+			const saved = () => JSON.parse(readFileSync(paths[1]!, "utf8"));
+			const due = saved().dispatches[0].scheduledFor;
+			const id = saved().dispatches[0].id;
+			writeFileSync(paths[0]!, "{");
+			// "held" goes through the exit path, "ran" is the result of a run that finished.
+			const onError = vi.fn();
+			if (outcome === "held") await store.holdUnacceptedClaims(onError);
+			else await store.recordDispatchResult(id, { outcome });
+			// Only the broken session's own claim reports its file.
+			expect(onError).toHaveBeenCalledTimes(outcome === "held" ? 1 : 0);
+			expect(saved().jobs[0]).toMatchObject(
+				outcome === "held" ? { status: "active", runCount: 0, nextRunAt: due } : { runCount: 1 },
+			);
+			expect(saved().dispatches).toEqual([]);
+			// A claim still needs every file.
+			await expect(store.claimDue(new Date("2026-01-01T13:00:00.000Z"))).rejects.toThrow(SyntaxError);
+		},
+	);
+
+	it("#673 reports a broken jobs file of the claim itself before it takes any lock", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+		const id = JSON.parse(readFileSync(paths[0]!, "utf8")).dispatches[0].id;
+		writeFileSync(paths[0]!, "{");
+		const release = await lock(paths[1]!, { realpath: false, lockfilePath: `${paths[1]}.lock`, stale: 30_000 });
+		try {
+			await expect(store.recordDispatchResult(id, { outcome: "held" })).rejects.toThrow(SyntaxError);
+		} finally {
+			await release();
+		}
+	});
+
+	it("#673 recovers nothing when one of the jobs files is broken", async () => {
+		const { store, paths } = await claimInSessionArtifacts(["broken", "healthy"]);
+		const ids = paths.map((path) => JSON.parse(readFileSync(path, "utf8")).dispatches[0].id);
+		writeFileSync(paths[0]!, "{");
+		// A save before the error would end the run and lose the recovered job from the answer.
+		await expect(store.recoverInterruptedDispatchesById(ids)).rejects.toThrow(SyntaxError);
+		expect(JSON.parse(readFileSync(paths[1]!, "utf8")).dispatches).toHaveLength(1);
+	});
+
+	it.each(["after the claim", "after a saved result"] as const)(
+		"#673 still runs a claimed job when the timer read fails %s",
+		async (when) => {
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const store = new AgentCronJobStore(makeStorePath(tempDirs));
+			await createSessionJob(store, "claimed", "every 1m");
+			const due = new Date("2026-01-01T12:36:00.000Z");
+			const fail = () => {
+				vi.spyOn(store, "nextActiveRunAt").mockImplementation(() => {
+					throw new Error("unreadable jobs file");
+				});
+			};
+			const boundary = when === "after the claim" ? "claimDue" : "recordDispatchResult";
+			const original = store[boundary].bind(store) as (...args: unknown[]) => Promise<never>;
+			vi.spyOn(store, boundary).mockImplementation(async (...args: unknown[]) => {
+				const result = await original(...args);
+				fail();
+				return result;
+			});
+			const runJob = vi.fn(async () => undefined);
+			const onRunDueError = vi.fn();
+			const scheduler = new AgentCronScheduler(store, { now: () => due, runJob, onRunDueError });
+			try {
+				scheduler.start();
+				await expect(scheduler.runDue(due)).resolves.toBe(1);
+				expect(runJob).toHaveBeenCalledOnce();
+				expect(store.list()[0]).toMatchObject({ runCount: 1 });
+				expect(onRunDueError).toHaveBeenCalled();
+				expect(vi.getTimerCount()).toBe(1);
+			} finally {
+				scheduler.stop();
+				await waitForCronJobsStateLocks();
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it("#673 claims no second job of a session while the first result is not saved", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		await createSessionJob(store, "first", "in 1m");
+		await createSessionJob(store, "second", "in 2m");
+		const due = new Date("2026-01-01T12:40:00.000Z");
+		const busy = new Error("store busy");
+		// The save fails twice while the claim's own save works, as with a passing lock or disk error.
+		const save = vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(busy).mockRejectedValueOnce(busy);
+		const ran: string[] = [];
+		const scheduler = new AgentCronScheduler(store, {
+			now: () => due,
+			runJob: async (job) => {
+				ran.push(job.prompt);
+				return "held" as const;
+			},
+		});
+		try {
+			await expect(scheduler.runDue(due)).rejects.toThrow("store busy");
+			await scheduler.runDue(due);
+			expect(save).toHaveBeenCalledTimes(2);
+			expect(ran).toEqual(["first"]);
+		} finally {
+			scheduler.stop();
+			await waitForCronJobsStateLocks();
+			vi.useRealTimers();
+		}
+	});
+
+	it("#673 holds the other claims when one cannot be saved at exit", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		for (const activeSessionId of ["one", "two"]) {
+			await store.create({
+				activeSessionId,
+				sessionId: activeSessionId,
+				sessionFile: "/tmp/session.jsonl",
+				cwd: "/tmp/project",
+				prompt: activeSessionId,
+				scheduleText: "in 1m",
+				now: start,
+			});
+		}
+		await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		vi.spyOn(store, "recordDispatchResult").mockRejectedValueOnce(new Error("store busy"));
+		const onError = vi.fn();
+		await store.holdUnacceptedClaims(onError);
+		expect(onError).toHaveBeenCalledOnce();
+		expect(store.list().filter((job) => job.nextRunAt !== undefined)).toHaveLength(1);
+	});
+
+	it("#673 keeps a job cancelled when its claimed run is reported as held", async () => {
+		const store = new AgentCronJobStore(makeStorePath(tempDirs));
+		const job = await createSessionJob(store, "cancelled", "in 1m");
+		const [dispatch] = await store.claimDue(new Date("2026-01-01T12:36:00.000Z"));
+		await store.cancel(job.id);
+		await store.recordDispatchResult(dispatch!.id, { outcome: "held" });
+		expect(store.list()[0]).toMatchObject({ status: "cancelled", runCount: 0 });
+		expect(store.list()[0]).not.toHaveProperty("nextRunAt");
+	});
+
+	function createSessionJob(store: AgentCronJobStore, prompt: string, scheduleText: string): Promise<AgentCronJob> {
+		return store.create({
+			activeSessionId: "active-1",
+			sessionId: "session-1",
+			sessionFile: "/tmp/session.jsonl",
+			cwd: "/tmp/project",
+			scheduleText,
+			prompt,
+			now: start,
+		});
+	}
+
 	it("serializes simultaneous jobs that target the same session", async () => {
 		const store = new AgentCronJobStore(makeStorePath(tempDirs));
 		for (const prompt of ["first", "second"]) {
@@ -1380,6 +1797,7 @@ describe("AgentCronScheduler", () => {
 		expect(started).toEqual(["first"]);
 		releaseFirst();
 		await run;
+		await scheduler.runDue(new Date("2026-01-01T12:35:00.000Z"));
 		expect(started).toEqual(["first", "second"]);
 	});
 
@@ -1609,7 +2027,13 @@ describe("AgentCronScheduler", () => {
 			};
 			const created = new AgentCronJobStore(storePath);
 			const bad = await created.create({ ...input, scheduleText: "* * * * *", prompt: "bad" });
-			const good = await created.create({ ...input, scheduleText: "*/5 * * * *", prompt: "good" });
+			// Another session, so that one claim call takes both jobs.
+			const good = await created.create({
+				...input,
+				activeSessionId: "active-2",
+				scheduleText: "*/5 * * * *",
+				prompt: "good",
+			});
 			// A damaged file: there is no weekday 9.
 			writeFileSync(storePath, readFileSync(storePath, "utf8").replace('"* * * * *"', '"* * * * 9"'));
 

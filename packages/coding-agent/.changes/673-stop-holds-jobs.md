@@ -1,0 +1,1 @@
+- Fixed scheduled jobs and heartbeats lifting a user stop; they now wait and run once after you resume the session ([#673](https://github.com/peterkc/prime-agent/issues/673)).

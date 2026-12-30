@@ -627,6 +627,7 @@ export class AgentDaemon {
 	private readonly cronStore: AgentCronJobStore;
 	private readonly agentDir: string;
 	private readonly cronScheduler: AgentCronScheduler;
+	private readonly seenUserStopLifts = new WeakMap<AgentSession, number>();
 	private readonly autoReloadScheduler: DaemonAutoReloadScheduler;
 	private readonly agentMessageRateLimiter = new AgentSessionMessageRateLimiter();
 	// Sessions inserted into `sessions` but still awaiting extension binding;
@@ -729,7 +730,8 @@ export class AgentDaemon {
 			this.recoveryJournal = new WorkerRecoveryJournal(recoveryJournalPath);
 		}
 		this.cronScheduler = new AgentCronScheduler(this.cronStore, {
-			runJob: (job) => this.runCronJob(job),
+			runJob: (job, scheduledFor, accept) => this.runCronJob(job, scheduledFor, accept),
+			isHeld: (job) => this.isCronJobHeld(job),
 			beginDispatch: () => {
 				this.mutationDrain.begin();
 				return () => this.mutationDrain.end();
@@ -1912,7 +1914,10 @@ export class AgentDaemon {
 				broadcast: (targetSessionState, message) => this.broadcastToSession(targetSessionState, message),
 				createConnectionState: (targetSessionState) => this.createConnectionState(targetSessionState),
 				sessionReplaced: (targetSessionState) => this.refreshReplacedSessionState(targetSessionState),
-				sessionInputCheckpointChanged: (targetSessionState) => this.scheduleRosterFlush(targetSessionState),
+				sessionInputCheckpointChanged: (targetSessionState) => {
+					this.scheduleRosterFlush(targetSessionState);
+					this.wakeForLiftedUserStop(targetSessionState.runtime.session);
+				},
 				sessionApplied: (targetSessionState) => {
 					if (this.agentMessageTransport === "cotal") targetSessionState.runtime.session.sessionManager.flushNow();
 				},
@@ -2278,19 +2283,93 @@ export class AgentDaemon {
 		}
 	}
 
-	private async runCronJob(job: AgentCronJob): Promise<"skipped" | undefined> {
+	/** A user-stopped session's jobs stay due. An unreadable stop record counts as stopped. */
+	private isCronJobHeld(job: AgentCronJob): boolean {
+		for (const { runtime } of this.sessions.values()) {
+			if (runtime.session.sessionId === job.sessionId) return runtime.session.isUserStopped;
+		}
+		const artifactDir = getSessionArtifactPathForFile(resolve(job.sessionFile), job.sessionId);
+		return readUserStop(artifactDir).status !== "missing";
+	}
+
+	private wakeForLiftedUserStop(session: AgentSession): void {
+		if (session.isUserStopped || session.userStopLiftedAt === undefined) return;
+		if (this.seenUserStopLifts.get(session) === session.userStopEpoch) return;
+		this.seenUserStopLifts.set(session, session.userStopEpoch);
+		this.cronScheduler.wake();
+	}
+
+	/** Tells whether the session has been stopped since this call, also when the stop was lifted again. */
+	private watchUserStop(session: AgentSession): () => boolean {
+		const epoch = session.userStopEpoch;
+		return () => session.isUserStopped || session.userStopEpoch !== epoch;
+	}
+
+	/**
+	 * A claimed job that no session took stays due when its session is stopped or the worker shuts down.
+	 * Shutdown saves that itself for a run that has not returned yet.
+	 */
+	private async runCronJob(
+		job: AgentCronJob,
+		scheduledFor: string,
+		accept?: () => void,
+	): Promise<"skipped" | "held" | undefined> {
+		/** `admitted`: it passed the last check before the session takes it. `accepted`: the session took it. */
+		const claim: { admitted: boolean; accepted: boolean; stopArrived?: () => boolean } = {
+			admitted: false,
+			accepted: false,
+		};
+		// Before the session lookup, so that a stop that is lifted during it is still seen.
+		const open = [...this.sessions.values()].find(({ runtime }) => runtime.session.sessionId === job.sessionId);
+		if (open) claim.stopArrived = this.watchUserStop(open.runtime.session);
+		try {
+			const outcome = await this.runClaimedCronJob(job, scheduledFor, claim, () => {
+				claim.accepted = true;
+				accept?.();
+			});
+			return !claim.accepted && this.shuttingDown ? "held" : outcome;
+		} catch (error) {
+			const stopped = () => claim.stopArrived?.() || this.isCronJobHeld(job);
+			if (!claim.accepted && (this.shuttingDown || (!claim.admitted && stopped()))) return "held";
+			throw error;
+		}
+	}
+
+	private async runClaimedCronJob(
+		job: AgentCronJob,
+		scheduledFor: string,
+		claim: { admitted: boolean; stopArrived?: () => boolean },
+		accept: () => void,
+	): Promise<"skipped" | "held" | undefined> {
 		const requirePersistedJob = this.cronStore.list().some((candidate) => candidate.id === job.id);
 		const dueJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : job;
 		if (!dueJob) {
 			return "skipped";
 		}
+		// Do not open a session only to hold its job.
+		if (this.shuttingDown || this.isCronJobHeld(dueJob)) {
+			return "held";
+		}
 		const state = await this.getOrCreateCronJobSession(dueJob, requirePersistedJob);
+		// The lookup can open or replace the session. A stop of the one it returns counts, besides one seen before.
+		if (state) {
+			const before = claim.stopArrived;
+			const returned = this.watchUserStop(state.runtime.session);
+			claim.stopArrived = () => before?.() || returned();
+		}
 		const runnableJob = requirePersistedJob ? this.getRunnableCronJob(job.id) : dueJob;
 		if (!state || !runnableJob || !this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
-			return "skipped";
+			return claim.stopArrived?.() || this.isCronJobHeld(dueJob) ? "held" : "skipped";
 		}
 		const session = state.runtime.session;
-		if (shouldDeferHeartbeatCronJob(runnableJob, session)) {
+		const stopArrived = claim.stopArrived!;
+		if (stopArrived()) {
+			return "held";
+		}
+		const liftedAt = session.userStopLiftedAt;
+		// A job that waited for a user stop to lift runs now, while the user's own prompt keeps the session busy.
+		const released = liftedAt !== undefined && Date.parse(scheduledFor) <= liftedAt;
+		if (!released && shouldDeferHeartbeatCronJob(runnableJob, session)) {
 			return "skipped";
 		}
 		const shouldQueueCronPrompt =
@@ -2300,6 +2379,7 @@ export class AgentDaemon {
 			session.isBashRunning ||
 			session.unfinishedActionCount > 0;
 		if (!isHeartbeatCronJob(runnableJob) && shouldQueueCronPrompt) {
+			if (this.shuttingDown) return "held";
 			if (!this.isCronJobRunnableForState(runnableJob, state, requirePersistedJob)) {
 				return "skipped";
 			}
@@ -2309,6 +2389,7 @@ export class AgentDaemon {
 				// A scheduled prompt is machine-triggered, so it must not outrank live human input.
 				priority: "background",
 			});
+			accept();
 			return;
 		}
 		const getRunnableJob = (): AgentCronJob | undefined => {
@@ -2322,10 +2403,22 @@ export class AgentDaemon {
 		// Re-check after the session admission fence wait: the job may have been cancelled, completed, or updated meanwhile.
 		const unrunnableAtAdmission = new Error("Cron job became unrunnable before admission");
 		const admissionCommitted = () => {
+			// Input handlers can run between two calls, so only the last call counts.
+			claim.admitted = false;
 			const refreshed = getRunnableJob();
-			if (!refreshed || refreshed.prompt !== current.prompt || refreshed.deliveryMode !== current.deliveryMode) {
+			if (
+				this.shuttingDown ||
+				stopArrived() ||
+				!refreshed ||
+				refreshed.prompt !== current.prompt ||
+				refreshed.deliveryMode !== current.deliveryMode
+			) {
 				throw unrunnableAtAdmission;
 			}
+			claim.admitted = true;
+		};
+		const preflightResult = (accepted: boolean) => {
+			if (accepted) accept();
 		};
 		try {
 			if (isHeartbeatCronJob(current)) {
@@ -2334,6 +2427,11 @@ export class AgentDaemon {
 					followUpQueueKey: `heartbeat:${current.id}`,
 					source: "rpc",
 					admissionCommitted,
+					preflightResult,
+					// A released heartbeat must not interrupt the user's prompt or wait for its own turn.
+					...(released
+						? { streamingBehavior: "followUp" as const, queueIfBusy: true, returnAfterAccepted: true }
+						: {}),
 				});
 				return;
 			}
@@ -2343,8 +2441,13 @@ export class AgentDaemon {
 				// A scheduled prompt is machine-triggered, so it must not outrank live human input.
 				priority: "background",
 				admissionCommitted,
+				preflightResult,
 			});
 		} catch (error) {
+			// A prompt that was admitted and then cancelled by a stop counts as run.
+			if (!claim.admitted && stopArrived()) {
+				return "held";
+			}
 			if (error === unrunnableAtAdmission) {
 				return "skipped";
 			}
@@ -2672,12 +2775,14 @@ export class AgentDaemon {
 			const residentChild = this.findSessionBySessionFile(job.sessionFile);
 			await this.createRuntime(
 				{ type: "create", sessionPath: parentSessionPath },
-				() => this.getRunnableCronJob(job.id) !== undefined,
+				() => !this.shuttingDown && this.getRunnableCronJob(job.id) !== undefined,
 			);
 			const passiveSubagent = await this.findPassiveRlmSubagent(
 				job.sessionFile,
 				residentChild !== undefined && residentChild.runtime.metadata.kind !== "subagent",
 			);
+			// Shutdown can close the parent during the lookup. The child is then missing, but its heartbeat stays due.
+			if (this.shuttingDown) return undefined;
 			const resident = this.findSessionBySessionFile(job.sessionFile);
 			const childState = passiveSubagent
 				? await this.hydratePassiveRlmSubagent(passiveSubagent)
@@ -2717,7 +2822,7 @@ export class AgentDaemon {
 			const sessionFile = resolve(job.sessionFile);
 			const sessionInfo = await readSessionInfo(sessionFile);
 			const current = this.getRunnableCronJob(jobId);
-			if (!current) {
+			if (!current || this.shuttingDown) {
 				return false;
 			}
 			if (resolve(current.sessionFile) !== sessionFile || current.sessionId !== job.sessionId) {
@@ -3374,6 +3479,9 @@ export class AgentDaemon {
 		if (this.updateRestart !== undefined) {
 			throw new BoundSessionUnavailableError("Daemon is preparing an update restart");
 		}
+		if (this.shuttingDown) {
+			throw new BoundSessionUnavailableError("Daemon is shutting down");
+		}
 		const isResident = (state: ActiveSessionState): boolean =>
 			this.sessions.get(state.activeSessionId) === state && !this.closingSessions.has(state.activeSessionId);
 		const restartAfterParentChange = async (staleParent: ActiveSessionState): Promise<ActiveSessionState> => {
@@ -3444,6 +3552,9 @@ export class AgentDaemon {
 		if (this.updateRestart !== undefined) {
 			throw new BoundSessionUnavailableError("Daemon is preparing an update restart");
 		}
+		if (this.shuttingDown) {
+			throw new BoundSessionUnavailableError("Daemon is shutting down");
+		}
 		const sessionKey = resolve(entry.sessionFile);
 		const reservation = this.reservingSessionOpens.get(sessionKey);
 		if (reservation) {
@@ -3505,6 +3616,8 @@ export class AgentDaemon {
 		let stateRef: ActiveSessionState | undefined;
 		let runtime: AgentSessionRuntime | undefined;
 		let sessionLease: SessionLease | undefined;
+		// A stronger reason would cancel the child's heartbeats and archive it.
+		const closeReason = (reason: "replaced" | "completed") => (this.shuttingDown ? "shutdown" : reason);
 		try {
 			sessionLease = acquireSessionLease(
 				entry.sessionFile,
@@ -3591,6 +3704,10 @@ export class AgentDaemon {
 					},
 				}),
 			);
+			// The parent can be closed by now, and the exit does not wait for this child.
+			if (this.shuttingDown) {
+				throw new BoundSessionUnavailableError("Daemon is shutting down");
+			}
 			const state = await this.addRuntime(
 				runtime,
 				undefined,
@@ -3610,7 +3727,7 @@ export class AgentDaemon {
 					? parent.registerRlmChildSession(entry.childId, runtime.session)
 					: parent.registerRlmChildSession(entry.childId, runtime.session, undefined, "error");
 			if (!registered) {
-				await this.closeSession(state, "replaced");
+				await this.closeSession(state, closeReason("replaced"));
 				throw new RuntimeOpenCancelledError();
 			}
 			if (
@@ -3619,7 +3736,7 @@ export class AgentDaemon {
 			) {
 				const unsubscribeChild = parentState.runtime.session.releaseRlmChildSession(entry.childId, runtime.session);
 				try {
-					await this.closeSession(state, "replaced");
+					await this.closeSession(state, closeReason("replaced"));
 				} finally {
 					if (unsubscribeChild) {
 						unsubscribeChild();
@@ -3630,9 +3747,15 @@ export class AgentDaemon {
 			return state;
 		} catch (error) {
 			if (stateRef && this.sessions.get(stateRef.activeSessionId) === stateRef) {
-				await this.closeSession(stateRef, "completed", true, true, undefined, undefined, "other").catch(
-					() => undefined,
-				);
+				await this.closeSession(
+					stateRef,
+					closeReason("completed"),
+					true,
+					true,
+					undefined,
+					undefined,
+					"other",
+				).catch(() => undefined);
 			} else {
 				await runtime?.dispose().catch(() => undefined);
 			}
@@ -4331,7 +4454,9 @@ export class AgentDaemon {
 			sessions.set(summary.sessionId, session);
 		}
 		try {
-			for (const job of this.cronStore.listForRestartReadiness()) addDueRestartJob(sessions, job, dueBefore);
+			for (const job of this.cronStore.listForRestartReadiness()) {
+				if (!this.isCronJobHeld(job)) addDueRestartJob(sessions, job, dueBefore);
+			}
 			for (const { sessionId } of this.cronStore.listClaimed()) {
 				const session = sessions.get(sessionId) ?? emptyRestartReadinessSession(sessionId);
 				if (session.busyReasons.length === 0) session.busyReasons.push("scheduled job in progress");
@@ -5226,7 +5351,11 @@ export class AgentDaemon {
 
 			case "resume_queue": {
 				const state = this.getSessionState(command.activeSessionId);
-				const resumed = state.runtime.session.resumeQueuedWork({ requireQueuedWork: true });
+				const session = state.runtime.session;
+				// Read only when a user stop holds the session and nothing else waits, so that a broken jobs file cannot
+				// block a resume of queued work.
+				const hasWaitingJobs = () => this.cronStore.hasWaitingJob(session.sessionId);
+				const resumed = session.resumeQueuedWork({ requireQueuedWork: true, hasWaitingJobs });
 				if (!resumed.ok) {
 					return failure(command.id, "resume_queue", resumed.reason);
 				}
@@ -9262,6 +9391,8 @@ export class AgentDaemon {
 			}
 			this.server.close(() => resolveClose());
 		});
+		// The sessions are closed, so a claim that none of them took cannot run any more.
+		await this.cronStore.holdUnacceptedClaims((error) => this.log(`could not hold a scheduled job: ${error}`));
 		// Last, so no await separates it from the exit: an exit inside a lock acquisition leaves the lock behind.
 		await waitForCronJobsStateLocks();
 		this.cleanupSocketPath();
