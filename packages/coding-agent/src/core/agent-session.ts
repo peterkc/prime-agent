@@ -10859,7 +10859,7 @@ export class AgentSession {
 
 	private _onIpythonStateRestored(result: RestoreResult | undefined, includeSnapshotDiagnostics?: boolean): void {
 		const previouslyLost: string[] = [];
-		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter((message) => {
+		const keepUnlessRestoreNotice = (message: CustomMessage): boolean => {
 			if (message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE) return true;
 			const details = message.details;
 			if (details && typeof details === "object" && "lostNames" in details && Array.isArray(details.lostNames)) {
@@ -10868,7 +10868,11 @@ export class AgentSession {
 				}
 			}
 			return false;
-		});
+		};
+		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(keepUnlessRestoreNotice);
+		// classifyNextTurnContext() never puts a restore notice in the recovered messages.
+		const staged = this._nextTurnRecovery?.context;
+		if (staged) staged.ordinary = staged.ordinary.filter(keepUnlessRestoreNotice);
 
 		if (!result) return;
 		const emptyRestore = result.restored.length === 0 && result.failed.length === 0;

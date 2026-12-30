@@ -3120,6 +3120,41 @@ describe("AgentSession queue regressions", () => {
 		expect(getUserTexts(harness)).toEqual(["start", "stop the heartbeat"]);
 	});
 
+	it("#240: a new restore notice replaces the one that waits in staged context", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const oldNotice = {
+			role: "custom" as const,
+			customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+			content: "old restore notice",
+			display: true,
+			details: { restored: true, lostNames: ["stillLost", "revived"] },
+			timestamp: 1,
+		};
+		const otherContext = { ...oldNotice, customType: "python_skills_unavailable", content: "other staged context" };
+		session.stagePendingNextTurnMessages([], [oldNotice, otherContext]);
+		(session as unknown as StateRestoreHost)._onIpythonStateRestored({
+			restored: ["revived"],
+			failed: [],
+			path: "/tmp/kernel-state.dill",
+		});
+		session.releaseStagedNextTurnMessages();
+
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await session.prompt("next prompt");
+
+		const delivered = conversationMessages(session).filter((message) => message.role === "custom");
+		expect(delivered).toHaveLength(2);
+		expect(delivered).toContainEqual(otherContext);
+		expect(delivered).toContainEqual(
+			expect.objectContaining({
+				content: expect.stringContaining("1 names were restored."),
+				details: { restored: true, lostNames: ["stillLost"] },
+			}),
+		);
+	});
+
 	it("#2068: consumes shell steering at the next tool boundary without waiting for idle", async () => {
 		const started = createDeferred();
 		const release = createDeferred();

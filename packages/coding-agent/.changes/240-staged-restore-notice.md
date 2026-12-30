@@ -1,0 +1,1 @@
+- Fixed the agent getting an outdated notice about restored Python variables next to the current one after an update restart ([#240](https://github.com/peterkc/prime-agent/issues/240)).
