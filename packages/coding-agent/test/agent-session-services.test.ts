@@ -1371,6 +1371,36 @@ describe("createAgentSessionFromServices", () => {
 			}
 		});
 
+		it("sends nothing when the session closes while the run waits for a message handler", async () => {
+			const blocked = createDeferred<void>();
+			const release = createDeferred<void>();
+			let contextCalls = 0;
+			const { faux, session } = await createExtensionSession((pi) => {
+				pi.on("message_start", async () => {
+					blocked.resolve();
+					await release.promise;
+				});
+				pi.on("context", () => {
+					contextCalls++;
+				});
+			});
+			faux.setResponses([fauxAssistantMessage("late")]);
+			try {
+				const run = session.prompt("close me").catch(() => {});
+				await blocked.promise;
+				// Let the run reach its context step before the close.
+				await new Promise((resolve) => setImmediate(resolve));
+				await session.disposeAsync({ kernelSnapshot: false });
+				release.resolve();
+				await run;
+				await session.agent.waitForIdle();
+				expect({ requests: faux.state.callCount, contextCalls }).toEqual({ requests: 0, contextCalls: 0 });
+			} finally {
+				release.resolve();
+				session.dispose();
+			}
+		});
+
 		it("answers a side question while a message handler of the session is still running", async () => {
 			const blocked = createDeferred<void>();
 			const release = createDeferred<void>();
