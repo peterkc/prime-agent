@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DaemonUpdateRestartQueue } from "../modes/daemon/daemon-protocol.js";
 import { writeFileAtomicSync } from "../utils/atomic-file.js";
@@ -60,7 +60,7 @@ export function readUserStopInput(artifactDir: string): DaemonUpdateRestartQueue
 /** Replaces the waiting input in an existing stop record. False when there is no record, which is never created here. */
 export function saveUserStopInput(artifactDir: string, input: string): boolean {
 	const path = join(artifactDir, filename);
-	if (!existsSync(path)) return false;
+	if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return false;
 	writeFileAtomicSync(path, `${contents}${input}`, { mode: 0o600, fsync: true });
 	return true;
 }
@@ -68,7 +68,8 @@ export function saveUserStopInput(artifactDir: string, input: string): boolean {
 /** Writes the bare stop over an existing record in place, which needs no right to replace files beside it. */
 export function dropUserStopInput(artifactDir: string): void {
 	const path = join(artifactDir, filename);
-	if (existsSync(path)) writeFileSync(path, contents, { flush: true });
+	// A link is left alone: a write would change its target.
+	if (lstatSync(path, { throwIfNoEntry: false })?.isFile()) writeFileSync(path, contents, { flush: true });
 }
 
 export function clearUserStop(

@@ -5627,12 +5627,11 @@ describe("mesh worker persistence", () => {
 		live.cleanup();
 	});
 
-	it.each(["before", "after"])("#673 drops the input when a kill joins a shutdown %s its disposal", async (when) => {
+	it("#673 keeps the waiting input and the stop when a kill joins a shutdown close", async () => {
 		const { live, state, record, close } = await stoppedWithInput();
 		const reached = createDeferred();
 		const release = createDeferred();
 		const dispose = async () => {
-			if (when === "before") live.session.dispose();
 			reached.resolve();
 			await release.promise;
 			live.session.dispose();
@@ -5645,44 +5644,200 @@ describe("mesh worker persistence", () => {
 		release.resolve();
 		await Promise.all([shutdown, kill]);
 
-		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		expect(readFileSync(record, "utf8")).toContain("waiting");
+		const reopened = await createHarness({ persistSession: true, existingSessionFile: live.session.sessionFile! });
+		expect([reopened.session.isUserStopped, reopened.session.queuedActionCount]).toEqual([true, 1]);
+		reopened.cleanup();
 		live.cleanup();
 	});
 
-	it("#673 drops the input of a joined close before the kill cancels its jobs", async () => {
-		const { live, h, state, record, close } = await stoppedWithInput();
-		const reached = createDeferred();
-		const release = createDeferred();
-		const dispose = async () => {
-			live.session.dispose();
-			reached.resolve();
-			await release.promise;
+	it.each(["queued", "preparing"])(
+		"#673 leaves nothing waiting when the daemon clears the queue with an automatic turn %s",
+		async (when) => {
+			const reached = createDeferred();
+			const prepare = createDeferred();
+			const { live, h } = await liveFixture({
+				extensionFactories:
+					when === "preparing"
+						? [
+								(pi) =>
+									void pi.on("before_agent_start", async () => {
+										reached.resolve();
+										await prepare.promise;
+									}),
+							]
+						: [],
+			});
+			const session = live.session;
+			// Without a pump an admitted turn stays queued.
+			const internal = session as unknown as {
+				_scheduleSessionInputPump(): void;
+				_canStartSessionActionImmediately(): boolean;
+			};
+			const stalls =
+				when === "queued"
+					? [
+							vi.spyOn(internal, "_scheduleSessionInputPump").mockImplementation(() => {}),
+							vi.spyOn(internal, "_canStartSessionActionImmediately").mockReturnValue(false),
+						]
+					: [];
+			const sent = (
+				when === "queued"
+					? session.sendCustomMessage(
+							{ customType: "note", content: "automatic", display: false },
+							{ triggerTurn: true },
+						)
+					: session.sendUserMessage("automatic")
+			).catch(() => undefined);
+			if (when === "preparing") await reached.promise;
+			else for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+			expect(session.unfinishedActionCount).toBe(1);
+			expect(session.queuedActionCount).toBe(0);
+			const internals = h.internals as unknown as {
+				handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			};
+
+			await internals.handleCommand(h.client, { type: "abort_and_clear_queue", activeSessionId: "target" });
+			let idle = false;
+			const waiting = session.waitForIdle().then(() => {
+				idle = true;
+			});
+			prepare.resolve();
+			for (const stall of stalls) stall.mockRestore();
+			await sent;
+			await session.waitForHeadlessIdle();
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+			expect([idle, session.unfinishedActionCount]).toEqual([true, 0]);
+			const record = join(live.sessionManager.getSessionArtifactDir()!, "user-stop");
+			expect(readFileSync(record, "utf8")).toBe("stopped\n");
+			await waiting;
+			live.cleanup();
+		},
+	);
+
+	it.each([
+		["steer", "extension"],
+		["steer", undefined],
+		["follow_up", "extension"],
+		["follow_up", undefined],
+	] as const)("#673 lets only the user lift a stop with the daemon's %s (source: %s)", async (type, source) => {
+		const { live, h } = await liveFixture();
+		live.setResponses([fauxAssistantMessage("ok")]);
+		live.session.requestAbort({ userStop: true });
+		const internals = h.internals as unknown as {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
 		};
-		Object.assign(state.runtime, { dispose, diagnostics: [] });
-		const cancelling = createDeferred();
-		const cancelled = createDeferred();
-		let atCancel = "";
-		vi.spyOn(
-			h.internals as unknown as { cancelScheduledJobsForSession(state: ActiveSessionState): Promise<void> },
-			"cancelScheduledJobsForSession",
-		).mockImplementation(async () => {
-			// A session reopened from here on keeps what it saves.
-			atCancel = readFileSync(record, "utf8");
-			cancelling.resolve();
-			await cancelled.promise;
-		});
-		const shutdown = close(state, "shutdown");
-		await reached.promise;
 
-		const kill = close(state, "killed");
-		release.resolve();
-		await cancelling.promise;
-		cancelled.resolve();
-		await Promise.all([shutdown, kill]);
+		await internals.handleCommand(h.client, { type, activeSessionId: "target", message: "sent", source });
+		await live.session.waitForHeadlessIdle();
 
-		expect(atCancel).toBe("stopped\n");
+		expect([live.session.isUserStopped, live.session.queuedActionCount]).toEqual(
+			source === "extension" ? [true, 1] : [false, 0],
+		);
 		live.cleanup();
 	});
+
+	it.each([true, false])("#673 answers wait_for_idle according to the stop (stopped: %s)", async (stopped) => {
+		const { live, h, started, release } = await liveFixture({}, !stopped);
+		let running: Promise<void> | undefined;
+		if (stopped) live.session.requestAbort({ userStop: true });
+		else {
+			live.setResponses([
+				fauxAssistantMessage(fauxToolCall("wait", {})),
+				fauxAssistantMessage("ok"),
+				fauxAssistantMessage("ok"),
+			]);
+			running = live.session.prompt("running");
+			await started.promise;
+		}
+		await live.session.followUp("waiting");
+		const internals = h.internals as unknown as {
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+		};
+		let answered = false;
+
+		const waiting = internals
+			.handleCommand(h.client, { type: "wait_for_idle", activeSessionId: "target" })
+			.then(() => {
+				answered = true;
+			});
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+		expect([answered, live.session.queuedActionCount]).toEqual([stopped, 1]);
+		release.resolve();
+		await running;
+		await waiting;
+		expect([live.session.isUserStopped, live.session.queuedActionCount]).toEqual(stopped ? [true, 1] : [false, 0]);
+		live.cleanup();
+	});
+
+	it.each([
+		["killed", "after", "open"],
+		["shutdown", "after", "open"],
+		["shutdown", "before", "open"],
+		["shutdown", "after", "closed again"],
+	] as const)(
+		"#673 keeps a reopened child's new input when a kill joins the %s close of its parent (%s the reopen, child %s)",
+		async (reason, joins, atKill) => {
+			const { live, h, state } = await liveFixture();
+			const child = await createHarness({ persistSession: true });
+			child.setResponses([fauxAssistantMessage("ok")]);
+			await child.session.prompt("history");
+			child.session.requestAbort({ userStop: true });
+			await child.session.followUp("old input");
+			const childState = makeState("child", "target");
+			childState.runtime = {
+				...childState.runtime,
+				session: child.session,
+				dispose: async () => child.session.dispose(),
+				diagnostics: [],
+			} as unknown as ActiveSessionState["runtime"];
+			h.internals.sessions.set("child", childState);
+			const reached = createDeferred();
+			const release = createDeferred();
+			const dispose = async () => {
+				reached.resolve();
+				await release.promise;
+				live.session.dispose();
+			};
+			Object.assign(state.runtime, { dispose, diagnostics: [] });
+			const close = (
+				h.internals as unknown as {
+					closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+				}
+			).closeSession.bind(h.internals);
+			const first = close(state, reason);
+			// The parent's close has released the child.
+			await reached.promise;
+			expect(h.internals.sessions.has("child")).toBe(false);
+			const early = joins === "before" ? close(state, "killed") : undefined;
+
+			const reopened = await createHarness({
+				persistSession: true,
+				existingSessionFile: child.session.sessionFile!,
+			});
+			const reopenedState = makeState("reopened");
+			reopenedState.runtime = {
+				...reopenedState.runtime,
+				session: reopened.session,
+				dispose: async () => reopened.session.dispose(),
+				diagnostics: [],
+			} as unknown as ActiveSessionState["runtime"];
+			h.internals.sessions.set("reopened", reopenedState);
+			await reopened.session.followUp("new input");
+			if (atKill === "closed again") await close(reopenedState, "shutdown");
+			const second = early ?? close(state, "killed");
+			release.resolve();
+			await Promise.all([first, second]);
+
+			const record = join(reopened.sessionManager.getSessionArtifactDir()!, "user-stop");
+			expect(readFileSync(record, "utf8")).toContain("new input");
+			reopened.cleanup();
+			child.cleanup();
+			live.cleanup();
+		},
+	);
 
 	it("#673 closes a killed session and keeps its input dropped when the disposal fails", async () => {
 		const { live, h, state } = await liveFixture();
@@ -8002,18 +8157,21 @@ describe("mesh worker persistence", () => {
 					if (stopped) await stopThrough(fixture, "abort");
 					const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 					const artifactDir = live.sessionManager.getSessionArtifactDir();
-					if (failedSave) {
-						chmodSync(artifactDir!, 0o500);
-						await live.session.followUp("work not saved");
-					}
-					if (cancelFirst) {
+					try {
+						if (failedSave) {
+							chmodSync(artifactDir!, 0o500);
+							await live.session.followUp("work not saved");
+						}
+						if (cancelFirst) {
+							await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
+							await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_cancel_update" }));
+							expect(live.session.queuedActionCount).toBe(1);
+						}
 						await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
-						await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_cancel_update" }));
-						expect(live.session.queuedActionCount).toBe(1);
+					} finally {
+						if (failedSave) chmodSync(artifactDir!, 0o700);
+						warn.mockRestore();
 					}
-					await h.internals.handleLine(h.client, JSON.stringify({ type: "worker_prepare_update" }));
-					if (failedSave) chmodSync(artifactDir!, 0o700);
-					warn.mockRestore();
 					const queued = [{ payload: { text: "work queued for update" } }];
 					// After a failed save, the record still holds the first item.
 					const inManifest = failedSave ? [{ payload: { text: "work not saved" } }] : stopped ? [] : queued;

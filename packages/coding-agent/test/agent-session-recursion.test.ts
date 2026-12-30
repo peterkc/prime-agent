@@ -1427,23 +1427,26 @@ describe("AgentSession rlm recursion", () => {
 			const manager = { backgroundBashPid: 41 as number | undefined, hasBackgroundWork: true };
 			const provisioner = internals._ipythonKernelProvisioner;
 			internals._ipythonKernelProvisioner = { manager };
-			await stopWithHeldMessage(child);
-			const onWaitForBash = vi.fn();
-			let done = false;
+			try {
+				await stopWithHeldMessage(child);
+				const onWaitForBash = vi.fn();
+				let done = false;
 
-			const waiting = root
-				.waitForRlmQuiescence(undefined, { skipBackgroundBash: () => false, onWaitForBash })
-				.then(() => {
-					done = true;
-				});
-			await settle();
-			expect([done, onWaitForBash.mock.calls[0]]).toEqual([false, [41]]);
-			manager.backgroundBashPid = undefined;
-			manager.hasBackgroundWork = false;
-			internals._notifySessionInputCheckpointChange();
+				const waiting = root
+					.waitForRlmQuiescence(undefined, { skipBackgroundBash: () => false, onWaitForBash })
+					.then(() => {
+						done = true;
+					});
+				await settle();
+				expect([done, onWaitForBash.mock.calls[0]]).toEqual([false, [41]]);
+				manager.backgroundBashPid = undefined;
+				manager.hasBackgroundWork = false;
+				internals._notifySessionInputCheckpointChange();
 
-			await waiting;
-			internals._ipythonKernelProvisioner = provisioner;
+				await waiting;
+			} finally {
+				internals._ipythonKernelProvisioner = provisioner;
+			}
 		});
 
 		it("waits for a running sibling of the stopped child", async () => {

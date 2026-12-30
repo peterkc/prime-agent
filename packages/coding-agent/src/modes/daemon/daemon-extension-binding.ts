@@ -125,7 +125,7 @@ function createCommandContextActions(
 	broadcast: ActiveSessionBindingCallbacks["broadcast"],
 ): ExtensionCommandContextActions {
 	return {
-		waitForIdle: () => state.runtime.session.waitForIdle(),
+		waitForIdle: () => state.runtime.session.waitForIdle({ headless: true }),
 		newSession: async (options) => state.runtime.newSession(options),
 		fork: async (entryId, options) => {
 			const result = await state.runtime.fork(entryId, options);

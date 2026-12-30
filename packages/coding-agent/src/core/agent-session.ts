@@ -4525,7 +4525,13 @@ export class AgentSession {
 		if (!autonomousMessage) {
 			return undefined;
 		}
-		if (this._sessionInputArrivalEpoch !== arrivalEpoch) {
+		// A stop or an update restart changes the abort epoch. A dispose does not.
+		if (
+			this._sessionInputArrivalEpoch !== arrivalEpoch ||
+			this._sessionInputAbortEpoch !== abortEpoch ||
+			this._disposing ||
+			this._disposed
+		) {
 			this._restoreAutonomousRuntimeSnapshot(snapshot);
 			return undefined;
 		}
@@ -7376,6 +7382,10 @@ export class AgentSession {
 
 	private async _promptInner(text: string, options?: InternalPromptOptions): Promise<void> {
 		const resumeSuspendedInput = !this.isStreaming && options?.resumeIfIdle !== false;
+		// The explicit option also lifts while the stopped run still unwinds.
+		const liftsStop =
+			resumeSuspendedInput ||
+			(this._sessionInputSuspendedForUserStop && options?.liftUserStop === true && options.resumeIfIdle !== false);
 		const userStopEpoch = this._userStopEpoch;
 		const abortEpoch = this._sessionInputAbortEpoch;
 		const pumpEpoch = this._sessionInputPumpEpoch;
@@ -7414,14 +7424,21 @@ export class AgentSession {
 				}
 				const isInternalPrompt = options?.internalPrompt === true;
 				const expandPromptTemplates = isInternalPrompt ? false : (options?.expandPromptTemplates ?? true);
+				const parseSessionCommands = !isInternalPrompt && !options?.skipPrePromptWork;
 				// An extension command starts its handler below, so a refused lift has to come first.
+				// A session command with the same name wins, and it lifts only when it is admitted.
 				const commandName =
 					expandPromptTemplates && text.startsWith("/") ? parseSlashCommand(text)?.name : undefined;
-				if (options?.liftUserStop && commandName && this._extensionRunner.getCommand(commandName)) {
-					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch, true);
+				if (
+					options?.liftUserStop &&
+					commandName &&
+					!(parseSessionCommands && parseSessionSlashCommand(text)) &&
+					this._extensionRunner.getCommand(commandName)
+				) {
+					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
-					parseSessionCommands: !isInternalPrompt && !options?.skipPrePromptWork,
+					parseSessionCommands,
 					extensionCommands: expandPromptTemplates ? "execute" : "ignore",
 					inputSource:
 						!isInternalPrompt && !options?.skipInputHandlers ? (options?.source ?? "interactive") : undefined,
@@ -7446,7 +7463,7 @@ export class AgentSession {
 				}
 				if (commitFence) this._assertSessionActionAdmissionAvailable(resumeSuspendedInput);
 				if (normalized.kind === "extensionCommand") {
-					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch, options?.liftUserStop);
+					this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7459,7 +7476,7 @@ export class AgentSession {
 					return;
 				}
 				if (normalized.kind === "handled") {
-					this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch, options?.liftUserStop);
+					this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 					commitFence?.release();
 					reportPreflight(true);
 					options?.goalEditorStamp?.ui?.settled?.();
@@ -7479,7 +7496,7 @@ export class AgentSession {
 						} finally {
 							options?.goalEditorStamp?.ui?.settled?.();
 						}
-						this._commitSessionInputAdmission(resumeSuspendedInput, userStopEpoch, options?.liftUserStop);
+						this._commitSessionInputAdmission(liftsStop, userStopEpoch, options?.liftUserStop);
 						commitFence?.release();
 						reportPreflight(true);
 						this._settleAgentMessage(options?.agentMessageId, "delivery");
@@ -7504,7 +7521,7 @@ export class AgentSession {
 					const result = this._admitSessionInput(action, {
 						immediatelyEligible:
 							!held && !wasBusy && this._canStartSessionActionImmediately(resumeSuspendedInput),
-						resumeSuspendedInput,
+						resumeSuspendedInput: liftsStop,
 						liftUserStop: options?.liftUserStop,
 					});
 					commitFence?.release();
@@ -7579,7 +7596,7 @@ export class AgentSession {
 				}
 				const result = this._admitSessionInput(action, {
 					immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(resumeSuspendedInput),
-					resumeSuspendedInput,
+					resumeSuspendedInput: liftsStop,
 					liftUserStop: options?.liftUserStop,
 					parkedPrefixCount: prefixMessages?.length,
 					parkedRecoveredCount: recoveredPrefixes?.length,
@@ -9871,7 +9888,8 @@ export class AgentSession {
 			const liftedAt = Date.now();
 			const failure = clearUserStop(this.sessionManager.getSessionArtifactDir(), liftedAt);
 			// Input left on disk would be delivered again at the next open, so nothing runs while it cannot be removed.
-			if (failure?.keptInput && this._savedStopInput !== "") {
+			// A record that was never restored may hold input that this session does not know.
+			if (failure?.keptInput && (!this._stopInputWritable || this._savedStopInput !== "")) {
 				throw new Error(
 					`Cannot resume: the stop record with waiting input could not be removed at ${failure.path}. ${this._asError(failure.error).message}`,
 				);
@@ -9953,6 +9971,14 @@ export class AgentSession {
 		signal?: AbortSignal,
 		headless = false,
 	): Promise<void> {
+		// A headless caller cannot lift a stop, so it waits for what runs and not for the held queue.
+		const passesHeldQueue = () =>
+			headless &&
+			this._sessionInputSuspendedForUserStop &&
+			!this.isCompacting &&
+			!this.isRetrying &&
+			!this.isBashRunning &&
+			this._branchSummaryOperation === undefined;
 		while (
 			!signal?.aborted &&
 			(settlement === undefined || this._postCompactionContinuationSettlement === settlement)
@@ -9961,16 +9987,8 @@ export class AgentSession {
 				// Park while the pump would refuse scheduling or selection: rescheduling
 				// a blocked pump completes on already-resolved promises, so looping here
 				// would spin on the microtask queue and starve the IO that ends the busy state.
-				if (this._isBusyForSessionInput("pump")) {
-					// A headless caller cannot lift a stop, so it waits for the run and not for the held queue.
-					const running = this.isCompacting || this.isRetrying || this.isBashRunning;
-					if (headless && this._sessionInputSuspendedForUserStop && !running) {
-						await Promise.all([this._sessionInputPump, this.agent.waitForIdle(), this._pendingStopNote]);
-						await this._agentEventQueue;
-						// The user can lift the stop during these waits.
-						if (this._sessionInputSuspendedForUserStop) return;
-						continue;
-					}
+				const busy = this._isBusyForSessionInput("pump");
+				if (busy && !passesHeldQueue()) {
 					let wake = () => {};
 					const changed = new Promise<void>((resolve) => {
 						wake = resolve;
@@ -9985,11 +10003,12 @@ export class AgentSession {
 					}
 					continue;
 				}
-				this._scheduleSessionInputPump();
+				if (!busy) this._scheduleSessionInputPump();
 			}
 			const pump = this._sessionInputPump;
 			await pump;
 			await this.agent.waitForIdle();
+			if (passesHeldQueue()) await this._pendingStopNote;
 			const agentEventQueue = this._agentEventQueue;
 			await agentEventQueue;
 			if (
@@ -9997,7 +10016,7 @@ export class AgentSession {
 				agentEventQueue === this._agentEventQueue &&
 				!this._sessionInputPumpRequested &&
 				!this.agent.state.isStreaming &&
-				this.unfinishedActionCount === 0
+				(this.unfinishedActionCount === 0 || (passesHeldQueue() && !this._pendingStopNote))
 			) {
 				return;
 			}
@@ -10214,7 +10233,8 @@ export class AgentSession {
 		}
 	}
 
-	requestAbort(options: { userStop?: boolean; persistUserStop?: boolean } = {}): void {
+	/** `keepUndeliveredInput: false` is for a caller that has cleared the queue: nothing is left waiting. */
+	requestAbort(options: { userStop?: boolean; persistUserStop?: boolean; keepUndeliveredInput?: boolean } = {}): void {
 		this._retireGoalDraft();
 		const userStop = options.userStop === true && this.isSessionActive;
 		for (const run of [...this._unsettledRlmChildRuns]) {
@@ -10229,7 +10249,7 @@ export class AgentSession {
 			this._userStopEpoch++;
 			this._sessionInputSuspendedForUserStop = true;
 			if (options.persistUserStop !== false) this._persistUserStop();
-			this._keepUndeliveredInputWaiting();
+			if (options.keepUndeliveredInput !== false) this._keepUndeliveredInputWaiting();
 		}
 		this._sessionInputSuspendedForUpdateRestart = false;
 		this._demoteRlmTerminalNoticeActions();
@@ -10240,6 +10260,8 @@ export class AgentSession {
 				!this._durableRlmTerminalNoticeActionIds.has(action.id),
 			new Error("Prompt aborted before delivery."),
 		);
+		// A headless wait that is already parked has to see the stop.
+		if (options.userStop === true) this._notifySessionInputCheckpointChange();
 		const dropsOverflowRetry = this._postCompactionContinuationScheduled && this._overflowRecovery === "attempted";
 		this._cancelPostCompactionContinue();
 		if (dropsOverflowRetry) {

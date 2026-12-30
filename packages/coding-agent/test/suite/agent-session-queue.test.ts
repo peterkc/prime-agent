@@ -1,4 +1,14 @@
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -27,9 +37,15 @@ import {
 } from "../../src/core/messages.js";
 import { getLocalHarnessStateDir, loadHarnessState, type RefinementResult } from "../../src/core/refinement/index.js";
 import type { ActionStore, SessionAction } from "../../src/core/session-action-store.js";
+import { dropUserStopInput, saveUserStopInput } from "../../src/core/session-input-stop.js";
 import { parseSessionSlashCommand } from "../../src/core/slash-commands.js";
 import type { BashOperations } from "../../src/core/tools/bash.js";
 import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
+import type { ActiveSessionState } from "../../src/modes/daemon/active-session-state.js";
+import {
+	type ActiveSessionBindingCallbacks,
+	bindActiveSessionState,
+} from "../../src/modes/daemon/daemon-extension-binding.js";
 import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import {
 	conversationMessages,
@@ -4212,8 +4228,11 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			const first = nodeGate(`require('node:net').connect(${port}, '127.0.0.1').resume()`);
 			harness = await open({ autonomous: { enabled: true, gates: { commands: [first, markerGate("second")] } } });
 
-			await harness.session.refreshAutonomousGates();
-			server.close();
+			try {
+				await harness.session.refreshAutonomousGates();
+			} finally {
+				server.close();
+			}
 
 			expect([connected, existsSync(join(harness.tempDir, "second"))]).toEqual([true, !stopped]);
 		},
@@ -4364,6 +4383,502 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(0);
 		expect(getAssistantTexts(parent)).toEqual(["ok"]);
 	});
+
+	it.each(["queued", "preparing"])(
+		"leaves nothing waiting when the queue is cleared and stopped with an automatic turn %s",
+		async (state) => {
+			const gate = gatedHook();
+			const harness = await open({ extensionFactories: state === "preparing" ? [gate.factory] : [] });
+			const session = harness.session;
+			// Without a pump an admitted turn stays queued.
+			const internal = session as unknown as {
+				_scheduleSessionInputPump(): void;
+				_canStartSessionActionImmediately(): boolean;
+			};
+			const stalls =
+				state === "queued"
+					? [
+							vi.spyOn(internal, "_scheduleSessionInputPump").mockImplementation(() => {}),
+							vi.spyOn(internal, "_canStartSessionActionImmediately").mockReturnValue(false),
+						]
+					: [];
+			const sent = (
+				state === "queued"
+					? session.sendCustomMessage(note("automatic"), { triggerTurn: true })
+					: session.sendUserMessage("automatic")
+			).catch(() => undefined);
+			if (state === "preparing") await gate.reached;
+			else for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+			const actions = (session as unknown as CommitFenceInternals)._actionStore.unfinishedActions();
+			expect(
+				actions.map((action) => [
+					action.lifecycle.state,
+					"queueVisible" in action.payload && action.payload.queueVisible,
+				]),
+			).toEqual([[state, false]]);
+			const connection = new InProcessAgentConnection({
+				session,
+				setRebindSession() {},
+				setBeforeSessionInvalidate() {},
+			} as unknown as AgentSessionRuntime);
+
+			const cleared = await connection.abortAndClearQueue();
+			let idle = false;
+			const waiting = connection.waitForIdle().then(() => {
+				idle = true;
+			});
+			gate.release();
+			for (const stall of stalls) stall.mockRestore();
+			await sent;
+			await session.waitForHeadlessIdle();
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+			expect([idle, session.unfinishedActionCount, cleared]).toEqual([true, 0, { steering: [], followUp: [] }]);
+			expect(saved(harness)).toBe("stopped\n");
+			await waiting;
+		},
+	);
+
+	/** A session whose stopped run has not unwound yet. */
+	async function unwinding(factories: Parameters<typeof createHarness>[0] = {}) {
+		const harness = await create(factories);
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let asked = () => {};
+		const request = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		harness.setResponses([
+			async () => {
+				asked();
+				await reply;
+				return fauxAssistantMessage("ok");
+			},
+			fauxAssistantMessage("ok"),
+		]);
+		const running = harness.session.prompt("running").catch(() => undefined);
+		await request;
+		stop(harness);
+		expect(harness.session.isStreaming).toBe(true);
+		return { harness, release, running };
+	}
+
+	it.each(["an extension command", "a session command"])(
+		"lifts the stop for %s typed while the stopped run unwinds",
+		async (kind) => {
+			const handler = vi.fn(async () => {});
+			const { harness, release, running } = await unwinding({
+				extensionFactories: [(pi) => pi.registerCommand("say", { handler })],
+			});
+			const text = kind === "an extension command" ? "/say" : "/autonomous on";
+
+			await harness.session.prompt(text, { liftUserStop: true });
+
+			expect(harness.session.isUserStopped).toBe(false);
+			release();
+			await running;
+			await harness.session.waitForHeadlessIdle();
+			expect([handler.mock.calls.length, harness.session.getAutonomousStatus().enabled]).toEqual(
+				kind === "an extension command" ? [1, false] : [0, true],
+			);
+			expect(harness.session.unfinishedActionCount).toBe(0);
+		},
+	);
+
+	it.each([true, false])(
+		"lifts the stop for a queued prompt typed while the stopped run unwinds only with the option (%s)",
+		async (liftUserStop) => {
+			const { harness, release, running } = await unwinding();
+			const streamingBehavior = "followUp" as const;
+
+			await harness.session.prompt("queued prompt", { liftUserStop, streamingBehavior }).catch(() => undefined);
+
+			expect(harness.session.isUserStopped).toBe(!liftUserStop);
+			release();
+			await running;
+			await harness.session.waitForHeadlessIdle();
+			expect(times(harness, "queued prompt")).toBe(liftUserStop ? 1 : 0);
+		},
+	);
+
+	it.each([true, false])(
+		"lifts the stop for handled input while the stopped run unwinds only with the option (%s)",
+		async (liftUserStop) => {
+			const { harness, release, running } = await unwinding({
+				extensionFactories: [
+					(pi) =>
+						void pi.on("input", async (event) => (event.text === "typed" ? { action: "handled" } : undefined)),
+				],
+			});
+
+			await harness.session.prompt("typed", { liftUserStop }).catch(() => undefined);
+
+			expect(harness.session.isUserStopped).toBe(!liftUserStop);
+			release();
+			await running;
+		},
+	);
+
+	it("keeps a second stop that arrives while the input handler runs", async () => {
+		let handling = () => {};
+		const held = new Promise<void>((resolve) => {
+			handling = resolve;
+		});
+		let answer = () => {};
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const { harness, release, running } = await unwinding({
+			extensionFactories: [
+				(pi) =>
+					void pi.on("input", async (event) => {
+						if (event.text !== "typed") return;
+						handling();
+						await answered;
+						return { action: "handled" };
+					}),
+			],
+		});
+		const sent = harness.session.prompt("typed", { liftUserStop: true });
+		await held;
+
+		stop(harness);
+		answer();
+
+		await expect(sent).rejects.toThrow("invalidated before admission");
+		expect(harness.session.isUserStopped).toBe(true);
+		release();
+		await running;
+	});
+
+	it("keeps the stop when a session command with an extension command's name is refused", async () => {
+		const handler = vi.fn(async () => {});
+		const { harness, release, running } = await unwinding({
+			extensionFactories: [(pi) => pi.registerCommand("compact", { handler })],
+		});
+		const pause = harness.session.acquireSessionInputPause();
+
+		await expect(harness.session.prompt("/compact", { liftUserStop: true })).rejects.toThrow("paused");
+
+		expect([harness.session.isUserStopped, handler.mock.calls.length]).toEqual([true, 0]);
+		expect(existsSync(record(harness))).toBe(true);
+		pause.release();
+		release();
+		await running;
+	});
+
+	it("still refuses a prompt that names no queue while the stopped run unwinds", async () => {
+		const { harness, release, running } = await unwinding();
+
+		await expect(harness.session.prompt("plain", { liftUserStop: true })).rejects.toThrow("already processing");
+
+		expect(harness.session.isUserStopped).toBe(true);
+		release();
+		await running;
+	});
+
+	// Commands are parsed before input handlers, so only other input can outlive the run in a handler.
+	it.each([undefined, "followUp"] as const)(
+		"runs one turn at a time for a prompt whose input handler outlives the stopped run (%s)",
+		async (streamingBehavior) => {
+			let handling = () => {};
+			const held = new Promise<void>((resolve) => {
+				handling = resolve;
+			});
+			let release = () => {};
+			const handled = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const run = await unwinding({
+				extensionFactories: [
+					(pi) =>
+						void pi.on("input", async (event) => {
+							if (event.text !== "typed") return;
+							handling();
+							await handled;
+						}),
+				],
+			});
+			const { harness } = run;
+			const sent = harness.session.prompt("typed", { liftUserStop: true, streamingBehavior });
+			await held;
+			run.release();
+			await run.running;
+
+			release();
+			await sent;
+			await harness.session.waitForHeadlessIdle();
+
+			expect([harness.session.isUserStopped, times(harness, "typed")]).toEqual([false, 1]);
+			const runs = harness.events.map((event) => event.type).filter((type) => /^agent_(start|end)$/.test(type));
+			expect(runs.filter((type, index) => type !== (index % 2 === 0 ? "agent_start" : "agent_end"))).toEqual([]);
+		},
+	);
+
+	const turns = async (count = 20): Promise<void> => {
+		for (let turn = 0; turn < count; turn++) await new Promise((resolve) => setImmediate(resolve));
+	};
+
+	it("waits for the second run when a lift and a second stop arrive while a headless wait settles", async () => {
+		// The second run stays in its preparation, which a stop does not end.
+		const gate = gatedHook();
+		const harness = await open({ extensionFactories: [gate.factory] });
+		stop(harness);
+		await harness.session.followUp("first held");
+		let settle = () => {};
+		const settling = new Promise<void>((resolve) => {
+			settle = resolve;
+		});
+		let entered = () => {};
+		const waitingForAgent = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		const agent = harness.session.agent;
+		const idle = agent.waitForIdle.bind(agent);
+		vi.spyOn(agent, "waitForIdle").mockImplementationOnce(async () => {
+			entered();
+			await settling;
+			await idle();
+		});
+		let done = false;
+		const waiting = harness.session.waitForHeadlessIdle().then(() => {
+			done = true;
+		});
+		await waitingForAgent;
+
+		harness.session.resumeQueuedWork();
+		await gate.reached;
+		stop(harness);
+		settle();
+		await turns();
+
+		expect(done).toBe(false);
+		gate.release();
+		await waiting;
+		expect(harness.session.queuedActionCount).toBe(1);
+	});
+
+	it("returns a headless wait that was parked before the stop", async () => {
+		const harness = await create();
+		harness.session.requestAbort();
+		await harness.session.followUp("queued");
+		let done = false;
+		const waiting = harness.session.waitForHeadlessIdle().then(() => {
+			done = true;
+		});
+		await turns();
+		expect(done).toBe(false);
+
+		stop(harness);
+		await turns();
+
+		expect(done).toBe(true);
+		await waiting;
+	});
+
+	it.each([false, true])(
+		"passes a held queue once and parks while something runs (branch summary: %s)",
+		async (summarizing) => {
+			const harness = await create();
+			stop(harness);
+			await harness.session.followUp("held");
+			const session = harness.session as unknown as {
+				_branchSummaryOperation: Promise<void> | undefined;
+				_hasSelectableSessionInput(): boolean;
+				_notifySessionInputCheckpointChange(): void;
+			};
+			if (summarizing) session._branchSummaryOperation = new Promise(() => {});
+			const passes = vi.spyOn(session, "_hasSelectableSessionInput");
+			let done = false;
+			const waiting = harness.session.waitForHeadlessIdle().then(() => {
+				done = true;
+			});
+			await turns();
+
+			expect([done, passes.mock.calls.length]).toEqual([!summarizing, 1]);
+			session._branchSummaryOperation = undefined;
+			session._notifySessionInputCheckpointChange();
+			await waiting;
+			expect(passes.mock.calls.length).toBe(summarizing ? 2 : 1);
+		},
+	);
+
+	it.each([
+		// A stale passing gate reports a failure; after a dispose only a gate that does fail asks for more work.
+		["stop", ""],
+		["dispose", "process.exit(1)"],
+	])("queues nothing when a %s arrives during the threshold gate after agent_end", async (how, script) => {
+		let parent: Harness | undefined;
+		parent = await open({
+			autonomous: { enabled: true, gates: { commands: [nodeGate(script)] } },
+			settings: { compaction: { enabled: false, reserveTokens: 8_000, keepRecentTokens: 1 } },
+			models: [{ id: "faux-1", contextWindow: 10_000 }],
+			extensionFactories: [
+				(pi) =>
+					void pi.on("agent_end", async () => {
+						await new Promise((resolve) => setImmediate(resolve));
+						parent!.settingsManager.setCompactionEnabled(true);
+					}),
+			],
+		});
+		const answer = fauxAssistantMessage("ok");
+		parent.setResponses([{ ...answer, usage: { ...answer.usage, input: 3_000, totalTokens: 3_000 } }]);
+		const session = parent.session as unknown as {
+			_queueAutonomousContinuationForThresholdCompaction(message: unknown): Promise<unknown>;
+		};
+		const queue = session._queueAutonomousContinuationForThresholdCompaction.bind(session);
+		let outcome: Promise<unknown> | undefined;
+		vi.spyOn(session, "_queueAutonomousContinuationForThresholdCompaction").mockImplementation((message) => {
+			const task = queue(message);
+			outcome = task.then(
+				(queued) => ({ queued }),
+				(error: Error) => ({ error: error.message }),
+			);
+			// The workspace snapshot of the gate still runs here.
+			if (how === "stop") stop(parent!);
+			else parent!.session.dispose();
+			return task;
+		});
+
+		await parent.session.prompt("Start work.", { suppressAutonomousContinuation: true }).catch(() => undefined);
+		await parent.session.waitForHeadlessIdle();
+
+		expect(await outcome).toEqual({ queued: undefined });
+		expect(parent.session.getAutonomousStatus().continuationsUsed).toBe(0);
+		expect(JSON.stringify(parent.events)).not.toContain("[autonomous-continuation");
+	});
+
+	it.each([
+		["steer", "extension"],
+		["steer", undefined],
+		["followUp", "extension"],
+		["followUp", undefined],
+	] as const)("lets only the user lift a stop with a connection's %s (source: %s)", async (method, source) => {
+		const harness = await create();
+		stop(harness);
+		const connection = new InProcessAgentConnection({
+			session: harness.session,
+			setRebindSession() {},
+			setBeforeSessionInvalidate() {},
+		} as unknown as AgentSessionRuntime);
+
+		await connection[method]("sent", undefined, source);
+		await turns();
+		await harness.session.waitForHeadlessIdle();
+
+		const waits = source === "extension";
+		expect([harness.session.isUserStopped, harness.session.queuedActionCount, times(harness, "sent")]).toEqual(
+			waits ? [true, 1, 0] : [false, 0, 1],
+		);
+	});
+
+	it.each(["daemon", "in-process"])(
+		"returns a command's ctx.waitForIdle() on a stopped session and keeps the input (%s)",
+		async (binding) => {
+			const harness = await create();
+			const session = harness.session;
+			const runtime = {
+				session,
+				setRuntimeEnvScope() {},
+				setSubagentRuntimeHost() {},
+				setRebindSession() {},
+				setBeforeSessionInvalidate() {},
+			} as unknown as AgentSessionRuntime;
+			if (binding === "daemon") {
+				await bindActiveSessionState(
+					{ activeSessionId: "target", runtime, clients: new Set() } as unknown as ActiveSessionState,
+					{ broadcast() {}, shutdown() {} } as unknown as ActiveSessionBindingCallbacks,
+				);
+			} else {
+				await new InProcessAgentConnection(runtime).bindHeadlessExtensions();
+			}
+			stop(harness);
+			await session.followUp("held");
+			let done = false;
+
+			const waiting = session.extensionRunner
+				.createCommandContext()
+				.waitForIdle()
+				.then(() => {
+					done = true;
+				});
+			await turns();
+
+			expect([done, session.queuedActionCount]).toEqual([true, 1]);
+			await waiting;
+		},
+	);
+
+	it("leaves the target of a link at the stop record alone when input is saved or dropped", async () => {
+		const harness = await create();
+		const artifactDir = harness.sessionManager.getSessionArtifactDir()!;
+		const target = join(harness.tempDir, "target");
+		writeFileSync(target, "untouched");
+		mkdirSync(artifactDir, { recursive: true });
+		symlinkSync(target, record(harness));
+
+		expect(saveUserStopInput(artifactDir, "input")).toBe(false);
+		dropUserStopInput(artifactDir);
+
+		expect([readFileSync(target, "utf8"), lstatSync(record(harness)).isSymbolicLink()]).toEqual(["untouched", true]);
+		rmSync(record(harness));
+		expect(saveUserStopInput(artifactDir, "input")).toBe(false);
+		dropUserStopInput(artifactDir);
+		expect(existsSync(record(harness))).toBe(false);
+	});
+
+	it("refuses to resume while input can stay in a record that was never restored", async () => {
+		const first = await create();
+		stop(first);
+		await first.session.followUp("carried item");
+		const artifactDir = first.sessionManager.getSessionArtifactDir()!;
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		// The update manifest carries the local queue while the record cannot be read.
+		chmodSync(record(first), 0o000);
+		const carried = first.session.getSessionActionRecoverySnapshot();
+		const second = await reopen(first);
+		await second.session.restoreSessionActions(carried);
+		chmodSync(artifactDir, 0o500);
+		try {
+			await expect(resume(second)).rejects.toThrow("Cannot resume");
+
+			expect([second.session.isUserStopped, times(second, "carried item")]).toEqual([true, 0]);
+		} finally {
+			chmodSync(artifactDir, 0o700);
+			chmodSync(record(first), 0o600);
+		}
+		expect(warn).toHaveBeenCalled();
+	});
+
+	it.each(["removed", "emptied", "kept as a folder", "kept as a link"])(
+		"resumes when a record that was never restored can be %s",
+		async (outcome) => {
+			const first = await create();
+			stop(first);
+			const artifactDir = first.sessionManager.getSessionArtifactDir()!;
+			const path = record(first);
+			const linked = join(first.tempDir, "target");
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			if (outcome === "kept as a folder" || outcome === "kept as a link") {
+				rmSync(path);
+				writeFileSync(linked, "stopped\n");
+				if (outcome === "kept as a link") symlinkSync(linked, path);
+				else mkdirSync(path);
+			} else chmodSync(path, outcome === "emptied" ? 0o200 : 0o000);
+			const second = await reopen(first);
+			if (outcome !== "removed") chmodSync(artifactDir, 0o500);
+			try {
+				await resume(second);
+
+				expect(second.session.isUserStopped).toBe(false);
+			} finally {
+				chmodSync(artifactDir, 0o700);
+				if (outcome === "emptied") chmodSync(path, 0o600);
+			}
+		},
+	);
 
 	// The two kinds are restored into different arrays.
 	it.each(["note", IPYTHON_STATE_RESTORED_CUSTOM_TYPE])(

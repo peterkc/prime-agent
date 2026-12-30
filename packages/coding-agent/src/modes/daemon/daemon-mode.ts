@@ -5281,7 +5281,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
-						liftUserStop: true,
+						liftUserStop: (command.source ?? "interactive") === "interactive",
 					});
 				}
 				this.recordWorkerRecoveryState(state, "steer_queued", true);
@@ -5307,7 +5307,7 @@ export class AgentDaemon {
 						queueKey: command.queueKey,
 						agentMessageId: command.agentMessageId,
 						resumeIfIdle: true,
-						liftUserStop: true,
+						liftUserStop: (command.source ?? "interactive") === "interactive",
 					});
 					admitted = queued;
 				}
@@ -5566,7 +5566,8 @@ export class AgentDaemon {
 
 			case "wait_for_idle": {
 				const state = this.getSessionState(command.activeSessionId);
-				await state.runtime.session.waitForIdle();
+				// Its clients (RPC at the end of its input, ACP, an extension command) cannot lift a stop from the wait.
+				await state.runtime.session.waitForIdle({ headless: true });
 				return success(command.id, "wait_for_idle");
 			}
 
@@ -5772,7 +5773,7 @@ export class AgentDaemon {
 			case "abort_and_clear_queue": {
 				const state = this.getSessionState(command.activeSessionId);
 				const queue = state.runtime.session.clearQueue();
-				state.runtime.session.requestAbort({ userStop: true });
+				state.runtime.session.requestAbort({ userStop: true, keepUndeliveredInput: false });
 				return success(command.id, "abort_and_clear_queue", queue);
 			}
 
@@ -8249,15 +8250,6 @@ export class AgentDaemon {
 				closeError = error;
 				closeFailed = true;
 			}
-			// The close that was joined decided on its input before this kill or completion arrived.
-			// No await before this: the file is released, so a reopened session can save new input to it.
-			for (const target of existingClose.messageDropReason === "closed"
-				? [state, ...existingClose.descendants]
-				: []) {
-				// A target that is still here keeps its input: that close failed and it stayed open.
-				if (this.sessions.get(target.activeSessionId) === target) continue;
-				if (target.runtime.session.isUserStopped) target.runtime.session.discardUserStopInput();
-			}
 			const reasonUpgrade = (existingClose.reasonUpgrade ?? Promise.resolve()).then(async () => {
 				if (!this.isStrongerCloseReason(requestedReason, existingClose.reason)) return;
 				try {
@@ -8402,6 +8394,7 @@ export class AgentDaemon {
 		state.unsubscribe?.();
 		// "closed" is a kill or a completion of this session or its parent, also from `prime-agent shutdown`,
 		// which archives its sessions. It is not a restart, an update or a worker's own exit.
+		// A kill that joins one of those closes keeps the input, and the session stays stopped.
 		// Here, because a step above can fail and leave the session open.
 		const { session } = state.runtime;
 		if (messageDropReason === "closed" && session.isUserStopped) session.discardUserStopInput();

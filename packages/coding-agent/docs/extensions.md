@@ -1193,7 +1193,7 @@ Children recovered without a live spawn binding are omitted, as are cancelled an
 
 ### ctx.compact()
 
-Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions.
+Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions. While the user has stopped the session, compaction is refused and reported to `onError`.
 
 ```typescript
 ctx.compact({
@@ -1243,7 +1243,7 @@ Command handlers receive `ExtensionCommandContext`, which extends `ExtensionCont
 
 ### ctx.waitForIdle()
 
-Wait for the agent to finish streaming:
+Wait for the agent to finish streaming. During a user stop it returns when the running work has ended, and waiting input stays for the resume:
 
 ```typescript
 pi.registerCommand("my-cmd", {
@@ -1554,6 +1554,8 @@ pi.sendMessage({
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
 - `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`).
+
+While the user has stopped the session, a message from `pi.sendMessage()` with `triggerTurn` or from `pi.sendUserMessage()` starts no turn. It waits until the user resumes.
 
 ### pi.sendUserMessage(content, options?)
 

@@ -12,11 +12,13 @@ import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
 	lineHandler: undefined as ((line: string) => void) | undefined,
+	attached: undefined as (() => void) | undefined,
 }));
 
 vi.mock("../src/core/output-guard.js", () => ({
@@ -31,6 +33,7 @@ vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
 vi.mock("../src/modes/rpc/jsonl.js", () => ({
 	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
 		rpcIo.lineHandler = onLine;
+		rpcIo.attached?.();
 		return () => {};
 	}),
 	serializeJsonLine: (value: unknown) => `${JSON.stringify(value)}\n`,
@@ -335,5 +338,104 @@ describe("RPC prompt response semantics", () => {
 		} finally {
 			await cleanup();
 		}
+	});
+});
+
+describe("RPC at the end of its input", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	const open = async (options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> => {
+		const harness = await createHarness({ persistSession: true, ...options });
+		harnesses.push(harness);
+		return harness;
+	};
+
+	/** Starts RPC mode on the session and returns a way to end its input. */
+	async function startRpc(session: AgentSession) {
+		vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+		let shutDown = false;
+		let disposed = () => {};
+		const shutdown = new Promise<void>((resolve) => {
+			disposed = resolve;
+		});
+		const attached = new Promise<void>((resolve) => {
+			rpcIo.attached = resolve;
+		});
+		const runtimeHost = {
+			session,
+			dispose: async () => {
+				shutDown = true;
+				disposed();
+			},
+			setRebindSession() {},
+			setBeforeSessionInvalidate() {},
+		} as unknown as AgentSessionRuntime;
+		const earlier = process.stdin.listeners("end");
+		void runRpcMode(runtimeHost);
+		await attached;
+		const [end] = process.stdin.listeners("end").filter((listener) => !earlier.includes(listener));
+		return {
+			async endInput() {
+				end?.();
+				for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve));
+			},
+			isShutDown: () => shutDown,
+			shutdown,
+		};
+	}
+
+	it("shuts down on a reopened stopped session and leaves its input waiting", async () => {
+		const first = await open();
+		first.setResponses([createAssistantMessage("history") as never]);
+		await first.session.prompt("history");
+		first.session.requestAbort({ userStop: true });
+		await first.session.followUp("waiting");
+		const second = await open({ existingSessionFile: first.session.sessionFile! });
+		const rpc = await startRpc(second.session);
+
+		await rpc.endInput();
+
+		expect([rpc.isShutDown(), second.session.isUserStopped, second.session.queuedActionCount]).toEqual([
+			true,
+			true,
+			1,
+		]);
+	});
+
+	it("finishes the queue before it shuts down a session that is not stopped", async () => {
+		const harness = await open();
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let asked = () => {};
+		const request = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		harness.setResponses([
+			async () => {
+				asked();
+				await reply;
+				return createAssistantMessage("first") as never;
+			},
+			createAssistantMessage("second") as never,
+		]);
+		const running = harness.session.prompt("running");
+		await request;
+		await harness.session.followUp("queued");
+		const rpc = await startRpc(harness.session);
+
+		await rpc.endInput();
+		expect(rpc.isShutDown()).toBe(false);
+		release();
+		await running;
+
+		await rpc.shutdown;
+		expect(harness.session.unfinishedActionCount).toBe(0);
 	});
 });
