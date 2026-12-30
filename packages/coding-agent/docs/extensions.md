@@ -1559,7 +1559,7 @@ While the user has stopped the session, a message from `pi.sendMessage()` with `
 
 ### pi.sendUserMessage(content, options?)
 
-Send a user message to the agent. Unlike `sendMessage()` which sends custom messages, this sends an actual user message that appears as if typed by the user. Always triggers a turn.
+Send a user message to the agent. Unlike `sendMessage()` which sends custom messages, this sends an actual user message that appears as if typed by the user. It always triggers a turn, unless the user has stopped the session: then it waits until the user resumes.
 
 ```typescript
 // Simple text message
@@ -1581,7 +1581,7 @@ pi.sendUserMessage("And then summarize", { deliverAs: "followUp" });
   - `"steer"` - Queues the message for delivery after the current assistant turn finishes executing its tool calls
   - `"followUp"` - Waits for agent to finish all tools
 
-When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, throws an error.
+When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, throws an error. While the user has stopped the session, neither applies: the message waits until the user resumes, also without `deliverAs`.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 

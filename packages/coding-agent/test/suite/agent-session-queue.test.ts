@@ -4582,6 +4582,8 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		async (kind) => {
 			const late = kind === "input whose handler waits when the pause starts";
 			const handler = vi.fn(async () => {});
+			const handledInput = vi.fn();
+			const admissionCommitted = vi.fn();
 			let handling = () => {};
 			const held = new Promise<void>((resolve) => {
 				handling = resolve;
@@ -4596,6 +4598,7 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 						pi.registerCommand("say", { handler });
 						pi.on("input", async (event) => {
 							if (event.text !== "typed") return;
+							handledInput();
 							handling();
 							if (late) await answered;
 							return { action: "handled" };
@@ -4605,7 +4608,8 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			});
 			const text = kind === "an extension command" ? "/say" : "typed";
 			let pause = late ? undefined : harness.session.acquireSessionInputPause();
-			const refused = expect(harness.session.prompt(text, { liftUserStop: true })).rejects.toThrow("paused");
+			const options = { liftUserStop: true, admissionCommitted };
+			const refused = expect(harness.session.prompt(text, options)).rejects.toThrow("paused");
 			if (late) {
 				await held;
 				pause = harness.session.acquireSessionInputPause();
@@ -4616,11 +4620,52 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 
 			expect([harness.session.isUserStopped, handler.mock.calls.length]).toEqual([true, 0]);
 			expect(existsSync(record(harness))).toBe(true);
+			// A pause that is already on refuses the prompt before any of it starts.
+			if (!late) {
+				expect([admissionCommitted.mock.calls.length, handledInput.mock.calls.length]).toEqual([0, 0]);
+			}
 			pause?.release();
 			release();
 			await running;
 		},
 	);
+
+	it.each([
+		["handled input", { action: "handled" as const }],
+		["input that would be queued", undefined],
+	])("refuses %s when an abort arrives while its handler waits, and keeps the stop", async (_kind, result) => {
+		let handling = () => {};
+		const held = new Promise<void>((resolve) => {
+			handling = resolve;
+		});
+		let answer = () => {};
+		const answered = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const { harness, release, running } = await unwinding({
+			extensionFactories: [
+				(pi) =>
+					void pi.on("input", async (event) => {
+						if (event.text !== "typed") return;
+						handling();
+						await answered;
+						return result;
+					}),
+			],
+		});
+		const sent = harness.session.prompt("typed", { liftUserStop: true, streamingBehavior: "followUp" });
+		const refused = expect(sent).rejects.toThrow("invalidated before admission");
+		await held;
+
+		harness.session.requestAbort({ userStop: false });
+		answer();
+
+		await refused;
+		expect(harness.session.isUserStopped).toBe(true);
+		expect(existsSync(record(harness))).toBe(true);
+		release();
+		await running;
+	});
 
 	it("still runs an extension command under a pause during a run that is not stopped", async () => {
 		const handler = vi.fn(async () => {});

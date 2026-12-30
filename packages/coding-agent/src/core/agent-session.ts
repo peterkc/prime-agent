@@ -7411,6 +7411,8 @@ export class AgentSession {
 				) {
 					throw new Error("Session input was invalidated before admission");
 				}
+				// A refused lift stops here, before any part of the prompt runs.
+				if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
 				options?.admissionCommitted?.();
 				if (this._bootstrapGoalNoticePending) {
 					this._appendDurableSessionCommandMessage(
@@ -7435,7 +7437,6 @@ export class AgentSession {
 					!(parseSessionCommands && parseSessionSlashCommand(text)) &&
 					this._extensionRunner.getCommand(commandName)
 				) {
-					if (liftsStop) this._assertSessionActionAdmissionAvailable(liftsStop);
 					this._commitSessionInputAdmission(liftsStop, userStopEpoch, true);
 				}
 				const normalizationResult = this._normalizeSubmission(text, options?.images, {
@@ -7457,8 +7458,7 @@ export class AgentSession {
 				const held = isHeld();
 				if (
 					!held &&
-					(userStopEpoch !== this._userStopEpoch ||
-						(resumeSuspendedInput && abortEpoch !== this._sessionInputAbortEpoch))
+					(userStopEpoch !== this._userStopEpoch || (liftsStop && abortEpoch !== this._sessionInputAbortEpoch))
 				) {
 					throw new Error("Session input was invalidated before admission");
 				}
