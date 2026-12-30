@@ -23,7 +23,14 @@ import { basename, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
-import { type Api, type Context, fauxAssistantMessage, fauxToolCall, type Model } from "@earendil-works/pi-ai";
+import {
+	type Api,
+	type Context,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type Model,
+	registerFauxProvider,
+} from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAIResponses } from "../../ai/src/providers/openai-responses.js";
@@ -44,6 +51,8 @@ import { AgentSession } from "../src/core/agent-session.js";
 import {
 	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
+	createAgentSessionFromServices,
+	createAgentSessionServices,
 	rlmSubagentRuntimeSpec,
 } from "../src/core/agent-session-runtime.js";
 import { installAgentTraceUpload } from "../src/core/agent-traces.js";
@@ -60,6 +69,7 @@ import {
 	createRlmChildTerminalNoticeMessage,
 	IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
 } from "../src/core/messages.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { PRIME_AGENT_TRACES_PROVIDER_ID } from "../src/core/prime-inference-auth.js";
 import type { CreateRlmSubagentRuntimeOptions, SubagentRuntimeHost } from "../src/core/rlm-runtime.js";
 import { MissingSessionCwdError } from "../src/core/session-cwd.js";
@@ -11476,6 +11486,95 @@ describe("mesh worker persistence", () => {
 			} finally {
 				await next.close();
 				await f.close();
+			}
+		});
+
+		it("peterkc/prime-agent#916 runs a due job after a failed replacement once a later one succeeds", async () => {
+			const faux = registerFauxProvider();
+			faux.setResponses([fauxAssistantMessage("saved history"), fauxAssistantMessage("ok")]);
+			let failure: (() => Promise<never>) | undefined;
+			const h = harness(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+				if (failure) await failure();
+				const authStorage = AuthStorage.inMemory();
+				authStorage.setRuntimeApiKey(faux.getModel().provider, "faux-key");
+				const services = await createAgentSessionServices({
+					cwd,
+					agentDir,
+					authStorage,
+					modelRegistry: ModelRegistry.inMemory(authStorage),
+					telemetryDisabled: true,
+					settingsManager: SettingsManager.inMemory({ enableBuiltinExtensions: false }),
+					resourceLoaderOptions: { noSkills: true, noPromptTemplates: true, noThemes: true, noExtensions: true },
+				});
+				const created = await createAgentSessionFromServices({
+					services,
+					sessionManager,
+					sessionStartEvent,
+					model: faux.getModel(),
+					prewarmIpythonKernel: false,
+				});
+				return { ...created, services, diagnostics: services.diagnostics };
+			});
+			h.internals.agentMessageTransport = "native";
+			const daemon = h.internals as unknown as JobsDaemon & {
+				createRuntime(command: { type: "create"; sessionPath?: string }): Promise<ActiveSessionState>;
+			};
+			let state: ActiveSessionState | undefined;
+			try {
+				state = await daemon.createRuntime({ type: "create" });
+				await state.runtime.session.prompt("keep this session");
+				const { session, cwd } = state.runtime;
+				const { activeSessionId } = state;
+				const sessionFile = session.sessionFile!;
+				daemon.cronScheduler.start();
+				await daemon.cronScheduler.runDue();
+				failure = async () => {
+					// The old session is closed here, so the job falls due during the replacement.
+					await daemon.cronStore.create({
+						activeSessionId,
+						sessionId: session.sessionId,
+						sessionFile,
+						cwd,
+						prompt: "one time work",
+						scheduleText: "in 1m",
+						now: new Date(Date.now() - 120_000),
+					});
+					throw new Error("build failed");
+				};
+				await expect(state.runtime.newSession()).rejects.toThrow("build failed");
+				failure = undefined;
+				const job = () => daemon.cronStore.list().find(({ prompt }) => prompt === "one time work");
+				const expectHeld = async () => {
+					expect(await daemon.cronScheduler.runDue()).toBe(0);
+					expect(job()).toMatchObject({ status: "active", runCount: 0, sessionId: session.sessionId });
+					expect((daemon.cronScheduler as unknown as { timer?: unknown }).timer).toBeUndefined();
+				};
+				await expectHeld();
+				// The closed session stays in its window, so opening its file again changes nothing.
+				expect(await daemon.createRuntime({ type: "create", sessionPath: sessionFile })).toBe(state);
+				await expectHeld();
+				expect(daemon.sampleRestartReadiness(Date.now()).flatMap(({ dueJobs }) => dueJobs)).toHaveLength(1);
+
+				const saved = createDeferred<void>();
+				const save = daemon.cronStore.recordDispatchResult.bind(daemon.cronStore);
+				vi.spyOn(daemon.cronStore, "recordDispatchResult").mockImplementation(async (...args) => {
+					const result = await save(...args);
+					saved.resolve();
+					return result;
+				});
+				await state.runtime.newSession();
+				await saved.promise;
+				const next = state.runtime.session;
+				await next.waitForIdle();
+				expect(next).not.toBe(session);
+				expect(job()).toMatchObject({ status: "completed", runCount: 1, sessionId: next.sessionId });
+				const prompts = next.messages.filter((message) => message.role === "user").map(getMessageText);
+				expect(prompts.filter((text) => text.includes("one time work"))).toHaveLength(1);
+			} finally {
+				daemon.cronScheduler.stop();
+				await waitForCronJobsStateLocks();
+				await state?.runtime.dispose({ kernelSnapshot: false });
+				faux.unregister();
 			}
 		});
 
