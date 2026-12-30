@@ -141,6 +141,7 @@ describe("session catalog cache and standalone export", () => {
 		it.each([
 			["another session", initial()],
 			["a session with a damaged header", `{"type":"sess\n${initial()}`],
+			["a session that mentions the page title", line({ ...header, cwd: "/<title>Session Export</title>" })],
 			["another HTML page", "<!DOCTYPE html>\n<title>Notes</title>"],
 		])("refuses to replace %s, also through a link", async (_target, content) => {
 			const target = join(dir, "target");
@@ -166,9 +167,11 @@ describe("session catalog cache and standalone export", () => {
 			writeFileSync(output, "kept");
 			chmodSync(output, 0o200);
 
-			await expect(exportTo(input, output)).rejects.toThrow(output);
-
-			chmodSync(output, 0o600);
+			try {
+				await expect(exportTo(input, output)).rejects.toThrow(output);
+			} finally {
+				chmodSync(output, 0o600);
+			}
 			expect(readFileSync(output, "utf8")).toBe("kept");
 		});
 

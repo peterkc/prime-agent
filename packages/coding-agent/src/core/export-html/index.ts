@@ -1,5 +1,15 @@
 import type { AgentState } from "@earendil-works/pi-agent-core";
-import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "fs";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	ftruncateSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "fs";
 import { basename, join } from "path";
 import { APP_NAME, getExportTemplateDir } from "../../config.js";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/interactive/theme/theme.js";
@@ -175,28 +185,21 @@ function isExportPage(start: string): boolean {
 /**
  * Writes the page, but never over another file, because the path can name a saved session.
  * An empty file or a page from an earlier export is replaced, so a repeated export refreshes it.
- * A path that is not a regular file is written directly: /dev/null works, and a folder gives its own error.
+ * One handle serves the check and the write. A path that is not a regular file, such as /dev/null, is not checked.
  */
 function writeExportPage(outputPath: string, html: string): void {
+	const file = openSync(outputPath, constants.O_RDWR | constants.O_CREAT);
 	try {
-		writeFileSync(outputPath, html, { encoding: "utf8", flag: "wx" });
-		return;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-	}
-	if (!statSync(outputPath).isFile()) {
-		writeFileSync(outputPath, html, "utf8");
-		return;
-	}
-	// One handle for the check and the write, so that no other file can take the path in between.
-	const file = openSync(outputPath, "r+");
-	try {
-		const start = Buffer.alloc(512);
-		const length = readSync(file, start, 0, start.length, 0);
-		if (length > 0 && !isExportPage(start.toString("utf8", 0, length))) {
-			throw new Error(`File already exists and is not an exported page: ${outputPath}. Choose another file name.`);
+		if (fstatSync(file).isFile()) {
+			const start = Buffer.alloc(512);
+			const length = readSync(file, start, 0, start.length, 0);
+			if (length > 0 && !isExportPage(start.toString("utf8", 0, length))) {
+				throw new Error(
+					`File already exists and is not an exported page: ${outputPath}. Choose another file name.`,
+				);
+			}
+			ftruncateSync(file);
 		}
-		ftruncateSync(file);
 		writeFileSync(file, html, "utf8");
 	} finally {
 		closeSync(file);
