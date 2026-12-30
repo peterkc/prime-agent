@@ -8292,6 +8292,8 @@ export class InteractiveMode {
 		try {
 			// Stop the TUI (restore terminal to normal mode)
 			await this.ui.releaseNative();
+			// A late terminal reply or key release must not reach the shell as typed input
+			await this.ui.terminal.drainInput();
 			this.ui.stop();
 			// Listen only now: a SIGCONT that arrives earlier finds Prime still running
 			process.once("SIGCONT", onSigcont);
@@ -8738,6 +8740,8 @@ export class InteractiveMode {
 
 			// Stop TUI to release terminal
 			await this.ui.releaseNative();
+			// A late terminal reply or key release must not reach the editor as typed input
+			await this.ui.terminal.drainInput();
 			this.ui.stop();
 
 			// Split by space to support editor arguments (e.g., "code --wait")

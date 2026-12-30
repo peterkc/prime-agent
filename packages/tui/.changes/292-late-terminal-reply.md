@@ -1,0 +1,1 @@
+- Fixed `drainInput()` returning before a late reply to the keyboard protocol query, for up to 500 ms after the query.

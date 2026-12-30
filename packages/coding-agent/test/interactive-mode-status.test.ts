@@ -2996,7 +2996,7 @@ describe("external editor", () => {
 		stop: vi.fn(),
 		start: vi.fn(),
 		requestRender: vi.fn(),
-		terminal: { rows: 24 },
+		terminal: { rows: 24, drainInput: vi.fn(async () => undefined) },
 	});
 
 	test.each(["prompt", "extension dialog"])("edits the %s in a folder of its own and removes it", async (place) => {

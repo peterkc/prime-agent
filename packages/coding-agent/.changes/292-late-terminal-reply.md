@@ -1,0 +1,1 @@
+- Fixed late terminal replies and key releases appearing as typed input in the shell after Ctrl+Z or in the external editor.
