@@ -584,4 +584,18 @@ describe("ProcessTerminal keyboard protocol ownership", () => {
 			assert.equal(writes.filter((write) => write === "\x1b[>7u").length, replyAt === 0 ? 1 : 0);
 		});
 	}
+
+	it("#292 still reads keys after two overlapping drains", async (t) => {
+		let now = 0;
+		t.mock.method(Date, "now", () => now);
+		const { terminal, inputs } = nativeTerminal(t, "0");
+		const drains = [terminal.drainInput(50), terminal.drainInput(100)];
+		for (now = 50; now <= 100; now += 50) {
+			t.mock.timers.tick(50);
+			await setImmediate();
+		}
+		await Promise.all(drains);
+		process.stdin.emit("data", "x");
+		assert.deepEqual(inputs, ["x"]);
+	});
 });

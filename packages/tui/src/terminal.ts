@@ -444,7 +444,8 @@ export class ProcessTerminal implements Terminal {
 			}
 		} finally {
 			process.stdin.removeListener("data", onData);
-			this.inputHandler = previousHandler;
+			// An overlapping drain saved no handler, so it must not remove the one restored before it.
+			this.inputHandler ??= previousHandler;
 		}
 	}
 

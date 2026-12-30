@@ -1,1 +1,1 @@
-- Fixed `drainInput()` returning before a late reply to the keyboard protocol query, for up to 500 ms after the query.
+- Fixed `drainInput()` returning before a late reply to the keyboard protocol query, for up to 500 ms after the query ([#292](https://github.com/peterkc/prime-agent/issues/292)).

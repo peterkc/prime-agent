@@ -185,8 +185,12 @@ describe("InteractiveMode.handleCtrlZ", () => {
 });
 
 describe("late terminal reply (#292)", () => {
+	let terminal: ProcessTerminal | undefined;
 	beforeAll(() => initTheme("dark"));
 	afterEach(() => {
+		// Also after a failed assertion, and while its output is still mocked.
+		terminal?.stop();
+		terminal = undefined;
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		vi.useRealTimers();
@@ -203,15 +207,16 @@ describe("late terminal reply (#292)", () => {
 			for (const method of ["resume", "pause", "setEncoding"] as const) {
 				vi.spyOn(process.stdin, method).mockImplementation(() => process.stdin);
 			}
-			const terminal = new ProcessTerminal();
+			const started = new ProcessTerminal();
+			terminal = started;
 			const typed: string[] = [];
-			terminal.start(
+			started.start(
 				(data) => typed.push(data),
 				() => {},
 			);
-			const stop = vi.fn(() => terminal.stop());
+			const stop = vi.fn(() => started.stop());
 			const ui = {
-				terminal,
+				terminal: started,
 				stop,
 				start: vi.fn(),
 				requestRender: vi.fn(),
