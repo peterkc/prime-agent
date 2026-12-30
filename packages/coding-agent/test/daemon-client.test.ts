@@ -1227,7 +1227,7 @@ describe("DaemonClient", () => {
 	});
 });
 
-async function captureRejection(promise: Promise<void>): Promise<Error> {
+async function captureRejection(promise: Promise<unknown>): Promise<Error> {
 	try {
 		await promise;
 	} catch (error) {
@@ -1254,6 +1254,41 @@ describe("DaemonWorkerClient", () => {
 		netMock.sockets[1]!.emit("error", new Error("retry reached socket"));
 		await expect(secondAttempt).resolves.toMatchObject({ message: "retry reached socket" });
 	});
+
+	it.each(["time limit", "close", "failed write"] as const)(
+		"peterkc/prime-agent#911 rejects a request whose write is still blocked (%s)",
+		async (end) => {
+			netMock.sockets.length = 0;
+			const client = new DaemonWorkerClient("/tmp/prime-agent-worker-blocked.sock");
+			const connected = client.connect();
+			const socket = netMock.sockets[0]!;
+			socket.emit("connect");
+			await connected;
+			// The mock socket never calls a write callback, like a socket whose peer stopped reading.
+			if (end === "failed write") {
+				socket.write = ((_chunk: Buffer, done: (error: Error) => void) => {
+					done(new Error("write EPIPE"));
+					return false;
+				}) as never;
+			}
+			vi.useFakeTimers();
+			try {
+				const request = captureRejection(client.requestWorker({ type: "worker_archive_and_shutdown" }, 5000));
+				if (end === "time limit") await vi.advanceTimersByTimeAsync(5000);
+				if (end === "close") client.close();
+				const expected = {
+					"time limit": "Timed out waiting for daemon worker response",
+					close: "Daemon worker client closed",
+					"failed write": "write EPIPE",
+				}[end];
+				await expect(request).resolves.toMatchObject({ message: expect.stringContaining(expected) });
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+				client.close();
+			}
+		},
+	);
 });
 
 describe("daemon heartbeat catalog", () => {

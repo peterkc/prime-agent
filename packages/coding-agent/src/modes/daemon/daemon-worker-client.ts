@@ -199,7 +199,8 @@ export class DaemonWorkerClient {
 			throw new Error("Daemon worker client is not connected");
 		}
 		const id = `worker_${++this.requestId}`;
-		const fullCommand = { ...command, id } as DaemonWorkerWireCommand;
+		// Encoded first, so that a command that cannot be encoded leaves no pending request.
+		const payload = Buffer.from(serializeJsonLine({ ...command, id } as DaemonWorkerWireCommand));
 		const response = new Promise<DaemonResponse>((resolve, reject) => {
 			const timeout = options.noResponseTimeout
 				? undefined
@@ -225,19 +226,17 @@ export class DaemonWorkerClient {
 				onProgress: options.onProgress,
 			});
 		});
-		try {
-			await this.channel.send(
-				{ kind: "command", requestId: id, commandType: command.type },
-				Buffer.from(serializeJsonLine(fullCommand)),
-			);
-		} catch (error) {
-			const pending = this.pending.get(id);
-			if (pending) {
-				clearTimeout(pending.timeout);
-				this.pending.delete(id);
-				pending.reject(error instanceof Error ? error : new Error(String(error)));
-			}
-		}
+		// Not awaited: a write to a hung peer may never finish, and `response` must be handled when it rejects.
+		this.channel
+			.send({ kind: "command", requestId: id, commandType: command.type }, payload)
+			.catch((error: unknown) => {
+				const pending = this.pending.get(id);
+				if (pending) {
+					clearTimeout(pending.timeout);
+					this.pending.delete(id);
+					pending.reject(error instanceof Error ? error : new Error(String(error)));
+				}
+			});
 		return response;
 	}
 
