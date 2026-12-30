@@ -381,6 +381,7 @@ import {
 } from "./session-action-store.js";
 import {
 	clearUserStop,
+	dropUserStopInput,
 	persistUserStop,
 	readUserStop,
 	readUserStopInput,
@@ -1890,6 +1891,8 @@ export class AgentSession {
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	private _nextTurnRecovery?: { fingerprint: string; context: NextTurnContext };
 	private _recoveredNextTurnMessages: CustomMessage[] = [];
+	/** Notes a preparation took from the two arrays above and has not attached to its turn yet. */
+	private _preparingNextTurn: NextTurnContext | undefined;
 	/** False while the session opens, and while a stop record that could not be read must stay as it is. */
 	private _stopInputWritable = false;
 	private _savedStopInput: string | undefined = "";
@@ -8774,6 +8777,7 @@ export class AgentSession {
 			: preparation;
 		// The digest is never parked as pending context; lazy injection re-arms instead.
 		const restoreNextTurnContext = () => {
+			this._preparingNextTurn = undefined;
 			this._parkNextTurnContext(nextTurnMessages);
 			nextTurnMessages = { ordinary: [], recovered: [] };
 		};
@@ -8799,7 +8803,7 @@ export class AgentSession {
 				},
 				prepare: async () => {
 					if (executionPolicy.nextTurnContextTiming === "preparation") {
-						nextTurnMessages = this._takePendingNextTurnMessages();
+						nextTurnMessages = this._preparingNextTurn = this._takePendingNextTurnMessages();
 					}
 					// A turn that skips the hooks reuses the last prepared prompt, so one must exist for this model.
 					runBeforeAgentStart ||= !modelsAreEqual(this.model, this._lastPreparedSystemPromptModel);
@@ -8883,6 +8887,7 @@ export class AgentSession {
 					];
 					const firstPrimaryIndex = turns[0].payload.records.indexOf(primaryDeliveryRecord(turns[0]));
 					turns[0].payload.records.splice(firstPrimaryIndex, 0, ...contextRecords);
+					this._preparingNextTurn = undefined;
 					const preparedMessages: AgentMessage[] = turns.flatMap((action) =>
 						action.payload.records.map((record) => record.message),
 					);
@@ -8929,6 +8934,7 @@ export class AgentSession {
 			this._forgetConsumedPostCompactionContinuations(turns.map((action) => primaryDeliveryRecord(action).message));
 		} catch (error) {
 			const delivered = new Set(this.agent.state.messages);
+			this._preparingNextTurn = undefined;
 			this._parkNextTurnContext({
 				ordinary: nextTurnMessages.ordinary.filter((message) => !delivered.has(message)),
 				recovered: nextTurnMessages.recovered.filter((message) => !delivered.has(message)),
@@ -9475,7 +9481,20 @@ export class AgentSession {
 			this._refineInFlight !== undefined ||
 			this._branchSummaryOperation !== undefined ||
 			this._postCompactionContinuationSettlement !== undefined ||
-			(countQueued && this.unfinishedActionCount > 0)
+			// An active action, such as one whose preparation hook has not returned, always counts.
+			(countQueued ? this._actionStore.unfinishedActions() : this._actionStore.activeActions()).length > 0
+		);
+	}
+
+	/**
+	 * What this session still does itself that a waiting caller must wait for. Its own wait and its parent's check
+	 * both ask here. `held` leaves out input and notices that wait for a stop to lift, which a caller cannot do.
+	 */
+	private _hasOwnRlmWork(held: boolean, countBackgroundBash: boolean): boolean {
+		return (
+			(countBackgroundBash && this._hasLiveBackgroundBashHandles()) ||
+			this._hasActivityBesidesBackgroundBash(!held) ||
+			(!held && this._hasDeferredRlmTerminalNotices())
 		);
 	}
 
@@ -9942,9 +9961,11 @@ export class AgentSession {
 					// A headless caller cannot lift a stop, so it waits for the run and not for the held queue.
 					const running = this.isCompacting || this.isRetrying || this.isBashRunning;
 					if (headless && this._sessionInputSuspendedForUserStop && !running) {
-						await Promise.all([this.agent.waitForIdle(), this._pendingStopNote]);
+						await Promise.all([this._sessionInputPump, this.agent.waitForIdle(), this._pendingStopNote]);
 						await this._agentEventQueue;
-						return;
+						// The user can lift the stop during these waits.
+						if (this._sessionInputSuspendedForUserStop) return;
+						continue;
 					}
 					let wake = () => {};
 					const changed = new Promise<void>((resolve) => {
@@ -10000,20 +10021,21 @@ export class AgentSession {
 
 	getNextTurnRecoverySnapshot(): NextTurnContext {
 		const messages = [
+			...(this._preparingNextTurn?.ordinary ?? []),
+			...(this._preparingNextTurn?.recovered ?? []),
 			...this._pendingNextTurnMessages,
 			...(this._nextTurnRecovery?.context.ordinary ?? []),
 			...this._recoveredNextTurnMessages,
 			...(this._nextTurnRecovery?.context.recovered ?? []),
 		].map(cloneCustomMessage);
+		const attached: CustomMessage[] = [];
 		for (const action of this._actionStore.unfinishedActions()) {
-			if (
-				action.payload.kind !== "turn" ||
-				!action.payload.acceptedAgentMessage ||
-				!primaryDeliveryRecord(action).started
-			) {
-				continue;
-			}
-			messages.push(
+			if (action.payload.kind !== "turn") continue;
+			// A stop record leaves out a broker's message, which comes again without the notes attached to it.
+			const broker =
+				this._sessionInputSuspendedForUserStop && this._brokerOwnedMessageIds.has(action.agentMessageId ?? "");
+			if (!broker && !(action.payload.acceptedAgentMessage && primaryDeliveryRecord(action).started)) continue;
+			(broker ? attached : messages).push(
 				...action.payload.records
 					.filter(
 						(record): record is DeliveryRecord & { message: CustomMessage } =>
@@ -10024,7 +10046,7 @@ export class AgentSession {
 					.map((record) => cloneCustomMessage(record.message)),
 			);
 		}
-		return classifyNextTurnContext(messages);
+		return classifyNextTurnContext([...attached, ...messages]);
 	}
 
 	stagePendingNextTurnMessages(messages: readonly CustomMessage[], ordinary: readonly CustomMessage[] = []): void {
@@ -10150,7 +10172,7 @@ export class AgentSession {
 		this._stopInputWritable = false;
 		if (!artifactDir) return;
 		try {
-			saveUserStopInput(artifactDir, "");
+			dropUserStopInput(artifactDir);
 		} catch (error) {
 			console.warn(`Warning: Could not drop waiting input: ${this._asError(error).message}`);
 		}
@@ -15111,18 +15133,19 @@ export class AgentSession {
 	}
 
 	private _hasUnsettledRlmQuiescenceWork(
-		includeChildGates = false,
+		/** True only for the wait in "execution" mode, which does not wait for held input. */
+		executionWait = false,
 		observedHolds: ReadonlyMap<AgentSession, number> | null = null,
 	): boolean {
-		if (this._hasDeferredRlmTerminalNotices()) return true;
+		if (!(executionWait && this.isUserStopped) && this._hasDeferredRlmTerminalNotices()) return true;
 		if ([...this._unsettledRlmChildRuns].some((run) => !run.settled)) return true;
 		return this._rlmChildSessionSnapshot().some(
 			(child) =>
-				child.isSessionActive ||
-				(includeChildGates && child._autonomousContinuationResumeTask !== undefined) ||
+				(executionWait ? child._hasOwnRlmWork(child.isUserStopped, true) : child.isSessionActive) ||
+				(executionWait && child._autonomousContinuationResumeTask !== undefined) ||
 				child._owesContinuation(observedHolds) ||
 				child._hasUnsettledRlmQuiescenceWork(
-					includeChildGates,
+					executionWait,
 					child._refusesHeldContinuations() ? null : observedHolds,
 				),
 		);
@@ -15174,13 +15197,9 @@ export class AgentSession {
 						? this._waitForIdleOrSettlement(undefined, cancellation.signal)
 						: this.waitForHeadlessIdle(),
 				);
-				// A headless caller cannot lift a stop, so held input is not waited for.
-				const stopped = mode === "execution" && this._sessionInputSuspendedForUserStop;
-				const running = [...this._unsettledRlmChildRuns].some((run) => !run.settled);
-				if (stopped && !running && !this._hasActivityBesidesBackgroundBash(false)) return;
 				// Strong RLM quiescence also owns work that interactive waitForIdle ignores.
-				const active = oneShot ? this._hasActivityBesidesBackgroundBash() : this.isSessionActive;
-				if (active || this._hasDeferredRlmTerminalNotices()) {
+				const held = mode === "execution" && this._sessionInputSuspendedForUserStop;
+				if (this._hasOwnRlmWork(held, !oneShot)) {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}

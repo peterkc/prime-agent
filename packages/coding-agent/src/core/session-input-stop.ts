@@ -65,6 +65,12 @@ export function saveUserStopInput(artifactDir: string, input: string): boolean {
 	return true;
 }
 
+/** Writes the bare stop over an existing record in place, which needs no right to replace files beside it. */
+export function dropUserStopInput(artifactDir: string): void {
+	const path = join(artifactDir, filename);
+	if (existsSync(path)) writeFileSync(path, contents, { flush: true });
+}
+
 export function clearUserStop(
 	artifactDir: string | undefined,
 	liftedAt: number,
@@ -83,7 +89,7 @@ export function clearUserStop(
 	} catch (error) {
 		// The record stays. Drop its input, so that a later open does not deliver it again.
 		try {
-			writeFileSync(path, contents, { flush: true });
+			dropUserStopInput(artifactDir);
 			return { path, error, keptInput: false };
 		} catch {
 			return { path, error, keptInput: true };

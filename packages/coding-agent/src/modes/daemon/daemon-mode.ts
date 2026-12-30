@@ -8260,6 +8260,12 @@ export class AgentDaemon {
 			existingClose.reasonUpgrade = reasonUpgrade.catch(() => undefined);
 			try {
 				await reasonUpgrade;
+				// The close that was joined decided on its input before this kill or completion arrived.
+				for (const { runtime } of existingClose.messageDropReason === "closed"
+					? [state, ...existingClose.descendants]
+					: []) {
+					if (runtime.session.isUserStopped) runtime.session.discardUserStopInput();
+				}
 			} finally {
 				descendantCollector?.add(state);
 				for (const descendant of existingClose.descendants) descendantCollector?.add(descendant);

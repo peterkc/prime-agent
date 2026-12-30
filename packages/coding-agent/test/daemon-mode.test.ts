@@ -5598,6 +5598,57 @@ describe("mesh worker persistence", () => {
 		live.cleanup();
 	});
 
+	/** A stopped session with waiting input, not an empty draft. */
+	async function stoppedWithInput() {
+		const fixture = await liveFixture();
+		fixture.live.setResponses([fauxAssistantMessage("ok")]);
+		await fixture.live.session.prompt("history");
+		fixture.live.session.requestAbort({ userStop: true });
+		await fixture.live.session.followUp("waiting");
+		const artifactDir = fixture.live.sessionManager.getSessionArtifactDir()!;
+		const close = (
+			fixture.h.internals as unknown as {
+				closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+			}
+		).closeSession.bind(fixture.h.internals);
+		return { ...fixture, artifactDir, record: join(artifactDir, "user-stop"), close };
+	}
+
+	it("#673 empties the stop record in place for a kill when it cannot be replaced", async () => {
+		const { live, state, artifactDir, record, close } = await stoppedWithInput();
+		Object.assign(state.runtime, { dispose: async () => live.session.dispose(), diagnostics: [] });
+		chmodSync(artifactDir, 0o500);
+		try {
+			await close(state, "killed");
+			expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		} finally {
+			chmodSync(artifactDir, 0o700);
+		}
+		live.cleanup();
+	});
+
+	it.each(["before", "after"])("#673 drops the input when a kill joins a shutdown %s its disposal", async (when) => {
+		const { live, state, record, close } = await stoppedWithInput();
+		const reached = createDeferred();
+		const release = createDeferred();
+		const dispose = async () => {
+			if (when === "before") live.session.dispose();
+			reached.resolve();
+			await release.promise;
+			live.session.dispose();
+		};
+		Object.assign(state.runtime, { dispose, diagnostics: [] });
+		const shutdown = close(state, "shutdown");
+		await reached.promise;
+
+		const kill = close(state, "killed");
+		release.resolve();
+		await Promise.all([shutdown, kill]);
+
+		expect(readFileSync(record, "utf8")).toBe("stopped\n");
+		live.cleanup();
+	});
+
 	it("#673 closes a killed session and keeps its input dropped when the disposal fails", async () => {
 		const { live, h, state } = await liveFixture();
 		const dispose = async () => {
@@ -5648,7 +5699,7 @@ describe("mesh worker persistence", () => {
 		live.cleanup();
 	});
 
-	it("#673 puts into the update manifest only what the stop record does not hold", async () => {
+	it("#673 control, as on main: a saved stopped session adds nothing to the update manifest", async () => {
 		const { live, h, state } = await liveFixture();
 		live.session.requestAbort({ userStop: true });
 		await live.session.followUp("waiting");

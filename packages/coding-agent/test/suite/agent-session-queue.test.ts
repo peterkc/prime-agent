@@ -4093,7 +4093,7 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 			gates: { ...status.gates, commands: ["gate"], maxRetries: 2 },
 			lastGateFailure: { command: "gate", attempt: 1, exitText: "exited 1", output: "failed" },
 		});
-		vi.spyOn(harness.session, "refreshAutonomousGates").mockResolvedValue(undefined as never);
+		const refresh = vi.spyOn(harness.session, "refreshAutonomousGates").mockResolvedValue(undefined as never);
 		vi.spyOn(harness.session, "prompt").mockImplementation(async () => {
 			stop(harness);
 			await harness.session.followUp("held");
@@ -4102,6 +4102,8 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		await waitForHeadlessCompletion(harness.session);
 
 		expect(harness.session.queuedActionCount).toBe(1);
+		// A gate command must not start after the stop.
+		expect(refresh).not.toHaveBeenCalled();
 	});
 
 	it("still waits for a child run that has not ended after a stop", async () => {
@@ -4374,6 +4376,172 @@ describe("#673 saved waiting input of a user-stopped session", () => {
 		try {
 			vi.spyOn(console, "warn").mockImplementation(() => {});
 			expect(held(manifest(harness))).toContain("item A");
+		} finally {
+			chmodSync(record(harness), 0o600);
+		}
+	});
+
+	it.each([false, true])(
+		"waits for a preparation that has not returned when a stop holds input (RLM wait: %s)",
+		async (waitForRlmQuiescence) => {
+			const gate = gatedHook();
+			const harness = await open({ extensionFactories: [gate.factory] });
+			const sent = harness.session.sendUserMessage("from extension").catch(() => undefined);
+			await gate.reached;
+			stop(harness);
+			await harness.session.followUp("held");
+			let done = false;
+
+			const waiting = waitForHeadlessCompletion(harness.session, { waitForRlmQuiescence }).then(() => {
+				done = true;
+			});
+			for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+			expect(done).toBe(false);
+			gate.release();
+			await Promise.all([waiting, sent]);
+		},
+	);
+
+	it("waits for the queued input when the stop is lifted while the headless wait settles", async () => {
+		const gate = gatedHook();
+		const harness = await open({ extensionFactories: [gate.factory] });
+		const sent = harness.session.sendUserMessage("from extension").catch(() => undefined);
+		await gate.reached;
+		stop(harness);
+		await harness.session.followUp("held");
+		const waiting = waitForHeadlessCompletion(harness.session);
+		await new Promise((resolve) => setImmediate(resolve));
+
+		harness.session.resumeQueuedWork();
+		gate.release();
+		await waiting;
+
+		expect(harness.session.unfinishedActionCount).toBe(0);
+		await sent;
+	});
+
+	it.each(["an extension's prompt", "the user's prompt"] as const)(
+		"saves the next-turn note that %s holds during its preparation",
+		async (from) => {
+			const gate = gatedHook();
+			const harness = await open({ extensionFactories: [gate.factory] });
+			await harness.session.sendCustomMessage(note("prepared note"), { deliverAs: "nextTurn" });
+			const sent = (
+				from === "the user's prompt"
+					? harness.session.prompt("typed")
+					: harness.session.sendUserMessage("from extension")
+			).catch(() => undefined);
+			await gate.reached;
+			const count = () => saved(harness).split("prepared note").length - 1;
+
+			stop(harness);
+
+			expect(count()).toBe(1);
+			gate.release();
+			await sent;
+			await harness.session.waitForHeadlessIdle();
+			expect(count()).toBe(1);
+		},
+	);
+
+	it("waits in the parent for a stopped child's preparation that has not returned", async () => {
+		const gate = gatedHook();
+		const parent = await create();
+		const child = await open({ extensionFactories: [gate.factory] });
+		expect(parent.session.registerRlmChildSession("child", child.session)).toBe(true);
+		const sent = child.session.sendUserMessage("from extension").catch(() => undefined);
+		await gate.reached;
+		stop(child);
+		let done = false;
+
+		const waiting = parent.session.waitForRlmQuiescence().then(() => {
+			done = true;
+		});
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+
+		expect(done).toBe(false);
+		gate.release();
+		await Promise.all([waiting, sent]);
+	});
+
+	it.each(["delivered", "given back by a cancelled preparation"] as const)(
+		"saves a prepared next-turn note once it is %s",
+		async (outcome) => {
+			const gate = gatedHook();
+			const harness = await open({ extensionFactories: [gate.factory] });
+			await harness.session.sendCustomMessage(note("prepared note"), { deliverAs: "nextTurn" });
+			// A heartbeat takes the notes before its hooks and can be removed by its key.
+			const job = {
+				id: "j",
+				prompt: "beat",
+				schedule: { kind: "cron", expression: "* * * * *" },
+				scheduleText: "x",
+			};
+			const sent = harness.session.promptHeartbeat(job as never).catch((error: unknown) => error);
+			await gate.reached;
+			if (outcome !== "delivered") expect(harness.session.removeQueuedFollowUp("heartbeat:j")).toBe(true);
+			gate.release();
+			await sent;
+			await harness.session.waitForSessionInputIdle();
+
+			stop(harness);
+
+			// A delivered note is in the session file, so the record must not carry it.
+			expect(saved(harness).split("prepared note").length - 1).toBe(outcome === "delivered" ? 0 : 1);
+		},
+	);
+
+	it("saves the next-turn note attached to a broker's message without the message", async () => {
+		const harness = await create();
+		let release = () => {};
+		const reply = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let asked = () => {};
+		const request = new Promise<void>((resolve) => {
+			asked = resolve;
+		});
+		harness.setResponses([
+			async () => {
+				asked();
+				await reply;
+				return fauxAssistantMessage("ok");
+			},
+		]);
+		const running = harness.session.prompt("running").catch(() => undefined);
+		await request;
+		await harness.session.sendCustomMessage(note("attached note"), { deliverAs: "nextTurn" });
+		const message = createAgentSessionMessage({
+			id: "agentmsg_broker",
+			source: AGENT_MESSAGE_SOURCE,
+			message: "from the broker",
+			from: { sessionName: "peer" },
+			target: { activeSessionId: "target", sessionId: harness.session.sessionId },
+			deliveryMode: "steer",
+		} as unknown as AgentSessionMessagePayload);
+		await harness.session.acceptAgentMessagePrompt(message.content as string, {
+			expandPromptTemplates: false,
+			streamingBehavior: "steer",
+			queueIfBusy: true,
+			customMessage: message,
+			brokerOwned: true,
+		});
+
+		// Not stopped: the note travels with its message, so it is not listed a second time.
+		expect(harness.session.getPendingNextTurnMessageSnapshots()).toHaveLength(0);
+		stop(harness);
+		release();
+		await running;
+
+		const count = (text: string, part: string) => text.split(part).length - 1;
+		expect([count(saved(harness), "attached note"), count(saved(harness), "from the broker")]).toEqual([1, 0]);
+		// The record holds the note now, so the update manifest does not carry it too.
+		expect(count(held(manifest(harness)), "attached note")).toBe(0);
+		chmodSync(record(harness), 0o000);
+		try {
+			vi.spyOn(console, "warn").mockImplementation(() => {});
+			expect(count(held(manifest(harness)), "attached note")).toBe(1);
 		} finally {
 			chmodSync(record(harness), 0o600);
 		}

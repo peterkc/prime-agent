@@ -137,6 +137,7 @@ export async function waitForHeadlessCompletion(
 			},
 		);
 		await session.waitForIdle({ headless: true });
+		if (session.isUserStopped) return session.getAutonomousStatus();
 		await session.refreshAutonomousGates();
 		const { primary } = selectHeadlessTerminalResult(session.state.messages);
 		if (primary?.role === "assistant") {
