@@ -5583,9 +5583,7 @@ export class AgentSession {
 				} catch (error) {
 					// agent_end announced a retry, so clients wait for its end.
 					if (this._retryPromise) {
-						const attempt = this._retryAttempt;
-						this._retryAttempt = 0;
-						this._providerWait = undefined;
+						const attempt = this._clearRetryAttempt();
 						this._retryAuthFailureSources = [];
 						let restoredModel: string | undefined;
 						try {
@@ -16475,11 +16473,9 @@ export class AgentSession {
 		try {
 			await sleep(delayMs, this._retryAbortController.signal);
 		} catch {
-			const attempt = this._retryAttempt;
 			this._markProviderAuthStaleForRetryFailure(message, options);
-			this._retryAttempt = 0;
+			const attempt = this._clearRetryAttempt();
 			this._retryAbortController = undefined;
-			this._providerWait = undefined;
 			const restoredModel = this._restorePrimaryModelAfterBackup();
 			this._emit({
 				type: "auto_retry_end",
@@ -16508,9 +16504,7 @@ export class AgentSession {
 				if (this._retryGeneration !== retryGeneration || !this.isRetrying) return;
 				this._markProviderAuthStaleForRetryFailure(message, options);
 				const restoredModel = this._restorePrimaryModelAfterBackup();
-				const attempt = this._retryAttempt;
-				this._retryAttempt = 0;
-				this._providerWait = undefined;
+				const attempt = this._clearRetryAttempt();
 				this._retryAuthFailureSources = [];
 				const finalError = error instanceof Error ? error.message : String(error);
 				this._emit({
