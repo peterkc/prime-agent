@@ -4557,6 +4557,13 @@ it.each([
 		},
 	],
 	[
+		"#283 on the first listed profile when fallback was switched off",
+		{
+			edit: (f) => configure(f, { profiles: f.profiles, profileFallback: false }),
+			folders: ["two", "two", "one"],
+		},
+	],
+	[
 		"#283 on the saved profile when that changed",
 		{
 			saved: true,
