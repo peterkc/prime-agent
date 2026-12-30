@@ -175,7 +175,7 @@ function isExportPage(start: string): boolean {
 /**
  * Writes the page, but never over another file, because the path can name a saved session.
  * An empty file or a page from an earlier export is replaced, so a repeated export refreshes it.
- * A path that is not a regular file is written directly: /dev/stdout works, and a folder gives its own error.
+ * A path that is not a regular file is written directly: /dev/null works, and a folder gives its own error.
  */
 function writeExportPage(outputPath: string, html: string): void {
 	try {
