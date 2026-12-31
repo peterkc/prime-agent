@@ -61,6 +61,7 @@ function parseTextSignature(
 }
 
 export interface OpenAIResponsesStreamOptions {
+	signal?: AbortSignal;
 	serviceTier?: ResponseCreateParamsStreaming["service_tier"];
 	resolveServiceTier?: (
 		responseServiceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
@@ -561,8 +562,11 @@ export async function processResponsesStream<TApi extends Api>(
 			});
 		}
 	}
-	if (model.provider === "xai" && !sawTerminalResponse) {
-		throw new StreamFailureError("xAI Responses stream ended before a terminal response event", { kind: "unknown" });
+	// The OpenAI SDK also ends the stream without an error on an abort, which callers report themselves.
+	if (!sawTerminalResponse && !options?.signal?.aborted) {
+		throw new StreamFailureError("OpenAI Responses stream ended before a terminal response event", {
+			kind: "unknown",
+		});
 	}
 }
 
