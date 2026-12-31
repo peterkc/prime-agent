@@ -449,6 +449,7 @@ import { MontyRuntime } from "./tools/monty.js";
 import { PythonToolScheduler } from "./tools/python-tool-scheduler.js";
 import {
 	type DeferredQuestionnaires,
+	type OpenQuestionnaire,
 	parseCommittedQuestionnaire,
 	projectOpenQuestionnaires,
 	QUESTIONNAIRE_OPEN_STATE,
@@ -2589,15 +2590,37 @@ export class AgentSession {
 		return {
 			sessionId: this.sessionId,
 			leafId: this.sessionManager.getLeafId(),
-			forms: projectOpenQuestionnaires(this.sessionManager.getBranch()),
+			forms: this._openQuestionnaires(),
 		};
+	}
+
+	/** A failed save can leave an answer on disk without its record. An answer that is not saved closes no form. */
+	private _openQuestionnaires(branch = this.sessionManager.getBranch()): OpenQuestionnaire[] {
+		return projectOpenQuestionnaires(branch, (entryId) => this.sessionManager.isEntryPersisted(entryId));
+	}
+
+	/** Rotation archives tool results but keeps the open records, so add the resolutions that only an answer shows. */
+	private _recordSavedQuestionnaireAnswers(): void {
+		const branch = this.sessionManager.getBranch();
+		const open = new Set(this._openQuestionnaires(branch).map(({ openedId }) => openedId));
+		try {
+			for (const form of projectOpenQuestionnaires(branch)) {
+				if (open.has(form.openedId)) continue;
+				this.sessionManager.appendCustomEntryWithRollback(
+					QUESTIONNAIRE_OPEN_STATE,
+					resolvedQuestionnaire(form, "answered"),
+				);
+			}
+		} catch {
+			// A form that asks again after a rotation is no reason to fail the compaction.
+		}
 	}
 
 	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
 		const fence = await this._acquireSessionActionCommitFence();
 		try {
 			const branch = this.sessionManager.getBranch();
-			const form = projectOpenQuestionnaires(branch).find(({ openedId }) => openedId === request.openedId);
+			const form = this._openQuestionnaires(branch).find(({ openedId }) => openedId === request.openedId);
 			if (
 				this._disposed ||
 				this._disposing ||
@@ -2622,7 +2645,9 @@ export class AgentSession {
 		if (!result) return;
 		const matching =
 			result.status === "submitted"
-				? this.getDeferredQuestionnaires().forms.find(({ formKey }) => formKey === result.formKey)
+				? projectOpenQuestionnaires(this.sessionManager.getBranch()).find(
+						({ formKey }) => formKey === result.formKey,
+					)
 				: undefined;
 		const entry = result.status === "opened" ? result : matching && resolvedQuestionnaire(matching, "answered");
 		if (!entry) return;
@@ -11225,6 +11250,7 @@ export class AgentSession {
 			// Attached mechanically; the digest never flows through the summarizer LLM.
 			const { digest: harnessDigest, stateFingerprint: harnessStateFingerprint } =
 				this._harnessDigestWithFingerprint();
+			this._recordSavedQuestionnaireAnswers();
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,

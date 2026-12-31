@@ -11,7 +11,7 @@ import type { ExtensionFactory, ExtensionUIContext } from "../src/core/extension
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { acquireSessionLease, bindSessionWriterLease, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
-import { SESSION_ROTATION_THRESHOLD_BYTES, SessionManager } from "../src/core/session-manager.js";
+import { SESSION_ROTATION_THRESHOLD_BYTES, type SessionEntry, SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import {
 	createQuestionnaireToolDefinition,
@@ -50,7 +50,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function sessionFor(factory?: ExtensionFactory, persist = false) {
+async function sessionFor(factory?: ExtensionFactory, persist: boolean | SessionManager = false) {
 	const dir = mkdtempSync(join(tmpdir(), "prime-questionnaire-"));
 	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
 	const authStorage = AuthStorage.inMemory();
@@ -63,7 +63,12 @@ async function sessionFor(factory?: ExtensionFactory, persist = false) {
 		cwd: dir,
 		agentDir: dir,
 		eventBus,
-		sessionManager: persist ? SessionManager.create(dir, join(dir, "sessions")) : SessionManager.inMemory(dir),
+		sessionManager:
+			persist instanceof SessionManager
+				? persist
+				: persist
+					? SessionManager.create(dir, join(dir, "sessions"))
+					: SessionManager.inMemory(dir),
 		settingsManager: SettingsManager.inMemory(),
 		modelRegistry: ModelRegistry.create(authStorage, join(dir, "models.json")),
 		resourceLoader: createTestResourceLoader({ extensionsResult }),
@@ -417,6 +422,95 @@ describe("committed deferred questionnaire inventory", () => {
 			reopened.getBranch().some((entry) => entry.type === "message" && entry.message.role === "toolResult"),
 		).toBe(false);
 		expect(projectOpenQuestionnaires(reopened.getBranch())).toMatchObject([{ completed: 0, questions }]);
+	});
+
+	describe("#963 answer saved without its record", () => {
+		const submitted = { ...deferredDetails, answers: [scopeAnswer, priorityAnswer], deferred: false };
+		type Persist = { _persist(entry: SessionEntry): void };
+
+		async function failAnswerSave(onDisk: boolean, factory?: ExtensionFactory) {
+			const { session } = await sessionFor(factory, true);
+			const manager = session.sessionManager;
+			manager.appendMessage(userMsg("ask"));
+			manager.appendMessage(assistantMsg("form"));
+			await commitForm(session, deferredDetails);
+			const persist = (manager as unknown as Persist)._persist.bind(manager);
+			const failing = vi.spyOn(manager as unknown as Persist, "_persist").mockImplementationOnce((entry) => {
+				if (onDisk) persist(entry);
+				throw new Error("disk full");
+			});
+			await expect(commitForm(session, submitted)).rejects.toThrow("disk full");
+			failing.mockRestore();
+			return session;
+		}
+
+		const openRecords = (manager: SessionManager) => projectOpenQuestionnaires(manager.getBranch()).length;
+
+		it.each([
+			{ onDisk: true, open: 0 },
+			{ onDisk: false, open: 1 },
+		])("shows the form after a reopen only without a saved answer (on disk: $onDisk)", async ({ onDisk, open }) => {
+			const session = await failAnswerSave(onDisk);
+			expect(openRecords(session.sessionManager)).toBe(1);
+			expect(session.getDeferredQuestionnaires().forms).toHaveLength(open);
+			const reopened = await sessionFor(
+				undefined,
+				SessionManager.open(session.sessionManager.getSessionFile()!, session.sessionManager.getSessionDir()),
+			);
+			expect(reopened.session.getDeferredQuestionnaires().forms).toHaveLength(open);
+		});
+
+		it("keeps a form open that was deferred again after the saved answer", async () => {
+			const session = await failAnswerSave(true);
+			await commitForm(session, deferredDetails);
+			expect(session.getDeferredQuestionnaires().forms).toHaveLength(1);
+			await commitForm(session, submitted);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			expect(openRecords(session.sessionManager)).toBe(0);
+		});
+
+		it.each([
+			{ onDisk: true, open: 0 },
+			{ onDisk: false, open: 1 },
+		])("keeps that state when a compaction archives the answer (on disk: $onDisk)", async ({ onDisk, open }) => {
+			const failed = await failAnswerSave(onDisk);
+			const path = failed.sessionManager.getSessionFile()!;
+			const sessionDir = failed.sessionManager.getSessionDir();
+			const { session } = await sessionFor(
+				(pi) =>
+					pi.on("session_before_compact", async (event) => ({
+						compaction: {
+							summary: "summary",
+							firstKeptEntryId: event.preparation.firstKeptEntryId,
+							tokensBefore: event.preparation.tokensBefore,
+						},
+					})),
+				SessionManager.open(path, sessionDir),
+			);
+			const manager = session.sessionManager;
+			manager.appendMessage(userMsg("x".repeat(SESSION_ROTATION_THRESHOLD_BYTES)));
+			manager.appendMessage(assistantMsg("long"));
+			manager.appendMessage(userMsg("y".repeat(200_000)));
+			manager.appendMessage(assistantMsg("answer"));
+			const lease = acquireSessionLease(path, manager.getCwd(), { [SESSION_LEASES_ENABLED_ENV]: "1" });
+			const rotate = vi.spyOn(manager, "rotateAfterCompaction").mockImplementation((id) => {
+				bindSessionWriterLease(manager, lease);
+				rotate.mockRestore();
+				return manager.rotateAfterCompaction(id, manager.getCwd());
+			});
+			try {
+				session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fixture");
+				await session.compact();
+			} finally {
+				bindSessionWriterLease(manager, undefined);
+				lease?.release();
+			}
+			const reopened = SessionManager.open(path, sessionDir);
+			expect(
+				reopened.getBranch().some((entry) => entry.type === "message" && entry.message.role === "toolResult"),
+			).toBe(false);
+			expect(openRecords(reopened)).toBe(open);
+		});
 	});
 
 	it("retains the result but reports a failed inventory write", async () => {
