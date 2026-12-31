@@ -9580,6 +9580,100 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
+	it.each(["during a switch", "without a switch"] as const)(
+		"peterkc/prime-agent#952 stopping an empty session deletes only its own file: %s",
+		async (scenario) => {
+			const switching = createDeferred();
+			const releaseSwitch = createDeferred();
+			const closing = createDeferred();
+			const releaseClose = createDeferred();
+			const live = await createHarness({
+				persistSession: true,
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_shutdown", async (event) => {
+							if (event.reason === "resume") {
+								switching.resolve();
+								await releaseSwitch.promise;
+							} else {
+								closing.resolve();
+								await releaseClose.promise;
+							}
+						});
+					},
+				],
+			});
+			const factory: CreateAgentSessionRuntimeFactory = async (options) =>
+				({
+					session: new AgentSession({
+						agent: new Agent({
+							getApiKey: () => "faux-key",
+							initialState: {
+								model: live.getModel(),
+								systemPrompt: "Test",
+								messages: options.sessionManager.buildSessionContext().messages,
+							},
+							convertToLlm,
+						}),
+						sessionManager: options.sessionManager,
+						settingsManager: live.settingsManager,
+						cwd: live.tempDir,
+						modelRegistry: live.session.modelRegistry,
+						resourceLoader: live.session.resourceLoader,
+					}),
+					services: makeRuntimeServices(live.tempDir, live.tempDir),
+					diagnostics: [],
+				}) as never;
+			const h = harness(factory);
+			vi.stubEnv("PATH", ""); // Delete in place, not through a trash command.
+			const runtime = new AgentSessionRuntime(
+				live.session,
+				makeRuntimeServices(live.tempDir, live.tempDir),
+				factory,
+			);
+			const daemon = h.internals as unknown as {
+				addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+				closeSession(state: ActiveSessionState, reason: "killed"): Promise<void>;
+			};
+			const state = await daemon.addRuntime(runtime);
+			const draft = live.session.sessionFile!;
+			writeFileSync(draft, `${JSON.stringify(live.sessionManager.getHeader())}\n`);
+			const saved = SessionManager.create(live.tempDir, join(live.tempDir, "saved"));
+			saved.appendMessage({ role: "user", content: "keep me", timestamp: 1 });
+			saved.appendMessage(fauxAssistantMessage("kept"));
+			const target = saved.getSessionFile()!;
+			const artifacts = getSessionArtifactPathForFile(target);
+			mkdirSync(artifacts, { recursive: true });
+			const artifact = join(artifacts, "note.txt");
+			writeFileSync(artifact, "keep");
+			const before = readFileSync(target, "utf8");
+			let replacing: Promise<unknown> | undefined;
+			let stopping: Promise<void> | undefined;
+			try {
+				if (scenario === "during a switch") {
+					replacing = runtime.switchSession(target);
+					await switching.promise;
+				}
+				stopping = daemon.closeSession(state, "killed");
+				await closing.promise;
+				releaseSwitch.resolve();
+				await replacing;
+				if (replacing) expect(runtime.session.sessionFile).toBe(target);
+				releaseClose.resolve();
+				await stopping;
+
+				expect(readFileSync(target, "utf8").startsWith(before)).toBe(true); // Opening a session can add entries.
+				expect(existsSync(artifact)).toBe(true);
+				expect(existsSync(draft)).toBe(false);
+			} finally {
+				releaseSwitch.resolve();
+				releaseClose.resolve();
+				await Promise.allSettled([replacing, stopping]);
+				live.cleanup();
+			}
+		},
+	);
+
 	it.each(["pending", "queued"] as const)(
 		"AC-35 keeps disconnected %s custody across a current-file replacement",
 		async (phase) => {

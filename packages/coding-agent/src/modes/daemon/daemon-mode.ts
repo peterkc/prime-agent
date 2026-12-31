@@ -8386,6 +8386,8 @@ export class AgentDaemon {
 		// draft closed via kill/completed is never wiped.
 		const keepsResumeEntry = this.closeKeepsResumeEntry(reason);
 		const isEmptyDraftSession = !keepsResumeEntry && this.isEmptyDraftContent(state);
+		// A session switch can finish during the waits below, so the file to delete is fixed here.
+		const draftFile = isEmptyDraftSession ? state.runtime.session.sessionFile : undefined;
 		let persistError: unknown;
 		// Clean shutdown leaves the session un-archived so it stays in the resume list.
 		if (!keepsResumeEntry && !isEmptyDraftSession) {
@@ -8440,11 +8442,8 @@ export class AgentDaemon {
 			this.rosterReporter.removedAgentIds.set(this.rosterAgentIdForState(state), state.runtime.session.sessionId);
 		}
 		this.scheduleRosterFlush();
-		if (isEmptyDraftSession) {
-			const sessionFile = state.runtime.session.sessionFile;
-			if (sessionFile) {
-				await deleteSessionFile(sessionFile).catch(() => undefined);
-			}
+		if (draftFile) {
+			await deleteSessionFile(draftFile).catch(() => undefined);
 		}
 		if (disposeError) {
 			throw disposeError;
