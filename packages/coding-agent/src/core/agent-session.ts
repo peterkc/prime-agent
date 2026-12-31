@@ -450,6 +450,7 @@ import { MontyRuntime } from "./tools/monty.js";
 import { PythonToolScheduler } from "./tools/python-tool-scheduler.js";
 import {
 	type DeferredQuestionnaires,
+	type OpenQuestionnaire,
 	parseCommittedQuestionnaire,
 	projectOpenQuestionnaires,
 	QUESTIONNAIRE_OPEN_STATE,
@@ -2590,15 +2591,42 @@ export class AgentSession {
 		return {
 			sessionId: this.sessionId,
 			leafId: this.sessionManager.getLeafId(),
-			forms: projectOpenQuestionnaires(this.sessionManager.getBranch()),
+			forms: this._openQuestionnaires(),
 		};
+	}
+
+	/** A failed save can leave an answer on disk without its record. An answer that is not saved closes no form. */
+	private _openQuestionnaires(branch = this.sessionManager.getBranch()): OpenQuestionnaire[] {
+		return projectOpenQuestionnaires(branch, (entryId) => this.sessionManager.isEntryPersisted(entryId));
+	}
+
+	/**
+	 * Rotation archives tool results but keeps the open records, so add the resolutions that only an answer shows.
+	 * Returns false while an answer is still the only proof, also one whose save reported an error.
+	 */
+	private _recordSavedQuestionnaireAnswers(): boolean {
+		const branch = this.sessionManager.getBranch();
+		const open = new Set(this._openQuestionnaires(branch).map(({ openedId }) => openedId));
+		try {
+			for (const form of projectOpenQuestionnaires(branch)) {
+				if (open.has(form.openedId)) continue;
+				this.sessionManager.appendCustomEntryWithRollback(
+					QUESTIONNAIRE_OPEN_STATE,
+					resolvedQuestionnaire(form, "answered"),
+				);
+			}
+		} catch {
+			// The compaction goes on without a rotation.
+		}
+		const after = this.sessionManager.getBranch();
+		return projectOpenQuestionnaires(after, () => true).length === projectOpenQuestionnaires(after).length;
 	}
 
 	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
 		const fence = await this._acquireSessionActionCommitFence();
 		try {
 			const branch = this.sessionManager.getBranch();
-			const form = projectOpenQuestionnaires(branch).find(({ openedId }) => openedId === request.openedId);
+			const form = this._openQuestionnaires(branch).find(({ openedId }) => openedId === request.openedId);
 			if (
 				this._disposed ||
 				this._disposing ||
@@ -2623,7 +2651,9 @@ export class AgentSession {
 		if (!result) return;
 		const matching =
 			result.status === "submitted"
-				? this.getDeferredQuestionnaires().forms.find(({ formKey }) => formKey === result.formKey)
+				? projectOpenQuestionnaires(this.sessionManager.getBranch()).find(
+						({ formKey }) => formKey === result.formKey,
+					)
 				: undefined;
 		const entry = result.status === "opened" ? result : matching && resolvedQuestionnaire(matching, "answered");
 		if (!entry) return;
@@ -2632,8 +2662,14 @@ export class AgentSession {
 		} catch {
 			this._extensionRunner
 				.createContext()
-				.ui.notify("Questionnaire finished, but its Questions tray change could not be saved.", "warning");
-			return;
+				.ui.notify(
+					matching
+						? "Questionnaire answered, but the record that closes it in Questions could not be saved."
+						: "Questionnaire finished, but its Questions tray change could not be saved.",
+					"warning",
+				);
+			// The saved answer closes the form without this record. A form that could not be recorded changes nothing.
+			if (!matching) return;
 		}
 		this._publishDeferredQuestionnairesChanged();
 	}
@@ -11231,6 +11267,7 @@ export class AgentSession {
 			// Attached mechanically; the digest never flows through the summarizer LLM.
 			const { digest: harnessDigest, stateFingerprint: harnessStateFingerprint } =
 				this._harnessDigestWithFingerprint();
+			const answersRecorded = this._recordSavedQuestionnaireAnswers();
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -11242,11 +11279,15 @@ export class AgentSession {
 				harnessDigest,
 				harnessStateFingerprint,
 			);
-			this.sessionManager.rotateAfterCompaction(
-				compactionEntryId,
-				this._agentDir,
-				this._rlmPendingChildUsageBatchCount,
-			);
+			if (answersRecorded) {
+				this.sessionManager.rotateAfterCompaction(
+					compactionEntryId,
+					this._agentDir,
+					this._rlmPendingChildUsageBatchCount,
+				);
+			} else {
+				console.error("Session rotation skipped: a form answer has no saved record yet");
+			}
 		} catch (error) {
 			compactionSettled = true;
 			for (const requestId of uncommittedSlices.splice(0)) {

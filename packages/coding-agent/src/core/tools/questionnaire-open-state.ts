@@ -39,7 +39,11 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
-export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): OpenQuestionnaire[] {
+/** Without `isAnswerSaved`, only the explicit records count, not the tool results that hold the answers. */
+export function projectOpenQuestionnaires(
+	entries: readonly SessionEntry[],
+	isAnswerSaved?: (entryId: string) => boolean,
+): OpenQuestionnaire[] {
 	const open = new Map<string, OpenQuestionnaire>();
 	const askedAtByCall = new Map<string, string>();
 	for (const [index, entry] of entries.entries()) {
@@ -49,6 +53,16 @@ export function projectOpenQuestionnaires(entries: readonly SessionEntry[]): Ope
 					askedAtByCall.set(block.id, entry.timestamp);
 				}
 			}
+		}
+		if (
+			entry.type === "message" &&
+			entry.message.role === "toolResult" &&
+			entry.message.toolName === "questionnaire" &&
+			!entry.message.isError &&
+			isAnswerSaved?.(entry.id)
+		) {
+			const result = parseCommittedQuestionnaire(entry.message.details);
+			if (result?.status === "submitted") open.delete(result.formKey);
 		}
 		if (entry.type !== "custom" || entry.customType !== QUESTIONNAIRE_OPEN_STATE) continue;
 		const data = record(entry.data);

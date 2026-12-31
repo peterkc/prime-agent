@@ -1,0 +1,1 @@
+- Fixed an answered form staying open in Questions after a reopen when saving the answer reported an error although it was on disk ([#963](https://github.com/peterkc/prime-agent/issues/963)).
