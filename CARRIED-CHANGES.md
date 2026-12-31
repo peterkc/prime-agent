@@ -1425,3 +1425,22 @@ still needed, including wiring covered by another entry.
 - **Kind:** upstream backport
 - **Removal condition:** Remove when pi adds each converted ID to the set itself,
   also without a storage backend.
+
+## Exports keep existing files (peterkc/prime-agent#840, #900)
+
+- **Files:**
+  - `packages/coding-agent/src/core/session-export.ts`
+  - `packages/coding-agent/src/core/export-html/index.ts`
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts`
+  - `packages/coding-agent/docs/usage.md`
+  - `packages/coding-agent/docs/cli.md`
+  - `packages/coding-agent/test/export-jsonl-share.test.ts`
+  - `packages/coding-agent/test/export-html-embedded-scripts.test.ts`
+- **Reason:** An export path can name a saved session or another file. A JSONL
+  export creates only a new file, and `/export` picks it for `.jsonl` in any
+  letter case. An HTML export replaces only an empty file or a page that starts
+  with the exported page's fixed header, and checks and writes through one handle. It appends to a
+  new or empty file, so bytes that another process writes there stay. Fork `main`
+  does not append, and accepts the page title anywhere in the first 512 bytes.
+- **Kind:** upstreamable fix.
+- **Removal condition:** Remove when pi keeps existing files in both exports.

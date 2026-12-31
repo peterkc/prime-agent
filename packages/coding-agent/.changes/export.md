@@ -1,0 +1,2 @@
+- Fixed `/export` to a `.jsonl` path replacing a saved session; it now refuses a path that already exists, also for `.JSONL` ([#840](https://github.com/peterkc/prime-agent/issues/840)).
+- Fixed HTML exports replacing a saved session or another file; an export now replaces only an empty file or a page that starts like an exported one ([#900](https://github.com/peterkc/prime-agent/issues/900)).

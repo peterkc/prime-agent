@@ -1,5 +1,15 @@
 import type { AgentState } from "@earendil-works/pi-agent-core";
-import { existsSync, readFileSync, writeFileSync } from "fs";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fstatSync,
+	ftruncateSync,
+	openSync,
+	readFileSync,
+	readSync,
+	writeFileSync,
+} from "fs";
 import { basename, join } from "path";
 import { APP_NAME, getExportTemplateDir } from "../../config.ts";
 import { getResolvedThemeColors, getThemeExportColors } from "../../modes/interactive/theme/theme.ts";
@@ -179,6 +189,48 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
 		.replace("{{HIGHLIGHT_JS}}", () => hljsJs);
 }
 
+/** The fixed start of template.html through its title. Every exported page since pi 0.31.0 begins with it. */
+const EXPORT_PAGE_START =
+	'<!DOCTYPE html>\n<html lang="en">\n<head>\n  <meta charset="UTF-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n  <title>Session Export</title>';
+
+/** Whether the file starts as a page from an earlier export does. */
+function isReplaceable(file: number): boolean {
+	const buffer = Buffer.alloc(512);
+	const length = readSync(file, buffer, 0, buffer.length, 0);
+	// Source checkouts on Windows once wrote pages with CRLF.
+	return buffer.toString("utf8", 0, length).replaceAll("\r\n", "\n").startsWith(EXPORT_PAGE_START);
+}
+
+/**
+ * Writes the page, but never over another file, because the path can name a saved session.
+ * A new or empty file is filled. A page from an earlier export is replaced, so a repeated export refreshes it.
+ * Each write uses the handle that was checked, because the path can change in between.
+ */
+function writeExportPage(outputPath: string, html: string): void {
+	// Write-only, because a pipe that is also open for reading never reports that its reader has gone, and a
+	// new file may not be readable. Append, so that bytes another process puts in an empty file stay.
+	const output = openSync(outputPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND);
+	try {
+		const stats = fstatSync(output);
+		if (!stats.isFile() || stats.size === 0) {
+			writeFileSync(output, html, "utf8");
+			return;
+		}
+	} finally {
+		closeSync(output);
+	}
+	const file = openSync(outputPath, constants.O_RDWR);
+	try {
+		if (!fstatSync(file).isFile() || !isReplaceable(file)) {
+			throw new Error(`File already exists and is not an exported page: ${outputPath}. Choose another file name.`);
+		}
+		ftruncateSync(file);
+		writeFileSync(file, html, "utf8");
+	} finally {
+		closeSync(file);
+	}
+}
+
 /** Tools rendered directly by the HTML template (not pre-rendered via TUI→ANSI→HTML pipeline) */
 const TEMPLATE_RENDERED_TOOLS = new Set(["bash", "read", "write", "edit", "ls"]);
 
@@ -282,7 +334,7 @@ export async function exportSessionToHtml(
 		outputPath = `${APP_NAME}-session-${sessionBasename}.html`;
 	}
 
-	writeFileSync(outputPath, html, "utf8");
+	writeExportPage(outputPath, html);
 	return outputPath;
 }
 
@@ -316,6 +368,6 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		outputPath = `${APP_NAME}-session-${inputBasename}.html`;
 	}
 
-	writeFileSync(outputPath, html, "utf8");
+	writeExportPage(outputPath, html);
 	return outputPath;
 }

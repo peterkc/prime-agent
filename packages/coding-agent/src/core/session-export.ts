@@ -28,7 +28,10 @@ export function serializeSessionBranch(
 	return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
 }
 
-/** Write the current session branch and optional export-only entries as JSONL. */
+/**
+ * Write the current session branch and optional export-only entries as JSONL.
+ * Never replaces an existing file, because that file can be a saved session.
+ */
 export function exportSessionToJsonl(
 	sessionManager: SessionManager,
 	outputPath?: string,
@@ -40,6 +43,13 @@ export function exportSessionToJsonl(
 	);
 	const dir = dirname(filePath);
 	if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-	writeFileSync(filePath, serializeSessionBranch(sessionManager, createTrailingEntries));
+	const content = serializeSessionBranch(sessionManager, createTrailingEntries);
+	try {
+		// Only a new file: the path can name a saved session, which another process may have open.
+		writeFileSync(filePath, content, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		throw new Error(`File already exists: ${filePath}. Choose another file name.`, { cause: error });
+	}
 	return filePath;
 }

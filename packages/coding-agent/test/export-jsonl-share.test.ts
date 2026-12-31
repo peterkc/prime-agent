@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai/compat";
@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { defineTool } from "../src/core/extensions/types.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
+import { exportSessionToJsonl } from "../src/core/session-export.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { exportSessionForShare } from "../src/modes/interactive/session-share.ts";
@@ -19,6 +20,56 @@ describe("JSONL share export", () => {
 		for (const tempDir of tempDirs.splice(0)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
+	});
+
+	function setup() {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-jsonl-export-"));
+		tempDirs.push(tempDir);
+		const sessionManager = SessionManager.inMemory(tempDir);
+		sessionManager.appendMessage(userMsg("the question"));
+		return { tempDir, sessionManager };
+	}
+
+	it("writes a new file in a new folder and refuses to write it again (#840)", () => {
+		const { tempDir, sessionManager } = setup();
+		const target = join(tempDir, "exports", "copy.JSONL");
+
+		expect(exportSessionToJsonl(sessionManager, target)).toBe(target);
+		const exported = readFileSync(target, "utf8");
+		expect(exported).toContain("the question");
+
+		expect(() => exportSessionToJsonl(sessionManager, target)).toThrow(`File already exists: ${target}`);
+		expect(readFileSync(target, "utf8")).toBe(exported);
+	});
+
+	it("keeps an existing file, also through a link, and a broken link (#840)", () => {
+		const { tempDir, sessionManager } = setup();
+		const saved = join(tempDir, "saved.jsonl");
+		writeFileSync(saved, "another session");
+		const link = join(tempDir, "link.jsonl");
+		symlinkSync(saved, link);
+		const gone = join(tempDir, "gone.jsonl");
+		const broken = join(tempDir, "broken.jsonl");
+		symlinkSync(gone, broken);
+
+		for (const target of [saved, link, broken]) {
+			expect(() => exportSessionToJsonl(sessionManager, target)).toThrow("File already exists");
+		}
+
+		expect(readFileSync(saved, "utf8")).toBe("another session");
+		expect([existsSync(gone), lstatSync(link).isSymbolicLink(), lstatSync(broken).isSymbolicLink()]).toEqual([
+			false,
+			true,
+			true,
+		]);
+	});
+
+	it("reports another write error as it is (#840)", () => {
+		const { tempDir, sessionManager } = setup();
+		const notAFolder = join(tempDir, "file");
+		writeFileSync(notAFolder, "");
+
+		expect(() => exportSessionToJsonl(sessionManager, join(notAFolder, "copy.jsonl"))).toThrow("ENOTDIR");
 	});
 
 	it("adds presentation data without changing conversation IDs or links", async () => {
@@ -75,6 +126,8 @@ describe("JSONL share export", () => {
 
 			const sharePath = join(tempDir, "share.jsonl");
 			exportSessionForShare(sharePath, session);
+			// A share export never replaces a file either.
+			expect(() => exportSessionForShare(sharePath, session)).toThrow("File already exists");
 			const records = readFileSync(sharePath, "utf8")
 				.trim()
 				.split("\n")

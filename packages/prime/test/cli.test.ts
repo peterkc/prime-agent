@@ -2516,6 +2516,26 @@ if (process.argv[1].endsWith('/cli.js') && !process.env.FIXTURE_WINNER) {
 		expect(existsSync(join(dir, ".pi-agent", "daemon"))).toBe(false);
 	});
 
+	it("--export writes and refreshes a page, and keeps every other file (#900)", () => {
+		const cwd = join(dir, "project");
+		const session = `${JSON.stringify({ type: "session", version: 3, id: "keep", timestamp: "2026-01-01T00:00:00.000Z", cwd })}\n`;
+		put(join(cwd, "saved.jsonl"), session);
+		put(join(cwd, "notes.txt"), "notes");
+		const env = { PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" };
+
+		successful(["--export", "saved.jsonl", "report.JSONL"], env);
+		successful(["--export", "saved.jsonl", "report.JSONL"], env);
+		expect(readFileSync(join(cwd, "report.JSONL"), "utf8")).toContain("<title>Session Export</title>");
+
+		for (const target of ["notes.txt", "saved.jsonl"]) {
+			const result = launch(["--export", "saved.jsonl", target], env);
+			expect(result.status, result.stderr).toBe(1);
+			expect(result.stderr).toContain(`not an exported page: ${target}`);
+		}
+		expect(readFileSync(join(cwd, "notes.txt"), "utf8")).toBe("notes");
+		expect(readFileSync(join(cwd, "saved.jsonl"), "utf8")).toBe(session);
+	});
+
 	it.each(["stdin", "stdout"] as const)("AC-44: stays plain with only %s piped", async (pipe) => {
 		const daemon = await watchDaemonContact();
 		const args = ["--model", "fixture-model", "--no-mcp"];
