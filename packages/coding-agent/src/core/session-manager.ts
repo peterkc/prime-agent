@@ -8,7 +8,6 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
-	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -16,6 +15,7 @@ import {
 	readFileSync,
 	readSync,
 	rmSync,
+	type Stats,
 	statSync,
 	writeSync,
 } from "fs";
@@ -407,73 +407,110 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 export class LeftoverRowError extends Error {
 	constructor(
 		cause: unknown,
-		/** The row, if it was written whole. An undo still has to cut it off. */
-		readonly row?: Buffer,
+		/** Blanks a row that was written whole. False if something of it is left. */
+		readonly undo?: () => boolean,
 	) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 	}
 }
 
+/** `at` is -1 while the place in the file is unknown. */
+interface WrittenPiece {
+	at: number;
+	readonly bytes: Buffer;
+}
+
 /**
- * Appends one row on its own line, also behind a broken row of another writer. After a failure it cuts off a torn row.
- * A whole row stays, because its entry can stay in memory.
+ * Appends one row on its own line, also when other writers append or fail at the same time. After a failure it blanks
+ * a torn row and never shortens the file, so rows of others stay. A whole row stays too: its entry can stay in memory.
  */
 function appendRowSync(path: string, entry: SessionEntry): void {
 	const bytes = Buffer.from(`\n${JSON.stringify(entry)}\n`, "utf8");
 	const descriptor = openSync(path, "a+");
-	let start = 1;
-	let end = start;
+	let file!: Stats;
+	let pieces: WrittenPiece[] = [];
+	let whole = false;
 	try {
 		try {
-			const { size } = fstatSync(descriptor);
-			if (!endsWithNewline(descriptor, size)) start = end = 0;
-			const write = () => {
+			file = fstatSync(descriptor);
+			for (let attempt = 1; ; attempt++) {
+				let end = endsWithNewline(descriptor) ? 1 : 0;
 				while (end < bytes.length) {
 					const count = writeSync(descriptor, bytes, end, bytes.length - end);
 					if (count <= 0) throw new Error(`Short write persisting ${path}`);
+					const piece = { at: -1, bytes: bytes.subarray(end, end + count) };
+					pieces.push(piece);
+					piece.at = endOfLastWrite(descriptor) - count;
 					end += count;
+					// Without its newline the row is whole too: the next row starts with one.
+					whole = end >= bytes.length - 1 && isOneLine(descriptor, pieces);
 				}
-			};
-			write();
-			// Another writer came in between. If its broken row shares the line, no reader finds this row: save it again.
-			if (fstatSync(descriptor).size > size + end - start && !hasOwnLine(descriptor, size, bytes.subarray(1))) {
-				start = end = 0;
-				write();
+				if (whole) break;
+				// A broken row or a piece of another writer shares the line, so no reader would find this row.
+				if (attempt === 2) throw new Error(`Another writer interrupted the save of ${path}`);
+				if (!blankPieces(path, file, pieces)) throw new Error(`Could not clear an interrupted row in ${path}`);
+				pieces = [];
 			}
 		} finally {
 			closeSync(descriptor);
 		}
 	} catch (error) {
-		const written = bytes.subarray(start, end);
-		// Without its newline the row is whole too: the next row starts with one.
-		if (end >= bytes.length - 1) throw new LeftoverRowError(error, written);
-		if (written.length > 0 && !removeTail(path, written)) throw new LeftoverRowError(error);
+		if (pieces.length === 0) throw error;
+		const clear = () => blankPieces(path, file, pieces);
+		if (whole) throw new LeftoverRowError(error, clear);
+		if (!clear()) throw new LeftoverRowError(error);
 		throw error;
 	}
 }
 
-/** Whether `row` starts a line in the bytes behind `from`, where the file ended with a newline or the row wrote one. */
-function hasOwnLine(descriptor: number, from: number, row: Buffer): boolean {
-	const added = Buffer.alloc(fstatSync(descriptor).size - from);
-	const at = added.subarray(0, readSync(descriptor, added, 0, added.length, from)).indexOf(row);
-	return at === 0 || (at > 0 && added[at - 1] === 0x0a);
+/** The file position is behind the bytes that this descriptor wrote last, also when others have appended since. */
+function endOfLastWrite(descriptor: number): number {
+	const behind = Buffer.allocUnsafe(4096);
+	let read = 0;
+	for (;;) {
+		const { size } = fstatSync(descriptor);
+		const count = readSync(descriptor, behind, 0, behind.length, null);
+		if (count === 0) return size - read;
+		read += count;
+	}
 }
 
-function endsWithNewline(descriptor: number, size: number): boolean {
+/** Whether the pieces follow each other and start a line. */
+function isOneLine(descriptor: number, pieces: WrittenPiece[]): boolean {
+	let next = pieces[0].at;
+	for (const { at, bytes } of pieces) {
+		if (at !== next) return false;
+		next += bytes.length;
+	}
+	return pieces[0].bytes[0] === 0x0a || endsWithNewline(descriptor, pieces[0].at);
+}
+
+function endsWithNewline(descriptor: number, size = fstatSync(descriptor).size): boolean {
 	const last = Buffer.alloc(1);
 	return size === 0 || (readSync(descriptor, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
 }
 
-/** Cuts these bytes off if the file still ends with them. Bytes of another writer behind them stay. */
-function removeTail(path: string, tail: Buffer): boolean {
+/** Turns these pieces into blank lines, which every reader skips. */
+function blankPieces(path: string, file: Stats, pieces: WrittenPiece[]): boolean {
 	try {
-		// One descriptor for the check and the cut: another file can take over the path in between.
 		const descriptor = openSync(path, "r+");
 		try {
-			const start = fstatSync(descriptor).size - tail.length;
-			const found = Buffer.alloc(tail.length);
-			if (readSync(descriptor, found, 0, tail.length, start) !== tail.length || !found.equals(tail)) return false;
-			ftruncateSync(descriptor, start);
+			const current = fstatSync(descriptor);
+			// Another file can have taken over the path.
+			if (current.dev !== file.dev || current.ino !== file.ino) return false;
+			for (const { at, bytes } of pieces) {
+				const found = Buffer.alloc(bytes.length);
+				if (at < 0 || readSync(descriptor, found, 0, found.length, at) !== found.length || !found.equals(bytes))
+					return false;
+				const blank = Buffer.alloc(bytes.length, " ");
+				if (bytes[0] === 0x0a) blank[0] = 0x0a;
+				blank[blank.length - 1] = 0x0a;
+				for (let done = 0; done < blank.length; ) {
+					const count = writeSync(descriptor, blank, done, blank.length - done, at + done);
+					if (count <= 0) return false;
+					done += count;
+				}
+			}
 			return true;
 		} finally {
 			closeSync(descriptor);
@@ -995,7 +1032,7 @@ function tailLooksDamaged(targetPath: string): boolean {
 		if (previousNewline === -1 && windowBytes < size) return true;
 		const lastLine = window.subarray(previousNewline + 1, windowBytes - 1);
 		// A blank final line is benign (the loader skips it) and appends stay safe.
-		return lastLine.length > 0 && !parsesAsJson(lastLine);
+		return isBrokenLine(lastLine);
 	} catch {
 		return true;
 	} finally {
@@ -1060,7 +1097,7 @@ function repairJsonlDamage(filePath: string, options: { write: boolean } = { wri
 			} else {
 				droppedLines++;
 			}
-		} else if (end + 1 >= buffer.length && line.length > 0 && !parsesAsJson(line)) {
+		} else if (end + 1 >= buffer.length && isBrokenLine(line)) {
 			dirty = true;
 			droppedLines++;
 		} else {
@@ -1100,6 +1137,11 @@ function repairJsonlDamage(filePath: string, options: { write: boolean } = { wri
 }
 
 class RepairSupersededError extends Error {}
+
+/** A line of spaces is not broken: a refused save leaves one. */
+function isBrokenLine(line: Buffer): boolean {
+	return line.toString("utf8").trim().length > 0 && !parsesAsJson(line);
+}
 
 function parsesAsJson(line: Buffer): boolean {
 	try {
@@ -2916,13 +2958,7 @@ export class SessionManager {
 		} catch (error) {
 			// Never rewrite the file here: it can hold newer rows than memory.
 			this._undoAppendInMemory(previousLeafId);
-			if (
-				error instanceof LeftoverRowError &&
-				error.row &&
-				this.sessionFile &&
-				removeTail(this.sessionFile, error.row)
-			)
-				throw error.cause;
+			if (error instanceof LeftoverRowError && error.undo?.()) throw error.cause;
 			throw error;
 		}
 	}

@@ -4,7 +4,6 @@ import {
 	existsSync,
 	type fchmodSync,
 	fstatSync,
-	type ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -24,7 +23,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 type FchmodSync = typeof fchmodSync;
 type ChownSync = typeof chownSync;
 type RenameSync = typeof renameSync;
-type FtruncateSync = typeof ftruncateSync;
 type WriteFileSync = typeof writeFileSync;
 type WriteSync = typeof writeSyncFs;
 
@@ -35,7 +33,6 @@ const fsMocks = vi.hoisted(() => ({
 	fchmodSync: vi.fn<FchmodSync>(),
 	chownSync: vi.fn<ChownSync>(),
 	renameSync: vi.fn<RenameSync>(),
-	ftruncateSync: vi.fn<FtruncateSync>(),
 	writeFileSync: vi.fn<WriteFileSync>(),
 	writeSync: vi.fn<WriteSync>(),
 }));
@@ -47,7 +44,6 @@ vi.mock("node:fs", async (importOriginal) => {
 	fsMocks.fchmodSync.mockImplementation(actual.fchmodSync);
 	fsMocks.chownSync.mockImplementation(actual.chownSync);
 	fsMocks.renameSync.mockImplementation(actual.renameSync);
-	fsMocks.ftruncateSync.mockImplementation(actual.ftruncateSync);
 	fsMocks.writeFileSync.mockImplementation(actual.writeFileSync);
 	fsMocks.writeSync.mockImplementation(actual.writeSync);
 	return {
@@ -55,7 +51,6 @@ vi.mock("node:fs", async (importOriginal) => {
 		fchmodSync: fsMocks.fchmodSync,
 		chownSync: fsMocks.chownSync,
 		renameSync: fsMocks.renameSync,
-		ftruncateSync: fsMocks.ftruncateSync,
 		writeFileSync: fsMocks.writeFileSync,
 		writeSync: fsMocks.writeSync,
 	};
@@ -452,13 +447,15 @@ describe("SessionManager.appendCustomMessageEntryWithRollback", () => {
 		tearNextAppend();
 		expect(() => mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false)).toThrow("append failed");
 
-		expect(readFileSync(file, "utf8")).toBe(before);
+		const text = readFileSync(file, "utf8");
+		expect(text.slice(0, before.length)).toBe(before);
+		expect(text.slice(before.length).trim()).toBe("");
 	});
 
-	it("preserves old history when the torn row cannot be cut off, and saves the retry", () => {
+	it("preserves old history when the torn row cannot be blanked, and saves the retry", () => {
 		const { mgr, file, before } = createPersistedSessionForRollbackTest();
 		tearNextAppend();
-		fsMocks.ftruncateSync.mockImplementationOnce(() => {
+		fsMocks.writeSync.mockImplementationOnce(() => {
 			throw new Error("repair failed");
 		});
 

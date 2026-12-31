@@ -283,6 +283,7 @@ describe("AgentSession model and extension characterization", () => {
 		return readFileSync(h.session.sessionFile!, "utf8")
 			.trim()
 			.split("\n")
+			.filter((line) => line.trim())
 			.map((line) => JSON.parse(line));
 	}
 
@@ -617,21 +618,19 @@ describe("AgentSession model and extension characterization", () => {
 				calls++;
 				throw new Error("fixture marker write failed");
 			}
+			if (repairFails && calls === 2) {
+				calls++;
+				throw new Error("fixture repair failed");
+			}
 			if (calls > 0 || !String(args[1]).includes(`"customType":"${GUARDED_ORIGIN}"`)) return write(...args);
 			calls++;
 			return write(args[0], args[1], args[2], 22);
 		}) as never);
-		const cut = vi.spyOn(fs, "ftruncateSync");
-		if (repairFails)
-			cut.mockImplementation(() => {
-				throw new Error("fixture repair failed");
-			});
 		syncBuiltinESMExports();
 		return {
-			torn: () => calls === 2,
+			torn: () => calls === (repairFails ? 3 : 2),
 			restore: () => {
 				writes.mockRestore();
-				cut.mockRestore();
 				syncBuiltinESMExports();
 			},
 		};
