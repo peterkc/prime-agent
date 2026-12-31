@@ -405,11 +405,7 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 
 /** A failed save left bytes in the file. A caller that needs to know what is on disk must stop. */
 export class LeftoverRowError extends Error {
-	constructor(
-		cause: unknown,
-		/** Blanks a row that was written whole. False if something of it is left. */
-		readonly undo?: () => boolean,
-	) {
+	constructor(cause: unknown) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 	}
 }
@@ -421,44 +417,55 @@ interface WrittenPiece {
 }
 
 /**
- * Appends one row on its own line, also when other writers append or fail at the same time. After a failure it blanks
- * a torn row and never shortens the file, so rows of others stay. A whole row stays too: its entry can stay in memory.
+ * Appends one row on its own line. Throws if another writer broke that. The file never gets shorter, so rows of others
+ * stay. Only a row that no reader can ever read is blanked: a whole one stays even after a failure, because another
+ * writer can already have taken it as the parent of its next entry.
  */
 function appendRowSync(path: string, entry: SessionEntry): void {
 	const bytes = Buffer.from(`\n${JSON.stringify(entry)}\n`, "utf8");
 	const descriptor = openSync(path, "a+");
 	let file!: Stats;
-	let pieces: WrittenPiece[] = [];
+	const pieces: WrittenPiece[] = [];
 	let whole = false;
 	try {
 		try {
 			file = fstatSync(descriptor);
-			for (let attempt = 1; ; attempt++) {
-				let end = endsWithNewline(descriptor) ? 1 : 0;
-				while (end < bytes.length) {
-					const count = writeSync(descriptor, bytes, end, bytes.length - end);
-					if (count <= 0) throw new Error(`Short write persisting ${path}`);
-					const piece = { at: -1, bytes: bytes.subarray(end, end + count) };
-					pieces.push(piece);
-					piece.at = endOfLastWrite(descriptor) - count;
-					end += count;
-					// Without its newline the row is whole too: the next row starts with one.
-					whole = end >= bytes.length - 1 && isOneLine(descriptor, pieces);
+			let { size } = file;
+			let end = endsWithNewline(descriptor, size) ? 1 : 0;
+			// Where the row ends in the file, without its final newline. Undefined once it is not in one piece.
+			let rowEnd: number | undefined;
+			while (end < bytes.length) {
+				const count = writeSync(descriptor, bytes, end, bytes.length - end);
+				if (count <= 0) throw new Error(`Short write persisting ${path}`);
+				const piece = { at: -1, bytes: bytes.subarray(end, end + count) };
+				pieces.push(piece);
+				const before = size;
+				size = fstatSync(descriptor).size;
+				// If the file grew by this piece alone, its place needs no file position.
+				piece.at = size === before + count ? before : endOfLastWrite(descriptor) - count;
+				if (end < bytes.length - 1) {
+					const joins = pieces.length === 1 || piece.at === rowEnd;
+					rowEnd = joins ? piece.at + Math.min(count, bytes.length - 1 - end) : undefined;
+					if (!joins) break;
 				}
-				if (whole) break;
-				// A broken row or a piece of another writer shares the line, so no reader would find this row.
-				if (attempt === 2) throw new Error(`Another writer interrupted the save of ${path}`);
-				if (!blankPieces(path, file, pieces)) throw new Error(`Could not clear an interrupted row in ${path}`);
-				pieces = [];
+				end += count;
+				whole = end >= bytes.length - 1;
 			}
+			const first = pieces[0];
+			const last = pieces[pieces.length - 1];
+			if (
+				rowEnd === undefined ||
+				!(first.bytes[0] === 0x0a || endsWithNewline(descriptor, first.at)) ||
+				// Our newline can land apart. Then the one of another writer has to end the row.
+				!(last.at + last.bytes.length === rowEnd + 1 || endsWithNewline(descriptor, rowEnd + 1))
+			)
+				throw new Error(`Another writer interrupted the save of ${path}`);
 		} finally {
 			closeSync(descriptor);
 		}
 	} catch (error) {
 		if (pieces.length === 0) throw error;
-		const clear = () => blankPieces(path, file, pieces);
-		if (whole) throw new LeftoverRowError(error, clear);
-		if (!clear()) throw new LeftoverRowError(error);
+		if (whole || !blankPieces(path, file, pieces)) throw new LeftoverRowError(error);
 		throw error;
 	}
 }
@@ -475,23 +482,15 @@ function endOfLastWrite(descriptor: number): number {
 	}
 }
 
-/** Whether the pieces follow each other and start a line. */
-function isOneLine(descriptor: number, pieces: WrittenPiece[]): boolean {
-	let next = pieces[0].at;
-	for (const { at, bytes } of pieces) {
-		if (at !== next) return false;
-		next += bytes.length;
-	}
-	return pieces[0].bytes[0] === 0x0a || endsWithNewline(descriptor, pieces[0].at);
-}
-
-function endsWithNewline(descriptor: number, size = fstatSync(descriptor).size): boolean {
+function endsWithNewline(descriptor: number, size: number): boolean {
 	const last = Buffer.alloc(1);
 	return size === 0 || (readSync(descriptor, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
 }
 
 /** Turns these pieces into blank lines, which every reader skips. */
 function blankPieces(path: string, file: Stats, pieces: WrittenPiece[]): boolean {
+	// A piece at an unknown place can complete a row that others can read.
+	if (pieces.some(({ at }) => at < 0)) return false;
 	try {
 		const descriptor = openSync(path, "r+");
 		try {
@@ -500,8 +499,7 @@ function blankPieces(path: string, file: Stats, pieces: WrittenPiece[]): boolean
 			if (current.dev !== file.dev || current.ino !== file.ino) return false;
 			for (const { at, bytes } of pieces) {
 				const found = Buffer.alloc(bytes.length);
-				if (at < 0 || readSync(descriptor, found, 0, found.length, at) !== found.length || !found.equals(bytes))
-					return false;
+				if (readSync(descriptor, found, 0, found.length, at) !== found.length || !found.equals(bytes)) return false;
 				const blank = Buffer.alloc(bytes.length, " ");
 				if (bytes[0] === 0x0a) blank[0] = 0x0a;
 				blank[blank.length - 1] = 0x0a;
@@ -1791,8 +1789,9 @@ const SESSION_SCAN_MAX_RETAINED_USAGE_ENTRIES = 400_000;
 
 // Session files are append-only between whole-file rewrites, so scans resume
 // from the last consumed byte offset; rewrites are detected by shrink,
-// same-size mtime change, replaced inode, or a changed prefix tail. In-place
-// interior edits that defeat all four are outside the writer model.
+// same-size mtime change, replaced inode, or a changed prefix tail. A failed
+// append blanks its torn bytes in place. If a scan counted them first and the
+// file grows before the next scan, that count can stay until a full rescan.
 const sessionScanStates = new Map<string, SessionScanState>();
 // Scans of a path run one at a time; a later caller chains its own pass (its
 // stat sees every prior append) instead of joining an earlier scan's result.
@@ -2001,7 +2000,8 @@ function foldSessionScanLine(acc: SessionScanAccumulator, lineBuffer: Buffer, te
 		acc.restart = undefined;
 	}
 	const line = lineBuffer.toString("utf8");
-	if (!line.trim()) return;
+	// Every entry ends with a brace. A torn row must not reach the shortcuts below, which do not parse it.
+	if (!line.trimEnd().endsWith("}")) return;
 
 	// Guarded on the header so damaged-file detection still sees the first entry parsed.
 	if (acc.header !== undefined && isCountOnlyMessageLine(line)) {
@@ -2956,9 +2956,8 @@ export class SessionManager {
 			this.flushNow();
 			return entryId;
 		} catch (error) {
-			// Never rewrite the file here: it can hold newer rows than memory.
+			// Never change the file here: it can hold newer rows than memory, also rows that build on the refused one.
 			this._undoAppendInMemory(previousLeafId);
-			if (error instanceof LeftoverRowError && error.undo?.()) throw error.cause;
 			throw error;
 		}
 	}

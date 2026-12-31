@@ -861,7 +861,7 @@ describe("readSessionInfo incremental scans", () => {
 	describe("tool-result entries counted from their headers", () => {
 		const prompt = line(header) + line(msg("u", null, "user", "hello")) + line(msg("a", "u", "assistant", "reply"));
 		const tool = (idFirst = false, tear = false, payload = "x") =>
-			`${idFirst ? `{"id":"t1","parentId":"a1","timestamp":"${header.timestamp}","type":"message",` : `{"type":"message","id":"t1","parentId":"a1","timestamp":"${header.timestamp}",`}"message":{"role":"toolResult","content":"${payload}"${tear ? "" : "}\n"}`;
+			`${idFirst ? `{"id":"t1","parentId":"a1","timestamp":"${header.timestamp}","type":"message",` : `{"type":"message","id":"t1","parentId":"a1","timestamp":"${header.timestamp}",`}"message":{"role":"toolResult","content":"${payload}"${tear ? "],}\n" : "}\n"}`;
 		const scan = (body: string) => {
 			const file = join(tempDir, "counted.jsonl");
 			writeFileSync(file, body);
