@@ -8371,6 +8371,7 @@ export class AgentDaemon {
 		if (!this.sessions.has(state.activeSessionId)) {
 			return;
 		}
+		const closingSession = state.runtime.session;
 		this.retireGoalUiForSession(state);
 		if (reason === "killed") {
 			await this.cancelScheduledJobsForSession(state);
@@ -8442,7 +8443,8 @@ export class AgentDaemon {
 			this.rosterReporter.removedAgentIds.set(this.rosterAgentIdForState(state), state.runtime.session.sessionId);
 		}
 		this.scheduleRosterFlush();
-		if (isEmptyDraftSession) {
+		// A switch that finished during the waits replaced the session: then its path is not the draft's.
+		if (isEmptyDraftSession && state.runtime.session === closingSession) {
 			const sessionFile = state.runtime.session.sessionFile;
 			if (sessionFile) {
 				await deleteSessionFile(sessionFile).catch(() => undefined);

@@ -19,7 +19,7 @@ import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
@@ -10004,6 +10004,123 @@ describe("mesh worker persistence", () => {
 			live.cleanup();
 		}
 	});
+
+	it.each(["during /resume", "during /import", "during job cancellation", "without a switch"] as const)(
+		"peterkc/prime-agent#952 stopping an empty session keeps the session that replaced it: %s",
+		async (scenario) => {
+			const switching = createDeferred();
+			const releaseSwitch = createDeferred();
+			const closing = createDeferred();
+			const releaseClose = createDeferred();
+			const early = scenario === "during job cancellation";
+			const live = await createHarness({
+				persistSession: true,
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_shutdown", async (event) => {
+							if (event.reason === "resume") {
+								switching.resolve();
+								await releaseSwitch.promise;
+							} else {
+								if (scenario !== "without a switch" && !early) await live.session.setSessionName("late name");
+								closing.resolve();
+								await releaseClose.promise;
+							}
+						});
+					},
+				],
+			});
+			const factory: CreateAgentSessionRuntimeFactory = async (options) =>
+				({
+					session: new AgentSession({
+						agent: new Agent({
+							getApiKey: () => "faux-key",
+							initialState: {
+								model: live.getModel(),
+								systemPrompt: "Test",
+								messages: options.sessionManager.buildSessionContext().messages,
+							},
+							convertToLlm,
+						}),
+						sessionManager: options.sessionManager,
+						settingsManager: live.settingsManager,
+						cwd: live.tempDir,
+						modelRegistry: live.session.modelRegistry,
+						resourceLoader: live.session.resourceLoader,
+					}),
+					services: makeRuntimeServices(live.tempDir, live.tempDir),
+					diagnostics: [],
+				}) as never;
+			const h = harness(factory);
+			vi.stubEnv("PATH", ""); // Delete in place, not through a trash command.
+			const runtime = new AgentSessionRuntime(
+				live.session,
+				makeRuntimeServices(live.tempDir, live.tempDir),
+				factory,
+			);
+			const daemon = h.internals as unknown as {
+				addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+				closeSession(state: ActiveSessionState, reason: "killed"): Promise<void>;
+				cronStore: AgentCronJobStore;
+			};
+			const state = await daemon.addRuntime(runtime);
+			if (early) {
+				const cancelJobs = daemon.cronStore.cancelJobsForSession.bind(daemon.cronStore);
+				vi.spyOn(daemon.cronStore, "cancelJobsForSession").mockImplementation(async (target) => {
+					closing.resolve();
+					await releaseClose.promise;
+					return cancelJobs(target);
+				});
+			}
+			const draft = live.session.sessionFile!;
+			writeFileSync(draft, `${JSON.stringify(live.sessionManager.getHeader())}\n`);
+			const saved = SessionManager.create(live.tempDir, join(live.tempDir, "saved"));
+			saved.appendMessage({ role: "user", content: "keep me", timestamp: 1 });
+			saved.appendMessage(fauxAssistantMessage("kept"));
+			let source = saved.getSessionFile()!;
+			let target = source;
+			// The stop would take a loaded session without messages for the empty one.
+			if (early) writeFileSync(source, `${JSON.stringify(saved.getHeader())}\n`);
+			if (scenario === "during /import") {
+				// A copy with the empty session's ID shares its artifact folder.
+				const [, ...entries] = readFileSync(source, "utf8").split("\n");
+				source = join(live.tempDir, "saved", "copy.jsonl");
+				writeFileSync(source, [JSON.stringify(live.sessionManager.getHeader()), ...entries].join("\n"));
+				target = join(dirname(draft), "copy.jsonl");
+			}
+			const artifacts = getSessionArtifactPathForFile(scenario === "during /import" ? draft : target);
+			mkdirSync(artifacts, { recursive: true });
+			writeFileSync(join(artifacts, "note.txt"), "keep");
+			const before = readFileSync(source, "utf8");
+			let replacing: Promise<unknown> | undefined;
+			let stopping: Promise<void> | undefined;
+			try {
+				if (scenario !== "without a switch") {
+					replacing =
+						scenario === "during /import" ? runtime.importFromJsonl(source) : runtime.switchSession(target);
+					await switching.promise;
+				}
+				stopping = daemon.closeSession(state, "killed");
+				await closing.promise;
+				releaseSwitch.resolve();
+				await replacing;
+				if (replacing) expect(runtime.session.sessionFile).toBe(target);
+				releaseClose.resolve();
+				await stopping;
+
+				// Opening a session can add entries.
+				for (const file of [source, target]) expect(readFileSync(file, "utf8").startsWith(before)).toBe(true);
+				expect(existsSync(join(artifacts, "note.txt"))).toBe(true);
+				expect(existsSync(draft)).toBe(Boolean(replacing));
+				if (replacing && !early) expect(readFileSync(draft, "utf8")).toContain("late name");
+			} finally {
+				releaseSwitch.resolve();
+				releaseClose.resolve();
+				await Promise.allSettled([replacing, stopping]);
+				live.cleanup();
+			}
+		},
+	);
 
 	it.each(["pending", "queued"] as const)(
 		"AC-35 keeps disconnected %s custody across a current-file replacement",
