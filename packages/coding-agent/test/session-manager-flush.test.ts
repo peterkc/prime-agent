@@ -4,6 +4,7 @@ import {
 	existsSync,
 	type fchmodSync,
 	fstatSync,
+	type ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -13,7 +14,6 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
-	type truncateSync,
 	type writeFileSync,
 	type writeSync as writeSyncFs,
 } from "node:fs";
@@ -24,7 +24,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 type FchmodSync = typeof fchmodSync;
 type ChownSync = typeof chownSync;
 type RenameSync = typeof renameSync;
-type TruncateSync = typeof truncateSync;
+type FtruncateSync = typeof ftruncateSync;
 type WriteFileSync = typeof writeFileSync;
 type WriteSync = typeof writeSyncFs;
 
@@ -35,7 +35,7 @@ const fsMocks = vi.hoisted(() => ({
 	fchmodSync: vi.fn<FchmodSync>(),
 	chownSync: vi.fn<ChownSync>(),
 	renameSync: vi.fn<RenameSync>(),
-	truncateSync: vi.fn<TruncateSync>(),
+	ftruncateSync: vi.fn<FtruncateSync>(),
 	writeFileSync: vi.fn<WriteFileSync>(),
 	writeSync: vi.fn<WriteSync>(),
 }));
@@ -47,7 +47,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	fsMocks.fchmodSync.mockImplementation(actual.fchmodSync);
 	fsMocks.chownSync.mockImplementation(actual.chownSync);
 	fsMocks.renameSync.mockImplementation(actual.renameSync);
-	fsMocks.truncateSync.mockImplementation(actual.truncateSync);
+	fsMocks.ftruncateSync.mockImplementation(actual.ftruncateSync);
 	fsMocks.writeFileSync.mockImplementation(actual.writeFileSync);
 	fsMocks.writeSync.mockImplementation(actual.writeSync);
 	return {
@@ -55,7 +55,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		fchmodSync: fsMocks.fchmodSync,
 		chownSync: fsMocks.chownSync,
 		renameSync: fsMocks.renameSync,
-		truncateSync: fsMocks.truncateSync,
+		ftruncateSync: fsMocks.ftruncateSync,
 		writeFileSync: fsMocks.writeFileSync,
 		writeSync: fsMocks.writeSync,
 	};
@@ -374,30 +374,24 @@ function tearNextAppend(): void {
 }
 
 describe("SessionManager.isEntryPersisted", () => {
-	it("does not vouch for a failed append until a later append saved it too, and records full rewrites and loads", () => {
+	it("does not vouch for a failed append on another entry's write, but records full rewrites and loads", () => {
 		const { mgr, file } = createPersistedSessionForRollbackTest();
 		const notices: boolean[] = [];
 		let failedId: string;
 		const unsubscribe = mgr.onPersist(() => notices.push(mgr.isEntryPersisted(failedId)));
-		const failOnce = () =>
-			fsMocks.writeSync.mockImplementationOnce(() => {
-				throw new Error("append failed");
-			});
-		failOnce();
+		fsMocks.writeSync.mockImplementationOnce(() => {
+			throw new Error("append failed");
+		});
 		expect(() => mgr.appendCustomEntry("mesh_failed")).toThrow("append failed");
 		failedId = mgr.getLeafId()!;
-		failOnce();
-		expect(() => mgr.appendCustomEntry("mesh_failed_too")).toThrow("append failed");
 		expect(mgr.isEntryPersisted(failedId)).toBe(false);
-		expect(notices).toEqual([]);
 		const savedId = mgr.appendCustomEntry("mesh_saved");
 		expect(mgr.isEntryPersisted(savedId)).toBe(true);
-		expect(mgr.isEntryPersisted(failedId)).toBe(true);
-		expect(readFileSync(file, "utf8")).toContain(failedId);
-		expect(notices).toEqual([true]);
+		expect(mgr.isEntryPersisted(failedId)).toBe(false);
+		expect(notices).toEqual([false]);
 		(mgr as unknown as { _rewriteFile(): void })._rewriteFile();
 		expect(mgr.getEntries().every((entry) => mgr.isEntryPersisted(entry.id))).toBe(true);
-		expect(notices).toEqual([true, true]);
+		expect(notices).toEqual([false, true]);
 		unsubscribe();
 		const reopened = SessionManager.open(file);
 		expect(reopened.isEntryPersisted(failedId)).toBe(true);
@@ -464,7 +458,7 @@ describe("SessionManager.appendCustomMessageEntryWithRollback", () => {
 	it("preserves old history when the torn row cannot be cut off, and saves the retry", () => {
 		const { mgr, file, before } = createPersistedSessionForRollbackTest();
 		tearNextAppend();
-		fsMocks.truncateSync.mockImplementationOnce(() => {
+		fsMocks.ftruncateSync.mockImplementationOnce(() => {
 			throw new Error("repair failed");
 		});
 

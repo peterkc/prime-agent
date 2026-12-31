@@ -8,6 +8,7 @@ import {
 	closeSync,
 	existsSync,
 	fstatSync,
+	ftruncateSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -16,7 +17,6 @@ import {
 	readSync,
 	rmSync,
 	statSync,
-	truncateSync,
 	writeSync,
 } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
@@ -403,20 +403,20 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 	}
 }
 
-/** A failed save left bytes of its row in the file. A caller that needs to know what is on disk must stop. */
+/** A failed save left bytes in the file. A caller that needs to know what is on disk must stop. */
 export class LeftoverRowError extends Error {
 	constructor(
 		cause: unknown,
-		/** The whole row is there. Saving it again would write its ID twice. */
-		readonly complete: boolean,
+		/** The row, if it was written whole. An undo still has to cut it off. */
+		readonly row?: Buffer,
 	) {
 		super(cause instanceof Error ? cause.message : String(cause), { cause });
 	}
 }
 
 /**
- * Appends one row. If the file ends in a broken row, the new one starts on its own line, so that both writers of one
- * file can read it. After a failure it cuts off what it wrote.
+ * Appends one row on its own line, also behind a broken row of another writer. After a failure it cuts off a torn row.
+ * A whole row stays, because its entry can stay in memory.
  */
 function appendRowSync(path: string, entry: SessionEntry): void {
 	const bytes = Buffer.from(`\n${JSON.stringify(entry)}\n`, "utf8");
@@ -425,25 +425,41 @@ function appendRowSync(path: string, entry: SessionEntry): void {
 	let end = start;
 	try {
 		try {
-			if (!endsWithNewline(descriptor)) start = end = 0;
-			while (end < bytes.length) {
-				const count = writeSync(descriptor, bytes, end, bytes.length - end);
-				if (count <= 0) throw new Error(`Short write persisting ${path}`);
-				end += count;
+			const { size } = fstatSync(descriptor);
+			if (!endsWithNewline(descriptor, size)) start = end = 0;
+			const write = () => {
+				while (end < bytes.length) {
+					const count = writeSync(descriptor, bytes, end, bytes.length - end);
+					if (count <= 0) throw new Error(`Short write persisting ${path}`);
+					end += count;
+				}
+			};
+			write();
+			// Another writer came in between. If its broken row shares the line, no reader finds this row: save it again.
+			if (fstatSync(descriptor).size > size + end - start && !hasOwnLine(descriptor, size, bytes.subarray(1))) {
+				start = end = 0;
+				write();
 			}
 		} finally {
 			closeSync(descriptor);
 		}
 	} catch (error) {
-		if (end > start && !removeTail(path, bytes.subarray(start, end)))
-			// Without its newline the row is complete too: the next row starts with one.
-			throw new LeftoverRowError(error, end >= bytes.length - 1);
+		const written = bytes.subarray(start, end);
+		// Without its newline the row is whole too: the next row starts with one.
+		if (end >= bytes.length - 1) throw new LeftoverRowError(error, written);
+		if (written.length > 0 && !removeTail(path, written)) throw new LeftoverRowError(error);
 		throw error;
 	}
 }
 
-function endsWithNewline(descriptor: number): boolean {
-	const { size } = fstatSync(descriptor);
+/** Whether `row` starts a line in the bytes behind `from`, where the file ended with a newline or the row wrote one. */
+function hasOwnLine(descriptor: number, from: number, row: Buffer): boolean {
+	const added = Buffer.alloc(fstatSync(descriptor).size - from);
+	const at = added.subarray(0, readSync(descriptor, added, 0, added.length, from)).indexOf(row);
+	return at === 0 || (at > 0 && added[at - 1] === 0x0a);
+}
+
+function endsWithNewline(descriptor: number, size: number): boolean {
 	const last = Buffer.alloc(1);
 	return size === 0 || (readSync(descriptor, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
 }
@@ -451,10 +467,17 @@ function endsWithNewline(descriptor: number): boolean {
 /** Cuts these bytes off if the file still ends with them. Bytes of another writer behind them stay. */
 function removeTail(path: string, tail: Buffer): boolean {
 	try {
-		const start = statSync(path).size - tail.length;
-		if (!readBytesSync(path, start, start + tail.length).equals(tail)) return false;
-		truncateSync(path, start);
-		return true;
+		// One descriptor for the check and the cut: another file can take over the path in between.
+		const descriptor = openSync(path, "r+");
+		try {
+			const start = fstatSync(descriptor).size - tail.length;
+			const found = Buffer.alloc(tail.length);
+			if (readSync(descriptor, found, 0, tail.length, start) !== tail.length || !found.equals(tail)) return false;
+			ftruncateSync(descriptor, start);
+			return true;
+		} finally {
+			closeSync(descriptor);
+		}
 	} catch {
 		return false;
 	}
@@ -2384,7 +2407,7 @@ export class SessionManager {
 		try {
 			this.storageGeneration = this._generation();
 		} catch (error) {
-			throw new LeftoverRowError(error, true);
+			throw new LeftoverRowError(error);
 		}
 		if (!this.sessionFile) {
 			return;
@@ -2507,22 +2530,8 @@ export class SessionManager {
 			this.flushed = true;
 		} else {
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			// After a failed save the parent can be in memory only. Save it first, or a reopen loses the branch before it.
-			const rows = [entry];
-			while (rows[0].parentId !== null && !this.persistedEntryIds.has(rows[0].parentId)) {
-				const parent = this.byId.get(rows[0].parentId);
-				if (!parent) break;
-				rows.unshift(parent);
-			}
-			for (const row of rows) {
-				try {
-					appendRowSync(this.sessionFile, row);
-				} catch (error) {
-					if (error instanceof LeftoverRowError && error.complete) this.persistedEntryIds.add(row.id);
-					throw error;
-				}
-				this.persistedEntryIds.add(row.id);
-			}
+			appendRowSync(this.sessionFile, entry);
+			this.persistedEntryIds.add(entry.id);
 			this._notifyPersistListeners();
 		}
 	}
@@ -2907,6 +2916,13 @@ export class SessionManager {
 		} catch (error) {
 			// Never rewrite the file here: it can hold newer rows than memory.
 			this._undoAppendInMemory(previousLeafId);
+			if (
+				error instanceof LeftoverRowError &&
+				error.row &&
+				this.sessionFile &&
+				removeTail(this.sessionFile, error.row)
+			)
+				throw error.cause;
 			throw error;
 		}
 	}

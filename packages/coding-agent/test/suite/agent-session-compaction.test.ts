@@ -543,12 +543,7 @@ describe("AgentSession compaction", () => {
 				releaseChild.resolve();
 				await harness.session.waitForRlmQuiescence();
 				if (partial) {
-					// The third write is the refused row, saved by the next append.
-					expect(attributionWrites).toBe(3);
-					const saved = readFileSync(path, "utf8").trim().split("\n");
-					const attributions = saved.filter((line) => line.includes('"type":"child_usage_attributed"'));
-					expect(new Set(attributions.map((line) => JSON.parse(line).id)).size).toBe(2);
-					expect(attributions).toHaveLength(2);
+					expect(attributionWrites).toBe(2);
 					expect(harness.session.getOwnUsageSummary()?.cost).toBe(harness.faux.state.callCount);
 					return;
 				}

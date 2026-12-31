@@ -621,7 +621,7 @@ describe("AgentSession model and extension characterization", () => {
 			calls++;
 			return write(args[0], args[1], args[2], 22);
 		}) as never);
-		const cut = vi.spyOn(fs, "truncateSync");
+		const cut = vi.spyOn(fs, "ftruncateSync");
 		if (repairFails)
 			cut.mockImplementation(() => {
 				throw new Error("fixture repair failed");

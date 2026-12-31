@@ -1,12 +1,13 @@
 import {
 	type closeSync,
 	existsSync,
+	type ftruncateSync,
 	mkdtempSync,
 	type openSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
-	type truncateSync,
 	writeFileSync,
 	type writeSync,
 } from "node:fs";
@@ -16,15 +17,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 type CloseSync = typeof closeSync;
 type OpenSync = typeof openSync;
-type TruncateSync = typeof truncateSync;
+type FtruncateSync = typeof ftruncateSync;
 type WriteSync = typeof writeSync;
 
 const fsMocks = vi.hoisted(() => ({
 	actualCloseSync: undefined as CloseSync | undefined,
+	actualFtruncateSync: undefined as FtruncateSync | undefined,
 	actualWriteSync: undefined as WriteSync | undefined,
 	closeSync: vi.fn<CloseSync>(),
 	openSync: vi.fn<OpenSync>(),
-	truncateSync: vi.fn<TruncateSync>(),
+	ftruncateSync: vi.fn<FtruncateSync>(),
 	writeSync: vi.fn<WriteSync>(),
 	/** Real fs behavior again, also for a queued failure that a test did not use. */
 	reset: () => {},
@@ -35,9 +37,10 @@ const fsMocks = vi.hoisted(() => ({
 vi.mock("node:fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs")>();
 	fsMocks.actualCloseSync = actual.closeSync;
+	fsMocks.actualFtruncateSync = actual.ftruncateSync;
 	fsMocks.actualWriteSync = actual.writeSync;
 	fsMocks.reset = () => {
-		for (const name of ["closeSync", "openSync", "truncateSync", "writeSync"] as const)
+		for (const name of ["closeSync", "openSync", "ftruncateSync", "writeSync"] as const)
 			fsMocks[name].mockReset().mockImplementation(actual[name] as never);
 	};
 	fsMocks.reset();
@@ -45,7 +48,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		...actual,
 		closeSync: fsMocks.closeSync,
 		openSync: fsMocks.openSync,
-		truncateSync: fsMocks.truncateSync,
+		ftruncateSync: fsMocks.ftruncateSync,
 		writeSync: fsMocks.writeSync,
 	};
 });
@@ -286,10 +289,47 @@ describe("SessionManager append hot path", () => {
 			expect(SessionManager.open(file).getSessionName()).toBe("newer name");
 		});
 
+		it.each([
+			["before the row", 0],
+			["inside the row", 20],
+		])(
+			"keeps its row readable when another writer tears one %s after the check of the file end",
+			(_name, written) => {
+				const { mgr, file } = twoWriters();
+				const write = fsMocks.actualWriteSync!;
+				fsMocks.writeSync.mockImplementationOnce(((
+					descriptor: number,
+					data: Buffer,
+					offset: number,
+					length: number,
+				) => {
+					if (written > 0) write(descriptor, data, offset, written);
+					writeFileSync(file, '{"type":"custom","torn', { flag: "a" });
+					return written || write(descriptor, data, offset, length);
+				}) as never);
+				const id = mgr.appendMessage(userMsg("saved"));
+				const entries = SessionManager.open(file).getEntries();
+				expect(entries.filter((entry) => entry.id === id)).toHaveLength(1);
+			},
+		);
+
+		it("saves its row once when another writer saves a whole one after the check of the file end", () => {
+			const { mgr, file } = twoWriters();
+			const other = SessionManager.open(file);
+			const write = fsMocks.actualWriteSync!;
+			fsMocks.writeSync.mockImplementationOnce(((...args: Parameters<typeof write>) => {
+				other.appendSessionInfo("newer name");
+				return write(...args);
+			}) as never);
+			const id = mgr.appendMessage(userMsg("saved"));
+			expect(readLines(file).filter((line) => line.includes(id))).toHaveLength(1);
+			expect(SessionManager.open(file).getSessionName()).toBe("newer name");
+		});
+
 		it("keeps the next row readable when the torn one could not be cut off", () => {
 			const { mgr, file } = twoWriters();
 			failNextAppend(half);
-			fsMocks.truncateSync.mockImplementationOnce(() => {
+			fsMocks.ftruncateSync.mockImplementationOnce(() => {
 				throw new Error("disk full");
 			});
 			expect(() => mgr.appendCustomEntryWithRollback("note", {})).toThrow("disk full");
@@ -298,32 +338,35 @@ describe("SessionManager append hot path", () => {
 		});
 
 		it.each([
-			["whole", (row: string) => Buffer.byteLength(row)],
-			["whole except for its newline", (row: string) => Buffer.byteLength(row) - 1],
-		])("does not save a row twice when it stayed in the file %s", (_name, count) => {
+			["whole", whole],
+			["whole except for its newline", (row: string) => row.length - 1],
+		])("keeps the row of a message that is not undone when it was written %s", (_name, count) => {
 			const { mgr, file } = twoWriters();
 			failNextAppend(count);
-			fsMocks.truncateSync.mockImplementationOnce(() => {
-				throw new Error("disk full");
-			});
-			expect(() => mgr.appendMessage(userMsg("stayed"))).toThrow("disk full");
-			const stayed = mgr.getLeafId()!;
-			const next = mgr.appendMessage(userMsg("next"));
-			const ids = readLines(file).map((line) => JSON.parse(line).id);
-			expect(ids.slice(-2)).toEqual([stayed, next]);
-			expect(new Set(ids).size).toBe(ids.length);
+			expect(() => mgr.appendMessage(userMsg("written"))).toThrow("disk full");
+			mgr.appendMessage(userMsg("next"));
+			const branch = SessionManager.open(file).getBranch();
+			expect(branch.map((entry) => entry.id)).toEqual(mgr.getBranch().map((entry) => entry.id));
 		});
 
-		it("saves the missing message with the next one, so a reopen shows the whole branch", () => {
-			const { mgr, file, before } = twoWriters();
-			failNextAppend(half);
-			expect(() => mgr.appendMessage(userMsg("not saved at first"))).toThrow("disk full");
-			mgr.appendMessage(userMsg("next"));
+		it("saves the next message after an entry that JSON cannot hold", () => {
+			const { mgr, file } = twoWriters();
+			expect(() => mgr.appendCustomEntry("note", 1n)).toThrow("BigInt");
+			const id = mgr.appendMessage(userMsg("next"));
+			expect(SessionManager.open(file).getEntry(id)).toBeDefined();
+		});
 
-			expect(readFileSync(file, "utf8").startsWith(before)).toBe(true);
-			for (const line of readLines(file)) expect(() => JSON.parse(line)).not.toThrow();
-			const reopened = SessionManager.open(file);
-			expect(reopened.getBranch().map((entry) => entry.id)).toEqual(mgr.getBranch().map((entry) => entry.id));
+		it("does not cut a file that replaced the checked one", () => {
+			const { mgr, file, before } = twoWriters();
+			const replacement = `${before}${JSON.stringify({ type: "custom", id: "saved", parentId: null, data: "x".repeat(500) })}\n`;
+			failNextAppend(half);
+			fsMocks.ftruncateSync.mockImplementationOnce((descriptor, length) => {
+				writeFileSync(`${file}.new`, replacement);
+				renameSync(`${file}.new`, file);
+				fsMocks.actualFtruncateSync!(descriptor, length);
+			});
+			expect(() => mgr.appendCustomEntryWithRollback("note", {})).toThrow("disk full");
+			expect(readFileSync(file, "utf8")).toBe(replacement);
 		});
 
 		it("keeps the saved first record of a pair when the second fails", () => {
