@@ -1891,6 +1891,8 @@ export class AgentSession {
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	private _nextTurnRecovery?: { fingerprint: string; context: NextTurnContext };
 	private _recoveredNextTurnMessages: CustomMessage[] = [];
+	/** Reports this kernel's restore again, for an older notice that is carried over only after the first report. */
+	private _repeatRestoreReport?: () => void;
 	/** Notes a preparation took from the two arrays above and has not attached to its turn yet. */
 	private _preparingNextTurn: NextTurnContext | undefined;
 	/** False while the session opens, and while a stop record that could not be read must stay as it is. */
@@ -10128,6 +10130,8 @@ export class AgentSession {
 			fingerprint,
 			context: this._unrestoredNextTurn([...ordinary, ...messages]),
 		};
+		const isRestoreNotice = ({ customType }: CustomMessage) => customType === IPYTHON_STATE_RESTORED_CUSTOM_TYPE;
+		if (this._nextTurnRecovery.context.ordinary.some(isRestoreNotice)) this._repeatRestoreReport?.();
 		this.saveUserStopInput();
 	}
 
@@ -10858,6 +10862,7 @@ export class AgentSession {
 	}
 
 	private _onIpythonStateRestored(result: RestoreResult | undefined, includeSnapshotDiagnostics?: boolean): void {
+		this._repeatRestoreReport = () => this._onIpythonStateRestored(result, includeSnapshotDiagnostics);
 		const previouslyLost: string[] = [];
 		const keepUnlessRestoreNotice = (message: CustomMessage): boolean => {
 			if (message.customType !== IPYTHON_STATE_RESTORED_CUSTOM_TYPE) return true;

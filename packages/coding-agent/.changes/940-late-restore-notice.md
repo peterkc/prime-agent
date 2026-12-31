@@ -1,0 +1,1 @@
+- Fixed the agent getting an outdated notice about restored Python variables when an update restart carried it over after the new kernel's own notice ([#940](https://github.com/peterkc/prime-agent/issues/940)).
