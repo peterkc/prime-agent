@@ -2241,11 +2241,12 @@ function cliTerminal(
 		await exit;
 	});
 	let output = "";
-	function append(data: Buffer) {
-		output += data.toString();
+	function append(data: string) {
+		output += data;
 	}
-	child.stdout.on("data", append);
-	child.stderr.on("data", append);
+	// A chunk can end inside a multi-byte character.
+	child.stdout.setEncoding("utf8").on("data", append);
+	child.stderr.setEncoding("utf8").on("data", append);
 	async function rendered(text: string | RegExp, since = 0) {
 		const seen = Promise.withResolvers<void>();
 		const matches = () => (typeof text === "string" ? output.includes(text, since) : text.test(output.slice(since)));
@@ -5492,6 +5493,8 @@ it("renames picker files through their owner without opening a worker", async (c
 	}
 	const before = readFileSync(stopped.sessionPath, "utf8");
 	await window.rendered("stopped old title");
+	// The picker shows rows before its list has loaded, and ignores rename until then.
+	await window.rendered("◉ Current Folder");
 	await rename("stopped old title", "name already taken", "Resume Session");
 	expect(window.output()).toContain("already used by top-level session");
 	expect(readFileSync(stopped.sessionPath, "utf8")).toBe(before);
@@ -5552,6 +5555,8 @@ it("refuses picker delete of its own root and stopped or opening roots reached b
 		await window.rendered("answer-saved");
 		window.send("/resume\r");
 		await window.rendered("pick stopped alias");
+		// The other two rows can appear later.
+		await window.rendered("◉ Current Folder");
 		const start = window.output().length;
 		window.send(`\x15${name}\x04`);
 		await window.rendered(/Delete session\?|Cannot delete the currently active session/, start);
@@ -5614,6 +5619,8 @@ it("refuses both picker writes under another process's lease, and deletes only a
 	await window.rendered("answer-picker lease test");
 	window.send("/resume\r");
 	await window.rendered("leased picker title");
+	// Rename is ignored until the list has loaded.
+	await window.rendered("◉ Current Folder");
 	window.send("leased picker title\x12");
 	await window.rendered("Rename Session");
 	const rename = window.output().length;
