@@ -237,6 +237,7 @@ interface HostedSessionOptions {
 	readonly agentDir: string;
 	readonly selection?: Pick<CreateAgentSessionOptions, "model" | "thinkingLevel">;
 	readonly note?: (message: string) => void;
+	readonly replied?: () => void;
 	readonly parent?: FamilyParent;
 	readonly childId?: string;
 	readonly peers?: FamilyPeers;
@@ -572,6 +573,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 						: { mode: "reopen" }),
 					selection: childSelection,
 					note: (message) => rlm.updateProgress(record.id, message),
+					replied: () => rlm.markReplied(record.id),
 					parent: { current, children },
 					childId: record.id,
 					mesh,
@@ -734,6 +736,7 @@ export async function openHostedSession(options: HostedSessionOptions & HostedOp
 			current,
 			family,
 			mesh && ((target, message, scheduling) => mesh.send(session.sessionId, target, message, scheduling)),
+			options.replied,
 		);
 		const scheduled = new SessionHeartbeats(
 			lease,

@@ -14,8 +14,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { errorMessage, type HostRequestHandlers, isRecord } from "../kernel/shared.ts";
-import { type DaemonInput, markCompactionResumeInput } from "./input.ts";
-import type { SessionLease } from "./lease.ts";
+import { type DaemonInput, holdsFirstTask, isFirstTaskInput, markCompactionResumeInput } from "./input.ts";
+import { canonicalSessionPath, type SessionLease } from "./lease.ts";
 import { DaemonError, request, rootCreated, THINKING_LEVELS, type ThinkingLevel, topLevelRoster } from "./protocol.ts";
 import {
 	type ChildRecord,
@@ -46,6 +46,8 @@ interface LiveChild {
 	opening?: Promise<void>;
 	run?: Promise<void>;
 	runtime?: ChildRuntime;
+	/** No first task runs here: it ended, even if saving that failed, or a reopened child has none to continue. */
+	ended?: boolean;
 }
 type TerminalStatus = NonNullable<ChildRecord["noticePending"]>["status"];
 type TerminalResult = { status: "done" | "error"; answer_preview?: string; error?: string };
@@ -216,7 +218,7 @@ export class RlmHost {
 		for (const record of this.records.values()) {
 			if (record.status === "cancelled" && !record.cleanupPending) continue;
 			const path = childSessionPath(this.lease.sessionPath, record.id);
-			const live: LiveChild = {};
+			const live: LiveChild = { ended: true };
 			this.live.set(record.id, live);
 			live.opening = this.scheduleReopen(async () => {
 				const current = this.records.get(record.id);
@@ -230,6 +232,8 @@ export class RlmHost {
 						this.live.delete(record.id);
 						this.notice(cleaned);
 					} else {
+						// Only a held first prompt continues the first task. Read it before opening can send to the parent.
+						live.ended = !(current.status === "running" && holdsFirstTask(canonicalSessionPath(path)));
 						live.runtime = await this.openChild(current, path);
 					}
 				} catch (error) {
@@ -239,9 +243,7 @@ export class RlmHost {
 			});
 			live.run = live.opening.then(async () => {
 				if (settled(record) || !live.runtime || this.closing) return;
-				const recovered = live.runtime.recovered.find(
-					({ input }) => input.type === "user" && input.behavior === "prompt",
-				);
+				const recovered = live.runtime.recovered.find(({ input }) => isFirstTaskInput(input));
 				await this.settleRun(record.id, live, async () => {
 					if (recovered) await recovered.ticket.completed;
 					else {
@@ -276,6 +278,17 @@ export class RlmHost {
 		const record = this.records.get(childId);
 		if (!record || settled(record)) return;
 		this.save({ ...record, progress_note });
+	}
+
+	/** Only the initial run is marked. The send is already acknowledged, so a failed save must not fail it. */
+	markReplied(childId: string): void {
+		const record = this.records.get(childId);
+		if (!record || settled(record) || record.replied || this.live.get(childId)?.ended) return;
+		try {
+			this.save({ ...record, replied: true });
+		} catch (error) {
+			console.error(`RLM child ${childId} reply mark was not saved: ${errorMessage(error)}`);
+		}
 	}
 
 	private save(record: ChildRecord): void {
@@ -375,8 +388,10 @@ export class RlmHost {
 			});
 			live.run = this.settleRun(id, live, async () => {
 				await live.opening;
-				if (this.records.get(id)?.status === "cancelled") return;
-				this.save({ ...record, status: "running" });
+				// Opening can save a reply mark or a progress note.
+				const current = this.records.get(id)!;
+				if (current.status === "cancelled") return;
+				this.save({ ...current, status: "running" });
 				// Admit before an awaiting close can suspend the newly opened child.
 				await live.runtime!.inputController.admit({ type: "user", text: prompt, source: "rpc", behavior: "prompt" })
 					.completed;
@@ -413,10 +428,15 @@ export class RlmHost {
 		const record = this.records.get(id)!;
 		// Closing may dispose a ticket after holding its unwritten input. Recovery owns that result.
 		if (record.status === "cancelled" || this.closing) return;
+		live.ended = true;
 		const final = {
 			...record,
 			...result,
-			noticePending: { name: this.childName(record), status: result.status, error: result.error },
+			// A child that reported to its parent was not silent. Failed runs keep their notice.
+			noticePending:
+				result.status === "done" && record.replied
+					? undefined
+					: { name: this.childName(record), status: result.status, error: result.error },
 			duration_ms: Date.now() - record.startedAt,
 			tool_use_count: live.runtime?.session.messages.filter((m) => m.role === "toolResult").length,
 		};
@@ -555,12 +575,12 @@ export class RlmHost {
 			session_name: this.childName(record),
 			session_dir: dirname(childSessionPath(this.lease.sessionPath, record.id)),
 			status: record.status === "error" ? "error" : settled(record) ? "completed" : "running",
+			replied_since_task: record.replied === true,
 			...(runtime || !settled(record)
 				? {
 						answer_preview: record.answer_preview,
 						duration_ms: record.duration_ms,
 						tool_use_count: record.tool_use_count,
-						replied_since_task: false,
 						progress_note: record.progress_note,
 						label: record.label,
 						last_activity_at: record.startedAt + (record.duration_ms ?? 0),
@@ -622,7 +642,7 @@ export class RlmHost {
 					error: record.error,
 					duration_ms: record.duration_ms,
 					tool_use_count: record.tool_use_count,
-					replied_since_task: false,
+					replied_since_task: record.replied === true,
 				};
 			}),
 		};

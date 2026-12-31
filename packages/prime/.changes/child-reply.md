@@ -1,0 +1,1 @@
+- Fixed a parent getting a no-reply notice for a child agent that had messaged it; `rlm.collect` and `rlm.list_subagents` now report the reply in `replied_since_task` for the child's first task.

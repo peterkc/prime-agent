@@ -88,15 +88,31 @@ function decodeHeldInputs(raw: string) {
 	return { paused: held.some((item) => item.paused), items: held };
 }
 
-function heldPath(lease: SessionLease): string {
+/** A child's first task: spawn admits it with source "rpc". */
+export function isFirstTaskInput(input: SessionInput): boolean {
+	return input.type === "user" && input.behavior === "prompt" && input.source === "rpc";
+}
+
+function heldPath(lease: Pick<SessionLease, "sessionPath">): string {
 	return `${lease.sessionPath}.held-inputs.json`;
 }
 
-function readHeldFile(lease: SessionLease): string | undefined {
+function readHeldFile(lease: Pick<SessionLease, "sessionPath">): string | undefined {
 	try {
 		return readFileSync(heldPath(lease), "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+}
+
+/** Whether a session's held input still has its first task. Changes nothing; an invalid file has none. */
+export function holdsFirstTask(sessionPath: string): boolean {
+	const raw = readHeldFile({ sessionPath });
+	if (raw === undefined) return false;
+	try {
+		return decodeHeldInputs(raw).items.some((item) => isFirstTaskInput(item.input as SessionInput));
+	} catch {
+		return false;
 	}
 }
 

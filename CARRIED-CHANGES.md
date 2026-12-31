@@ -1146,6 +1146,18 @@ still needed, including wiring covered by another entry.
   delivery, but never fall back after a failed Cotal send. Acknowledge accepted
   deliveries only after saving them. Log and acknowledge invalid deliveries.
 
+## Child replies are not reported as silence (#874)
+
+- **Files:** `packages/prime/src/daemon/{input,messages,rlm-host,storage,worker}.ts`,
+  `packages/prime/test/daemon/{cotal,messages,rlm-host}.test.ts`.
+- **Reason:** A child that sent its parent a confirmed message in its first run
+  gets no no-reply notice when that run completes, and the saved child record
+  reports the reply. A failed save of the mark is only logged, so the parent can
+  get one extra notice but the send never fails or repeats.
+- **Kind:** required integration
+- **Removal condition:** Retire when the replacement child host saves confirmed
+  parent replies and suppresses only the no-reply notice.
+
 ## Agent-owned heartbeats
 
 - **Files:** `packages/prime/src/daemon/heartbeats.ts`,

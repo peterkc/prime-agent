@@ -337,6 +337,7 @@ const childSchema = Type.Object({
 	duration_ms: Type.Optional(Type.Number()),
 	tool_use_count: Type.Optional(Type.Integer()),
 	progress_note: Type.Optional(Type.String()),
+	replied: Type.Optional(Type.Literal(true)),
 });
 const childLedger = Type.Object({ version: Type.Literal(1), children: Type.Array(childSchema) });
 export type ChildRecord = Readonly<Static<typeof childSchema>>;
