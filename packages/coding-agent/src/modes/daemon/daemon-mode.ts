@@ -1950,19 +1950,20 @@ export class AgentDaemon {
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
 		if (runtime.metadata.kind !== "subagent") {
-			// Mark the session as daemon-resident so a restarted daemon can
-			// restore it. Closes for kill/completed/replaced flip this back to
-			// sleep; clean shutdowns leave it in place on purpose.
-			try {
-				runtime.session.sessionManager.appendSessionState({ status: "active" });
-			} catch {
-				// Marking is best-effort; the session still works unrestored.
-			}
+			this.markSessionActive(runtime);
 		}
 		// Restore the last persisted status so it shows before the first sweep.
 		this.summarizer.seed(state);
 		this.recordWorkerRecoveryState(state, "ready");
 		return state;
+	}
+
+	private markSessionActive(runtime: AgentSessionRuntime): void {
+		try {
+			runtime.session.sessionManager.appendSessionState({ status: "active" });
+		} catch {
+			// Marking is best-effort; a failed write must not block the open.
+		}
 	}
 
 	private async refreshReplacedSessionState(state: ActiveSessionState): Promise<void> {
@@ -1978,6 +1979,8 @@ export class AgentDaemon {
 		if (state.runtime.metadata.kind === "subagent") {
 			const summaryState = state.summaryState as ActiveSessionState["summaryState"];
 			state.runtime.session.setCurrentRecap(summaryState?.summary);
+		} else {
+			this.markSessionActive(state.runtime);
 		}
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
