@@ -267,6 +267,7 @@ import {
 	type DaemonWorkerCommand,
 	type DaemonWorkerFrameHeader,
 	type DaemonWorkerPeerGrant,
+	type DaemonWorkerPersistenceOutbound,
 	type DaemonWorkerRosterOutbound,
 	isDaemonWorkerFrameHeader,
 	ROSTER_HEARTBEAT_INTERVAL_MS,
@@ -7492,7 +7493,10 @@ export class AgentDaemon {
 			const ids = messageIds;
 			let owner: DaemonSocketClient | undefined = client;
 			let attemptToken = command.cotal!.attemptToken;
-			let reported: { client: DaemonSocketClient; attemptToken: string } | undefined;
+			let reported:
+				| { client: DaemonSocketClient; attemptToken: string; result: MeshMessageTerminal | "released" }
+				| undefined;
+			let released = false;
 			let unregisterSocket: (() => void) | undefined;
 			let unsubscribe: (() => void) | undefined;
 			let unregisterDispose: (() => void) | undefined;
@@ -7522,19 +7526,18 @@ export class AgentDaemon {
 				cleanup();
 			};
 			const report = () => {
-				const terminal = tracking.terminal;
-				if (!terminal || !owner || !this.supervisorClaims.has(owner) || owner.socket.destroyed) return;
-				if (reported?.client === owner && reported.attemptToken === attemptToken) return;
-				reported = { client: owner, attemptToken };
-				const frame =
-					terminal === "persisted"
-						? { type: "agent_message_persisted" as const, cotalId: command.cotal!.id, attemptToken }
-						: {
-								type: "agent_message_dropped" as const,
-								cotalId: command.cotal!.id,
-								attemptToken,
-								reason: terminal,
-							};
+				const result = tracking.terminal ?? (released && tracking.accepted ? "released" : undefined);
+				if (!result || !owner || !this.supervisorClaims.has(owner) || owner.socket.destroyed) return;
+				if (reported?.client === owner && reported.attemptToken === attemptToken && reported.result === result)
+					return;
+				reported = { client: owner, attemptToken, result };
+				const ids = { cotalId: command.cotal!.id, attemptToken };
+				const frame: DaemonWorkerPersistenceOutbound =
+					result === "persisted"
+						? { type: "agent_message_persisted", ...ids }
+						: result === "released"
+							? { type: "agent_message_released", ...ids }
+							: { type: "agent_message_dropped", ...ids, reason: result };
 				owner.socket.write(
 					encodePrivateFrame<DaemonWorkerFrameHeader>(
 						{ kind: "outbound", outboundType: frame.type },
@@ -7593,6 +7596,7 @@ export class AgentDaemon {
 					attemptToken = nextAttemptToken;
 					tracking.accepted = true;
 					check();
+					report();
 				},
 			};
 			groups.set(payload.id, tracking);
@@ -7602,17 +7606,35 @@ export class AgentDaemon {
 				Promise.resolve().then(() => dropped(new Error("Mesh recipient disposed before persistence"))),
 			);
 			unregisterSocket = this.registerMeshSocketCleanup(client, disconnect);
-			if (!ownEntry()) {
+			const ownAtStart = ownEntry();
+			if (!ownAtStart || !manager.isEntryPersisted(ownAtStart.id)) {
 				let delivered = false;
 				const live = () => !tracking.terminal && groups.get(payload.id) === tracking;
+				// The turn ended without a save. Let later messages go on, but keep the delivery open: its work can
+				// still go on, for example in a child, and the file has no copy of the message.
+				const releaseQueue = () =>
+					recipientSession.waitForAgentEventPublication().then(
+						() => {
+							if (tracking.terminal) return;
+							released = true;
+							report();
+						},
+						() => {}, // The session cannot take the next message either.
+					);
 				unregisterOutcome = recipientSession.observeAgentMessagePrompt(payload.id, (leg, error) => {
+					if (ownAtStart) {
+						// The session already has this message, so a failed turn must not end the repeated delivery.
+						if (leg === "completion") void releaseQueue();
+						return;
+					}
 					if (leg === "delivery") {
 						if (error) dropped(error);
 						else delivered = true;
 						return;
 					}
 					if (!error) {
-						if (!ownEntry()) dropped(new Error("Agent message turn ended without its own entry"));
+						if (ownEntry()) void releaseQueue();
+						else dropped(new Error("Agent message turn ended without its own entry"));
 						return;
 					}
 					if (!delivered || !live() || error instanceof AgentMessageClearedError) {
@@ -7635,6 +7657,8 @@ export class AgentDaemon {
 						dropped(error);
 					})();
 				});
+				// This delivery came after the turn, so no outcome follows.
+				if (ownAtStart && !recipientSession.hasQueuedAgentMessage(payload.id)) void releaseQueue();
 			}
 		};
 		if (payload.deliveryMode !== "follow_up") startTracking();

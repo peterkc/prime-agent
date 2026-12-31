@@ -80,6 +80,7 @@ import {
 	appendSessionStateToExistingFile,
 	getSessionArtifactPathForFile,
 	readSessionInfo,
+	type SessionEntry,
 	type SessionInfo,
 	SessionManager,
 } from "../src/core/session-manager.js";
@@ -7616,6 +7617,649 @@ describe("mesh worker persistence", () => {
 		},
 	);
 
+	describe("#962 an incoming message whose save fails", () => {
+		type Persist = { _persist(entry: SessionEntry): void };
+		type Fixture = Awaited<ReturnType<typeof liveFixture>>;
+
+		/** Each result frame as "ID token result". */
+		const results = (h: Fixture["h"]) =>
+			h
+				.frames()
+				.filter((frame) => /^agent_message_(persisted|released|dropped)$/.test(frame.type))
+				.map((frame) => `${frame.cotalId} ${frame.attemptToken} ${frame.reason ?? frame.type.slice(14)}`);
+
+		async function failedSave(
+			hold = false,
+			settings: NonNullable<Parameters<typeof createHarness>[0]>["settings"] = {},
+			alsoFails?: string,
+		) {
+			const fixture = await liveFixture({ settings: { retry: { enabled: false }, ...settings } }, hold);
+			const { live } = fixture;
+			live.setResponses([fauxAssistantMessage("earlier")]);
+			await live.session.prompt("earlier");
+			const manager = live.sessionManager as unknown as Persist;
+			const persist = manager._persist.bind(manager);
+			let failed = false;
+			vi.spyOn(manager, "_persist").mockImplementation((entry) => {
+				if (!failed && entry.type === "custom_message" && entry.customType === "agent_message") {
+					failed = true;
+					throw new Error("disk full");
+				}
+				if (entry.type === "custom" && entry.customType === alsoFails) throw new Error("disk full");
+				persist(entry);
+			});
+			return fixture;
+		}
+
+		async function settled({ live }: Fixture) {
+			await live.session.waitForSessionInputIdle();
+			await live.session.waitForAgentEventPublication();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		}
+
+		it("releases the message after a normal turn and saves the next one", async () => {
+			const fixture = await failedSave();
+			const { live, h, receive } = fixture;
+			live.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+			try {
+				await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released"]);
+				await receive({ message: "two", cotal: { id: "two", deliveryCount: 1, attemptToken: "b" } });
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released", "two b persisted"]);
+				expect(live.getPendingResponseCount()).toBe(0);
+			} finally {
+				live.cleanup();
+			}
+		});
+
+		it.each(["normal", "failed"])(
+			"answers a repeated delivery after a %s turn without running it again",
+			async (turn) => {
+				const fixture = await failedSave();
+				const { live, h, receive } = fixture;
+				live.setResponses([
+					turn === "normal"
+						? fauxAssistantMessage("first")
+						: fauxAssistantMessage("", { stopReason: "error", errorMessage: "invalid request" }),
+					fauxAssistantMessage("must stay unused"),
+				]);
+				try {
+					for (const [index, attemptToken] of ["a", "b"].entries()) {
+						await receive({ message: "one", cotal: { id: "one", deliveryCount: index + 1, attemptToken } });
+						await settled(fixture);
+					}
+					expect(results(h)).toEqual(["one a released", "one b released"]);
+					expect(live.getPendingResponseCount()).toBe(1);
+				} finally {
+					live.cleanup();
+				}
+			},
+		);
+
+		it.each(["same connection", "new connection"])(
+			"waits for the turn to end before it answers a repeated delivery (%s)",
+			async (connection) => {
+				const fixture = await failedSave(true);
+				const { live, h, receive, started, release } = fixture;
+				live.setResponses([
+					fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				try {
+					await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+					await started.promise;
+					if (connection === "new connection") h.socket.emit("close");
+					await receive({ message: "one", cotal: { id: "one", deliveryCount: 2, attemptToken: "b" } });
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					expect(results(h)).toEqual([]);
+					release.resolve();
+					await settled(fixture);
+					expect(results(h)).toEqual(["one b released"]);
+				} finally {
+					release.resolve();
+					await live.session.waitForSessionInputIdle();
+					live.cleanup();
+				}
+			},
+		);
+
+		/** Starts a switch to the same file and returns once its drain has started. */
+		function switcher({ live, h, state }: Fixture) {
+			let held = createDeferred();
+			const prepare = live.session.prepareAgentMessageReplacement.bind(live.session);
+			vi.spyOn(live.session, "prepareAgentMessageReplacement").mockImplementation((...args) => {
+				const draining = prepare(...args);
+				held.resolve();
+				return draining;
+			});
+			Object.assign(h.internals, {
+				meshReplacementOffered: true,
+				supervisorLink: () => ({
+					request: async ({ phase, token }: Extract<DaemonCommand, { type: "mesh_replace" }>) => ({
+						success: true,
+						data: phase === "begin" ? { required: true, token } : { outcome: phase },
+					}),
+				}),
+			});
+			const internals = h.internals as unknown as {
+				prepareMeshReplacement(
+					state: ActiveSessionState,
+					input: string,
+					target: string,
+					overwrite: boolean,
+				): Promise<{ finish(outcome: "cancelled"): Promise<void> }>;
+			};
+			return async () => {
+				held = createDeferred();
+				const file = live.session.sessionFile!;
+				const outcome = internals.prepareMeshReplacement(state, file, file, false);
+				outcome.catch(() => undefined);
+				await held.promise;
+				return { outcome };
+			};
+		}
+
+		async function redeliver(fixture: Fixture, attemptToken: string, id = "one") {
+			await fixture.receive({ message: id, cotal: { id, deliveryCount: 2, attemptToken } });
+			await fixture.live.session.waitForAgentEventPublication();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+		}
+
+		it.each(["during", "after"])(
+			"refuses each switch while the message is unsaved (turn ends %s one)",
+			async (end) => {
+				const fixture = await failedSave(true);
+				const { live, h, receive, started, release } = fixture;
+				live.setResponses([
+					fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+					fauxAssistantMessage("must stay unused"),
+				]);
+				const startSwitch = switcher(fixture);
+				const refuses = async (whileHeld = async () => {}) => {
+					const { outcome } = await startSwitch();
+					await whileHeld();
+					await vi.advanceTimersByTimeAsync(27_000);
+					await expect(outcome).rejects.toThrow("agentmsg_one");
+				};
+				const endTurn = async () => {
+					release.resolve();
+					await settled(fixture);
+				};
+				try {
+					await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+					await started.promise;
+					vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+					await refuses(end === "during" ? endTurn : undefined);
+					await endTurn();
+					await refuses();
+					await redeliver(fixture, "b");
+					expect(results(h)).toContain("one a released");
+					expect(results(h).at(-1)).toBe("one b released");
+					await refuses();
+					expect(live.getPendingResponseCount()).toBe(1);
+				} finally {
+					vi.useRealTimers();
+					release.resolve();
+					await live.session.waitForSessionInputIdle();
+					live.cleanup();
+				}
+			},
+		);
+
+		/** The message's turn ended, but its work goes on: a retry after a compaction. */
+		async function heldRetry() {
+			const fixture = await failedSave(false, {
+				compaction: { enabled: true, keepRecentTokens: 1 },
+				autoRefine: { enabled: false },
+			});
+			const retrying = createDeferred();
+			const finishRetry = createDeferred();
+			fixture.live.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("summary"),
+				async () => {
+					retrying.resolve();
+					await finishRetry.promise;
+					return fauxAssistantMessage("recovered");
+				},
+				fauxAssistantMessage("must stay unused"),
+			]);
+			await fixture.receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+			await retrying.promise;
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const finish = async () => {
+				finishRetry.resolve();
+				await fixture.live.session.waitForHeadlessIdle();
+				await settled(fixture);
+			};
+			return { fixture, finish };
+		}
+
+		/** The message's turn ended in a pause until the provider's quota resets. */
+		async function quotaPause(...responses: Parameters<Fixture["live"]["setResponses"]>[0]) {
+			const fixture = await failedSave(true, { retry: { provider: { waitForUsage: { maxPauseMs: 2_000 } } } });
+			const { live, h, receive } = fixture;
+			const limit = fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 usage limit" });
+			const details = { kind: "rate_limit", status: 429, retryAfterMs: 3_600_000 };
+			live.setResponses([
+				{ ...limit, diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details }] },
+				...responses,
+			]);
+			await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+			await settled(fixture);
+			expect(live.session.isQuotaParked).toBe(true);
+			expect(results(h)).toEqual(["one a released"]);
+			const internals = live.session as unknown as {
+				_quotaPark: { resumeAtMs: number };
+				_resumeFromQuotaPark(): Promise<void>;
+			};
+			const resume = async () => {
+				internals._quotaPark.resumeAtMs = Date.now() - 1;
+				await internals._resumeFromQuotaPark();
+			};
+			return { ...fixture, resume };
+		}
+
+		const toolCall = () => fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" });
+
+		it.each(["same connection", "new connection"])(
+			"releases a repeated delivery again and does not acknowledge it after the retry (%s)",
+			async (connection) => {
+				const { fixture, finish } = await heldRetry();
+				const { live, h } = fixture;
+				try {
+					expect(results(h)).toEqual(["one a released"]);
+					if (connection === "new connection") h.socket.emit("close");
+					await redeliver(fixture, "b");
+					expect(results(h)).toEqual(["one a released", "one b released"]);
+					await finish();
+					expect(results(h)).toEqual(["one a released", "one b released"]);
+					expect(live.getPendingResponseCount()).toBe(1);
+				} finally {
+					await finish();
+					live.cleanup();
+				}
+			},
+		);
+
+		it("does not acknowledge the message after its retry is stopped", async () => {
+			const { fixture, finish } = await heldRetry();
+			try {
+				const stopped = fixture.live.session.abort();
+				await finish();
+				await stopped;
+				expect(results(fixture.h)).toEqual(["one a released"]);
+			} finally {
+				await finish();
+				fixture.live.cleanup();
+			}
+		});
+
+		it("does not acknowledge the message after a task resumed from a quota pause is done", async () => {
+			const fixture = await quotaPause(toolCall(), fauxAssistantMessage("done"), fauxAssistantMessage("unused"));
+			const { live, h, started, release, resume } = fixture;
+			try {
+				await redeliver(fixture, "b");
+				await resume();
+				await started.promise;
+				expect(live.session.isQuotaParked).toBe(false);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(results(h)).toEqual(["one a released", "one b released"]);
+				release.resolve();
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released", "one b released"]);
+				expect(live.getPendingResponseCount()).toBe(1);
+			} finally {
+				release.resolve();
+				await live.session.waitForSessionInputIdle();
+				live.cleanup();
+			}
+		});
+
+		it("saves the next message during a quota pause", async () => {
+			const fixture = await quotaPause(toolCall(), fauxAssistantMessage("done"));
+			const { live, h, receive, started, release } = fixture;
+			try {
+				await receive({ message: "two", cotal: { id: "two", deliveryCount: 1, attemptToken: "a" } });
+				await started.promise;
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(results(h)).toEqual(["one a released", "two a persisted"]);
+				release.resolve();
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released", "two a persisted"]);
+			} finally {
+				release.resolve();
+				await live.session.waitForSessionInputIdle();
+				live.cleanup();
+			}
+		});
+
+		it("reports a save after the release as persisted", async () => {
+			const fixture = await quotaPause();
+			const { live, h } = fixture;
+			const file = live.session.sessionFile!;
+			const saved = () => readFileSync(file, "utf8").includes('"agentmsg_one"');
+			try {
+				expect(saved()).toBe(false);
+				// The next write saves every entry again.
+				rmSync(file);
+				live.sessionManager.appendCustomEntry("later");
+				expect(saved()).toBe(true);
+				await live.session.prompt("wake");
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released", "one a persisted"]);
+			} finally {
+				live.cleanup();
+			}
+		});
+
+		it.each(["leaves", "keeps"])("does not acknowledge the message after /tree %s the quota pause", async (move) => {
+			const fixture = await quotaPause();
+			const { live, h } = fixture;
+			const entries = live.sessionManager.getEntries();
+			const parked = live.sessionManager.getLeafId()!;
+			const earlier = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant")!.id;
+			try {
+				live.sessionManager.appendCustomEntry("later");
+				await live.session.navigateTree(move === "leaves" ? earlier : parked);
+				await settled(fixture);
+				expect(live.session.isQuotaParked).toBe(move === "keeps");
+				expect(results(h)).toEqual(["one a released"]);
+			} finally {
+				live.cleanup();
+			}
+		});
+
+		it("does not acknowledge the message while the retry after a compaction waits for the provider again", async () => {
+			const fixture = await failedSave(false, {
+				compaction: { enabled: true, keepRecentTokens: 1 },
+				autoRefine: { enabled: false },
+				retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 },
+			});
+			const { live, h, receive } = fixture;
+			const retrying = createDeferred();
+			const answer = createDeferred();
+			live.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" }),
+				fauxAssistantMessage("summary"),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 service unavailable" }),
+				async () => {
+					retrying.resolve();
+					await answer.promise;
+					return fauxAssistantMessage("recovered");
+				},
+			]);
+			try {
+				await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+				await retrying.promise;
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(results(h)).toEqual(["one a released"]);
+				answer.resolve();
+				await live.session.waitForHeadlessIdle();
+				await settled(fixture);
+				expect(live.getPendingResponseCount()).toBe(0);
+				expect(results(h)).toEqual(["one a released"]);
+			} finally {
+				answer.resolve();
+				live.cleanup();
+			}
+		});
+
+		it("does not release the message while the session's event queue stays failed", async () => {
+			// The record of the quota pause fails too, which leaves the queue rejected.
+			const settings = { retry: { provider: { waitForUsage: { maxPauseMs: 2_000 } } } };
+			const { live, h, state, receive } = await failedSave(false, settings, "provider_quota_park");
+			state.runtime = {
+				...state.runtime,
+				session: live.session,
+				dispose: async () => live.session.disposeAsync({ kernelSnapshot: false }),
+			} as ActiveSessionState["runtime"];
+			const limit = fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 usage limit" });
+			const details = { kind: "rate_limit", status: 429, retryAfterMs: 3_600_000 };
+			live.setResponses([
+				{ ...limit, diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details }] },
+			]);
+			const turns = async () => {
+				for (let turn = 0; turn < 5; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+			};
+			try {
+				await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+				await live.session.waitForSessionInputIdle();
+				await turns();
+				await expect(live.session.waitForAgentEventPublication()).rejects.toThrow("disk full");
+				expect(results(h)).toEqual(["one a other"]);
+				await receive({ message: "one", cotal: { id: "one", deliveryCount: 2, attemptToken: "b" } });
+				await turns();
+				expect(results(h)).toEqual(["one a other"]);
+				await (
+					h.internals as unknown as {
+						closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+					}
+				).closeSession(state, "killed");
+				await turns();
+				expect(results(h)).toEqual(["one a other", "one b closed"]);
+			} finally {
+				live.cleanup();
+			}
+		});
+
+		it.each([
+			["killed", "closed"],
+			["completed", "closed"],
+			["shutdown", "other"],
+			["update", "other"],
+		] as const)("reports one result when a released message's session closes (%s)", async (reason, result) => {
+			const { live, h, state } = await quotaPause();
+			state.runtime = {
+				...state.runtime,
+				session: live.session,
+				dispose: async () => live.session.disposeAsync({ kernelSnapshot: false }),
+			} as ActiveSessionState["runtime"];
+			try {
+				await (
+					h.internals as unknown as {
+						closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+					}
+				).closeSession(state, reason);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(results(h)).toEqual(["one a released", `one a ${result}`]);
+			} finally {
+				live.cleanup();
+			}
+		});
+
+		it("acknowledges a released message when another session replaces its session", async () => {
+			const { live, h } = await quotaPause();
+			(h.internals as unknown as { replacedSessions: WeakSet<object> }).replacedSessions.add(live.session);
+			live.session.dispose();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(results(h)).toEqual(["one a released", "one a closed"]);
+			live.cleanup();
+		});
+
+		it.each(["shutdown", "update"] as const)(
+			"does not acknowledge a resumed task that a close cuts off (%s)",
+			async (reason) => {
+				const fixture = await quotaPause(toolCall(), fauxAssistantMessage("must stay unused"));
+				const { live, h, state, started, aborted, release, resume } = fixture;
+				const closing = createDeferred();
+				state.runtime = {
+					...state.runtime,
+					session: live.session,
+					dispose: async () => {
+						await closing.promise;
+						await live.session.disposeAsync({ kernelSnapshot: false });
+					},
+				} as ActiveSessionState["runtime"];
+				try {
+					await resume();
+					await started.promise;
+					const closed = (
+						h.internals as unknown as {
+							closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+						}
+					).closeSession(state, reason);
+					await aborted.promise;
+					release.resolve();
+					await settled(fixture);
+					expect(results(h)).toEqual(["one a released"]);
+					closing.resolve();
+					await closed;
+					expect(results(h)).toEqual(["one a released", "one a other"]);
+				} finally {
+					closing.resolve();
+					release.resolve();
+					live.cleanup();
+				}
+			},
+		);
+
+		it.each(["fails too", "works"])(
+			"keeps a repeated delivery open when its running turn fails and the event queue %s",
+			async (publication) => {
+				const queueFails = publication === "fails too";
+				const fixture = await failedSave(
+					true,
+					{ retry: { provider: { waitForUsage: { maxPauseMs: 2_000 } } } },
+					queueFails ? "provider_quota_park" : undefined,
+				);
+				const { live, h, state, receive, started, release } = fixture;
+				state.runtime = {
+					...state.runtime,
+					session: live.session,
+					dispose: async () => live.session.disposeAsync({ kernelSnapshot: false }),
+				} as ActiveSessionState["runtime"];
+				const limit = fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 usage limit" });
+				const details = { kind: "rate_limit", status: 429, retryAfterMs: 3_600_000 };
+				live.setResponses([
+					fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+					queueFails
+						? { ...limit, diagnostics: [{ type: "provider_stream_failure", timestamp: Date.now(), details }] }
+						: fauxAssistantMessage("done"),
+				]);
+				if (!queueFails) {
+					const internals = live.session as unknown as {
+						_startPreparedTurnActions(...args: unknown[]): Promise<void>;
+					};
+					const start = internals._startPreparedTurnActions.bind(live.session);
+					vi.spyOn(internals, "_startPreparedTurnActions").mockImplementationOnce(async (...args) => {
+						await start(...args);
+						throw new Error("turn failed");
+					});
+				}
+				const turns = async () => {
+					for (let turn = 0; turn < 5; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+				};
+				try {
+					await receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+					await started.promise;
+					h.socket.emit("close");
+					await receive({ message: "one", cotal: { id: "one", deliveryCount: 2, attemptToken: "b" } });
+					// A turn that was queued again reports its start a second time.
+					(
+						live.session as unknown as { _settleAgentMessage(id: string, leg: "delivery"): void }
+					)._settleAgentMessage("agentmsg_one", "delivery");
+					await turns();
+					expect(results(h)).toEqual([]);
+					release.resolve();
+					await live.session.waitForSessionInputIdle();
+					await turns();
+					const published = live.session.waitForAgentEventPublication();
+					if (queueFails) await expect(published).rejects.toThrow("disk full");
+					else await published;
+					const open = queueFails ? [] : ["one b released"];
+					expect(results(h)).toEqual(open);
+					await (
+						h.internals as unknown as {
+							closeSession(state: ActiveSessionState, reason: DaemonSessionClosedReason): Promise<void>;
+						}
+					).closeSession(state, "killed");
+					await turns();
+					expect(results(h)).toEqual([...open, "one b closed"]);
+				} finally {
+					release.resolve();
+					live.cleanup();
+				}
+			},
+		);
+
+		it("holds the result of a disposed session until the receipt", async () => {
+			const fixture = await failedSave();
+			const { live, h, receive } = fixture;
+			const receipt = createDeferred();
+			const published = createDeferred();
+			const waiting = createDeferred();
+			const accept = live.session.acceptAgentMessagePrompt.bind(live.session);
+			vi.spyOn(live.session, "acceptAgentMessagePrompt").mockImplementationOnce(async (text, options) => {
+				await accept(text, options);
+				await receipt.promise;
+			});
+			vi.spyOn(live.session, "waitForAgentEventPublication").mockImplementationOnce(() => {
+				waiting.resolve();
+				return published.promise;
+			});
+			live.setResponses([fauxAssistantMessage("first")]);
+			const receiving = receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+			try {
+				await waiting.promise;
+				live.session.dispose();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				published.resolve();
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(results(h)).toEqual([]);
+				receipt.resolve();
+				await receiving;
+				expect(results(h)).toEqual(["one a other"]);
+			} finally {
+				published.resolve();
+				receipt.resolve();
+				await Promise.allSettled([receiving]);
+				live.cleanup();
+			}
+		});
+
+		it("releases the message only after its receipt", async () => {
+			const fixture = await failedSave();
+			const { live, h, receive } = fixture;
+			const receipt = createDeferred();
+			const accept = live.session.acceptAgentMessagePrompt.bind(live.session);
+			vi.spyOn(live.session, "acceptAgentMessagePrompt").mockImplementationOnce(async (text, options) => {
+				await accept(text, options);
+				await receipt.promise;
+			});
+			const answered = createDeferred();
+			live.setResponses([
+				() => {
+					answered.resolve();
+					return fauxAssistantMessage("first");
+				},
+			]);
+			const receiving = receive({ message: "one", cotal: { id: "one", deliveryCount: 1, attemptToken: "a" } });
+			try {
+				await answered.promise;
+				await settled(fixture);
+				expect(results(h)).toEqual([]);
+				receipt.resolve();
+				await receiving;
+				expect(
+					h
+						.frames()
+						.slice(-2)
+						.map((frame) => frame.command ?? frame.type),
+				).toEqual(["worker_deliver_message", "agent_message_released"]);
+				await settled(fixture);
+				expect(results(h)).toEqual(["one a released"]);
+			} finally {
+				receipt.resolve();
+				await Promise.allSettled([receiving]);
+				live.cleanup();
+			}
+		});
+	});
+
 	it("#180 reports persistence before disposal even when the receipt is pending", async () => {
 		const { live, h, receive } = await liveFixture();
 		const admitted = createDeferred();
@@ -11336,6 +11980,31 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
+	it("#962 only releases a repeated delivery whose turn fails before its entry is written", async () => {
+		const { live, h, receive } = await liveFixture();
+		try {
+			const id = live.sessionManager.appendCustomMessageEntry("agent_message", "buffered", true, {
+				id: "agentmsg_buffered",
+			});
+			await receive({ message: "hello", cotal: { id: "buffered", deliveryCount: 2, attemptToken: "attempt" } });
+			expect(live.sessionManager.isEntryPersisted(id)).toBe(false);
+			(
+				live.session as unknown as {
+					_settleAgentMessage(id: string, leg: "completion", error: Error): void;
+				}
+			)._settleAgentMessage("agentmsg_buffered", "completion", new Error("provider failed"));
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(h.frames().at(-1)).toEqual({
+				type: "agent_message_released",
+				cotalId: "buffered",
+				attemptToken: "attempt",
+			});
+			expect(live.sessionManager.isEntryPersisted(id)).toBe(false);
+		} finally {
+			live.cleanup();
+		}
+	});
+
 	it.each(["killed", "completed"] as const)(
 		"reports closed for an existing unwritten own entry (%s)",
 		async (reason) => {
@@ -11370,7 +12039,11 @@ describe("mesh worker persistence", () => {
 						cotal: { id: "buffered", deliveryCount: 2, attemptToken: "attempt" },
 					}),
 				);
-				expect(h.frames()).toMatchObject([{ command: "worker_deliver_message", success: true }]);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(h.frames()).toMatchObject([
+					{ command: "worker_deliver_message", success: true },
+					{ type: "agent_message_released", cotalId: "buffered", attemptToken: "attempt" },
+				]);
 				await (
 					h.internals as unknown as {
 						closeSession(state: ActiveSessionState, reason: "killed" | "completed"): Promise<void>;
@@ -11667,7 +12340,8 @@ describe("mesh worker persistence", () => {
 				acceptAgentMessagePrompt: accept,
 				observeAgentMessagePrompt: () => () => undefined,
 				rejectAgentMessagePrompt: () => undefined,
-				hasQueuedAgentMessage: () => false,
+				// The accepted turn never ends in this fixture.
+				hasQueuedAgentMessage: (id: string) => id === accepted?.details.id,
 				registerDisposeCallback: (callback: () => void | Promise<void>) => {
 					disposeCallbacks.add(callback);
 					return () => disposeCallbacks.delete(callback);

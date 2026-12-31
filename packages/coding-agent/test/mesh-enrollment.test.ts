@@ -139,6 +139,44 @@ async function fixture() {
 }
 
 describe("mesh enrollment", () => {
+	it("#962 passes a worker's release on to the mesh, and ignores a frame it does not know", async () => {
+		const { root } = await fixture();
+		const supervisor = new DaemonSupervisor(join(root, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+		}) as unknown as {
+			mesh: unknown;
+			clearRosterStaleness(): void;
+			handleWorkerFrame(worker: unknown, frame: unknown, source: unknown): void;
+		};
+		const mesh = { confirmPersisted: vi.fn(), confirmReleased: vi.fn(), confirmDropped: vi.fn() };
+		supervisor.mesh = mesh;
+		supervisor.clearRosterStaleness = () => undefined;
+		const client = {};
+		const worker = {
+			client,
+			meshDeliveryCapable: true,
+			meshReplacementCapable: true,
+			descriptor: { workerId: "worker" },
+		};
+		const send = (type: string, source: object) =>
+			supervisor.handleWorkerFrame(
+				worker,
+				{
+					header: { kind: "outbound", outboundType: type },
+					payload: Buffer.from(JSON.stringify({ type, cotalId: "message", attemptToken: "attempt" })),
+				},
+				source,
+			);
+		// A supervisor before revision 54 does not know the release either.
+		send("agent_message_unknown", client);
+		send("agent_message_released", {});
+		for (const confirm of Object.values(mesh)) expect(confirm).not.toHaveBeenCalled();
+		send("agent_message_released", client);
+		expect(mesh.confirmReleased).toHaveBeenCalledExactlyOnceWith("message", client, "attempt");
+		expect(mesh.confirmPersisted).not.toHaveBeenCalled();
+		expect(mesh.confirmDropped).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		[new MeshNotStoredError("not published"), "failed", "not published"],
 		[new MeshStorageUnknownError("maybe published"), "unknown", "maybe published"],
