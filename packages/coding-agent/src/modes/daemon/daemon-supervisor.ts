@@ -7795,7 +7795,11 @@ export class DaemonSupervisor {
 		if (outboundType === "roster_heartbeat") {
 			return;
 		}
-		if (outboundType === "agent_message_persisted" || outboundType === "agent_message_dropped") {
+		if (
+			outboundType === "agent_message_persisted" ||
+			outboundType === "agent_message_released" ||
+			outboundType === "agent_message_dropped"
+		) {
 			if (
 				this.shuttingDown ||
 				!source ||
@@ -7818,6 +7822,8 @@ export class DaemonSupervisor {
 				) {
 					if (persisted.type === "agent_message_persisted")
 						this.mesh?.confirmPersisted(persisted.cotalId, source, persisted.attemptToken);
+					else if (persisted.type === "agent_message_released")
+						this.mesh?.confirmReleased(persisted.cotalId, source, persisted.attemptToken);
 					else if (
 						"reason" in persisted &&
 						(persisted.reason === "cleared" || persisted.reason === "closed" || persisted.reason === "other")

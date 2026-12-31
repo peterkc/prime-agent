@@ -53,6 +53,8 @@ export const DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY = "closing_heartbeat";
 
 export type DaemonWorkerPersistenceOutbound =
 	| { type: "agent_message_persisted"; cotalId: string; attemptToken: string }
+	/** The turn ended, but its message is not saved. Later messages go on; the delivery stays open. */
+	| { type: "agent_message_released"; cotalId: string; attemptToken: string }
 	| { type: "agent_message_dropped"; cotalId: string; attemptToken: string; reason: "cleared" | "closed" | "other" };
 
 /** Idle keepalive cadence for worker->supervisor roster frames; the supervisor staleness threshold derives from it. */

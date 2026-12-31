@@ -13,6 +13,7 @@ import { MeshNotStoredError, meshMessagePayload } from "../src/modes/daemon/cota
 import { DAEMON_PROTOCOL_INFO } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient } from "../src/modes/daemon/daemon-worker-client.js";
+import type { DaemonWorkerPersistenceOutbound } from "../src/modes/daemon/daemon-worker-protocol.js";
 
 vi.mock("@cotal-ai/core", async (original) => ({
 	...(await original<typeof core>()),
@@ -1405,6 +1406,89 @@ describe("mesh endpoints", () => {
 			expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`dropped ${reason}`));
 		},
 	);
+
+	it.each(["persisted", "cleared", "closed", "other", "disconnect"] as const)(
+		"#962 lets the next message pass a released delivery and keeps it pending until %s",
+		async (end) => {
+			vi.useFakeTimers();
+			const { mesh, target, handoff, log } = await fixture();
+			const first = delivery("released");
+			const next = delivery("next");
+			target.emit("message", first.message, first.delivery, { kind: "dm" });
+			target.emit("message", next.message, next.delivery, { kind: "dm" });
+			const token = attempt(mesh, "released");
+			mesh.confirmReleased("released", {}, token);
+			mesh.confirmReleased("released", recipient, "stale");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(handoff).toHaveBeenCalledTimes(1);
+			mesh.confirmReleased("released", recipient, token);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(handoff).toHaveBeenCalledTimes(2);
+			mesh.confirmPersisted("next", recipient, attempt(mesh, "next"));
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(next.ack).toHaveBeenCalledTimes(1);
+			expect(first.ack).not.toHaveBeenCalled();
+			// Renewed, so the broker does not send it again. Nothing waits behind it, so no log line says so.
+			expect(first.working).toHaveBeenCalledTimes(7);
+			expect(log).not.toHaveBeenCalled();
+			if (end === "persisted") mesh.confirmPersisted("released", recipient, token);
+			else if (end === "disconnect") mesh.disconnect(recipient);
+			else mesh.confirmDropped("released", recipient, end, token);
+			await vi.advanceTimersByTimeAsync(6000);
+			expect(first.ack).toHaveBeenCalledTimes(end === "other" || end === "disconnect" ? 0 : 1);
+			expect(first.working).toHaveBeenCalledTimes(7);
+			expect(handoff).toHaveBeenCalledTimes(2);
+		},
+	);
+
+	it.each([
+		["a worker with the release on a supervisor without it", "cleared", 1],
+		["a worker with the release on a supervisor without it", "closed", 1],
+		["a worker without the release on this supervisor", "cleared", 1],
+		["a worker without the release on this supervisor", "other", 0],
+	] as const)("#962 still settles between versions: %s (%s)", async (versions, reason, acks) => {
+		const { root, mesh, target, handoff } = await fixture();
+		const supervisor = new DaemonSupervisor(join(root, "daemon.sock"), {
+			defaultSessionConfig: { agentDir: root, cwd: root },
+		}) as unknown as {
+			mesh: MeshEndpoints;
+			clearRosterStaleness(): void;
+			handleWorkerFrame(worker: unknown, frame: unknown, source: unknown): void;
+		};
+		supervisor.mesh = mesh;
+		supervisor.clearRosterStaleness = () => undefined;
+		const worker = {
+			client: recipient,
+			meshDeliveryCapable: true,
+			meshReplacementCapable: true,
+			descriptor: { workerId: "worker" },
+		};
+		const send = (outbound: DaemonWorkerPersistenceOutbound) => {
+			// Revision 53 has no branch for the release, as for any other type it does not know.
+			const outboundType = outbound.type === "agent_message_released" ? "unknown_to_revision_53" : outbound.type;
+			supervisor.handleWorkerFrame(
+				worker,
+				{ header: { kind: "outbound", outboundType }, payload: Buffer.from(JSON.stringify(outbound)) },
+				recipient,
+			);
+		};
+		const first = delivery("first");
+		const next = delivery("next");
+		target.emit("message", first.message, first.delivery, { kind: "dm" });
+		target.emit("message", next.message, next.delivery, { kind: "dm" });
+		const ids = { cotalId: "first", attemptToken: attempt(mesh, "first") };
+		if (versions.startsWith("a worker with the release")) send({ type: "agent_message_released", ...ids });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(handoff).toHaveBeenCalledTimes(1);
+		expect(first.ack).not.toHaveBeenCalled();
+		send({ type: "agent_message_dropped", ...ids, reason });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(first.ack).toHaveBeenCalledTimes(acks);
+		expect(handoff).toHaveBeenCalledTimes(2);
+		send({ type: "agent_message_persisted", cotalId: "next", attemptToken: attempt(mesh, "next") });
+		await settled(mesh, "b");
+		expect(next.ack).toHaveBeenCalledTimes(1);
+	});
 
 	it("logs and settles a cleared drop before its failed handoff response", async () => {
 		const { mesh, target, handoff, log } = await fixture();

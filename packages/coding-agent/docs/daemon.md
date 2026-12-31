@@ -697,6 +697,12 @@ acknowledged only after its own entry is written, or after an explicit cleared/c
 Crashes and other drops leave it unacknowledged for redelivery. A delivery above the first
 marks its text as possibly repeated. Already-held IDs are not added again.
 
+If a message's turn ends but the message cannot be saved, later messages go on. The delivery
+stays open and is acknowledged only when the message is saved after all, or when the session is
+killed, completed or replaced. An unload, a shutdown or a crash leaves it unacknowledged: it comes
+back, can wake the session and can run its turn again, tool calls included. A later message may
+have run before it by then.
+
 The broker can lose recently stored messages on a power loss or OS crash before
 it syncs them to disk.
 

@@ -1,0 +1,1 @@
+- Fixed later agent messages waiting behind an incoming message that could not be saved ([#962](https://github.com/peterkc/prime-agent/issues/962)).

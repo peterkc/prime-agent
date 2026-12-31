@@ -130,6 +130,8 @@ interface PendingPersistence {
 	readonly delivery: Delivery;
 	readonly resolve: () => void;
 	readonly reject: (error: Error) => void;
+	/** Lets the session's next message go on. The delivery itself stays pending. */
+	readonly admitted: () => void;
 	recipient?: object;
 }
 
@@ -1403,6 +1405,11 @@ export class MeshEndpoints {
 					delivery,
 					resolve,
 					reject,
+					admitted: () => {
+						// The timer would log that later messages still wait.
+						clearTimeout(item.stallTimer);
+						admitted();
+					},
 				};
 				this.pending.set(message.id, pending);
 			});
@@ -1472,6 +1479,12 @@ export class MeshEndpoints {
 		} catch {
 			pending.reject(new Error("Mesh acknowledgement failed"));
 		}
+	}
+
+	/** The message's turn ended without a save. It stays unacknowledged until its final result. */
+	confirmReleased(cotalId: string, recipient: object, attemptToken: string): void {
+		const pending = this.pending.get(cotalId);
+		if (pending?.recipient === recipient && pending.attemptToken === attemptToken) pending.admitted();
 	}
 
 	confirmDropped(
