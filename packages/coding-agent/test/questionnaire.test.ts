@@ -436,7 +436,11 @@ describe("committed deferred questionnaire inventory", () => {
 			await commitForm(session, deferredDetails);
 			const persist = (manager as unknown as Persist)._persist.bind(manager);
 			const failing = vi.spyOn(manager as unknown as Persist, "_persist").mockImplementationOnce((entry) => {
-				if (onDisk) persist(entry);
+				if (onDisk) {
+					persist(entry);
+					// As after an error behind the finished write: the row is on disk but not marked as saved.
+					(manager as unknown as { persistedEntryIds: Set<string> }).persistedEntryIds.delete(entry.id);
+				}
 				throw new Error("disk full");
 			});
 			await expect(commitForm(session, submitted)).rejects.toThrow("disk full");
@@ -452,7 +456,7 @@ describe("committed deferred questionnaire inventory", () => {
 		])("shows the form after a reopen only without a saved answer (on disk: $onDisk)", async ({ onDisk, open }) => {
 			const session = await failAnswerSave(onDisk);
 			expect(openRecords(session.sessionManager)).toBe(1);
-			expect(session.getDeferredQuestionnaires().forms).toHaveLength(open);
+			expect(session.getDeferredQuestionnaires().forms).toHaveLength(1);
 			const reopened = await sessionFor(
 				undefined,
 				SessionManager.open(session.sessionManager.getSessionFile()!, session.sessionManager.getSessionDir()),
@@ -469,35 +473,25 @@ describe("committed deferred questionnaire inventory", () => {
 			expect(openRecords(session.sessionManager)).toBe(0);
 		});
 
-		it.each([
-			{ onDisk: true, open: 0 },
-			{ onDisk: false, open: 1 },
-		])("keeps that state when a compaction archives the answer (on disk: $onDisk)", async ({ onDisk, open }) => {
-			const failed = await failAnswerSave(onDisk);
-			const path = failed.sessionManager.getSessionFile()!;
-			const sessionDir = failed.sessionManager.getSessionDir();
-			const { session } = await sessionFor(
-				(pi) =>
-					pi.on("session_before_compact", async (event) => ({
-						compaction: {
-							summary: "summary",
-							firstKeptEntryId: event.preparation.firstKeptEntryId,
-							tokensBefore: event.preparation.tokensBefore,
-						},
-					})),
-				SessionManager.open(path, sessionDir),
-			);
+		const compactionExtension: ExtensionFactory = (pi) =>
+			pi.on("session_before_compact", async (event) => ({
+				compaction: {
+					summary: "summary",
+					firstKeptEntryId: event.preparation.firstKeptEntryId,
+					tokensBefore: event.preparation.tokensBefore,
+				},
+			}));
+
+		async function compactLargeSession(session: AgentSession) {
 			const manager = session.sessionManager;
+			const path = manager.getSessionFile()!;
 			manager.appendMessage(userMsg("x".repeat(SESSION_ROTATION_THRESHOLD_BYTES)));
 			manager.appendMessage(assistantMsg("long"));
 			manager.appendMessage(userMsg("y".repeat(200_000)));
 			manager.appendMessage(assistantMsg("answer"));
-			const lease = acquireSessionLease(path, manager.getCwd(), { [SESSION_LEASES_ENABLED_ENV]: "1" });
-			const rotate = vi.spyOn(manager, "rotateAfterCompaction").mockImplementation((id) => {
-				bindSessionWriterLease(manager, lease);
-				rotate.mockRestore();
-				return manager.rotateAfterCompaction(id, manager.getCwd());
-			});
+			const { _agentDir: agentDir } = session as unknown as { _agentDir: string };
+			const lease = acquireSessionLease(path, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" });
+			bindSessionWriterLease(manager, lease);
 			try {
 				session.modelRegistry.authStorage.setRuntimeApiKey("anthropic", "fixture");
 				await session.compact();
@@ -505,12 +499,51 @@ describe("committed deferred questionnaire inventory", () => {
 				bindSessionWriterLease(manager, undefined);
 				lease?.release();
 			}
-			const reopened = SessionManager.open(path, sessionDir);
-			expect(
-				reopened.getBranch().some((entry) => entry.type === "message" && entry.message.role === "toolResult"),
-			).toBe(false);
-			expect(openRecords(reopened)).toBe(open);
+			const reopened = SessionManager.open(path, manager.getSessionDir());
+			expect(reopened.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
+			return {
+				manager: reopened,
+				archived: !reopened
+					.getBranch()
+					.some((entry) => entry.type === "message" && entry.message.role === "toolResult"),
+			};
+		}
+
+		it.each([
+			{ onDisk: true, open: 0 },
+			{ onDisk: false, open: 1 },
+		])("archives the answer after a reopen and keeps the form state (on disk: $onDisk)", async ({ onDisk, open }) => {
+			const failed = await failAnswerSave(onDisk);
+			const { session } = await sessionFor(
+				compactionExtension,
+				SessionManager.open(failed.sessionManager.getSessionFile()!, failed.sessionManager.getSessionDir()),
+			);
+			const compacted = await compactLargeSession(session);
+			expect(compacted.archived).toBe(true);
+			expect(openRecords(compacted.manager)).toBe(open);
 		});
+
+		it.each(["answer not marked as saved", "record cannot be written"])(
+			"compacts without archiving the only proof of the answer (%s)",
+			async (reason) => {
+				let session = await failAnswerSave(true, compactionExtension);
+				if (reason === "record cannot be written") {
+					({ session } = await sessionFor(
+						compactionExtension,
+						SessionManager.open(session.sessionManager.getSessionFile()!, session.sessionManager.getSessionDir()),
+					));
+					vi.spyOn(session.sessionManager, "appendCustomEntryWithRollback").mockImplementationOnce(() => {
+						throw new Error("disk full");
+					});
+				}
+				const compacted = await compactLargeSession(session);
+				const { session: reopened } = await sessionFor(compactionExtension, compacted.manager);
+				expect(reopened.getDeferredQuestionnaires().forms).toEqual([]);
+				const again = await compactLargeSession(reopened);
+				expect(again.archived).toBe(true);
+				expect(openRecords(again.manager)).toBe(0);
+			},
+		);
 	});
 
 	it("retains the result but reports a failed inventory write", async () => {

@@ -2599,8 +2599,11 @@ export class AgentSession {
 		return projectOpenQuestionnaires(branch, (entryId) => this.sessionManager.isEntryPersisted(entryId));
 	}
 
-	/** Rotation archives tool results but keeps the open records, so add the resolutions that only an answer shows. */
-	private _recordSavedQuestionnaireAnswers(): void {
+	/**
+	 * Rotation archives tool results but keeps the open records, so add the resolutions that only an answer shows.
+	 * Returns false while an answer is still the only proof, also one whose save reported an error.
+	 */
+	private _recordSavedQuestionnaireAnswers(): boolean {
 		const branch = this.sessionManager.getBranch();
 		const open = new Set(this._openQuestionnaires(branch).map(({ openedId }) => openedId));
 		try {
@@ -2612,8 +2615,10 @@ export class AgentSession {
 				);
 			}
 		} catch {
-			// A form that asks again after a rotation is no reason to fail the compaction.
+			// The compaction goes on without a rotation.
 		}
+		const after = this.sessionManager.getBranch();
+		return projectOpenQuestionnaires(after, () => true).length === projectOpenQuestionnaires(after).length;
 	}
 
 	async resolveDeferredQuestionnaire(request: ResolveDeferredQuestionnaire): Promise<void> {
@@ -11250,7 +11255,7 @@ export class AgentSession {
 			// Attached mechanically; the digest never flows through the summarizer LLM.
 			const { digest: harnessDigest, stateFingerprint: harnessStateFingerprint } =
 				this._harnessDigestWithFingerprint();
-			this._recordSavedQuestionnaireAnswers();
+			const answersRecorded = this._recordSavedQuestionnaireAnswers();
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -11262,11 +11267,15 @@ export class AgentSession {
 				harnessDigest,
 				harnessStateFingerprint,
 			);
-			this.sessionManager.rotateAfterCompaction(
-				compactionEntryId,
-				this._agentDir,
-				this._rlmPendingChildUsageBatchCount,
-			);
+			if (answersRecorded) {
+				this.sessionManager.rotateAfterCompaction(
+					compactionEntryId,
+					this._agentDir,
+					this._rlmPendingChildUsageBatchCount,
+				);
+			} else {
+				console.error("Session rotation skipped: a form answer has no saved record yet");
+			}
 		} catch (error) {
 			compactionSettled = true;
 			for (const requestId of uncommittedSlices.splice(0)) {
