@@ -532,12 +532,12 @@ describe("AgentSession compaction", () => {
 				}
 				let attributionWrites = 0;
 				if (partial) {
-					const append = fs.appendFileSync;
-					vi.spyOn(fs, "appendFileSync").mockImplementation((...args) => {
-						if (args[1].toString().includes('"type":"child_usage_attributed"') && ++attributionWrites === 2)
+					const write = fs.writeSync as (...args: unknown[]) => number;
+					vi.spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
+						if (String(args[1]).includes('"type":"child_usage_attributed"') && ++attributionWrites === 2)
 							throw new Error("partial attribution write");
-						append(...args);
-					});
+						return write(...args);
+					}) as never);
 					syncBuiltinESMExports();
 				}
 				releaseChild.resolve();

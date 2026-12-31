@@ -4,7 +4,6 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, ServiceTier, TextContent, Usage } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "crypto";
 import {
-	appendFileSync,
 	chownSync,
 	closeSync,
 	existsSync,
@@ -16,6 +15,7 @@ import {
 	readFileSync,
 	readSync,
 	rmSync,
+	type Stats,
 	statSync,
 	writeSync,
 } from "fs";
@@ -400,6 +400,117 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 		const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
 		if (written <= 0) throw new Error(`Short write persisting ${path}`);
 		offset += written;
+	}
+}
+
+/** A failed save left bytes in the file. A caller that needs to know what is on disk must stop. */
+export class LeftoverRowError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+	}
+}
+
+/** `at` is -1 while the place in the file is unknown. */
+interface WrittenPiece {
+	at: number;
+	readonly bytes: Buffer;
+}
+
+/**
+ * Appends one row on its own line. Throws if another writer broke that. The file never gets shorter, so rows of others
+ * stay. Only a row that no reader can ever read is blanked: a whole one stays even after a failure, because another
+ * writer can already have taken it as the parent of its next entry.
+ */
+function appendRowSync(path: string, entry: SessionEntry): void {
+	const bytes = Buffer.from(`\n${JSON.stringify(entry)}\n`, "utf8");
+	const descriptor = openSync(path, "a+");
+	let file!: Stats;
+	const pieces: WrittenPiece[] = [];
+	let whole = false;
+	try {
+		try {
+			file = fstatSync(descriptor);
+			let { size } = file;
+			let end = endsWithNewline(descriptor, size) ? 1 : 0;
+			// Where the row is in the file, without the newlines around it: those can land apart from it.
+			let rowStart = 0;
+			let rowEnd = 0;
+			while (end < bytes.length) {
+				const count = writeSync(descriptor, bytes, end, bytes.length - end);
+				if (count <= 0) throw new Error(`Short write persisting ${path}`);
+				const row = bytes.subarray(Math.max(end, 1), Math.min(end + count, bytes.length - 1));
+				const piece = { at: -1, bytes: row };
+				if (row.length > 0) pieces.push(piece);
+				const before = size;
+				size = fstatSync(descriptor).size;
+				// If the file grew by this write alone, its place needs no file position.
+				const at = size === before + count ? before : endOfLastWrite(descriptor) - count;
+				if (row.length > 0) {
+					piece.at = end === 0 ? at + 1 : at;
+					if (pieces.length === 1) rowStart = piece.at;
+					else if (piece.at !== rowEnd) throw new Error(`Another writer interrupted the save of ${path}`);
+					rowEnd = piece.at + row.length;
+				}
+				end += count;
+				whole = end >= bytes.length - 1;
+			}
+			// The newlines around the row can be those of another writer.
+			if (!endsWithNewline(descriptor, rowStart) || !endsWithNewline(descriptor, rowEnd + 1))
+				throw new Error(`Another writer interrupted the save of ${path}`);
+		} finally {
+			closeSync(descriptor);
+		}
+	} catch (error) {
+		if (pieces.length === 0) throw error;
+		if (whole || !blankPieces(path, file, pieces)) throw new LeftoverRowError(error);
+		throw error;
+	}
+}
+
+/** The file position is behind the bytes that this descriptor wrote last, also when others have appended since. */
+function endOfLastWrite(descriptor: number): number {
+	const behind = Buffer.allocUnsafe(4096);
+	let read = 0;
+	for (;;) {
+		const { size } = fstatSync(descriptor);
+		const count = readSync(descriptor, behind, 0, behind.length, null);
+		if (count === 0) return size - read;
+		read += count;
+	}
+}
+
+function endsWithNewline(descriptor: number, size: number): boolean {
+	const last = Buffer.alloc(1);
+	return size === 0 || (readSync(descriptor, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
+}
+
+/** Turns these pieces into blank lines, which every reader skips. */
+function blankPieces(path: string, file: Stats, pieces: WrittenPiece[]): boolean {
+	// A piece at an unknown place can complete a row that others can read.
+	if (pieces.some(({ at }) => at < 0)) return false;
+	try {
+		const descriptor = openSync(path, "r+");
+		try {
+			const current = fstatSync(descriptor);
+			// Another file can have taken over the path.
+			if (current.dev !== file.dev || current.ino !== file.ino) return false;
+			for (const { at, bytes } of pieces) {
+				const found = Buffer.alloc(bytes.length);
+				if (readSync(descriptor, found, 0, found.length, at) !== found.length || !found.equals(bytes)) return false;
+				const blank = Buffer.alloc(bytes.length, " ");
+				blank[blank.length - 1] = 0x0a;
+				for (let done = 0; done < blank.length; ) {
+					const count = writeSync(descriptor, blank, done, blank.length - done, at + done);
+					if (count <= 0) return false;
+					done += count;
+				}
+			}
+			return true;
+		} finally {
+			closeSync(descriptor);
+		}
+	} catch {
+		return false;
 	}
 }
 
@@ -915,7 +1026,7 @@ function tailLooksDamaged(targetPath: string): boolean {
 		if (previousNewline === -1 && windowBytes < size) return true;
 		const lastLine = window.subarray(previousNewline + 1, windowBytes - 1);
 		// A blank final line is benign (the loader skips it) and appends stay safe.
-		return lastLine.length > 0 && !parsesAsJson(lastLine);
+		return isBrokenLine(lastLine);
 	} catch {
 		return true;
 	} finally {
@@ -980,7 +1091,7 @@ function repairJsonlDamage(filePath: string, options: { write: boolean } = { wri
 			} else {
 				droppedLines++;
 			}
-		} else if (end + 1 >= buffer.length && line.length > 0 && !parsesAsJson(line)) {
+		} else if (end + 1 >= buffer.length && isBrokenLine(line)) {
 			dirty = true;
 			droppedLines++;
 		} else {
@@ -1020,6 +1131,11 @@ function repairJsonlDamage(filePath: string, options: { write: boolean } = { wri
 }
 
 class RepairSupersededError extends Error {}
+
+/** A line of spaces is not broken: a refused save leaves one. */
+function isBrokenLine(line: Buffer): boolean {
+	return line.toString("utf8").trim().length > 0 && !parsesAsJson(line);
+}
 
 function parsesAsJson(line: Buffer): boolean {
 	try {
@@ -1278,7 +1394,7 @@ function appendEntryWithoutLease(
 		timestamp: new Date().toISOString(),
 	});
 	mkdirSync(dirname(targetPath), { recursive: true });
-	appendFileSync(targetPath, `${JSON.stringify(entry)}\n`);
+	appendRowSync(targetPath, entry);
 	return entry.id;
 }
 
@@ -1669,8 +1785,9 @@ const SESSION_SCAN_MAX_RETAINED_USAGE_ENTRIES = 400_000;
 
 // Session files are append-only between whole-file rewrites, so scans resume
 // from the last consumed byte offset; rewrites are detected by shrink,
-// same-size mtime change, replaced inode, or a changed prefix tail. In-place
-// interior edits that defeat all four are outside the writer model.
+// same-size mtime change, replaced inode, or a changed prefix tail. A failed
+// append blanks its torn bytes in place. If a scan counted them first and the
+// file grows before the next scan, that count can stay until a full rescan.
 const sessionScanStates = new Map<string, SessionScanState>();
 // Scans of a path run one at a time; a later caller chains its own pass (its
 // stat sees every prior append) instead of joining an earlier scan's result.
@@ -1879,7 +1996,8 @@ function foldSessionScanLine(acc: SessionScanAccumulator, lineBuffer: Buffer, te
 		acc.restart = undefined;
 	}
 	const line = lineBuffer.toString("utf8");
-	if (!line.trim()) return;
+	// Every entry ends with a brace. A torn row must not reach the shortcuts below, which do not parse it.
+	if (!line.trimEnd().endsWith("}")) return;
 
 	// Guarded on the header so damaged-file detection still sees the first entry parsed.
 	if (acc.header !== undefined && isCountOnlyMessageLine(line)) {
@@ -2322,8 +2440,13 @@ export class SessionManager {
 		this._notifyPersistListeners();
 	}
 
+	/** Runs after the rows are in the file, so a failure here must not look like a refused save. */
 	private _notifyPersistListeners(): void {
-		this.storageGeneration = this._generation();
+		try {
+			this.storageGeneration = this._generation();
+		} catch (error) {
+			throw new LeftoverRowError(error);
+		}
 		if (!this.sessionFile) {
 			return;
 		}
@@ -2437,7 +2560,7 @@ export class SessionManager {
 		}
 
 		// The existsSync check is what lets the next append recover from the session
-		// file being deleted underneath a live session: without it appendFileSync
+		// file being deleted underneath a live session: without it an append
 		// would recreate a headerless stub (pinned by session-state.test.ts's
 		// "rewrites the full session if the session file disappears after flushing").
 		if (!this.flushed || !existsSync(this.sessionFile)) {
@@ -2445,7 +2568,7 @@ export class SessionManager {
 			this.flushed = true;
 		} else {
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+			appendRowSync(this.sessionFile, entry);
 			this.persistedEntryIds.add(entry.id);
 			this._notifyPersistListeners();
 		}
@@ -2805,9 +2928,9 @@ export class SessionManager {
 		return this._appendEntryWithRollback(() => this.appendCustomMessageEntry(customType, content, display, details));
 	}
 
-	/** The append indexes the entry before persisting it; undo exactly that. False when there is nothing to undo. */
-	private _undoAppendInMemory(previousLeafId: string | null): boolean {
-		if (this.leafId === null || this.leafId === previousLeafId) return false;
+	/** The append indexes the entry before persisting it; undo exactly that. */
+	private _undoAppendInMemory(previousLeafId: string | null): void {
+		if (this.leafId === null || this.leafId === previousLeafId) return;
 		const rolledBackId = this.leafId;
 		this.byId.delete(rolledBackId);
 		this.fileEntries.pop();
@@ -2820,7 +2943,6 @@ export class SessionManager {
 		}
 		this.leafId = previousLeafId;
 		this.leafBranchCache = null;
-		return true;
 	}
 
 	private _appendEntryWithRollback(append: () => string): string {
@@ -2830,17 +2952,8 @@ export class SessionManager {
 			this.flushNow();
 			return entryId;
 		} catch (error) {
-			if (this._undoAppendInMemory(previousLeafId)) {
-				// The failed append may have left a torn line on disk. Restore the file
-				// from the rolled-back entries now; if that also fails (e.g. the disk is
-				// still full), fall back to forcing the next persist to rewrite.
-				this.flushed = false;
-				try {
-					this.flushNow();
-				} catch {
-					this.flushed = false;
-				}
-			}
+			// Never change the file here: it can hold newer rows than memory, also rows that build on the refused one.
+			this._undoAppendInMemory(previousLeafId);
 			throw error;
 		}
 	}

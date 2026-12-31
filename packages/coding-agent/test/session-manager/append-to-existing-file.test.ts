@@ -1,19 +1,19 @@
-import { type appendFileSync, mkdtempSync, type readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, type openSync, type readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-type AppendFileSync = typeof appendFileSync;
+type OpenSync = typeof openSync;
 type ReadFileSync = typeof readFileSync;
 
-const fsMocks = vi.hoisted(() => ({ appendFileSync: vi.fn<AppendFileSync>(), readFileSync: vi.fn<ReadFileSync>() }));
+const fsMocks = vi.hoisted(() => ({ openSync: vi.fn<OpenSync>(), readFileSync: vi.fn<ReadFileSync>() }));
 
 // Passthrough spies: real fs behavior everywhere, with call counts on the two calls that tell a full parse (readFileSync) from an append.
 vi.mock("node:fs", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs")>();
-	fsMocks.appendFileSync.mockImplementation(actual.appendFileSync);
+	fsMocks.openSync.mockImplementation(actual.openSync);
 	fsMocks.readFileSync.mockImplementation(actual.readFileSync);
-	return { ...actual, appendFileSync: fsMocks.appendFileSync, readFileSync: fsMocks.readFileSync };
+	return { ...actual, openSync: fsMocks.openSync, readFileSync: fsMocks.readFileSync };
 });
 
 import { appendCustomMessageToExistingFile, appendSessionInfoToExistingFile } from "../../src/core/session-manager.js";
@@ -68,8 +68,13 @@ function writeSession(dir: string, name: string, lines: string[], terminate = tr
 }
 
 function resetIo(): void {
-	fsMocks.appendFileSync.mockClear();
+	fsMocks.openSync.mockClear();
 	fsMocks.readFileSync.mockClear();
+}
+
+/** The calls that open a file to append to it. */
+function appendOpens() {
+	return fsMocks.openSync.mock.calls.filter(([, flags]) => flags === "a+");
 }
 
 function rawFile(file: string): Buffer {
@@ -94,7 +99,7 @@ describe("append metadata to an existing session file", () => {
 		appendSessionInfoToExistingFile(file, "  Renamed  ");
 
 		expect(fsMocks.readFileSync.mock.calls.some(([path]) => path === file)).toBe(false); // no transcript read
-		expect(fsMocks.appendFileSync).toHaveBeenCalledTimes(1); // exactly one appended line
+		expect(appendOpens()).toHaveLength(1); // exactly one appended line
 		expect(appended(before, file)).toMatchObject({ type: "session_info", name: "Renamed", parentId: "e17999" });
 	});
 
@@ -124,7 +129,7 @@ describe("append metadata to an existing session file", () => {
 			activeSessionId: "active-1",
 		});
 		expect(fsMocks.readFileSync.mock.calls.some(([path]) => path === noticeFile)).toBe(true); // the tail window could not resolve the leaf
-		expect(fsMocks.appendFileSync).not.toHaveBeenCalled();
+		expect(appendOpens()).toHaveLength(0);
 		expect(rawFile(noticeFile).equals(noticeBefore)).toBe(true);
 	});
 
@@ -142,7 +147,7 @@ describe("append metadata to an existing session file", () => {
 			/missing session file/,
 		);
 		expect(() => appendSessionInfoToExistingFile(invalid, "Renamed")).toThrow(/no valid session header/);
-		expect(fsMocks.appendFileSync).not.toHaveBeenCalled(); // nothing created, appended, or rewritten
+		expect(appendOpens()).toHaveLength(0); // nothing created, appended, or rewritten
 		expect(rawFile(invalid).toString("utf8")).toBe(contents);
 	});
 });

@@ -1,0 +1,1 @@
+- Fixed a failed save of a session entry replacing newer entries of another process, or leaving a broken line that made the next entry unreadable ([#951](https://github.com/peterkc/prime-agent/issues/951)).
