@@ -464,8 +464,30 @@ describe("committed deferred questionnaire inventory", () => {
 			expect(reopened.session.getDeferredQuestionnaires().forms).toHaveLength(open);
 		});
 
+		it("publishes the new count when only the closing record cannot be saved", async () => {
+			const { session, ui } = await sessionFor(undefined, true);
+			session.sessionManager.appendMessage(assistantMsg("form"));
+			await commitForm(session, deferredDetails);
+			const counts: number[] = [];
+			session.subscribe((event) => {
+				if (event.type === "deferred_questionnaires_changed") counts.push(event.count);
+			});
+			vi.spyOn(session.sessionManager, "appendCustomEntryWithRollback").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+			await commitForm(session, submitted);
+			expect(counts).toEqual([0]);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
+			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("record that closes it"), "warning");
+		});
+
 		it("keeps a form open that was deferred again after the saved answer", async () => {
-			const session = await failAnswerSave(true);
+			const failed = await failAnswerSave(true);
+			const { session } = await sessionFor(
+				undefined,
+				SessionManager.open(failed.sessionManager.getSessionFile()!, failed.sessionManager.getSessionDir()),
+			);
+			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
 			await commitForm(session, deferredDetails);
 			expect(session.getDeferredQuestionnaires().forms).toHaveLength(1);
 			await commitForm(session, submitted);

@@ -2661,8 +2661,12 @@ export class AgentSession {
 		} catch {
 			this._extensionRunner
 				.createContext()
-				.ui.notify("Questionnaire finished, but its Questions tray change could not be saved.", "warning");
-			return;
+				.ui.notify(
+					matching
+						? "Questionnaire answered, but the record that closes it in Questions could not be saved."
+						: "Questionnaire finished, but its Questions tray change could not be saved.",
+					"warning",
+				);
 		}
 		this._publishDeferredQuestionnairesChanged();
 	}
