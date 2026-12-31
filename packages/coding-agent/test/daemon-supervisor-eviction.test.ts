@@ -97,7 +97,7 @@ interface SupervisorInternals {
 	broadcastHeartbeatsChanged(): void;
 	scheduleIdleEvictionSweep(): void;
 	runIdleEvictionSweep(now?: number): Promise<void>;
-	collectPassiveScheduledJobs(): Promise<unknown[]>;
+	collectPassiveScheduledJobs(): Promise<Array<{ rootSessionFile: string; job: AgentCronJob }>>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
 	sampleRestartReadiness(horizonMinutes: number): Promise<{ sessions: Array<{ dueJobs: unknown[] }> }>;
@@ -1320,6 +1320,100 @@ describe("daemon supervisor scheduled-session wake", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it.each(["archived", "stopped", "unchanged", "another job still due"] as const)(
+		"peterkc/prime-agent#911 rechecks the second due root after the first open: %s",
+		async (scenario) => {
+			const supervisor = makeSupervisor();
+			const families = [await savedFamily(supervisor, false), await savedFamily(supervisor, false)];
+			if (scenario === "another job still due") {
+				for (const { root } of families) {
+					const store = AgentCronJobStore.forSessionArtifacts();
+					store.registerSessionArtifact(root.id, getSessionArtifactPathForFile(root.file, root.id));
+					await armHeartbeat(store, root.id, root.file, now - 10 * 60_000);
+				}
+			}
+			const scheduled = await supervisor.collectPassiveScheduledJobs();
+			const entered = createDeferred<string>();
+			const release = createDeferred();
+			const worker = makeWorker("woken", []);
+			supervisor.createOrReuseWorker = vi.fn(async (_client: string, { sessionPath }: { sessionPath: string }) => {
+				entered.resolve(sessionPath);
+				await release.promise;
+				return worker;
+			});
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			const wake = supervisor.wakeDueScheduledSessions(now);
+			try {
+				const first = await Promise.race([entered.promise, wake.then(() => undefined)]);
+				expect(families.map(({ root }) => root.file)).toContain(first);
+				const second = families.find(({ root }) => root.file !== first)!;
+				if (scenario === "archived") {
+					sessionFiles.appendSessionStateToExistingFile(
+						second.root.file,
+						{ status: "archived" },
+						supervisor.defaultSessionConfig.agentDir!,
+					);
+				}
+				if (scenario === "stopped" || scenario === "another job still due") {
+					// Stop the last row so keeping only one row would lose the still-eligible job.
+					const rows = scheduled.filter(({ rootSessionFile }) => rootSessionFile === second.root.file);
+					expect(rows).toHaveLength(scenario === "stopped" ? 1 : 2);
+					const stopped = rows.at(-1)?.job.sessionId === second.root.id ? second.root : second.due;
+					persistUserStop(getSessionArtifactPathForFile(stopped.file, stopped.id));
+				}
+				release.resolve();
+				await wake;
+				const paths = scenario === "archived" || scenario === "stopped" ? [first] : [first, second.root.file];
+				expect(supervisor.createOrReuseWorker.mock.calls).toEqual(
+					paths.map((sessionPath) => ["scheduled-wake", { type: "create", sessionPath }]),
+				);
+			} finally {
+				release.resolve();
+				await wake;
+				await supervisor.scheduledWakeRecompute;
+				supervisor.clearScheduledWakeTimer();
+				vi.useRealTimers();
+			}
+		},
+	);
+
+	it.each(["shutdown", "update restart", "root covered"] as const)(
+		"peterkc/prime-agent#911 skips a scheduled open when conditions change during the final read: %s",
+		async (scenario) => {
+			const supervisor = makeSupervisor();
+			const { root } = await savedFamily(supervisor, false);
+			expect(await supervisor.collectPassiveScheduledJobs()).toHaveLength(1);
+			supervisor.createOrReuseWorker = vi.fn();
+			const readSessionInfo = sessionFiles.readSessionInfo;
+			let reads = 0;
+			const read = vi.spyOn(sessionFiles, "readSessionInfo").mockImplementation(async (path) => {
+				const info = await readSessionInfo(path);
+				// The second read is the per-root recheck, after the initial candidate filter.
+				if (path === root.file && ++reads === 2) {
+					if (scenario === "shutdown") supervisor.shuttingDown = true;
+					else if (scenario === "update restart") supervisor.updateRestartPhase = "draining";
+					else {
+						const resident = makeWorker("resident", []);
+						resident.descriptor.sessionFile = root.file;
+						supervisor.workers.set(resident.descriptor.workerId, resident);
+					}
+				}
+				return info;
+			});
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				await supervisor.wakeDueScheduledSessions(now);
+				expect(reads).toBe(2);
+				expect(supervisor.createOrReuseWorker).not.toHaveBeenCalled();
+			} finally {
+				await supervisor.scheduledWakeRecompute;
+				supervisor.clearScheduledWakeTimer();
+				vi.useRealTimers();
+				read.mockRestore();
+			}
+		},
+	);
 
 	it("peterkc/prime-agent#911 reads a root once and skips reads for user-stopped rows", async () => {
 		const supervisor = makeSupervisor();

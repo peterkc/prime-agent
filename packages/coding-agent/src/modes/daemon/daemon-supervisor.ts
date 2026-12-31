@@ -1697,15 +1697,21 @@ export class DaemonSupervisor {
 			return;
 		}
 		try {
-			const due = new Map<string, string>();
-			for (const { rootSessionFile, job } of await this.scheduledWakeCandidates()) {
-				if (job.status !== "active" || job.nextRunAt === undefined) continue;
-				const runAt = Date.parse(job.nextRunAt);
+			const due = new Map<string, PassiveScheduledJob[]>();
+			for (const row of await this.scheduledWakeCandidates()) {
+				if (row.job.status !== "active" || row.job.nextRunAt === undefined) continue;
+				const runAt = Date.parse(row.job.nextRunAt);
 				if (!Number.isFinite(runAt) || runAt > now) continue;
-				due.set(canonicalSessionPath(rootSessionFile), rootSessionFile);
+				const rootKey = canonicalSessionPath(row.rootSessionFile);
+				const rows = due.get(rootKey);
+				if (rows) rows.push(row);
+				else due.set(rootKey, [row]);
 			}
-			for (const [rootKey, sessionPath] of due) {
+			for (const [rootKey, rows] of due) {
 				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				if ((await wakeableScheduledRows(rows)).length === 0) continue;
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				const sessionPath = rows[rows.length - 1].rootSessionFile;
 				if (this.sessionFileCovered(sessionPath)) {
 					// Don't re-arm at delay zero from the cached row while the worker starts.
 					this.invalidatePassiveScheduledJobs();
