@@ -1,6 +1,16 @@
 import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer, type Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -10,11 +20,15 @@ import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { getSessionsDir } from "../src/config.js";
 import { type AgentCronJob, AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
 import { persistUserStop } from "../src/core/session-input-stop.js";
-import { getSessionArtifactPathForFile, type SessionInfo } from "../src/core/session-manager.js";
+import { acquireSessionLease, canonicalSessionPath, SESSION_LEASES_ENABLED_ENV } from "../src/core/session-lease.js";
+import * as sessionFiles from "../src/core/session-manager.js";
+import { getSessionArtifactPathForFile, type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { success } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { DaemonSupervisor, idleEvictionSweepIntervalMs } from "../src/modes/daemon/daemon-supervisor.js";
+import { ROSTER_HEARTBEAT_INTERVAL_MS } from "../src/modes/daemon/daemon-worker-protocol.js";
+import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import * as childProcess from "../src/utils/child-process.js";
 import { seedSupervisorRoster } from "./fixtures/roster-seed.js";
 import { createDeferred } from "./suite/scheduling.js";
@@ -1186,6 +1200,245 @@ describe("daemon supervisor scheduled-session wake", () => {
 			expect(readiness.sessions.flatMap(({ dueJobs }) => dueJobs)).toHaveLength(wakes ? 1 : 0);
 			// The catalog still lists the job.
 			expect(await supervisor.collectPassiveScheduledJobs()).toHaveLength(1);
+		},
+	);
+
+	async function savedFamily(supervisor: SupervisorInternals, grandchild: boolean) {
+		const agentDir = supervisor.defaultSessionConfig.agentDir!;
+		const sessions = getSessionsDir(agentDir);
+		function saved(name: string, parent?: { file: string; depth: number }) {
+			const manager = SessionManager.create(agentDir, parent ? join(sessions, name) : sessions);
+			if (parent) manager.newSession({ parentSession: parent.file, rlmDepth: parent.depth + 1 });
+			manager.appendMessage({ role: "user", content: name, timestamp: 1 });
+			manager.appendSessionState({ status: "active" });
+			manager.flushNow();
+			return {
+				id: manager.getSessionId(),
+				file: canonicalSessionPath(manager.getSessionFile()!),
+				depth: parent ? parent.depth + 1 : 0,
+			};
+		}
+		const root = saved("main");
+		const parent = saved("child", root);
+		const due = grandchild ? saved("grandchild", parent) : parent;
+		const ledger = new RlmSpawnLedger(agentDir, sessions);
+		await ledger.appendSpawn({ childId: parent.id, parent: root.file, child: parent.file, depth: 1, name: "child" });
+		if (grandchild)
+			await ledger.appendSpawn({
+				childId: due.id,
+				parent: parent.file,
+				child: due.file,
+				depth: 2,
+				name: "grandchild",
+			});
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(due.id, getSessionArtifactPathForFile(due.file, due.id));
+		await armHeartbeat(store, due.id, due.file, now - 10 * 60_000);
+		return { root, parent, due, store };
+	}
+
+	it.each([
+		"active",
+		"completed",
+		"archived",
+		"archived after cache",
+		"unreadable",
+		"missing",
+		"archive write failed",
+		"archived grandparent",
+		"archived parent",
+	] as const)("peterkc/prime-agent#911 scheduled wake checks the main transcript: %s", async (scenario) => {
+		const supervisor = makeSupervisor();
+		const agentDir = supervisor.defaultSessionConfig.agentDir!;
+		const grandchild = scenario === "archived grandparent" || scenario === "archived parent";
+		const { root, parent } = await savedFamily(supervisor, grandchild);
+		const create = vi.fn(async (_clientId: string, { sessionPath }: { sessionPath: string }) => {
+			// Use the same file opener as a worker create, without spawning a process.
+			if (scenario === "unreadable") await SessionManager.openAsync(sessionPath);
+			return makeWorker("woken", []);
+		});
+		supervisor.createOrReuseWorker = create;
+		const archived =
+			scenario === "archived" || scenario === "archived after cache" || scenario === "archived grandparent";
+		const unavailable = scenario === "unreadable" || scenario === "missing";
+		if (unavailable || scenario === "archived after cache") {
+			expect(await supervisor.collectPassiveScheduledJobs()).toMatchObject([{ rootSessionFile: root.file }]);
+		}
+		if (archived || unavailable || scenario === "archived parent") {
+			sessionFiles.appendSessionStateToExistingFile(
+				scenario === "archived parent" ? parent.file : root.file,
+				{ status: "archived" },
+				agentDir,
+			);
+		}
+		if (scenario === "completed") {
+			// Old/unknown session status is not an archive. Use the wire value, not a type assertion.
+			appendFileSync(
+				root.file,
+				`${JSON.stringify({ type: "session_state", id: "completed", timestamp: new Date(now).toISOString(), state: { status: "completed" } })}\n`,
+			);
+		}
+		if (unavailable) {
+			renameSync(root.file, `${root.file}.retained`);
+			if (scenario === "unreadable") mkdirSync(root.file);
+			expect(await sessionFiles.readSessionInfo(root.file)).toBeNull();
+		}
+		if (scenario === "archive write failed") {
+			const lease = acquireSessionLease(root.file, agentDir, { [SESSION_LEASES_ENABLED_ENV]: "1" }, "create-folder");
+			try {
+				expect(lease).toBeDefined();
+				expect(() =>
+					sessionFiles.appendSessionStateToExistingFile(root.file, { status: "archived" }, agentDir),
+				).toThrow("Session is open or being moved");
+				expect((await sessionFiles.readSessionInfo(root.file))?.state?.status).toBe("active");
+			} finally {
+				lease?.release();
+			}
+		}
+		expect(existsSync(join(getSessionArtifactPathForFile(root.file, root.id), SESSION_SCHEDULED_JOBS_FILENAME))).toBe(
+			false,
+		);
+		const timer = vi.spyOn(globalThis, "setTimeout");
+		vi.useFakeTimers({ toFake: ["Date"], now });
+		try {
+			await supervisor.wakeDueScheduledSessions(now);
+			if (archived) expect(create).not.toHaveBeenCalled();
+			else
+				expect(create).toHaveBeenCalledExactlyOnceWith("scheduled-wake", {
+					type: "create",
+					sessionPath: root.file,
+				});
+			if (scenario === "unreadable") {
+				await expect(create.mock.results[0]?.value).rejects.toThrow();
+				await supervisor.scheduledWakeRecompute;
+				expect(supervisor.log).toHaveBeenCalledWith(expect.stringContaining("Scheduled wake failed"));
+				expect(timer).toHaveBeenCalledWith(expect.any(Function), 60_000);
+			}
+		} finally {
+			supervisor.clearScheduledWakeTimer();
+			timer.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
+	it("peterkc/prime-agent#911 reads a root once and skips reads for user-stopped rows", async () => {
+		const supervisor = makeSupervisor();
+		const { root, due, store } = await savedFamily(supervisor, false);
+		await store.createHeartbeat({
+			activeSessionId: "another",
+			sessionId: due.id,
+			sessionFile: due.file,
+			cwd: "/tmp/project",
+			scheduleText: "every 5m",
+			prompt: "also due",
+			now: new Date(now - 10 * 60_000),
+		});
+		expect(await supervisor.collectPassiveScheduledJobs()).toHaveLength(2);
+		const read = vi.spyOn(sessionFiles, "readSessionInfo");
+		try {
+			const candidates = (
+				supervisor as unknown as { scheduledWakeCandidates(): Promise<unknown[]> }
+			).scheduledWakeCandidates.bind(supervisor);
+			expect(await candidates()).toHaveLength(2);
+			expect(read).toHaveBeenCalledExactlyOnceWith(root.file);
+			read.mockClear();
+			persistUserStop(getSessionArtifactPathForFile(due.file, due.id));
+			expect(await candidates()).toEqual([]);
+			expect(read).not.toHaveBeenCalled();
+		} finally {
+			read.mockRestore();
+		}
+	});
+
+	it.each(["answered", "disconnected", "timed out"] as const)(
+		"peterkc/prime-agent#911 archives a stopped root without cancelling an unloaded child's job (%s)",
+		async (result) => {
+			const supervisor = makeSupervisor();
+			const { root, due, store } = await savedFamily(supervisor, false);
+			const rootStore = AgentCronJobStore.forSessionArtifacts();
+			rootStore.registerSessionArtifact(root.id, getSessionArtifactPathForFile(root.file, root.id));
+			await armHeartbeat(rootStore, root.id, root.file, now - 10 * 60_000);
+			const activeSessionId = "active-root";
+			const summary = makeSummary(activeSessionId, now, { sessionId: root.id, sessionFile: root.file });
+			const worker = Object.assign(makeWorker("stopped-worker", [summary]), {
+				closingHeartbeatCapable: result === "timed out",
+				stopFinalization: undefined as Promise<void> | undefined,
+				descriptorPath: join(supervisor.descriptorDir, "stopped.json"),
+				snapshotCache: new Map(),
+				transcriptCaches: new Map(),
+				stopRevision: 0,
+			});
+			Object.assign(worker.descriptor, {
+				sessionFile: root.file,
+				rootActiveSessionId: activeSessionId,
+				rootSessionId: root.id,
+			});
+			supervisor.workers.set(worker.descriptor.workerId, worker);
+			mkdirSync(supervisor.descriptorDir, { recursive: true });
+			const answer = createDeferred();
+			worker.client!.requestWorker.mockResolvedValue(success(undefined, "kill"));
+			worker.client!.close.mockImplementation(() => answer.resolve());
+			worker.client!.request.mockImplementation(async () => {
+				if (result === "timed out") {
+					await answer.promise;
+					throw new Error("worker connection closed by stop");
+				}
+				if (result === "disconnected") {
+					worker.client = undefined;
+					throw new Error("worker connection lost");
+				}
+				return success(undefined, "kill");
+			});
+			Object.assign(supervisor, {
+				findWorkerForClient: async () => ({ worker, summary }),
+				stopWorker: (DaemonSupervisor.prototype as unknown as Pick<SupervisorInternals, "stopWorker">).stopWorker,
+			});
+			supervisor.createOrReuseWorker = vi.fn();
+			const agentDir = supervisor.defaultSessionConfig.agentDir!;
+			const archive = vi
+				.spyOn(supervisor.catalog as unknown as { archive(file: string, id: string): Promise<boolean> }, "archive")
+				.mockImplementation(async (file) => {
+					sessionFiles.appendSessionStateToExistingFile(file, { status: "archived" }, agentDir);
+					return true;
+				});
+			const signal = vi.spyOn(process, "kill").mockReturnValue(true);
+			let present = result === "timed out";
+			const exists = vi.spyOn(childProcess, "processIdExists").mockImplementation(() => present);
+			const alive = vi.spyOn(childProcess, "isProcessAlive").mockImplementation(() => present);
+			vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"], now });
+			try {
+				const stop = supervisor.handleCommand({}, { type: "kill", activeSessionId });
+				if (result === "disconnected") await expect(stop).rejects.toThrow("worker connection lost");
+				else if (result === "timed out") {
+					const failure = expect(stop).rejects.toThrow("did not stop");
+					await vi.advanceTimersByTimeAsync(3 * ROSTER_HEARTBEAT_INTERVAL_MS + 2_000);
+					await failure;
+					const archivesBeforeExit = archive.mock.calls.length;
+					const finalization = worker.stopFinalization;
+					present = false;
+					await vi.advanceTimersByTimeAsync(250);
+					await finalization;
+					expect(finalization).toBeDefined();
+					expect(archivesBeforeExit).toBe(0);
+				} else await expect(stop).resolves.toMatchObject({ success: true });
+				expect(archive).toHaveBeenCalledExactlyOnceWith(root.file, root.id);
+				expect((await sessionFiles.readSessionInfo(root.file))?.state?.status).toBe("archived");
+				expect(rootStore.list()).toMatchObject([{ status: "cancelled" }]);
+				expect(await supervisor.collectPassiveScheduledJobs()).toMatchObject([
+					{ rootSessionFile: root.file, job: { sessionId: due.id } },
+				]);
+				await supervisor.wakeDueScheduledSessions(now);
+				expect(supervisor.createOrReuseWorker).not.toHaveBeenCalled();
+				expect(store.list()).toMatchObject([{ sessionId: due.id, status: "active" }]);
+			} finally {
+				await supervisor.scheduledWakeRecompute;
+				supervisor.clearScheduledWakeTimer();
+				vi.useRealTimers();
+				alive.mockRestore();
+				exists.mockRestore();
+				signal.mockRestore();
+				archive.mockRestore();
+			}
 		},
 	);
 

@@ -200,7 +200,8 @@ Normal interactive sessions use resident workers:
 - When you stop a root session and its process sends nothing for three heartbeat intervals (about 45 s), the daemon treats it as hung and stops it. The process ends roughly a minute after the stop request, if the daemon can verify its identity; otherwise it stays. A healthy process that is blocked that long, or whose frames do not arrive, is treated the same and can lose Python state not yet saved.
   This needs a session process started by a build with this behavior. `stop` waits as before for a hung process from an older build.
   The daemon keeps waiting if the process still sends heartbeats but its close never ends. Stopping a child session of a hung process also waits; stopping the root session of that process ends every session in it.
-  As in a normal stop, the daemon archives sessions and cancels their jobs. For subagents that the daemon last knew were loaded, this is best effort: an undelivered or unapplied roster update can cause a missed or mistaken cancellation. A daemon restart before cleanup finishes can leave subagent jobs active.
+  A due subagent job does not reopen an archived main session, including after a normal stop. This does not cover a main session without a saved transcript or one whose archived mark Prime could not save or cannot read.
+  After a hung stop of an interactive session, jobs of loaded subagents stay saved and can run after you reopen the session.
   A stop request can report "did not stop" even if the process ends seconds later.
 - A worker crash affects one root tree. Recovery retries after 250 ms, 1 second, and 5 seconds; three failures mark that root failed.
 - SIGTERM stops the supervisor and its workers without archiving sessions or cancelling their schedules. This includes saved client-owned sessions.

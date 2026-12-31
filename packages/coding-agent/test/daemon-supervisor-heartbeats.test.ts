@@ -328,7 +328,7 @@ describe("daemon supervisor heartbeat aggregation", () => {
 			const started = createDeferred();
 			Object.assign(transport, {
 				socket: { destroyed: false, destroy: vi.fn() },
-				channel: { close: vi.fn(), send: () => started.resolve() },
+				channel: { close: vi.fn(), send: async () => started.resolve() },
 			});
 			try {
 				const supervisor = createSupervisorHarness();

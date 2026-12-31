@@ -406,7 +406,6 @@ interface ResidentWorker {
 	launchEnv?: Record<string, string>;
 	transientCreateCommand?: DaemonCreateCommand;
 	stopFinalization?: Promise<void>;
-	silentStopChildren?: Array<{ sessionId: string; sessionFile: string }>;
 	ownerCleanupTimer?: ReturnType<typeof setTimeout>;
 	promotedOwnerClientId?: string;
 	updateRestartPrepareClient?: DaemonWorkerClient;
@@ -484,6 +483,22 @@ function activeScheduledJobs(rows: PassiveScheduledJob[]): PassiveScheduledJob[]
 /** A closed session with a saved user stop keeps its due jobs; opening a worker for them would do nothing. */
 function isUserStoppedRow({ info }: PassiveScheduledJob): boolean {
 	return readUserStop(getSessionArtifactPathForFile(resolve(info.path), info.id)).status !== "missing";
+}
+
+async function wakeableScheduledRows(rows: PassiveScheduledJob[]): Promise<PassiveScheduledJob[]> {
+	const archivedRoots = new Map<string, boolean>();
+	const eligible: PassiveScheduledJob[] = [];
+	for (const row of rows) {
+		if (isUserStoppedRow(row)) continue;
+		let archived = archivedRoots.get(row.rootSessionFile);
+		if (archived === undefined) {
+			// A missing or unreadable root is not treated as archived.
+			archived = (await readSessionInfo(row.rootSessionFile))?.state?.status === "archived";
+			archivedRoots.set(row.rootSessionFile, archived);
+		}
+		if (!archived) eligible.push(row);
+	}
+	return eligible;
 }
 
 interface WorkerAttachData {
@@ -1565,7 +1580,7 @@ export class DaemonSupervisor {
 		const cached = this.passiveScheduledJobs;
 		const rows =
 			cached && !this.ephemeralCancelIntentsPending ? cached.rows : await this.collectPassiveScheduledJobs();
-		return activeScheduledJobs(rows).filter((row) => !isUserStoppedRow(row));
+		return wakeableScheduledRows(activeScheduledJobs(rows));
 	}
 
 	/**
@@ -4135,7 +4150,9 @@ export class DaemonSupervisor {
 					.filter((worker) => this.isVisibleWorker(worker))
 					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore, includeBlockers)),
 			),
-			this.scanPassiveScheduledJobs(true).catch(() => undefined),
+			this.scanPassiveScheduledJobs(true)
+				.then(wakeableScheduledRows)
+				.catch(() => undefined),
 			this.clientOwnedSessionIds(workers).catch(() => undefined),
 		]);
 		// A worker also reports the jobs of a session that it has left. A client can own that session now.
@@ -4152,7 +4169,7 @@ export class DaemonSupervisor {
 		const sessions = new Map(visibleRows.map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const row of passive) {
-				if (!isUserStoppedRow(row)) addDueRestartJob(sessions, row.job, dueBefore, row.info.name);
+				addDueRestartJob(sessions, row.job, dueBefore, row.info.name);
 			}
 		} else {
 			unknown.push("passive schedules unavailable");
@@ -4865,7 +4882,6 @@ export class DaemonSupervisor {
 			if (existing && (this.isWorkerRecoveryCancelled(existing) || existing.stopRevision !== recoveryStopRevision)) {
 				throw new Error(`Session worker ${workerId} recovery was cancelled`);
 			}
-			worker.silentStopChildren = undefined;
 			worker.descriptor = descriptor;
 			worker.launchEnv = launchEnv;
 			worker.transientCreateCommand = descriptor.ownerClientId ? createCommand : undefined;
@@ -5499,7 +5515,6 @@ export class DaemonSupervisor {
 	private async retryWorkerRecovery(worker: ResidentWorker): Promise<void> {
 		const { intentionalStop, deferredRecoveryRounds } = worker;
 		const descriptor = { ...worker.descriptor };
-		worker.silentStopChildren = undefined;
 		worker.intentionalStop = false;
 		worker.descriptor.stopRequestedAt = undefined;
 		worker.descriptor.stopRequestedBySigterm = undefined;
@@ -7181,16 +7196,7 @@ export class DaemonSupervisor {
 			}, ROSTER_HEARTBEAT_INTERVAL_MS);
 		});
 		try {
-			const response = await Promise.race([this.forwardToWorker(worker, command), silent]);
-			if (response === undefined) {
-				worker.silentStopChildren ??= this.workerRosterEntries(worker).flatMap(({ summary }) => {
-					const { activeSessionId, sessionId, sessionFile } = summary;
-					return activeSessionId && activeSessionId !== worker.descriptor.rootActiveSessionId && sessionFile
-						? [{ sessionId, sessionFile }]
-						: [];
-				});
-			}
-			return response;
+			return await Promise.race([this.forwardToWorker(worker, command), silent]);
 		} finally {
 			clearInterval(timer);
 		}
@@ -8875,7 +8881,6 @@ export class DaemonSupervisor {
 		// (rescinded, even before the successor pid lands).
 		const entryPid = worker.descriptor.pid;
 		const entryStartId = worker.descriptor.processStartId;
-		const silentStopChildren = worker.silentStopChildren;
 		const assertStopStillApplies = () => {
 			if (directChild) {
 				return;
@@ -8884,7 +8889,6 @@ export class DaemonSupervisor {
 				worker.descriptor.pid !== entryPid ||
 				(removeDescriptor && worker.descriptor.stopRequestedAt === undefined)
 			) {
-				if (worker.silentStopChildren === silentStopChildren) worker.silentStopChildren = undefined;
 				throw new Error(`Session worker ${worker.descriptor.workerId} was relaunched during stop`);
 			}
 		};
@@ -9139,9 +9143,11 @@ export class DaemonSupervisor {
 	}
 
 	private async finalizeArchivedWorkerStop(worker: ResidentWorker): Promise<void> {
-		const children = worker.silentStopChildren;
 		const context = this.workerSessionArtifactContext(worker);
-		if (context && worker.descriptor.rootSessionId) {
+		if (!context) {
+			return;
+		}
+		if (worker.descriptor.rootSessionId) {
 			const cronStore = AgentCronJobStore.forSessionArtifacts();
 			cronStore.registerSessionArtifact(worker.descriptor.rootSessionId, context.artifactDir);
 			await cronStore.cancelJobsForSession({
@@ -9150,28 +9156,6 @@ export class DaemonSupervisor {
 			});
 			await this.catalog.archive(context.sessionFile, worker.descriptor.rootSessionId);
 		}
-		if (!children) return;
-		const stillWanted = () =>
-			worker.silentStopChildren === children && worker.descriptor.stopRequestedAt !== undefined;
-		for (const child of children) {
-			if (!stillWanted()) return;
-			try {
-				const cronStore = AgentCronJobStore.forSessionArtifacts();
-				cronStore.registerSessionArtifact(
-					child.sessionId,
-					getSessionArtifactPathForFile(child.sessionFile, child.sessionId),
-				);
-				await cronStore.cancelJobsForSession(child, new Date(), stillWanted);
-				if (!stillWanted()) return;
-				await this.catalog.archive(child.sessionFile, child.sessionId);
-			} catch (error) {
-				this.reportCleanupFailure(
-					`session ${child.sessionId} from silent worker ${worker.descriptor.workerId}`,
-					error,
-				);
-			}
-		}
-		if (worker.silentStopChildren === children) worker.silentStopChildren = undefined;
 	}
 
 	private async cancelScheduledJobsForSessionTree(

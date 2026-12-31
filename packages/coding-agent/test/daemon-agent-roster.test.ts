@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -19,6 +20,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureInteractiveDaemonRunning } from "../src/cli/daemon-launch.js";
 import { ENV_AGENT_DIR, VERSION } from "../src/config.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { type AgentCronJob, AgentCronJobStore } from "../src/core/cron-jobs.js";
 import { ModelRegistry } from "../src/core/model-registry.js";
 import { deleteSessionFile } from "../src/core/session-file-actions.js";
 import {
@@ -27,7 +29,13 @@ import {
 	SESSION_LEASE_OWNER_ID_ENV,
 	SESSION_LEASES_ENABLED_ENV,
 } from "../src/core/session-lease.js";
-import { SessionManager } from "../src/core/session-manager.js";
+import {
+	appendSessionStateToExistingFile,
+	getSessionArtifactPathForFile,
+	readSessionInfo,
+	type SessionInfo,
+	SessionManager,
+} from "../src/core/session-manager.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
 import {
 	type AgentRosterEntry,
@@ -790,6 +798,78 @@ function rosterDelta(entries: WorkerRosterEntry[], removedAgentIds?: string[], s
 }
 
 describe("supervisor roster ledger", () => {
+	it.each(["archived", "unreadable", "missing", "scan failed"] as const)(
+		"peterkc/prime-agent#911 restart readiness checks a due job against the live main file (%s)",
+		async (scenario) => {
+			const { directory, sessionsDir, supervisor } = makeOfflineSupervisor("prime-roster-readiness-");
+			const root = SessionManager.create(directory, sessionsDir);
+			root.appendMessage({ role: "user", content: "main", timestamp: 1 });
+			root.flushNow();
+			const rootFile = root.getSessionFile()!;
+			const child = SessionManager.create(directory, join(sessionsDir, "child"));
+			child.newSession({ parentSession: rootFile, rlmDepth: 1 });
+			child.appendMessage({ role: "user", content: "child", timestamp: 2 });
+			child.flushNow();
+			const childFile = child.getSessionFile()!;
+			const childId = child.getSessionId();
+			await supervisor
+				.rlmSpawnLedger()
+				.appendSpawn({ childId, parent: rootFile, child: childFile, depth: 1, name: "child" });
+			const store = AgentCronJobStore.forSessionArtifacts();
+			store.registerSessionArtifact(childId, getSessionArtifactPathForFile(childFile, childId));
+			await store.createHeartbeat({
+				activeSessionId: "child",
+				sessionId: childId,
+				sessionFile: childFile,
+				cwd: directory,
+				prompt: "check",
+				scheduleText: "every 5m",
+				now: new Date(0),
+			});
+			const ready = () =>
+				supervisor.handleCommand(offlineClient(), { type: "restart_readiness", horizonMinutes: 0 });
+			const reportsJob = {
+				success: true,
+				data: {
+					sessions: [expect.objectContaining({ sessionId: childId, dueJobs: [expect.anything()] })],
+					unknown: [],
+				},
+			};
+			await expect(ready()).resolves.toMatchObject(reportsJob);
+			const scan = supervisor as unknown as {
+				scanPassiveScheduledJobs(
+					readOnly: boolean,
+				): Promise<Array<{ rootSessionFile: string; job: AgentCronJob; info: SessionInfo }>>;
+			};
+			const spy = vi.spyOn(scan, "scanPassiveScheduledJobs");
+			try {
+				if (scenario === "scan failed") {
+					spy.mockRejectedValueOnce(new Error("ledger unavailable"));
+					await expect(ready()).resolves.toMatchObject({
+						success: true,
+						data: { sessions: [], unknown: ["passive schedules unavailable"] },
+					});
+					return;
+				}
+				const rows = await scan.scanPassiveScheduledJobs(true);
+				expect(rows).toHaveLength(1);
+				appendSessionStateToExistingFile(rootFile, { status: "archived" }, directory);
+				if (scenario === "archived") {
+					await expect(ready()).resolves.toMatchObject({ success: true, data: { sessions: [], unknown: [] } });
+				} else {
+					// The root became unavailable after the scan had already found the job.
+					// Keep that same row, rather than testing the ledger's missing-edge behavior.
+					renameSync(rootFile, `${rootFile}.retained`);
+					if (scenario === "unreadable") mkdirSync(rootFile);
+					expect(await readSessionInfo(rootFile)).toBeNull();
+					spy.mockResolvedValueOnce(rows);
+					await expect(ready()).resolves.toMatchObject(reportsJob);
+				}
+			} finally {
+				spy.mockRestore();
+			}
+		},
+	);
 	it.each([
 		{ persistSession: true, publishBusy: false },
 		{ persistSession: false, publishBusy: false },

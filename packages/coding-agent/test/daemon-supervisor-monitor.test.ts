@@ -17,15 +17,10 @@ import { join } from "node:path";
 import { finished } from "node:stream/promises";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, type Mock, type MockInstance, vi } from "vitest";
-import { AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
+import { AgentCronJobStore } from "../src/core/cron-jobs.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
 import { getProcessStartId } from "../src/core/session-lease.js";
-import {
-	appendSessionStateToExistingFile,
-	getSessionArtifactPathForFile,
-	readSessionInfo,
-	SessionManager,
-} from "../src/core/session-manager.js";
+import { getSessionArtifactPathForFile } from "../src/core/session-manager.js";
 import type { DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
 import { DaemonCatalogClient } from "../src/modes/daemon/daemon-catalog-process.js";
@@ -63,7 +58,6 @@ import {
 	ROSTER_HEARTBEAT_INTERVAL_MS,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { MutationDrainLatch } from "../src/modes/daemon/mutation-drain-latch.js";
-import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import { WorkerRecoveryJournal } from "../src/modes/daemon/worker-recovery-journal.js";
 import type { PrivateFrame } from "../src/modes/session-worker/private-framing.js";
 import * as childProcessModule from "../src/utils/child-process.js";
@@ -1074,27 +1068,6 @@ describe("daemon worker supervisor monitoring", () => {
 			child: () => workerLaunchTestState.spawned.at(-1)!.child,
 		};
 	}
-
-	it("peterkc/prime-agent#911 discards a previous silent stop snapshot on worker launch", async () => {
-		const harness = createLostLaunchHarness(true, async () => {});
-		const existing = harness.workers.values().next().value!;
-		Object.assign(existing, { silentStopChildren: [{ sessionId: "old-child", sessionFile: "old-child.jsonl" }] });
-		Object.assign(harness.supervisor, { onWorkerResidencyGained: () => {} });
-		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
-		try {
-			const relaunched = await harness.launch();
-			expect(relaunched).toBe(existing);
-			expect(relaunched).toMatchObject({ descriptor: { lifecycle: "ready" }, silentStopChildren: undefined });
-		} finally {
-			signal.mockRestore();
-			const child = workerLaunchTestState.spawned.at(-1)?.child;
-			if (child && child.exitCode === null && child.signalCode === null) {
-				const closed = waitForCapturedChildClose(child);
-				child.kill("SIGKILL");
-				await closed;
-			}
-		}
-	});
 
 	it.each([
 		["a new launch", false, undefined],
@@ -3086,7 +3059,6 @@ describe("daemon worker supervisor monitoring", () => {
 				answers.push(answer);
 				return answer.promise;
 			},
-			workerRosterEntries: () => [],
 			stopWorkerUntracked: stopProcess,
 		}) as {
 			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
@@ -3191,259 +3163,6 @@ describe("daemon worker supervisor monitoring", () => {
 			await expect(results).resolves.toHaveLength(2);
 			expect(stopProcess).toHaveBeenCalledOnce();
 		});
-	});
-
-	it.each([
-		"two kills",
-		"finalizer",
-		"unloaded",
-		"no root transcript",
-		"answered",
-		"answered with loaded child",
-		"rescinded",
-		"rescinded during archival",
-		"rescinded during cancellation",
-		"replaced during root archive",
-		"replaced during child archive",
-		"retry after timeout",
-		"child cancellation fails",
-	] as const)("peterkc/prime-agent#911 preserves the stop schedule policy: %s", async (scenario) => {
-		const root = mkdtempSync(join(tmpdir(), "prime-silent-stop-"));
-		supervisorRegistryDirs.add(root);
-		const sessions = join(root, "sessions");
-		function saved(activeSessionId?: string) {
-			const session = SessionManager.create(
-				root,
-				activeSessionId === "root" ? sessions : join(sessions, "children"),
-			);
-			session.appendMessage({ role: "user", content: "saved", timestamp: 1 });
-			session.flushNow();
-			return { activeSessionId, sessionId: session.getSessionId(), sessionFile: session.getSessionFile()! };
-		}
-		const parent = saved("root");
-		const replacing = scenario === "replaced during root archive" || scenario === "replaced during child archive";
-		const first = saved(scenario === "unloaded" || scenario === "answered" ? undefined : "child-one");
-		const cancellationFails = scenario === "child cancellation fails";
-		const children = cancellationFails ? [first, saved("child-two")] : [first];
-		const store = AgentCronJobStore.forSessionArtifacts();
-		const ledger = new RlmSpawnLedger(root, sessions);
-		for (const child of children) {
-			await ledger.appendSpawn({
-				childId: child.sessionId,
-				child: child.sessionFile,
-				depth: 1,
-				name: "child",
-				parent: parent.sessionFile,
-			});
-			store.registerSessionArtifact(
-				child.sessionId,
-				getSessionArtifactPathForFile(child.sessionFile, child.sessionId),
-			);
-			await store.createHeartbeat({
-				...child,
-				activeSessionId: child.activeSessionId ?? "old-child",
-				cwd: root,
-				prompt: "check",
-				scheduleText: "every 5m",
-				now: new Date(0),
-			});
-		}
-		const childJobsFile = join(
-			getSessionArtifactPathForFile(first.sessionFile, first.sessionId),
-			SESSION_SCHEDULED_JOBS_FILENAME,
-		);
-		const childJobs = readFileSync(childJobsFile);
-		if (cancellationFails) writeFileSync(childJobsFile, "not JSON");
-		const timedOut = scenario === "finalizer" || scenario === "retry after timeout";
-		let alive = timedOut;
-		let rescind = scenario === "rescinded";
-		let roster = [parent, ...children, { ...first, activeSessionId: "unsaved-child", sessionFile: undefined }].map(
-			(summary) => ({ summary }),
-		);
-		const answer = createDeferred<DaemonResponse>();
-		const finishArchiveRequest = createDeferred();
-		const client = {
-			requestWorker: async () => {
-				if (scenario === "two kills") await finishArchiveRequest.promise;
-				if (rescind) worker.descriptor.stopRequestedAt = undefined;
-			},
-			close: () => answer.reject(new Error("Worker closed")),
-		};
-		const worker = {
-			descriptor: {
-				workerId: "worker-silent-schedules",
-				pid: 0x7fffffff,
-				rootActiveSessionId: "root",
-				rootSessionId: scenario === "no root transcript" ? undefined : parent.sessionId,
-				sessionFile: scenario === "no root transcript" ? undefined : parent.sessionFile,
-				createCommand: { type: "create", noSession: scenario === "no root transcript" },
-				stopRequestedAt: undefined as string | undefined,
-			},
-			client,
-			closingHeartbeatCapable: true,
-			stopRevision: 0,
-			snapshotCache: new Map(),
-			transcriptCaches: new Map(),
-			stopFinalization: undefined as Promise<void> | undefined,
-			silentStopChildren: undefined as Array<{ sessionId: string; sessionFile: string }> | undefined,
-		};
-		const workers = new Map([[worker.descriptor.workerId, worker]]);
-		const createOrReuseWorker = vi.fn(async () => {});
-		const replacementChildren = [{ sessionId: "successor-child", sessionFile: "successor-child.jsonl" }];
-		const archive = vi.fn(async (file: string) => {
-			if ((await readSessionInfo(file))?.state?.status !== "archived") {
-				appendSessionStateToExistingFile(file, { status: "archived" }, root);
-			}
-			if (file === parent.sessionFile && scenario === "rescinded during archival") {
-				worker.descriptor.stopRequestedAt = undefined;
-			}
-			if (replacing && file === (scenario === "replaced during root archive" ? parent : first).sessionFile) {
-				// Simulate a new incarnation with its own stop already recorded.
-				worker.descriptor.pid = 0x7ffffffe;
-				worker.silentStopChildren = replacementChildren;
-			}
-		});
-		const log = vi.fn();
-		type StopFixture = {
-			stopWorker(target: typeof worker, remove: boolean, force: boolean, shouldArchive: boolean): Promise<void>;
-			finalizeArchivedWorkerStop(target: typeof worker): Promise<void>;
-			handleCommand(target: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
-			wakeDueScheduledSessions(): Promise<void>;
-			retryWorkerRecovery(target: typeof worker): Promise<void>;
-		};
-		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
-			workers,
-			descriptorDir: root,
-			workerRosterEntries: () => roster,
-			findWorkerForClient: async () => ({ worker, summary: { id: "root" } }),
-			forwardToWorker: () => answer.promise,
-			stopWorker: (...args: Parameters<StopFixture["stopWorker"]>) => {
-				// At stop entry the roster can already change. Cleanup must use the earlier snapshot.
-				roster = [];
-				return (DaemonSupervisor.prototype as unknown as StopFixture).stopWorker.call(supervisor, ...args);
-			},
-			processIdentity: () => (alive ? "current" : "gone"),
-			recoverWorker: vi.fn(async () => {}),
-			persistWorker: vi.fn(),
-			deleteWorkerDescriptor: vi.fn(),
-			sessionInputPauses: new Map(),
-			flipWorkerRosterEntriesInactive: vi.fn(),
-			catalog: { archive },
-			rlmSpawnLedger: () => ledger,
-			passiveScheduledJobsEpoch: 0,
-			scheduledWakeFailures: new Map(),
-			sessionFileCovered: () => workers.size > 0,
-			createOrReuseWorker,
-			scheduleScheduledSessionWakeRecompute: vi.fn(),
-			notifyHeartbeatsChanged: vi.fn(),
-			log,
-		}) as StopFixture;
-		const stop = () => supervisor.handleCommand({} as DaemonSocketClient, { type: "kill", activeSessionId: "root" });
-		const signal = vi.spyOn(process, "kill").mockReturnValue(true);
-		const exists = vi.spyOn(childProcessModule, "processIdExists").mockImplementation(() => alive);
-		const liveness = vi.spyOn(childProcessModule, "isProcessAlive").mockImplementation(() => alive);
-		const cancelJobs = AgentCronJobStore.prototype.cancelJobsForSession;
-		const cancel = vi.spyOn(AgentCronJobStore.prototype, "cancelJobsForSession").mockImplementation(function (
-			this: AgentCronJobStore,
-			...args: Parameters<typeof cancelJobs>
-		) {
-			if (scenario === "rescinded during cancellation" && args[0].sessionId === first.sessionId)
-				worker.descriptor.stopRequestedAt = undefined;
-			return cancelJobs.call(this, ...args);
-		});
-		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-		try {
-			const stopped = stop().catch((error: unknown) => error);
-			const joined = scenario === "two kills" ? stop().catch((error: unknown) => error) : undefined;
-			const answered = scenario === "answered" || scenario === "answered with loaded child";
-			if (answered) answer.resolve(success(undefined, "kill"));
-			await vi.advanceTimersByTimeAsync(3 * ROSTER_HEARTBEAT_INTERVAL_MS);
-			finishArchiveRequest.resolve();
-			if (timedOut) {
-				await vi.advanceTimersByTimeAsync(2_000);
-				expect(await stopped).toEqual(
-					expect.objectContaining({ message: expect.stringContaining("did not stop") }),
-				);
-				alive = false;
-				if (scenario === "retry after timeout") await supervisor.retryWorkerRecovery(worker);
-				await vi.advanceTimersByTimeAsync(250);
-				await worker.stopFinalization;
-				if (scenario === "retry after timeout") {
-					expect(archive).not.toHaveBeenCalled();
-					Object.assign(supervisor, { forwardToWorker: async () => success(undefined, "kill") });
-					expect(await stop()).toEqual(success(undefined, "kill"));
-				}
-			} else if (
-				scenario === "rescinded" ||
-				scenario === "rescinded during archival" ||
-				scenario === "rescinded during cancellation" ||
-				replacing
-			) {
-				expect(await stopped).toEqual(
-					expect.objectContaining({ message: expect.stringContaining("relaunched during stop") }),
-				);
-				expect(store.list().map((job) => job.status)).toEqual([
-					scenario === "replaced during child archive" ? "cancelled" : "active",
-				]);
-				if (replacing) expect(worker.silentStopChildren).toBe(replacementChildren);
-				if (scenario === "rescinded during archival") expect(cancel.mock.calls).toHaveLength(1);
-				if (scenario === "rescinded") {
-					expect(archive).not.toHaveBeenCalled();
-					rescind = false;
-					Object.assign(supervisor, { forwardToWorker: async () => success(undefined, "kill") });
-					expect(await stop()).toEqual(success(undefined, "kill"));
-				}
-			} else {
-				expect(await stopped).toEqual(success(undefined, "kill"));
-				if (joined) expect(await joined).toEqual(success(undefined, "kill"));
-			}
-			await supervisor.wakeDueScheduledSessions();
-			const kept =
-				scenario === "unloaded" ||
-				answered ||
-				scenario === "rescinded" ||
-				scenario === "retry after timeout" ||
-				scenario === "rescinded during archival" ||
-				scenario === "rescinded during cancellation" ||
-				scenario === "replaced during root archive";
-			if (
-				kept &&
-				!replacing &&
-				scenario !== "rescinded during archival" &&
-				scenario !== "rescinded during cancellation"
-			)
-				expect(createOrReuseWorker).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
-					type: "create",
-					sessionPath: expect.stringContaining(parent.sessionId),
-				});
-			else expect(createOrReuseWorker).not.toHaveBeenCalled();
-			if (cancellationFails) {
-				expect(log).toHaveBeenCalledWith(expect.stringContaining(`Failed to clean up session ${first.sessionId}`));
-				writeFileSync(childJobsFile, childJobs);
-			} else {
-				expect(log.mock.calls.filter(([message]) => message.startsWith("Failed to clean up"))).toEqual([]);
-			}
-			const shouldArchive = (child: typeof first) => !kept && (!cancellationFails || child !== first);
-			for (const child of children) {
-				expect(store.list().find((job) => job.sessionId === child.sessionId)?.status).toBe(
-					shouldArchive(child) ? "cancelled" : "active",
-				);
-				expect((await readSessionInfo(child.sessionFile))?.state?.status === "archived").toBe(shouldArchive(child));
-			}
-			const archivesRoot = scenario !== "no root transcript";
-			expect((await readSessionInfo(parent.sessionFile))?.state?.status === "archived").toBe(archivesRoot);
-			expect(archive.mock.calls.filter(([file]) => file === parent.sessionFile)).toHaveLength(archivesRoot ? 1 : 0);
-			if (scenario === "two kills") {
-				await supervisor.finalizeArchivedWorkerStop(worker);
-				expect(archive.mock.calls.filter(([file]) => file === first.sessionFile)).toHaveLength(1);
-			}
-		} finally {
-			signal.mockRestore();
-			exists.mockRestore();
-			liveness.mockRestore();
-			cancel.mockRestore();
-			vi.useRealTimers();
-		}
 	});
 
 	it("peterkc/prime-agent#911 does not give up on a kill whose worker connection is lost", async () => {
