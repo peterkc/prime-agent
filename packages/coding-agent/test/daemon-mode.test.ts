@@ -4135,8 +4135,10 @@ describe("daemon replacement resume state", () => {
 				let persistence: ReturnType<typeof observePersistence> | undefined;
 				const fileMode = statSync(file).mode & 0o777;
 				let before: { text: string; inode: number } | undefined;
+				let loadedIds: string[] = [];
 				f.createRuntime.mockImplementationOnce(async (options) => {
 					persistence = observePersistence(options.sessionManager);
+					loadedIds = options.sessionManager.getEntries().map((entry) => entry.id);
 					// Another writer saves a row that this manager has not loaded.
 					SessionManager.open(file).appendSessionInfo("saved elsewhere");
 					before = { text: readFileSync(file, "utf8"), inode: statSync(file).ino };
@@ -4161,6 +4163,9 @@ describe("daemon replacement resume state", () => {
 					persistence?.mockRestore();
 				}
 				const resumed = state!.runtime.session.sessionManager;
+				// The refused row is gone from memory too, so /tree cannot offer it.
+				expect(resumed.getEntries().map((entry) => entry.id)).toEqual(loadedIds);
+				expect(resumed.getSessionState()).toEqual({ status: "archived" });
 				resumed.appendMessage(userMsg("new question"));
 				resumed.appendMessage(fauxAssistantMessage("new answer"));
 				expect(readFileSync(file, "utf8").startsWith(before!.text)).toBe(true);

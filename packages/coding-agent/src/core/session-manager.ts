@@ -2654,6 +2654,16 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Best effort: a refused row leaves memory again, and the file is not rewritten. */
+	tryAppendSessionState(state: SessionState): void {
+		const previousLeafId = this.leafId;
+		try {
+			this.appendSessionState(state);
+		} catch {
+			this._undoAppendInMemory(previousLeafId);
+		}
+	}
+
 	getSessionName(): string | undefined {
 		const entries = this.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {

@@ -1960,14 +1960,7 @@ export class AgentDaemon {
 
 	private markSessionActive(state: ActiveSessionState): void {
 		if (this.sessions.get(state.activeSessionId) !== state || this.closingSessions.has(state.activeSessionId)) return;
-		const { sessionManager } = state.runtime.session;
-		const leaf = sessionManager.getLeafId();
-		try {
-			sessionManager.appendSessionState({ status: "active" });
-		} catch {
-			// Marking is best-effort. Later messages must not continue from the unsaved entry.
-			if (leaf) sessionManager.branch(leaf);
-		}
+		state.runtime.session.sessionManager.tryAppendSessionState({ status: "active" });
 	}
 
 	private async refreshReplacedSessionState(state: ActiveSessionState): Promise<void> {

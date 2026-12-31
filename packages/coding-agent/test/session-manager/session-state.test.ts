@@ -49,6 +49,24 @@ import { createHarness } from "../suite/harness.js";
 import { assistantMsg, userMsg } from "../utilities.js";
 
 describe("SessionManager session state", () => {
+	it("peterkc/prime-agent#911 leaves an empty session empty when its first state row is refused", () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "session-state-refused-"));
+		onTestFinished(() => rmSync(tempDir, { recursive: true, force: true }));
+		const session = SessionManager.create(tempDir, join(tempDir, "sessions"));
+		expect(session.getLeafId()).toBeNull();
+		const persist = vi.spyOn(session, "_persist").mockImplementationOnce(() => {
+			throw new Error("refused");
+		});
+
+		session.tryAppendSessionState({ status: "active" });
+
+		expect(persist).toHaveBeenCalledOnce();
+		expect(session.getLeafId()).toBeNull();
+		expect(session.getEntries()).toEqual([]);
+		const next = session.appendMessage(userMsg("first"));
+		expect(session.getEntry(next)?.parentId).toBeNull();
+	});
+
 	it("persists lifecycle state and exposes it through list", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "session-state-"));
 		try {
