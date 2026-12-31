@@ -960,7 +960,11 @@ describe("daemon worker supervisor monitoring", () => {
 			activeSessionMoves: new Set<string>(),
 			scheduledWakeFailures: new Map<string, number>(),
 			scheduledWakeCandidates: async () => [
-				{ rootSessionFile: sessionPath, job: { status: "active", nextRunAt: new Date(0).toISOString() } },
+				{
+					rootSessionFile: sessionPath,
+					job: { status: "active", nextRunAt: new Date(0).toISOString() },
+					info: { path: sessionPath, id: "due" },
+				},
 			],
 			sessionFileCovered: () => false,
 			scheduleScheduledSessionWakeRecompute: () => undefined,
