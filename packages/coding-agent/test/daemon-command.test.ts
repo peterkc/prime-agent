@@ -14,7 +14,7 @@ import { ENV_AGENT_DIR, getDefaultAgentDir } from "../src/config.js";
 import { emptyGoalState } from "../src/core/goals.js";
 import { SemanticEdgeRecorder } from "../src/core/semantic-edges.js";
 import { getSessionArtifactPathForFile, readSessionInfo } from "../src/core/session-manager.js";
-import { DaemonCommandNotSentError } from "../src/modes/daemon/daemon-client.js";
+import { DaemonCommandNotSentError, DaemonRequestTimeoutError } from "../src/modes/daemon/daemon-client.js";
 import {
 	defaultDaemonSocketPath,
 	ensureSharedDefaultDaemonSocketDir,
@@ -448,6 +448,33 @@ describe("daemon command", () => {
 	afterEach(() => {
 		process.exitCode = undefined;
 		vi.restoreAllMocks();
+	});
+
+	it.each(["kill", "detach"] as const)("peterkc/prime-agent#911 reports a %s request timeout", async (command) => {
+		const timeout = `Timed out after 30000ms waiting for the Prime Agent daemon response to "${command}".`;
+		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "request").mockRejectedValue(
+			new DaemonRequestTimeoutError(timeout),
+		);
+		await handleDaemonCommand(["daemon", command, "arc-advisor"]);
+		expect(process.exitCode).toBe(1);
+		expect(consoleErrorMessages.join("\n")).toBe(
+			command === "kill"
+				? "Error: The stop request timed out. It may still be running in the daemon. Check with `prime-agent list`."
+				: `Error: ${timeout}`,
+		);
+	});
+
+	it("peterkc/prime-agent#911 suggests the same socket after a stop request timeout", async () => {
+		const socketPath = join(tmpdir(), "other daemon's.sock");
+		vi.spyOn(daemonClientMock.MockDaemonClient.prototype, "request").mockRejectedValue(
+			new DaemonRequestTimeoutError("timeout"),
+		);
+		await handleDaemonCommand(["daemon", "kill", "arc-advisor", "--daemon-socket", socketPath]);
+		expect(daemonClientMock.instances[0]?.socketPath).toBe(normalizeSocketPath(socketPath));
+		expect(process.exitCode).toBe(1);
+		expect(consoleErrorMessages.join("\n")).toBe(
+			`Error: The stop request timed out. It may still be running in the daemon. Check with \`prime-agent list --daemon-socket '${join(tmpdir(), `other daemon'"'"'s.sock`)}'\`.`,
+		);
 	});
 
 	it.each(["host", "no-host", "other"] as const)(

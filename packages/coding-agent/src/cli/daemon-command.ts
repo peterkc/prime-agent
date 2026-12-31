@@ -23,6 +23,7 @@ import {
 	DaemonClient,
 	type DaemonClientMessageListener,
 	DaemonCommandNotSentError,
+	DaemonRequestTimeoutError,
 } from "../modes/daemon/daemon-client.js";
 import {
 	DAEMON_COMMAND_COMPATIBILITY,
@@ -1370,6 +1371,15 @@ async function runKill(client: DaemonClient, parsed: ParsedDaemonClientCommand):
 	try {
 		await printResponseData(client, { type: "kill", activeSessionId: selector }, parsed.json);
 	} catch (error) {
+		if (error instanceof DaemonRequestTimeoutError) {
+			const socketOption = parsed.socketOverridden
+				? ` --daemon-socket '${parsed.socketPath.replaceAll("'", `'"'"'`)}'`
+				: "";
+			throw new Error(
+				`The stop request timed out. It may still be running in the daemon. Check with \`prime-agent list${socketOption}\`.`,
+				{ cause: error },
+			);
+		}
 		if (!(error instanceof Error) || !error.message.startsWith("Unknown active session:")) throw error;
 		const hosts = await findSessionHosts(selector, parsed.socketPath);
 		if (hosts.length === 0) throw error;

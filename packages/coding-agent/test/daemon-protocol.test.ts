@@ -341,8 +341,8 @@ describe("daemon protocol helpers", () => {
 	);
 
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(52);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-52-import-refused");
+		expect(DAEMON_SCHEMA_REVISION).toBe(53);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-53-closing-heartbeat");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [

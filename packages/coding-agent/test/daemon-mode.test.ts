@@ -77,6 +77,7 @@ import { persistUserStop, readUserStopLift } from "../src/core/session-input-sto
 import { acquireSessionLease, canonicalSessionPath, hasSessionLease } from "../src/core/session-lease.js";
 import {
 	appendSessionInfoToExistingFile,
+	appendSessionStateToExistingFile,
 	getSessionArtifactPathForFile,
 	readSessionInfo,
 	type SessionInfo,
@@ -115,6 +116,7 @@ import {
 	type DaemonWorkerCommand,
 	type DaemonWorkerFrameHeader,
 	isDaemonWorkerFrameHeader,
+	ROSTER_HEARTBEAT_INTERVAL_MS,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import {
@@ -4039,6 +4041,7 @@ function makeRuntimeSession(
 		scopedModels: [],
 		getActiveToolNames: vi.fn(() => []),
 		getContextUsage: vi.fn(() => undefined),
+		setCurrentRecap: vi.fn(),
 		getDeferredQuestionnaires: () => ({
 			sessionId: sessionManager.getSessionId(),
 			leafId: sessionManager.getLeafId(),
@@ -4050,6 +4053,428 @@ function makeRuntimeSession(
 		abort: vi.fn(async () => {}),
 	} as unknown as Awaited<ReturnType<CreateAgentSessionRuntimeFactory>>["session"];
 }
+
+describe("daemon replacement resume state", () => {
+	function resumeFixture(tempDir: string) {
+		const fixture = makePersistedRlmDaemonFixture(tempDir);
+		const daemon = fixture.daemon as unknown as {
+			agentMessageTransport: "native";
+			sessions: Map<string, ActiveSessionState>;
+			cronStore: AgentCronJobStore;
+			cronScheduler: AgentCronScheduler;
+			addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
+			createRuntime(command: Extract<DaemonCommand, { type: "create" }>): Promise<ActiveSessionState>;
+			handleCommand(client: DaemonSocketClient, command: DaemonCommand): Promise<unknown>;
+			isDiscardableDraft(state: ActiveSessionState): boolean;
+			registerCronStoreForState(state: ActiveSessionState): Promise<void>;
+			closeSession(state: ActiveSessionState, reason: "shutdown" | "killed"): Promise<void>;
+		};
+		daemon.agentMessageTransport = "native";
+		const switchTo = (state: ActiveSessionState, sessionPath = fixture.parentSessionFile) =>
+			daemon.handleCommand(makeClient("window", state.activeSessionId), {
+				type: "switch_session",
+				activeSessionId: state.activeSessionId,
+				sessionPath,
+			});
+		const archiveParent = () =>
+			appendSessionStateToExistingFile(fixture.parentSessionFile, { status: "archived" }, tempDir);
+		const close = async () => {
+			daemon.cronScheduler.stop();
+			try {
+				await Promise.all([...daemon.sessions.values()].map((state) => daemon.closeSession(state, "shutdown")));
+				await waitForCronJobsStateLocks();
+			} finally {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		};
+		return { ...fixture, daemon, switchTo, archiveParent, close };
+	}
+
+	it("peterkc/prime-agent#911 marks an archived root active before registering jobs on resume", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-")));
+		try {
+			f.archiveParent();
+			expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: { status: "archived" } });
+			const state = await f.daemon.createRuntime({ type: "create" });
+			let stateAtRegistration: SessionInfo["state"];
+			const registerStore = f.daemon.registerCronStoreForState.bind(f.daemon);
+			const register = vi.spyOn(f.daemon, "registerCronStoreForState").mockImplementationOnce(async (state) => {
+				stateAtRegistration = (await readSessionInfo(f.parentSessionFile))?.state;
+				await registerStore(state);
+			});
+			try {
+				await expect(f.switchTo(state)).resolves.toMatchObject({
+					success: true,
+					data: { sessionFile: f.parentSessionFile },
+				});
+				const expected = { status: "active" };
+				expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: expected });
+				expect(stateAtRegistration).toEqual(expected);
+			} finally {
+				register.mockRestore();
+			}
+		} finally {
+			await f.close();
+		}
+	});
+
+	// test-policy: allow conditional-or-disabled-test -- File modes do not refuse writes by root.
+	it.skipIf(process.getuid?.() === 0).each(["resume", "open"] as const)(
+		"peterkc/prime-agent#911 keeps every saved row and the old turns when the active mark is refused on %s",
+		async (action) => {
+			const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-readonly-")));
+			const file = f.parentSessionFile;
+			try {
+				const saved = SessionManager.open(file);
+				saved.appendMessage(userMsg("old question"));
+				saved.appendMessage(fauxAssistantMessage("old answer"));
+				f.archiveParent();
+				const other = action === "resume" ? await f.daemon.createRuntime({ type: "create" }) : undefined;
+				const create = f.createRuntime.getMockImplementation()!;
+				const observePersistence = (manager: SessionManager) => vi.spyOn(manager, "_persist");
+				let persistence: ReturnType<typeof observePersistence> | undefined;
+				const fileMode = statSync(file).mode & 0o777;
+				let before: { text: string; inode: number } | undefined;
+				let loadedIds: string[] = [];
+				f.createRuntime.mockImplementationOnce(async (options) => {
+					persistence = observePersistence(options.sessionManager);
+					loadedIds = options.sessionManager.getEntries().map((entry) => entry.id);
+					// Another writer saves a row that this manager has not loaded.
+					SessionManager.open(file).appendSessionInfo("saved elsewhere");
+					before = { text: readFileSync(file, "utf8"), inode: statSync(file).ino };
+					chmodSync(file, 0o400);
+					return create(options);
+				});
+				let state = other;
+				try {
+					if (other) {
+						await expect(f.switchTo(other)).resolves.toMatchObject({
+							success: true,
+							data: { sessionFile: file },
+						});
+					} else state = await f.daemon.createRuntime({ type: "create", sessionPath: file });
+					expect(persistence?.mock.results).toContainEqual({
+						type: "throw",
+						value: expect.objectContaining({ code: "EACCES" }),
+					});
+					expect({ text: readFileSync(file, "utf8"), inode: statSync(file).ino }).toEqual(before);
+				} finally {
+					chmodSync(file, fileMode);
+					persistence?.mockRestore();
+				}
+				const resumed = state!.runtime.session.sessionManager;
+				// The refused row is gone from memory too, so /tree cannot offer it.
+				expect(resumed.getEntries().map((entry) => entry.id)).toEqual(loadedIds);
+				expect(resumed.getSessionState()).toEqual({ status: "archived" });
+				resumed.appendMessage(userMsg("new question"));
+				resumed.appendMessage(fauxAssistantMessage("new answer"));
+				expect(readFileSync(file, "utf8").startsWith(before!.text)).toBe(true);
+				expect(before!.text).toContain("saved elsewhere");
+				expect(await readSessionInfo(file)).toMatchObject({ state: { status: "archived" } });
+				expect(SessionManager.open(file).buildSessionContext().messages.map(getMessageText)).toEqual([
+					"old question",
+					"old answer",
+					"new question",
+					"new answer",
+				]);
+			} finally {
+				await f.close();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#911 keeps the leaf and transcript when reopening an already active file", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-active-")));
+		try {
+			const file = f.parentSessionFile;
+			const saved = SessionManager.open(file);
+			saved.appendMessage(userMsg("keep this leaf"));
+			const leaf = saved.appendMessage(fauxAssistantMessage("keep this answer"));
+			const before = readFileSync(file, "utf8");
+			const state = await f.daemon.createRuntime({ type: "create" });
+			await expect(f.switchTo(state)).resolves.toMatchObject({ success: true, data: { sessionFile: file } });
+			expect(state.runtime.session.sessionManager.getLeafId()).toBe(leaf);
+			expect(readFileSync(file, "utf8")).toBe(before);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it("peterkc/prime-agent#911 runs a retained unloaded child's heartbeat that becomes due after resume", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "prime-daemon-resume-heartbeat-"));
+		const f = resumeFixture(cwd);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		try {
+			const job = await f.daemon.cronStore.createRlmHeartbeat({
+				activeSessionId: "closed-child",
+				sessionId: SessionManager.open(f.childSessionFile).getSessionId(),
+				sessionFile: f.childSessionFile,
+				cwd,
+				runtimeKind: "subagent",
+				scheduleText: "every 1m",
+				prompt: "kept heartbeat",
+			});
+			f.archiveParent();
+			const state = await f.daemon.createRuntime({ type: "create" });
+			await expect(f.switchTo(state)).resolves.toMatchObject({ success: true });
+			expect([...f.daemon.sessions.values()]).toEqual([state]);
+			const promptHeartbeat = vi.fn(async () => {});
+			const createRuntime = f.createRuntime.getMockImplementation()!;
+			f.createRuntime.mockImplementation(async (options) => {
+				const runtime = await createRuntime(options);
+				if (options.sessionManager.getSessionFile() === f.childSessionFile) {
+					Object.assign(runtime.session, { promptHeartbeat });
+				}
+				return runtime;
+			});
+			vi.setSystemTime(new Date(job.nextRunAt!));
+			await f.daemon.cronScheduler.runDue();
+			expect(f.daemon.cronStore.list()).toMatchObject([{ id: job.id, status: "active", runCount: 1 }]);
+			expect(promptHeartbeat).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+			await f.close();
+		}
+	});
+
+	it.each(["root job", "child job", "stopped again"] as const)(
+		"peterkc/prime-agent#911 wakes a resumed root after idle eviction unless stopped again: %s",
+		async (scenario) => {
+			const cwd = mkdtempSync(join(tmpdir(), "prime-daemon-resume-eviction-"));
+			const f = resumeFixture(cwd);
+			const sessions = join(cwd, "sessions");
+			const supervisor = new DaemonSupervisor(join(cwd, "supervisor.sock"), {
+				defaultSessionConfig: { agentDir: cwd, cwd, sessionDir: sessions },
+				descriptorDir: join(cwd, "workers"),
+			}) as unknown as {
+				workers: Map<string, object>;
+				stopWorker(worker: object, remove: boolean): Promise<void>;
+				createOrReuseWorker: ReturnType<typeof vi.fn>;
+				runIdleEvictionSweep(now: number): Promise<void>;
+				wakeDueScheduledSessions(now: number): Promise<void>;
+				scheduledWakeRecompute?: Promise<void>;
+				clearScheduledWakeTimer(): void;
+			};
+			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+			try {
+				const sessionFile = scenario === "root job" ? f.parentSessionFile : f.childSessionFile;
+				const sessionId = SessionManager.open(sessionFile).getSessionId();
+				const store = AgentCronJobStore.forSessionArtifacts();
+				store.registerSessionArtifact(sessionId, getSessionArtifactPathForFile(sessionFile, sessionId));
+				const now = Date.now();
+				await store.createHeartbeat({
+					activeSessionId: "saved-heartbeat",
+					sessionId,
+					sessionFile,
+					cwd,
+					scheduleText: "every 1m",
+					prompt: "kept job",
+					now: new Date(now - 120_000),
+				});
+				f.archiveParent();
+				const state = await f.daemon.createRuntime({ type: "create" });
+				await expect(f.switchTo(state)).resolves.toMatchObject({ success: true });
+				supervisor.createOrReuseWorker = vi.fn();
+				if (scenario === "stopped again") {
+					await f.daemon.closeSession(state, "killed");
+					expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: { status: "archived" } });
+				} else {
+					const summary: SessionSummary = {
+						id: state.activeSessionId,
+						activeSessionId: state.activeSessionId,
+						sessionId: f.parentSessionId,
+						sessionFile: f.parentSessionFile,
+						cwd,
+						lifecycle: "live",
+						activity: "idle",
+						isSessionActive: false,
+						isStreaming: false,
+						isCompacting: false,
+						attachedClients: 0,
+						messageCount: 1,
+						lastActivityAt: new Date(now - 24 * 60 * 60_000).toISOString(),
+						hasRegisteredHeartbeat: scenario === "root job",
+						sessionActions: { queuedCount: 0, steering: [], followUps: [] },
+					};
+					const worker = {
+						descriptor: {
+							workerId: "resumed",
+							lifecycle: "ready",
+							rootActiveSessionId: state.activeSessionId,
+							rootSessionId: f.parentSessionId,
+							sessionFile: f.parentSessionFile,
+							pid: 2_147_483_647,
+							createCommand: { type: "create" },
+						},
+						descriptorPath: join(cwd, "resumed-worker.json"),
+						client: {
+							request: vi.fn(async () => ({ success: true, data: { sessions: [summary] } })),
+						},
+						summaries: new Map([[state.activeSessionId, summary]]),
+						intentionalStop: false,
+					};
+					supervisor.workers.set("resumed", worker);
+					const stop = vi.spyOn(supervisor, "stopWorker").mockImplementation(async () => {
+						await f.daemon.closeSession(state, "shutdown");
+						supervisor.workers.delete("resumed");
+					});
+					await supervisor.runIdleEvictionSweep(now);
+					expect(stop).toHaveBeenCalledExactlyOnceWith(worker, true);
+				}
+				await supervisor.wakeDueScheduledSessions(now);
+				if (scenario === "stopped again") expect(supervisor.createOrReuseWorker).not.toHaveBeenCalled();
+				else
+					expect(supervisor.createOrReuseWorker).toHaveBeenCalledExactlyOnceWith("scheduled-wake", {
+						type: "create",
+						sessionPath: canonicalSessionPath(f.parentSessionFile),
+					});
+			} finally {
+				await supervisor.scheduledWakeRecompute;
+				supervisor.clearScheduledWakeTimer();
+				vi.useRealTimers();
+				await f.close();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#911 leaves consecutive native new-session drafts unsaved", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-empty-")));
+		try {
+			const state = await f.daemon.createRuntime({ type: "create", sessionPath: f.parentSessionFile });
+			const newSession = () =>
+				f.daemon.handleCommand(makeClient("window", state.activeSessionId), {
+					type: "new_session",
+					activeSessionId: state.activeSessionId,
+				});
+			await expect(newSession()).resolves.toMatchObject({ success: true });
+			const first = state.runtime.session.sessionFile!;
+			await expect(newSession()).resolves.toMatchObject({ success: true });
+			const second = state.runtime.session.sessionFile!;
+			expect(new Set([first, second, f.parentSessionFile]).size).toBe(3);
+			expect(existsSync(first)).toBe(false);
+			expect(existsSync(second)).toBe(false);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it("peterkc/prime-agent#911 still creates and discards the active draft of a new window", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-new-window-draft-")));
+		try {
+			const state = await f.daemon.createRuntime({ type: "create" });
+			const session = state.runtime.session;
+			const file = session.sessionFile!;
+			const rows = readFileSync(file, "utf8")
+				.trimEnd()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(rows).toMatchObject([
+				{ type: "session", id: session.sessionId },
+				{ type: "session_state", parentId: null, state: { status: "active" } },
+			]);
+			expect(f.daemon.isDiscardableDraft(state)).toBe(true);
+			await f.daemon.closeSession(state, "killed");
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it.each(["replacement closed", "replacement closing", "new window closed"] as const)(
+		"peterkc/prime-agent#911 keeps the archive when delayed activation finishes after stop: %s",
+		async (scenario) => {
+			const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-race-")));
+			const binding = createDeferred();
+			const releaseBinding = createDeferred();
+			const disposing = createDeferred();
+			const releaseDisposal = createDeferred();
+			const pending: Promise<unknown>[] = [];
+			try {
+				f.archiveParent();
+				const state =
+					scenario === "new window closed" ? undefined : await f.daemon.createRuntime({ type: "create" });
+				if (state) {
+					const create = f.createRuntime.getMockImplementation()!;
+					f.createRuntime.mockImplementationOnce(async (options) => {
+						const result = await create(options);
+						vi.spyOn(result.session, "bindExtensions").mockImplementationOnce(async () => {
+							binding.resolve();
+							await releaseBinding.promise;
+						});
+						if (scenario === "replacement closing") {
+							vi.spyOn(result.session, "disposeAsync").mockImplementationOnce(async () => {
+								disposing.resolve();
+								await releaseDisposal.promise;
+							});
+						}
+						return result;
+					});
+				} else {
+					const register = f.daemon.registerCronStoreForState.bind(f.daemon);
+					vi.spyOn(f.daemon, "registerCronStoreForState").mockImplementationOnce(async (state) => {
+						binding.resolve();
+						await releaseBinding.promise;
+						await register(state);
+					});
+				}
+				const opening = state
+					? f.switchTo(state)
+					: f.daemon.createRuntime({ type: "create", sessionPath: f.parentSessionFile });
+				pending.push(opening);
+				expect(await Promise.race([binding.promise.then(() => true), opening.then(() => false)])).toBe(true);
+				const resident = state ?? [...f.daemon.sessions.values()][0]!;
+				const before = readFileSync(f.parentSessionFile, "utf8");
+				const closing = f.daemon.closeSession(resident, "killed");
+				pending.push(closing);
+				if (scenario === "replacement closing") {
+					expect(await Promise.race([disposing.promise.then(() => true), closing.then(() => false)])).toBe(true);
+				} else {
+					await closing;
+				}
+				const archived = readFileSync(f.parentSessionFile, "utf8");
+				expect(archived.startsWith(before)).toBe(true);
+				expect(JSON.parse(archived.slice(before.length))).toMatchObject({
+					type: "session_state",
+					state: { status: "archived" },
+				});
+				releaseBinding.resolve();
+				await opening;
+				expect(readFileSync(f.parentSessionFile, "utf8")).toBe(archived);
+				releaseDisposal.resolve();
+				await closing;
+			} finally {
+				releaseBinding.resolve();
+				releaseDisposal.resolve();
+				await Promise.allSettled(pending);
+				await f.close();
+			}
+		},
+	);
+
+	it("peterkc/prime-agent#911 does not write a resume entry for a subagent replacement", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "prime-daemon-resume-child-"));
+		const f = resumeFixture(cwd);
+		try {
+			const runtime = new AgentSessionRuntime(
+				makeRuntimeSession(SessionManager.open(f.childSessionFile)),
+				makeRuntimeServices(cwd, cwd),
+				f.createRuntime,
+				[],
+				undefined,
+				undefined,
+				{ kind: "subagent", createdAt: 1, rlmChildId: f.childId },
+			);
+			const state = await f.daemon.addRuntime(runtime);
+			appendSessionStateToExistingFile(f.grandchildSessionFile, { status: "archived" }, cwd);
+			const before = readFileSync(f.grandchildSessionFile, "utf8");
+			await expect(f.switchTo(state, f.grandchildSessionFile)).resolves.toMatchObject({ success: true });
+			expect(state.runtime.session.sessionFile).toBe(f.grandchildSessionFile);
+			expect(readFileSync(f.grandchildSessionFile, "utf8")).toBe(before);
+		} finally {
+			await f.close();
+		}
+	});
+});
 
 describe("pi-hpdal worker restart readiness", () => {
 	function fixture() {
@@ -11846,6 +12271,60 @@ describe("mesh worker persistence", () => {
 			}
 			return left;
 		}
+
+		it.each(["shutdown", "kill"] as const)(
+			"peterkc/prime-agent#911 keeps sending heartbeats while a slow close is pending (%s first)",
+			async (first) => {
+				const f = await jobsFixture();
+				const saved = createDeferred();
+				const pending: Array<Promise<unknown>> = [];
+				vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+				try {
+					const worker = f.daemon as unknown as {
+						clients: Set<DaemonSocketClient>;
+						rosterHeartbeatTimer?: ReturnType<typeof setInterval>;
+						broadcastRosterFrame(message: { type: "roster_heartbeat" }): boolean;
+					};
+					worker.clients.add(Object.assign(f.h.client, { detachInput: vi.fn() }));
+					// The timer that start() arms in a worker.
+					// test-policy: allow wall-clock-timer -- runs only under Vitest fake intervals
+					worker.rosterHeartbeatTimer = setInterval(
+						() => worker.broadcastRosterFrame({ type: "roster_heartbeat" }),
+						ROSTER_HEARTBEAT_INTERVAL_MS,
+					);
+					const saving = createDeferred();
+					const dispose = f.state.runtime.dispose.bind(f.state.runtime);
+					f.state.runtime.dispose = async () => {
+						saving.resolve();
+						await saved.promise;
+						await dispose();
+					};
+					const kill = () =>
+						f.h.internals.handleLine(
+							f.h.client,
+							JSON.stringify({ id: "kill", type: "kill", activeSessionId: f.state.activeSessionId }),
+						);
+					const beats = () => f.h.frames().filter((frame) => frame.type === "roster_heartbeat").length;
+
+					pending.push(first === "kill" ? kill() : shutDown(f));
+					await saving.promise;
+					pending.push(first === "kill" ? shutDown(f) : kill());
+					await vi.advanceTimersByTimeAsync(4 * ROSTER_HEARTBEAT_INTERVAL_MS);
+					expect(beats()).toBe(4);
+					saved.resolve();
+					await Promise.all(pending);
+					expect(f.h.frames().find((frame) => frame.id === "kill")).toMatchObject({ success: true });
+					expect(f.h.frames()[0].data.capabilities).toContain("closing_heartbeat");
+					await vi.advanceTimersByTimeAsync(ROSTER_HEARTBEAT_INTERVAL_MS);
+					expect(beats()).toBe(4);
+				} finally {
+					saved.resolve();
+					await Promise.allSettled(pending);
+					vi.useRealTimers();
+					await f.close();
+				}
+			},
+		);
 
 		it.each(["once", "heartbeat", "busy"] as const)(
 			"holds a claim whose session lookup still runs at shutdown, and does not run it afterwards (%s)",

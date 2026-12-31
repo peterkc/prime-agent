@@ -2654,6 +2654,16 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Best effort: a refused row leaves memory again, and the file is not rewritten. */
+	tryAppendSessionState(state: SessionState): void {
+		const previousLeafId = this.leafId;
+		try {
+			this.appendSessionState(state);
+		} catch {
+			this._undoAppendInMemory(previousLeafId);
+		}
+	}
+
 	getSessionName(): string | undefined {
 		const entries = this.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
@@ -2670,7 +2680,7 @@ export class SessionManager {
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i];
 			if (entry.type === "session_state") {
-				const status = normalizeSessionStateStatus(entry.state.status);
+				const status = normalizeSessionStateStatus(entry.state?.status);
 				if (status) {
 					return { status };
 				}
@@ -2795,6 +2805,24 @@ export class SessionManager {
 		return this._appendEntryWithRollback(() => this.appendCustomMessageEntry(customType, content, display, details));
 	}
 
+	/** The append indexes the entry before persisting it; undo exactly that. False when there is nothing to undo. */
+	private _undoAppendInMemory(previousLeafId: string | null): boolean {
+		if (this.leafId === null || this.leafId === previousLeafId) return false;
+		const rolledBackId = this.leafId;
+		this.byId.delete(rolledBackId);
+		this.fileEntries.pop();
+		this._refreshHasAssistantEntry();
+		// A cache extended by the append is live, so drop the rolled-back entry from
+		// the array a caller may already hold before invalidating the cache.
+		const cache = this.leafBranchCache;
+		if (cache && cache.entries[cache.entries.length - 1]?.id === rolledBackId) {
+			cache.entries.pop();
+		}
+		this.leafId = previousLeafId;
+		this.leafBranchCache = null;
+		return true;
+	}
+
 	private _appendEntryWithRollback(append: () => string): string {
 		const previousLeafId = this.leafId;
 		try {
@@ -2802,20 +2830,7 @@ export class SessionManager {
 			this.flushNow();
 			return entryId;
 		} catch (error) {
-			// The append indexes the entry before persisting it; undo exactly that.
-			if (this.leafId !== null && this.leafId !== previousLeafId) {
-				const rolledBackId = this.leafId;
-				this.byId.delete(rolledBackId);
-				this.fileEntries.pop();
-				this._refreshHasAssistantEntry();
-				// A cache extended by the append is live, so drop the rolled-back entry from
-				// the array a caller may already hold before invalidating the cache.
-				const cache = this.leafBranchCache;
-				if (cache && cache.entries[cache.entries.length - 1]?.id === rolledBackId) {
-					cache.entries.pop();
-				}
-				this.leafId = previousLeafId;
-				this.leafBranchCache = null;
+			if (this._undoAppendInMemory(previousLeafId)) {
 				// The failed append may have left a torn line on disk. Restore the file
 				// from the rolled-back entries now; if that also fails (e.g. the disk is
 				// still full), fall back to forcing the next persist to rewrite.

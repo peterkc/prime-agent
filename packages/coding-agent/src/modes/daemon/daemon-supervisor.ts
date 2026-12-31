@@ -217,6 +217,7 @@ import {
 } from "./daemon-worker-client.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+	DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 	DAEMON_WORKER_INSTANCE_ID_ENV,
 	DAEMON_WORKER_MESH_DELIVERY_CAPABILITY,
 	DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
@@ -409,6 +410,7 @@ interface ResidentWorker {
 	promotedOwnerClientId?: string;
 	updateRestartPrepareClient?: DaemonWorkerClient;
 	lastFrameAt?: number;
+	framesReceived?: number;
 	rosterStale?: boolean;
 	/** worker_auth advertised peer-transport support; absent on workers from older builds. */
 	peerTransportCapable?: boolean;
@@ -417,6 +419,7 @@ interface ResidentWorker {
 	meshReplacementCapable?: boolean;
 	restartReadinessCapable?: boolean;
 	restartPolicyCapable?: boolean;
+	closingHeartbeatCapable?: boolean;
 	/** In-flight replacement connection during authentication; an allowed frame source alongside client. */
 	pendingClient?: DaemonWorkerClient;
 	/** Consecutive defer->probe rounds against a live-but-silent worker; bounded by MAX_DEFERRED_RECOVERY_ROUNDS. */
@@ -480,6 +483,22 @@ function activeScheduledJobs(rows: PassiveScheduledJob[]): PassiveScheduledJob[]
 /** A closed session with a saved user stop keeps its due jobs; opening a worker for them would do nothing. */
 function isUserStoppedRow({ info }: PassiveScheduledJob): boolean {
 	return readUserStop(getSessionArtifactPathForFile(resolve(info.path), info.id)).status !== "missing";
+}
+
+async function wakeableScheduledRows(rows: PassiveScheduledJob[]): Promise<PassiveScheduledJob[]> {
+	const archivedRoots = new Map<string, boolean>();
+	const eligible: PassiveScheduledJob[] = [];
+	for (const row of rows) {
+		if (isUserStoppedRow(row)) continue;
+		let archived = archivedRoots.get(row.rootSessionFile);
+		if (archived === undefined) {
+			// A missing or unreadable root is not treated as archived.
+			archived = (await readSessionInfo(row.rootSessionFile))?.state?.status === "archived";
+			archivedRoots.set(row.rootSessionFile, archived);
+		}
+		if (!archived) eligible.push(row);
+	}
+	return eligible;
 }
 
 interface WorkerAttachData {
@@ -1561,7 +1580,7 @@ export class DaemonSupervisor {
 		const cached = this.passiveScheduledJobs;
 		const rows =
 			cached && !this.ephemeralCancelIntentsPending ? cached.rows : await this.collectPassiveScheduledJobs();
-		return activeScheduledJobs(rows).filter((row) => !isUserStoppedRow(row));
+		return wakeableScheduledRows(activeScheduledJobs(rows));
 	}
 
 	/**
@@ -1678,15 +1697,21 @@ export class DaemonSupervisor {
 			return;
 		}
 		try {
-			const due = new Map<string, string>();
-			for (const { rootSessionFile, job } of await this.scheduledWakeCandidates()) {
-				if (job.status !== "active" || job.nextRunAt === undefined) continue;
-				const runAt = Date.parse(job.nextRunAt);
+			const due = new Map<string, PassiveScheduledJob[]>();
+			for (const row of await this.scheduledWakeCandidates()) {
+				if (row.job.status !== "active" || row.job.nextRunAt === undefined) continue;
+				const runAt = Date.parse(row.job.nextRunAt);
 				if (!Number.isFinite(runAt) || runAt > now) continue;
-				due.set(canonicalSessionPath(rootSessionFile), rootSessionFile);
+				const rootKey = canonicalSessionPath(row.rootSessionFile);
+				const rows = due.get(rootKey);
+				if (rows) rows.push(row);
+				else due.set(rootKey, [row]);
 			}
-			for (const [rootKey, sessionPath] of due) {
+			for (const [rootKey, rows] of due) {
 				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				if ((await wakeableScheduledRows(rows)).length === 0) continue;
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				const sessionPath = rows[rows.length - 1].rootSessionFile;
 				if (this.sessionFileCovered(sessionPath)) {
 					// Don't re-arm at delay zero from the cached row while the worker starts.
 					this.invalidatePassiveScheduledJobs();
@@ -3841,9 +3866,9 @@ export class DaemonSupervisor {
 			}
 			this.persistWorkerStopTombstone(match.worker, true);
 			const releaseStopOwnership = this.acquireWorkerStopOwnership(match.worker);
-			let response: DaemonResponse;
+			let response: DaemonResponse | undefined;
 			try {
-				response = await this.forwardToWorker(match.worker, resolvedCommand);
+				response = await this.forwardRootKill(match.worker, resolvedCommand);
 			} finally {
 				try {
 					await this.stopWorker(match.worker, true, false, true);
@@ -3851,7 +3876,8 @@ export class DaemonSupervisor {
 					releaseStopOwnership();
 				}
 			}
-			return response;
+			// No answer means the worker went silent, and the stop above ended it.
+			return response ?? success(command.id, command.type);
 		} finally {
 			if (admission) this.deletePromptAdmission(admission);
 		}
@@ -4130,7 +4156,9 @@ export class DaemonSupervisor {
 					.filter((worker) => this.isVisibleWorker(worker))
 					.map((worker) => this.readWorkerRestartReadiness(worker, dueBefore, includeBlockers)),
 			),
-			this.scanPassiveScheduledJobs(true).catch(() => undefined),
+			this.scanPassiveScheduledJobs(true)
+				.then(wakeableScheduledRows)
+				.catch(() => undefined),
 			this.clientOwnedSessionIds(workers).catch(() => undefined),
 		]);
 		// A worker also reports the jobs of a session that it has left. A client can own that session now.
@@ -4147,7 +4175,7 @@ export class DaemonSupervisor {
 		const sessions = new Map(visibleRows.map((row) => [row.sessionId, row]));
 		if (passive) {
 			for (const row of passive) {
-				if (!isUserStoppedRow(row)) addDueRestartJob(sessions, row.job, dueBefore, row.info.name);
+				addDueRestartJob(sessions, row.job, dueBefore, row.info.name);
 			}
 		} else {
 			unknown.push("passive schedules unavailable");
@@ -5085,6 +5113,9 @@ export class DaemonSupervisor {
 					worker.restartPolicyCapable =
 						Array.isArray(authData?.capabilities) &&
 						authData.capabilities.includes(DAEMON_WORKER_RESTART_POLICY_CAPABILITY);
+					worker.closingHeartbeatCapable =
+						Array.isArray(authData?.capabilities) &&
+						authData.capabilities.includes(DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY);
 					worker.lastFrameAt = Date.now();
 					const previous = worker.client;
 					worker.client = client;
@@ -7152,6 +7183,31 @@ export class DaemonSupervisor {
 		return responseWithId(response, command.id);
 	}
 
+	/**
+	 * Forwards a root kill, but resolves without an answer once the worker sent no frame for
+	 * three heartbeat intervals. Counts timer ticks, so time asleep does not count as silence.
+	 */
+	private async forwardRootKill(worker: ResidentWorker, command: DaemonCommand): Promise<DaemonResponse | undefined> {
+		// An older worker may stop its heartbeats before a slow close is done, so wait for it as before.
+		if (!worker.closingHeartbeatCapable) return this.forwardToWorker(worker, command);
+		let frames = worker.framesReceived;
+		let silentIntervals = 0;
+		let timer: ReturnType<typeof setInterval> | undefined;
+		const silent = new Promise<undefined>((resolve) => {
+			timer = setInterval(() => {
+				// A lost connection rejects the forward by itself.
+				silentIntervals = worker.client && worker.framesReceived === frames ? silentIntervals + 1 : 0;
+				frames = worker.framesReceived;
+				if (silentIntervals === 3) resolve(undefined);
+			}, ROSTER_HEARTBEAT_INTERVAL_MS);
+		});
+		try {
+			return await Promise.race([this.forwardToWorker(worker, command), silent]);
+		} finally {
+			clearInterval(timer);
+		}
+	}
+
 	private async attachClient(
 		client: DaemonSocketClient,
 		command: Extract<DaemonCommand, { type: "attach" }>,
@@ -7722,6 +7778,7 @@ export class DaemonSupervisor {
 			return;
 		}
 		worker.lastFrameAt = Date.now();
+		worker.framesReceived = (worker.framesReceived ?? 0) + 1;
 		this.clearRosterStaleness(worker);
 		const {
 			outboundType,

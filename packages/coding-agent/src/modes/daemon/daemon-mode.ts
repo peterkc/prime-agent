@@ -252,6 +252,7 @@ import {
 import { assertDaemonSupervisorOwnerCurrent, isDaemonShutdownAdmissionActive } from "./daemon-supervisor-ownership.js";
 import {
 	DAEMON_WORKER_ACTIVE_SESSION_ID_ENV,
+	DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 	DAEMON_WORKER_MESH_DELIVERY_CAPABILITY,
 	DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
@@ -1949,19 +1950,17 @@ export class AgentDaemon {
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
 		if (runtime.metadata.kind !== "subagent") {
-			// Mark the session as daemon-resident so a restarted daemon can
-			// restore it. Closes for kill/completed/replaced flip this back to
-			// sleep; clean shutdowns leave it in place on purpose.
-			try {
-				runtime.session.sessionManager.appendSessionState({ status: "active" });
-			} catch {
-				// Marking is best-effort; the session still works unrestored.
-			}
+			this.markSessionActive(state);
 		}
 		// Restore the last persisted status so it shows before the first sweep.
 		this.summarizer.seed(state);
 		this.recordWorkerRecoveryState(state, "ready");
 		return state;
+	}
+
+	private markSessionActive(state: ActiveSessionState): void {
+		if (this.sessions.get(state.activeSessionId) !== state || this.closingSessions.has(state.activeSessionId)) return;
+		state.runtime.session.sessionManager.tryAppendSessionState({ status: "active" });
 	}
 
 	private async refreshReplacedSessionState(state: ActiveSessionState): Promise<void> {
@@ -1977,6 +1976,8 @@ export class AgentDaemon {
 		if (state.runtime.metadata.kind === "subagent") {
 			const summaryState = state.summaryState as ActiveSessionState["summaryState"];
 			state.runtime.session.setCurrentRecap(summaryState?.summary);
+		} else if (state.runtime.session.sessionManager.getSessionState()?.status === "archived") {
+			this.markSessionActive(state);
 		}
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
@@ -4265,6 +4266,7 @@ export class AgentDaemon {
 							DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 							DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 							DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
+							DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 							...(this.options.worker.workerInstanceId !== undefined
 								? [DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY]
 								: []),
@@ -9389,10 +9391,6 @@ export class AgentDaemon {
 			clearTimeout(this.supervisorFenceTimer);
 			this.supervisorFenceTimer = undefined;
 		}
-		if (this.rosterHeartbeatTimer) {
-			clearInterval(this.rosterHeartbeatTimer);
-			this.rosterHeartbeatTimer = undefined;
-		}
 		if (this.rosterFlushTimer) {
 			clearTimeout(this.rosterFlushTimer);
 			this.rosterFlushTimer = undefined;
@@ -9411,6 +9409,11 @@ export class AgentDaemon {
 		}
 		for (const state of [...this.sessions.values()]) {
 			await this.closeSession(state, closingReason);
+		}
+		// Cleared only now: a slow save must not look like a hung worker to the supervisor.
+		if (this.rosterHeartbeatTimer) {
+			clearInterval(this.rosterHeartbeatTimer);
+			this.rosterHeartbeatTimer = undefined;
 		}
 		for (const client of this.clients) {
 			client.detachInput();
