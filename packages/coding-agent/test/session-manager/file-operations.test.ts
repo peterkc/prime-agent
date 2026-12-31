@@ -28,7 +28,13 @@ import {
 	resolveSessionLocation,
 	withResolvedLocations,
 } from "../../src/config.ts";
-import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
+import {
+	findMostRecentSession,
+	loadEntriesFromFile,
+	SessionManager,
+	type SessionStorageBackend,
+	setSessionWriteGuard,
+} from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
@@ -455,6 +461,48 @@ describe("SessionManager.setSessionFile with corrupted files", () => {
 	afterEach(() => {
 		rmSync(tempDir, { recursive: true, force: true });
 	});
+
+	it("open with an expected session ID creates nothing for a missing folder", () => {
+		const gone = join(tempDir, "gone");
+		const restore = setSessionWriteGuard((_path, write) => write());
+		try {
+			expect(() =>
+				SessionManager.open(join(gone, "session.jsonl"), tempDir, undefined, undefined, "expected-id"),
+			).toThrow("Session file changed after lookup");
+			expect(existsSync(gone)).toBe(false);
+		} finally {
+			restore();
+		}
+	});
+
+	it.each([
+		["a missing record", undefined],
+		["an empty record", []],
+		["another session", [{ type: "session", version: 1, id: "other-id", timestamp: "", cwd: "/" }]],
+	] as [string, ReturnType<SessionStorageBackend["read"]>][])(
+		"open with an expected session ID changes nothing in a storage backend with %s",
+		(_case, entries) => {
+			const calls: string[] = [];
+			const unexpected = (name: string) => (): never => {
+				calls.push(name);
+				throw new Error(`Unexpected ${name}`);
+			};
+			const storage: SessionStorageBackend = {
+				read: () => entries,
+				prepareDirectory: () => void calls.push("prepareDirectory"),
+				rewrite: () => void calls.push("rewrite"),
+				append: unexpected("append"),
+				list: unexpected("list"),
+				createEntryId: () => "entry-id",
+				archive: unexpected("archive"),
+				rotate: unexpected("rotate"),
+			};
+			expect(() =>
+				SessionManager.open(join(tempDir, "session.jsonl"), tempDir, undefined, storage, "expected-id"),
+			).toThrow("Session file changed after lookup");
+			expect(calls).toEqual([]);
+		},
+	);
 
 	it("truncates and rewrites empty file with valid header", () => {
 		const emptyFile = join(tempDir, "empty.jsonl");

@@ -118,6 +118,22 @@ describe("parseArgs", () => {
 			const result = parseArgs(["-r"]);
 			expect(result.resume).toBe(true);
 		});
+
+		test.each([
+			{ args: ["--resume", "pi next"], name: "pi next" },
+			{ args: ["-r", "a", "text"], name: "a", messages: ["text"] },
+			{ args: ["--resume", "--", "text"], messages: ["text"] },
+			{ args: ["--resume", "--verbose"] },
+			{ args: ["--resume", "@note.md"], fileArgs: ["note.md"] },
+			{ args: ["--resume", ""], messages: [""] },
+		])("takes a following word as the session name: %j", ({ args, name, messages = [], fileArgs = [] }) => {
+			expect(parseArgs(args)).toMatchObject({ resume: true, messages, fileArgs });
+			expect(parseArgs(args).resumeName).toBe(name);
+		});
+
+		test("keeps the name out of the command a terminal resumes with", () => {
+			expect(parseArgs(["--resume", "a", "--tools", "read"]).resumeFlags).toEqual(["--tools", "read"]);
+		});
 	});
 
 	describe("flags with values", () => {

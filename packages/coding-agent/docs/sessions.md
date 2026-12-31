@@ -11,7 +11,7 @@ pi --continue
 pi --resume
 ```
 
-`--continue` opens the most recent session for the current directory. `--resume` opens the session picker. In interactive mode, `/resume` opens the same picker and `/new` starts a new session.
+`--continue` opens the most recent session for the current directory. `--resume` opens the session picker. `--resume NAME` opens the session with exactly that name ([details](cli.md#session-options)). In interactive mode, `/resume` opens the same picker and `/new` starts a new session.
 
 Each session records the working directory it was created in and never changes it. Pi runs a session in its working directory, so tools, `@path` references, project configuration, and context files resolve from there.
 

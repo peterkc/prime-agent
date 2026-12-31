@@ -665,7 +665,11 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 }
 
 /** Exported for testing */
-export function loadEntriesFromFile(filePath: string, repairGuard?: SessionWriteGuard): FileEntry[] {
+export function loadEntriesFromFile(
+	filePath: string,
+	repairGuard?: SessionWriteGuard,
+	expectedSessionId?: string,
+): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
@@ -707,6 +711,7 @@ export function loadEntriesFromFile(filePath: string, repairGuard?: SessionWrite
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
 		return [];
 	}
+	if (expectedSessionId !== undefined && header.id !== expectedSessionId) return [];
 
 	if (pending) {
 		// A fork reads its source without admission unless the loader has to repair it.
@@ -1981,17 +1986,26 @@ export class SessionManager {
 	 * @param sessionDir Optional session directory for /new, /fork and /clone. If omitted, uses the default of the
 	 *   session's cwd (<product home>/sessions/<encoded-cwd>/). A storage backend keeps an off-root file's directory.
 	 * @param cwdOverride Optional cwd override instead of the session header cwd.
+	 * @param expectedSessionId Throw, before creating or changing anything, unless the file is that session.
 	 */
 	static open(
 		path: string,
 		sessionDir?: string,
 		cwdOverride?: string,
 		storage?: SessionStorageBackend,
+		expectedSessionId?: string,
 	): SessionManager {
 		const resolvedPath = resolvePath(path);
+		const assertExpected = (header: FileEntry | undefined) => {
+			if (expectedSessionId === undefined) return;
+			if (header?.type !== "session" || header.id !== expectedSessionId) {
+				throw new Error(`Session file changed after lookup: ${resolvedPath}`);
+			}
+		};
 		if (storage) {
 			const entries = storage.read(resolvedPath);
 			const header = entries?.[0];
+			assertExpected(header);
 			const cwd =
 				cwdOverride ?? (header?.type === "session" ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
 			const directory = dirname(resolvedPath);
@@ -2000,6 +2014,7 @@ export class SessionManager {
 		}
 		const guard = sessionWriteGuard;
 		if (guard && !existsSync(dirname(resolvedPath))) {
+			assertExpected(undefined);
 			// Keep lazy directory creation without falling through to an unguarded load if a worker creates it.
 			const cwd = cwdOverride ?? process.cwd();
 			return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, null);
@@ -2007,7 +2022,12 @@ export class SessionManager {
 		return withNativeSessionWrite(guard, resolvedPath, () => {
 			let header: SessionHeader | null = null;
 			let preloadedFileEntries: FileEntry[] | undefined;
-			if (cwdOverride === undefined && existsSync(resolvedPath)) {
+			if (expectedSessionId !== undefined) {
+				// One load, checked before its newline repair and any migration or initialization.
+				preloadedFileEntries = loadEntriesFromFile(resolvedPath, undefined, expectedSessionId);
+				assertExpected(preloadedFileEntries[0]);
+				header = preloadedFileEntries[0] as SessionHeader;
+			} else if (cwdOverride === undefined && existsSync(resolvedPath)) {
 				try {
 					header = readSessionHeader(resolvedPath);
 				} catch (error) {

@@ -19,6 +19,8 @@ export interface Args {
 	thinking?: ThinkingLevel;
 	continue?: boolean;
 	resume?: boolean;
+	/** The word after `--resume`: the exact name of the saved session to resume instead of picking one. */
+	resumeName?: string;
 	help?: boolean;
 	version?: boolean;
 	mode?: Mode;
@@ -193,6 +195,11 @@ export function parseArgs(args: string[]): Args {
 			result.continue = true;
 		} else if (arg === "--resume" || arg === "-r") {
 			result.resume = true;
+			const next = args[i + 1];
+			if (next && !next.startsWith("-") && !next.startsWith("@")) {
+				result.resumeName = next;
+				i++;
+			}
 		} else if (arg === "--provider" && i + 1 < args.length) {
 			result.provider = args[++i];
 		} else if (arg === "--model" && i + 1 < args.length) {
@@ -395,7 +402,7 @@ ${chalk.bold("Options:")}
   --mode <mode>                  Output mode: text (default), json, or rpc
   --print, -p                    Non-interactive mode: process prompt and exit
   --continue, -c                 Continue the most recent session for the current directory
-  --resume, -r                   Pick a session to resume
+  --resume, -r [name]            Pick a session to resume, or resume the one with that exact name
   --session <path|id>            Open a session by file path or full/partial ID
   --session-id <id>              Use the current directory's existing session with the ID, creating it otherwise
   --fork <path|id>               Fork a session by file path or full/partial ID into the current directory

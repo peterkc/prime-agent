@@ -1,0 +1,1 @@
+- Fixed `pi-agent --resume NAME` sending NAME as a prompt; it now opens the saved session with that exact name, or refuses ([#894](https://github.com/peterkc/prime-agent/issues/894)).

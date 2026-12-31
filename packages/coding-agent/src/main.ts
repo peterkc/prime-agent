@@ -374,6 +374,89 @@ function validateForkFlags(parsed: Args): void {
 	}
 }
 
+function validateResumeNameFlags(parsed: Args): void {
+	if (parsed.resumeName === undefined) return;
+
+	const conflictingFlags = [
+		// An empty value is a given selector too.
+		parsed.session !== undefined ? "--session" : undefined,
+		parsed.fork !== undefined ? "--fork" : undefined,
+		parsed.continue ? "--continue" : undefined,
+		parsed.noSession ? "--no-session" : undefined,
+	].filter((flag): flag is string => flag !== undefined);
+
+	if (conflictingFlags.length > 0) {
+		console.error(chalk.red(`Error: --resume NAME cannot be combined with ${conflictingFlags.join(", ")}`));
+		process.exit(1);
+	}
+}
+
+/** The one saved session, in any project, with exactly this name. Exits when there is none or more than one. */
+async function selectNamedSession(
+	name: string,
+	sessionDir: string | undefined,
+	hosted: boolean,
+): Promise<NamedSessionSelection> {
+	const sessions = await SessionManager.listAll(sessionDir);
+	// The listing does not validate what it read from the file, and a file without a session ID is no session.
+	// A symlink lists one transcript twice.
+	const matches = new Map(
+		sessions
+			.filter((s) => s.name === name && typeof s.id === "string" && s.id)
+			.map((s) => [canonicalizePath(s.path), s] as const),
+	);
+	const [match, ...others] = matches;
+	if (match && others.length === 0) return { type: "named", path: match[0], sessionId: match[1].id };
+	const attach = hosted ? `, or ${APP_NAME} daemon attach NAME for a running session` : "";
+	console.error(
+		chalk.red(
+			match
+				? `Error: More than one session is named '${name}':\n${Array.from(matches, ([path, s]) => `  ${s.id}  ${s.cwd}  ${path}`).join("\n")}`
+				: `Error: No session is named '${name}'. Use --resume without a name to pick one${attach}.`,
+		),
+	);
+	process.exit(1);
+}
+
+function formatMissingNamedProject(sessionCwd: string): string {
+	return `Session project folder does not exist: ${sessionCwd}`;
+}
+
+/** The header of the looked-up transcript. Throws unless it is still that session and its project folder exists. */
+function assertNamedSession(path: string, sessionId: string) {
+	const file = statSync(path, { throwIfNoEntry: false });
+	const header =
+		canonicalizePath(path) === path && file?.isFile() ? readSessionHeader(path, Number.POSITIVE_INFINITY) : null;
+	if (!header || header.id !== sessionId) throw new Error(`Session file changed after lookup: ${path}`);
+	if (header.cwd && !statSync(header.cwd, { throwIfNoEntry: false })?.isDirectory()) {
+		throw new Error(formatMissingNamedProject(header.cwd));
+	}
+	return header;
+}
+
+function assertNamedSessionOrExit(path: string, sessionId: string): void {
+	try {
+		assertNamedSession(path, sessionId);
+	} catch (error: unknown) {
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+		process.exit(1);
+	}
+}
+
+/** Opening a missing or empty file would create a session, so the open itself requires the looked-up one. */
+function openNamedSessionOrExit(path: string, sessionId: string, sessionDir?: string): SessionManager {
+	try {
+		assertNamedSession(path, sessionId);
+		const sessionManager = SessionManager.open(path, sessionDir, undefined, undefined, sessionId);
+		// The file can still disappear between the load and its use.
+		if (sessionManager.getSessionId() !== sessionId) throw new Error(`Session file changed after lookup: ${path}`);
+		return sessionManager;
+	} catch (error: unknown) {
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+		process.exit(1);
+	}
+}
+
 function validateSessionIdFlags(parsed: Args): void {
 	if (parsed.sessionId === undefined) return;
 
@@ -423,7 +506,11 @@ type StartupSessionSelection =
 	| NewSessionSelection
 	| ForkSessionSelection
 	| { type: "recent" }
-	| { type: "open" | "session"; path: string };
+	| { type: "open" | "session"; path: string }
+	| NamedSessionSelection;
+
+/** `--resume NAME`: the transcript must still be this session when it is opened. */
+type NamedSessionSelection = { type: "named"; path: string; sessionId: string };
 
 type HostedLaunchTarget =
 	| (NewSessionSelection & { path?: string })
@@ -487,6 +574,8 @@ async function selectStartupSession(
 		}
 	}
 
+	if (parsed.resumeName !== undefined) return selectNamedSession(parsed.resumeName, sessionDir, hosted);
+
 	if (parsed.resume) {
 		try {
 			const selectedPath = await selectSession(
@@ -533,6 +622,8 @@ function openStartupSession(
 			return openSessionOrExit(selection.path, sessionDir);
 		case "open":
 			return SessionManager.open(selection.path, sessionDir);
+		case "named":
+			return openNamedSessionOrExit(selection.path, selection.sessionId, sessionDir);
 		case "fork":
 			return forkSessionOrExit(selection.sourcePath, cwd, sessionDir, selection.sessionId);
 		case "recent":
@@ -563,6 +654,15 @@ function resolveHostedLaunchTarget(
 	if (selection.type === "create") return { cwd: launchCwd, target: selection };
 	if (selection.type === "fork") {
 		return { cwd: launchCwd, target: { ...selection, sourcePath: canonicalizePath(selection.sourcePath) } };
+	}
+	if (selection.type === "named") {
+		// Built from the checked header only: reading the file again could turn the open into a create.
+		const { path, sessionId } = selection;
+		const header = assertNamedSession(path, sessionId);
+		return {
+			cwd: header.cwd ? canonicalizePath(resolvePath(header.cwd)) : launchCwd,
+			target: { type: "open", path, sessionId },
+		};
 	}
 	const selectedPath =
 		selection.type === "recent"
@@ -843,6 +943,7 @@ async function runMain(
 
 	validateForkFlags(parsed);
 	validateSessionIdFlags(parsed);
+	validateResumeNameFlags(parsed);
 
 	// Do not migrate files in a shared agent folder or project checkout on startup.
 	const trustStore = new ProjectTrustStore(agentDir);
@@ -1000,7 +1101,8 @@ async function runMain(
 			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 			process.exit(1);
 		}
-		if (selected.target.type === "open" && !existsSync(selected.cwd)) {
+		// `--resume NAME` never offers a fork; the check before the launch refuses a missing folder.
+		if (selection.type !== "named" && selected.target.type === "open" && !existsSync(selected.cwd)) {
 			const issue = { sessionCwd: selected.cwd, fallbackCwd: cwd };
 			const choice = await showStartupSelector(
 				startupSettingsManager,
@@ -1017,6 +1119,7 @@ async function runMain(
 		const files = parsed.fileArgs.length
 			? (await processFileArguments(parsed.fileArgs, { autoResizeImages: false }, cwd)).files
 			: [];
+		if (selection.type === "named") assertNamedSessionOrExit(selection.path, selection.sessionId);
 		// A hosted refusal is terminal: never run the native transcript path after attempting it.
 		return await launch.open({
 			args: parsed,
@@ -1070,6 +1173,11 @@ async function runMain(
 	}
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
+		// `--resume NAME` never offers Continue or Fork.
+		if (parsed.resumeName !== undefined) {
+			console.error(chalk.red(`Error: ${formatMissingNamedProject(missingSessionCwdIssue.sessionCwd)}`));
+			process.exit(1);
+		}
 		if (appMode === "interactive") {
 			const sessionFile = missingSessionCwdIssue.sessionFile!;
 			const choice = await showStartupSelector(

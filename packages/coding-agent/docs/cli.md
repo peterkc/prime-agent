@@ -89,8 +89,9 @@ See [Sessions and Context](sessions.md) for resuming, forking, naming, and stori
 
 - `-c`, `--continue`<br>
   Continues the most recent session for the current directory.
-- `-r`, `--resume`<br>
-  Opens the session selector and resumes the chosen session in its working directory. Press Tab to include sessions from other directories.
+- `-r`, `--resume [name]`<br>
+  Without a name, opens the session selector and resumes the chosen session in its working directory. Press Tab to include sessions from other directories.
+  With a name, resumes the saved session with exactly that name, from any directory. The name is never sent as a prompt. Pi exits without opening anything when no session or more than one has the name, when its working directory no longer exists, or with `--session`, `--session-id`, `--fork`, `--continue` or `--no-session`. A path or ID is not looked up as such: it matches only a session saved under that exact name. A name that starts with `-` or `@` cannot follow `--resume`, also when quoted; use the selector. A prompt for the selector goes after `--`: `--resume -- "prompt"`.
 - `--session <path|id>`<br>
   Opens a session by file path or full/partial ID, and resumes it in its working directory. If the ID only matches sessions stored for another directory, Pi offers to fork it into the current directory instead.
 - `--session-id <id>`<br>

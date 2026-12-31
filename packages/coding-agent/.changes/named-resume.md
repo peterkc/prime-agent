@@ -1,0 +1,1 @@
+- Fixed `--resume NAME` sending NAME to a picked session as a prompt; it now resumes the saved session with that exact name, or refuses ([#894](https://github.com/peterkc/prime-agent/issues/894)).
