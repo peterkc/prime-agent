@@ -74,7 +74,7 @@ describe("InteractiveMode no-argument command usage errors", () => {
 		expect(context.showError).not.toHaveBeenCalled();
 	});
 
-	it.each(["settings", "session", "heartbeats"])("rejects arguments to /%s", async (command) => {
+	it.each(["settings", "session", "heartbeats", "restart"])("rejects arguments to /%s", async (command) => {
 		const context = makeSubmitContext();
 		const prompt = (context.agentConnection as { prompt: ReturnType<typeof vi.fn> }).prompt;
 		prototype.setupEditorSubmitHandler.call(context);
@@ -98,5 +98,43 @@ describe("InteractiveMode no-argument command usage errors", () => {
 		await context.defaultEditor.onSubmit?.("/speed banana");
 		expect(context.showError).toHaveBeenCalledWith("Usage: /speed [on|off]");
 		expect((context.agentConnection as { prompt: ReturnType<typeof vi.fn> }).prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["leaves an idle session for a restart", {}, {}, undefined],
+		["without a background service", {}, { returnToAgentsView: false }, "saved session"],
+		["without a live session", { activeSessionId: undefined }, {}, "saved session"],
+		["without a session file", { sessionFile: undefined }, {}, "saved session"],
+		["in a child session", {}, { sessionDepth: 1 }, "child session"],
+		["without messages", { messageCount: 0 }, {}, "no messages"],
+		["while a response runs", { isStreaming: true }, {}, "current work"],
+		["with an active goal", { goal: { status: "active" } }, {}, "/goal pause"],
+	])("#887 /restart %s", async (_name, state, options, refusal) => {
+		const context = makeSubmitContext();
+		Object.setPrototypeOf(context, InteractiveMode.prototype);
+		const leave = vi.fn(async () => undefined);
+		Object.assign(context, {
+			uiServices: { settingsManager: {} },
+			options: { returnToAgentsView: true, ...options },
+			connectionState: {
+				activeSessionId: "live",
+				sessionFile: "/tmp/live.jsonl",
+				messageCount: 2,
+				goal: { status: "idle" },
+				sessionActions: {},
+				...state,
+			},
+			returnToAgentsView: leave,
+			showWarning: vi.fn(),
+		});
+		prototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("/restart");
+		if (refusal) {
+			expect(context.showWarning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(refusal));
+			expect(leave).not.toHaveBeenCalled();
+		} else {
+			expect(context.showWarning).not.toHaveBeenCalled();
+			expect(leave).toHaveBeenCalledExactlyOnceWith("restart");
+		}
 	});
 });

@@ -149,6 +149,8 @@ export interface AgentsViewModeOptions {
 	initialSession?: SessionSummary;
 	/** When set, the first view is rooted at this session's direct children. */
 	initialScopeKey?: AgentsViewScopeKey;
+	/** When set, restart this session and open it before any view is drawn. */
+	restart?: AgentsViewRestart;
 }
 
 export type AgentsViewRunResult =
@@ -508,6 +510,45 @@ export function resolveAgentsViewOpenCwd(
 	};
 }
 
+/** A session that /restart left, and what its new chat keeps. */
+export interface AgentsViewRestart {
+	summary: SessionSummary;
+	fullscreen: boolean;
+	hasChildren?: boolean;
+}
+
+/** Ends the session's process. If that is refused, the result opens the same live session again. */
+async function restartAgentsViewSession(
+	options: AgentsViewModeOptions,
+	{ summary, hasChildren }: AgentsViewRestart,
+): Promise<Extract<AgentsViewRunResult, { type: "open" }>> {
+	let client: DaemonClient | undefined;
+	try {
+		if (!options.socketPath) throw new Error("Agents view daemon socket is not configured");
+		client = await connectAgentsViewDaemonClient(options.socketPath);
+		const activeSessionId = getRequiredActiveSessionId(summary);
+		const response = await client.request({ type: "unload_session", activeSessionId });
+		if (!response.success) throw new Error(response.error);
+		return {
+			type: "open",
+			summary: { ...summary, activeSessionId: undefined },
+			hasChildren,
+			statusMessage: "Restarted this session's process",
+		};
+	} catch (error) {
+		logClientError("Failed to restart session", error);
+		return { type: "open", summary, hasChildren, statusMessage: formatError("Session was not restarted", error) };
+	} finally {
+		client?.close();
+	}
+}
+
+/** The start options that would replace what the session saved, or start work in it. */
+function restartedSessionConfig(config: AgentSessionRuntimeConfig): AgentSessionRuntimeConfig {
+	const { provider, model, thinking, initialGoal, autonomous, ...rest } = config;
+	return rest;
+}
+
 async function openAgentsViewSession(
 	options: AgentsViewModeOptions,
 	summary: SessionSummary,
@@ -628,9 +669,13 @@ async function runAgentsViewLoop(
 	persistentState: AgentsViewPersistentState,
 	promptStashStore: ClientPromptStashStore,
 ): Promise<void> {
+	let nextRestart = options.restart;
 	while (true) {
-		const view = new AgentsViewMode(options, persistentState);
-		const viewResult = await view.run();
+		const restart = nextRestart;
+		nextRestart = undefined;
+		const viewResult = restart
+			? await restartAgentsViewSession(options, restart)
+			: await new AgentsViewMode(options, persistentState).run();
 		if (viewResult.type === "exit") return;
 		let result: Extract<AgentsViewRunResult, { type: "open" }>;
 		if (viewResult.type === "scope_back") {
@@ -659,7 +704,11 @@ async function runAgentsViewLoop(
 			// restart" at the exact moment the user hits enter; the restart is a
 			// normal transient state, so wait through it instead of failing.
 			const openedThroughUpdate = await waitThroughDaemonUpdateRestart(
-				() => openAgentsViewSession(options, result.summary),
+				() =>
+					openAgentsViewSession(
+						restart ? { ...options, config: restartedSessionConfig(options.config) } : options,
+						result.summary,
+					),
 				{
 					onWait: (error) => logClientError("Waiting for daemon update restart to finish before opening", error),
 					// An open that resolves after the deadline already failed the
@@ -700,7 +749,7 @@ async function runAgentsViewLoop(
 				startupNotice: combineAgentsViewStartupNotices(result.statusMessage, openStartupNotice),
 				verbose: options.verbose,
 				returnToAgentsView: true,
-				forceFullscreen: true,
+				forceFullscreen: restart?.fullscreen ?? true,
 				// The agents view renders the global notices itself, so suppress them in-session.
 				agentsViewOwnsStartupNotices: true,
 				sessionDepth: opened.summary.rlmDepth,
@@ -738,6 +787,13 @@ async function runAgentsViewLoop(
 					persistentState.query = "";
 				}
 				persistentState.backSession = returnedSession;
+				if (interactiveResult.type === "restart") {
+					nextRestart = {
+						summary: returnedSession,
+						fullscreen: interactiveResult.fullscreen === true,
+						hasChildren: result.hasChildren,
+					};
+				}
 			} catch (error) {
 				// The session opened fine and then threw while running; label it as a
 				// runtime crash so it isn't mixed in with true open failures.

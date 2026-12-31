@@ -26,11 +26,13 @@ import { DaemonControlPlaneTransportError } from "../src/modes/daemon/daemon-rou
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import * as savedSessionCatalog from "../src/modes/daemon/saved-session-catalog.js";
 import type { InteractiveModeUiServices } from "../src/modes/interactive/interactive-mode-services.js";
+import { ClientPromptStashStore } from "../src/modes/interactive/prompt-stash-state.js";
 import { initTheme, stopThemeWatcher } from "../src/modes/interactive/theme/theme.js";
 import { WORKING_ICON_INTERVAL_MS } from "../src/modes/interactive/theme/working-icon.js";
 
 const modeMocks = vi.hoisted(() => ({
 	interactiveRun: vi.fn<() => Promise<never>>(),
+	interactiveOptions: vi.fn(),
 	teardownSessionUi: vi.fn(async () => undefined),
 	dispose: vi.fn(async () => undefined),
 	connectionPrompt: vi.fn(async () => undefined),
@@ -65,6 +67,9 @@ vi.mock("../src/modes/interactive/interactive-mode.js", async (importOriginal) =
 	return {
 		...actual,
 		InteractiveMode: class {
+			constructor(options: unknown) {
+				modeMocks.interactiveOptions(options);
+			}
 			run = modeMocks.interactiveRun;
 			teardownSessionUi = modeMocks.teardownSessionUi;
 		},
@@ -617,6 +622,91 @@ function createUiServices(): InteractiveModeUiServices {
 
 afterEach(() => {
 	vi.restoreAllMocks();
+});
+
+describe("#887 restarting a session", () => {
+	const interactive = (type: "restart" | "agents_view", fullscreen: boolean) => {
+		const { activeSessionId, sessionFile, sessionId, cwd } = summary();
+		return {
+			type,
+			fullscreen,
+			source: { activeSessionId, sessionFile, sessionId, sessionName: undefined, cwd },
+		} as never;
+	};
+	const config = {
+		cwd: "/tmp",
+		tools: ["ipython"],
+		provider: "start-provider",
+		model: "start-model",
+		thinking: "high",
+		initialGoal: { objective: "start goal" },
+		autonomous: { enabled: true },
+	} as never;
+
+	it.each([
+		["window", false],
+		["fullscreen", true],
+	])("ends the process, then opens the saved session without the start options (%s)", async (_mode, fullscreen) => {
+		const view = vi.spyOn(AgentsViewMode.prototype, "run").mockResolvedValue({ type: "exit" });
+		const promptStashStore = new ClientPromptStashStore();
+		modeMocks.clientRequest.mockReset();
+		modeMocks.clientRequest
+			.mockResolvedValueOnce({ success: true })
+			.mockResolvedValueOnce({ success: true, data: summary({ id: "new", activeSessionId: "new" }) });
+		modeMocks.interactiveOptions.mockClear();
+		modeMocks.interactiveRun.mockResolvedValueOnce(interactive("agents_view", fullscreen));
+		await runAgentsViewMode({
+			socketPath: "/tmp/fake-daemon.sock",
+			config,
+			uiServices: createUiServices(),
+			promptStashStore,
+			restart: { summary: summary(), fullscreen },
+		});
+		const sent = modeMocks.clientRequest.mock.calls as unknown as [Record<string, unknown>][];
+		expect(sent.map(([command]) => command)).toEqual([
+			{ type: "unload_session", activeSessionId: "scope-active" },
+			{ type: "create", sessionPath: "/tmp/scope.jsonl", config: { tools: ["ipython"] } },
+		]);
+		expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(expect.anything(), "new", expect.anything());
+		expect(modeMocks.interactiveOptions).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				forceFullscreen: fullscreen,
+				promptStashStore,
+				promptStashSessionId: "scope-session",
+				startupNotice: "Restarted this session's process",
+			}),
+		);
+		// The agents view shows only after the user leaves the restarted session.
+		expect(view).toHaveBeenCalledOnce();
+	});
+
+	it("opens the same live session with the reason when the restart is refused", async () => {
+		vi.spyOn(AgentsViewMode.prototype, "run")
+			.mockResolvedValueOnce({ type: "open", summary: summary() })
+			.mockResolvedValue({ type: "exit" });
+		modeMocks.clientRequest.mockReset();
+		modeMocks.clientRequest.mockResolvedValueOnce({ success: false, error: "Another window is open" });
+		modeMocks.interactiveOptions.mockClear();
+		modeMocks.interactiveRun
+			.mockResolvedValueOnce(interactive("restart", false))
+			.mockResolvedValueOnce(interactive("agents_view", false));
+		await runAgentsViewMode({ socketPath: "/tmp/fake-daemon.sock", config, uiServices: createUiServices() });
+		expect(modeMocks.clientRequest).toHaveBeenCalledExactlyOnceWith({
+			type: "unload_session",
+			activeSessionId: "scope-active",
+		});
+		expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(
+			expect.anything(),
+			"scope-active",
+			expect.anything(),
+		);
+		expect(modeMocks.interactiveOptions).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				forceFullscreen: false,
+				startupNotice: expect.stringContaining("Another window is open"),
+			}),
+		);
+	});
 });
 
 describe("AgentsViewMode persistent catalog state", () => {

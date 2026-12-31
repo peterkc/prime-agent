@@ -1146,6 +1146,7 @@ describe("supervisor session move", () => {
 		expect(hello.schemaRevision).toBe(DAEMON_SCHEMA_REVISION);
 		expect(hello.root).toBe(kind === "repository" ? root : undefined);
 		expect(hello.serverCapabilities).toContain("session_move");
+		expect(hello.serverCapabilities).toContain("unload_session");
 		const wire = createDaemonCommandEnvelope({ type: "list" }, "old-client", "old-client", 7);
 		const response = await new Promise<DaemonResponse>((done) => {
 			const off = client.onMessage((message) => {

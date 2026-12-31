@@ -115,6 +115,7 @@ import {
 } from "./modes/daemon/daemon-worker-protocol.js";
 import {
 	type AgentConnection,
+	type AgentsViewRestart,
 	type AgentsViewScopeKey,
 	ClientPromptStashStore,
 	createInteractiveModeLocalSessionHost,
@@ -1589,7 +1590,11 @@ export async function main(args: string[], options?: MainOptions) {
 			services,
 			sessionManager,
 		});
-		const launchAgentsView = async (initialSession?: SessionSummary, initialScopeKey?: AgentsViewScopeKey) => {
+		const launchAgentsView = async (
+			initialSession?: SessionSummary,
+			initialScopeKey?: AgentsViewScopeKey,
+			restart?: AgentsViewRestart,
+		) => {
 			await runAgentsViewMode({
 				socketPath: resolveDaemonSocketPath(),
 				config: defaultSessionConfig,
@@ -1620,6 +1625,7 @@ export async function main(args: string[], options?: MainOptions) {
 				promptStashStore,
 				initialSession,
 				initialScopeKey,
+				restart,
 				verbose: parsed.verbose,
 			});
 		};
@@ -1721,7 +1727,11 @@ export async function main(args: string[], options?: MainOptions) {
 						activeSessionId: interactiveResult.source.activeSessionId,
 					}
 				: undefined;
-		await launchAgentsView(returnedSummary, initialScopeKey);
+		const restart =
+			interactiveResult.type === "restart"
+				? { summary: returnedSummary, fullscreen: interactiveResult.fullscreen === true }
+				: undefined;
+		await launchAgentsView(returnedSummary, initialScopeKey, restart);
 		return;
 	}
 	if (useDaemonClient) {

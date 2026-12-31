@@ -1211,6 +1211,49 @@ describe("startup model discovery", () => {
 		}
 	});
 
+	test.each(["restart", "agents_view"] as const)("#887 passes %s from the first window on", async (type) => {
+		const fixture = setup({ catalog: { data: [{ id: "remote", metadata }] } });
+		const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		try {
+			fixture.start();
+			Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+			vi.spyOn(daemonLaunch, "ensureInteractiveDaemonRunning").mockResolvedValue(undefined);
+			const summary = makeSessionSummary({ activeSessionId: "live", cwd: fixture.directory });
+			vi.spyOn(modes.DaemonClient.prototype, "connect").mockResolvedValue(undefined);
+			vi.spyOn(modes.DaemonClient.prototype, "request").mockResolvedValue({
+				type: "response",
+				command: "create",
+				success: true,
+				data: summary,
+			});
+			vi.spyOn(modes.DaemonAgentConnection, "attach").mockResolvedValue({} as modes.DaemonAgentConnection);
+			const source = {
+				activeSessionId: "live",
+				sessionFile: "/tmp/live.jsonl",
+				sessionId: "session-1",
+				cwd: "/tmp",
+			};
+			vi.mocked(modes.InteractiveMode).mockImplementationOnce(
+				class {
+					run = async () => ({ type, fullscreen: true, source });
+				} as unknown as typeof modes.InteractiveMode,
+			);
+			const view = vi.mocked(modes.runAgentsViewMode).mockReset().mockResolvedValue(undefined);
+			await main(["--model", `${provider}/remote`, "--daemon-socket", join(fixture.directory, "test.sock")]);
+			const left = expect.objectContaining(source);
+			expect(view).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					initialSession: left,
+					restart: type === "restart" ? { summary: left, fullscreen: true } : undefined,
+				}),
+			);
+		} finally {
+			if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
+			else Reflect.deleteProperty(process.stdin, "isTTY");
+			fixture.cleanup();
+		}
+	});
+
 	test("resolves a fresh catalog row for each worker session and rejects a removed row", async () => {
 		const fixture = setup({ catalog: { data: [{ id: "remote", metadata }] }, apiKey: "inherited-key" });
 		try {

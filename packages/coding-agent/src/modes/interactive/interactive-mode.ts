@@ -1218,7 +1218,9 @@ export interface InteractiveModeOptions {
 }
 
 export interface InteractiveModeRunResult {
-	type: "agents_view" | "scoped_agents_view";
+	type: "agents_view" | "scoped_agents_view" | "restart";
+	/** The display mode that a restarted session keeps. */
+	fullscreen?: boolean;
 	source: Pick<AgentConnectionState, "activeSessionId" | "sessionFile" | "sessionId" | "sessionName" | "cwd">;
 }
 
@@ -2226,6 +2228,7 @@ export class InteractiveMode {
 		const state = this.connectionState;
 		return {
 			type: this.agentsViewRequest ?? "agents_view",
+			fullscreen: this.fullscreenEnabled,
 			source: {
 				activeSessionId: state?.activeSessionId,
 				sessionFile: state?.sessionFile,
@@ -5768,6 +5771,16 @@ export class InteractiveMode {
 					await this.handleReloadCommand();
 					return;
 				}
+				if (commandName === "restart") {
+					if (commandArgs) {
+						this.editor.setText(text);
+						this.showError("Usage: /restart");
+						return;
+					}
+					this.editor.setText("");
+					await this.handleRestartCommand();
+					return;
+				}
 				if (commandName === "nightly") {
 					this.editor.setText("");
 					const nightlyArg = commandArgs?.trim().toLowerCase();
@@ -7235,6 +7248,32 @@ export class InteractiveMode {
 				);
 			}
 		}
+	}
+
+	/** Leaves the session as the agents view does; that loop then restarts its process and opens it again. */
+	private async handleRestartCommand(): Promise<void> {
+		const state = this.connectionState;
+		if (!this.options.returnToAgentsView || !state?.activeSessionId || !state.sessionFile) {
+			this.showWarning("/restart needs a saved session in the background service.");
+			return;
+		}
+		if ((this.options.sessionDepth ?? 0) > 0) {
+			this.showWarning("/restart works in the main session, not in a child session.");
+			return;
+		}
+		if (state.messageCount === 0) {
+			this.showWarning("This session has no messages yet, so there is nothing to restart.");
+			return;
+		}
+		if (this.hasInterruptibleWork()) {
+			this.showWarning("Wait for the current work to finish before restarting.");
+			return;
+		}
+		if (this.getGoalState().status === "active") {
+			this.showWarning("A restart would pause the active goal. Run /goal pause first.");
+			return;
+		}
+		await this.returnToAgentsView("restart");
 	}
 
 	private async openScopedAgentsView(): Promise<void> {

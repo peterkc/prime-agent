@@ -341,8 +341,8 @@ describe("daemon protocol helpers", () => {
 	);
 
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(54);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-54-agent-message-released");
+		expect(DAEMON_SCHEMA_REVISION).toBe(55);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-55-unload-session");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [
@@ -691,6 +691,7 @@ describe("daemon protocol helpers", () => {
 		["mesh_notify", { minProtocol: 7, minSchemaRevision: 37, capability: "mesh_notify" }, false],
 		["mesh_replace", { minProtocol: 7, minSchemaRevision: 35, capability: "mesh_replacement" }, false],
 		["move_saved_session", { minProtocol: 7, minSchemaRevision: 36, capability: "session_move" }, false],
+		["unload_session", { minProtocol: 7, minSchemaRevision: 55, capability: "unload_session" }, false],
 		["delete_rlm_subagent", { minProtocol: 7, capability: "delete_rlm_subagent" }, true],
 		["replace_acp_mcp_servers", { minProtocol: 7, minSchemaRevision: 22, capability: "acp_mcp_servers" }, true],
 		["get_model_catalog", { minProtocol: 7, capability: "model_catalog" }, true],
@@ -913,6 +914,7 @@ describe("daemon protocol helpers", () => {
 			"roster_subscribe",
 			"roster_unsubscribe",
 			"restart_readiness",
+			"unload_session",
 		];
 		const commands = Object.keys(DAEMON_COMMAND_COMPATIBILITY);
 		expect([...DAEMON_COMMAND_TYPES]).toEqual(commands);

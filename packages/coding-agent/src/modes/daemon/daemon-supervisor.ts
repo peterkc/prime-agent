@@ -297,6 +297,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"mesh_replacement",
 	"session_move",
 	"restart_readiness",
+	"unload_session",
 	"restart_policy",
 	"worker_source_auth",
 	"heartbeat_catalog_partial",
@@ -360,6 +361,8 @@ const DAEMON_IDLE_EXIT_MS_ENV = "PRIME_AGENT_INTERNAL_DAEMON_IDLE_EXIT_MS";
 const IDLE_EVICTION_MAX_SWEEP_INTERVAL_MS = 5 * 60_000;
 const IDLE_EVICTION_MIN_SWEEP_INTERVAL_MS = 60_000;
 const IDLE_EVICTION_DRAIN_TIMEOUT_MS = 5_000;
+/** A timed-out stop is killed after about 5 s; this leaves room for its cleanup. */
+const UNLOAD_FINALIZATION_TIMEOUT_MS = 10_000;
 const CHILD_PASSIVATION_PER_WORKER_CAP = 2;
 const SCHEDULED_WAKE_RETRY_MS = 60_000;
 const SCHEDULED_WAKE_MAX_TIMEOUT_MS = 2_147_483_647;
@@ -539,7 +542,7 @@ class SupervisorRecoveryCancelledError extends Error {
 
 class SnapshotLoadInvalidatedError extends Error {}
 
-class WorkerStopTimeoutError extends Error {}
+export class WorkerStopTimeoutError extends Error {}
 
 class WorkerRestoreResultUncertainError extends Error {}
 
@@ -2005,14 +2008,18 @@ export class DaemonSupervisor {
 	}
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
-	private async withEvictionFence(drainMessage: string, action: () => Promise<void>): Promise<void> {
+	private async withEvictionFence(drainMessage: string, action: () => Promise<void>, remaining = 0): Promise<void> {
 		// A large move takes minutes; a fence held while waiting for it would block every other mutation.
 		while (this.sessionMoveCount > 0) await this.sessionMoves;
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
 			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
 			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
-			await this.mutationDrain.waitForDrain(0, AbortSignal.timeout(IDLE_EVICTION_DRAIN_TIMEOUT_MS), drainMessage);
+			await this.mutationDrain.waitForDrain(
+				remaining,
+				AbortSignal.timeout(IDLE_EVICTION_DRAIN_TIMEOUT_MS),
+				drainMessage,
+			);
 			await action();
 		} finally {
 			releaseFence();
@@ -2028,6 +2035,51 @@ export class DaemonSupervisor {
 		if (!isStillEligible()) return;
 		await this.stopWorker(worker, true);
 		this.log(describeEvicted());
+	}
+
+	/** Ends an idle session's process as an idle eviction does: the session stays saved and its jobs stay registered. */
+	private async unloadSession(worker: ResidentWorker): Promise<void> {
+		let decided = false;
+		try {
+			await this.withEvictionFence(
+				"The background service is busy. Try again.",
+				async () => {
+					await this.refreshWorkerSummaries(worker, false, true);
+					const refusal = this.unloadRefusal(worker);
+					if (refusal) throw new Error(refusal);
+					decided = true;
+					await this.stopWorker(worker, true);
+				},
+				1, // This command is itself an admitted mutation.
+			);
+		} catch (error) {
+			if (!(error instanceof WorkerStopTimeoutError) || !worker.stopFinalization) throw error;
+			// The process can still be saving its Python state. The finalizer ends it if that takes too long.
+			await Promise.race([worker.stopFinalization, delay(UNLOAD_FINALIZATION_TIMEOUT_MS)]);
+			if (this.workers.get(worker.descriptor.workerId) === worker) throw error;
+		}
+		if (!decided) throw new Error("The background service is restarting or stopping.");
+		this.log(`Unloaded session worker ${worker.descriptor.workerId} on request`);
+	}
+
+	private unloadRefusal(worker: ResidentWorker): string | undefined {
+		const snapshot = this.workerEvictionSnapshot(worker);
+		if (snapshot.sessions.some((session) => session.isSessionActive))
+			return "The session or a child session is working.";
+		if (snapshot.sessions.some((session) => session.attachedClients > 0)) {
+			return "Another window is open on this session or a child session.";
+		}
+		if (snapshot.hasWakeBlindSchedule) {
+			return "The session has scheduled jobs, and its file is outside the normal session folder.";
+		}
+		const sessions = snapshot.sessions.map((session) => ({
+			...session,
+			hasRegisteredCronJob: false,
+			lastActivityAt: 0,
+		}));
+		const evictable =
+			this.workers.get(worker.descriptor.workerId) === worker && canEvictWorker({ ...snapshot, sessions }, 1);
+		return evictable ? undefined : "The session process is not ready to be stopped.";
 	}
 
 	private async evictEmptySessionOnLastDetach(activeSessionId: string): Promise<void> {
@@ -3187,6 +3239,11 @@ export class DaemonSupervisor {
 					match.worker.ownerCleanupTimer = undefined;
 				}
 				await this.stopWorker(match.worker, true);
+				return success(command.id, command.type);
+			}
+			case "unload_session": {
+				const match = await this.findWorkerForClient(client, command.activeSessionId);
+				await this.unloadSession(match.worker);
 				return success(command.id, command.type);
 			}
 			case "promote_owned_session": {

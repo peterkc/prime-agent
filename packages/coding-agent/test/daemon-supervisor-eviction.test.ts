@@ -26,7 +26,11 @@ import { getSessionArtifactPathForFile, type SessionInfo, SessionManager } from 
 import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { success } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
-import { DaemonSupervisor, idleEvictionSweepIntervalMs } from "../src/modes/daemon/daemon-supervisor.js";
+import {
+	DaemonSupervisor,
+	idleEvictionSweepIntervalMs,
+	WorkerStopTimeoutError,
+} from "../src/modes/daemon/daemon-supervisor.js";
 import { ROSTER_HEARTBEAT_INTERVAL_MS } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import * as childProcess from "../src/utils/child-process.js";
@@ -2121,5 +2125,131 @@ describe("daemon supervisor scheduled-session wake", () => {
 		expect(response).toMatchObject({ success: true });
 		expect(store.list().map((job) => job.status)).toEqual(["active"]);
 		expect(existsSync(stopped.descriptorPath)).toBe(false);
+	});
+});
+
+describe("#887 unloading one idle session on request", () => {
+	const now = Date.parse("2026-08-01T12:00:00.000Z");
+	const client = { id: "window", attachedActiveSessionIds: new Set<string>() };
+
+	/** Sends the command as the socket path does: as one admitted mutation. */
+	async function unload(supervisor: SupervisorInternals, activeSessionId = "root") {
+		const { mutationDrain } = supervisor as unknown as { mutationDrain: { begin(): void; end(): void } };
+		mutationDrain.begin();
+		try {
+			return await supervisor.handleCommand(client, { type: "unload_session", activeSessionId });
+		} finally {
+			mutationDrain.end();
+		}
+	}
+
+	function setup(root: Partial<SessionSummary> = {}, child: Partial<SessionSummary> = {}) {
+		const supervisor = makeSupervisor("off");
+		const recent = { lastActivityAt: new Date().toISOString() };
+		const worker = makeWorker("worker", [
+			makeSummary("root", now, { ...recent, ...root }),
+			makeSummary("child", now, { ...recent, runtimeKind: "subagent", ...child }),
+		]);
+		worker.descriptor.rootActiveSessionId = "root";
+		const other = makeWorker("other", [makeSummary("other-root", now)]);
+		supervisor.workers.set("worker", worker);
+		supervisor.workers.set("other", other);
+		seedSupervisorRoster(supervisor, worker, other);
+		return { supervisor, worker };
+	}
+
+	it("stops only that session's process, without archiving it, although it was just active and has jobs", async () => {
+		const { supervisor, worker } = setup({ hasRegisteredCronJob: true, hasRegisteredHeartbeat: true });
+		await expect(unload(supervisor)).resolves.toMatchObject({ success: true });
+		expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+		expect([...supervisor.workers.keys()]).toEqual(["other"]);
+		expect(supervisor.idleEvictionFence).toBeUndefined();
+	});
+
+	it.each([
+		["a busy session", { isSessionActive: true }, {}, "working"],
+		["a busy child session", {}, { isSessionActive: true }, "working"],
+		["a window on the session", { directAttachedClients: 1 }, {}, "Another window"],
+		["a window on a child session", {}, { directAttachedClients: 1 }, "Another window"],
+	])("refuses %s and stops nothing", async (_name, root, child, reason) => {
+		const { supervisor } = setup(root, child);
+		await expect(unload(supervisor)).rejects.toThrow(reason);
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(supervisor.idleEvictionFence).toBeUndefined();
+	});
+
+	it("refuses jobs that nothing would start again, and a process that is not ready", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-custom-session-dir-"));
+		tempDirs.push(directory);
+		const blind = setup({ hasRegisteredCronJob: true, sessionFile: join(directory, "root.jsonl") });
+		await expect(unload(blind.supervisor)).rejects.toThrow("outside the normal session folder");
+		const recovering = setup();
+		recovering.worker.descriptor.lifecycle = "recovering";
+		await expect(unload(recovering.supervisor)).rejects.toThrow("not ready");
+		expect(blind.supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(recovering.supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("refuses a process that is replaced during the check", async () => {
+		const { supervisor } = setup();
+		const replacement = makeWorker("worker", [makeSummary("root", now)]);
+		Object.assign(supervisor, {
+			refreshWorkerSummaries: vi.fn(async () => {
+				supervisor.workers.set("worker", replacement);
+			}),
+		});
+		await expect(unload(supervisor)).rejects.toThrow("not ready");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(supervisor.workers.get("worker")).toBe(replacement);
+	});
+
+	it("waits for a slow stop to finish, and reports one that does not", async () => {
+		const slow = setup();
+		let finish!: () => void;
+		const started = new Promise<void>((resolveStarted) => {
+			slow.supervisor.stopWorker = vi.fn(async (worker: WorkerFixture) => {
+				Object.assign(worker, {
+					stopFinalization: new Promise<void>((resolve) => {
+						finish = () => {
+							slow.supervisor.workers.delete("worker");
+							resolve();
+						};
+					}),
+				});
+				resolveStarted();
+				throw new WorkerStopTimeoutError("still running");
+			});
+		});
+		const answered = vi.fn();
+		const unloading = unload(slow.supervisor).then(answered);
+		await started;
+		await settleAsyncWork();
+		expect(answered).not.toHaveBeenCalled();
+		expect(slow.supervisor.idleEvictionFence).toBeUndefined();
+		finish();
+		await unloading;
+		expect(answered).toHaveBeenCalledOnce();
+
+		const stuck = setup();
+		stuck.supervisor.stopWorker = vi.fn(async (worker: WorkerFixture) => {
+			Object.assign(worker, { stopFinalization: Promise.resolve() });
+			throw new WorkerStopTimeoutError("still running");
+		});
+		await expect(unload(stuck.supervisor)).rejects.toThrow("still running");
+	});
+
+	it("does not report success when the daemon starts to stop meanwhile", async () => {
+		const { supervisor } = setup();
+		const { mutationDrain } = supervisor as unknown as { mutationDrain: { waitForDrain(): Promise<void> } };
+		Object.assign(supervisor, {
+			idleEvictionFence: Promise.resolve().then(() => {
+				supervisor.shuttingDown = true;
+				supervisor.idleEvictionFence = undefined;
+			}),
+		});
+		const drain = vi.spyOn(mutationDrain, "waitForDrain");
+		await expect(unload(supervisor)).rejects.toThrow("restarting or stopping");
+		expect(drain).not.toHaveBeenCalled();
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
 	});
 });
