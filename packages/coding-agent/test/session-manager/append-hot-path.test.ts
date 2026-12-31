@@ -270,7 +270,8 @@ describe("SessionManager append hot path", () => {
 		}
 
 		const nothing = () => 0;
-		const TORN = '{"type":"custom","torn';
+		// No rest of another row can complete it.
+		const TORN = '{"type":"custom","torn":[';
 		const half = (row: string) => Math.floor(row.length / 2);
 		const whole = (row: string) => row.length;
 
@@ -311,6 +312,94 @@ describe("SessionManager append hot path", () => {
 			expect(SessionManager.open(file).getSessionName()).toBe("newer name");
 		});
 
+		const OTHER = JSON.stringify({ type: "custom", id: "other", parentId: null });
+
+		describe.each([
+			["ends with a newline", ""],
+			["ends in a torn row", TORN],
+		])("when the file %s", (_end, tail) => {
+			it.each([
+				["nothing", ""],
+				["a whole row", `${OTHER}\n`],
+				["a whole row on a new line", `\n${OTHER}\n`],
+				["a torn row", TORN],
+				["a torn row on a new line", `\n${TORN}`],
+				["a row without its newline", OTHER],
+				["a row on a new line without its newline", `\n${OTHER}`],
+			])("keeps every readable row wherever another writer cuts in with %s", (_name, between) => {
+				const { file, before } = twoWriters();
+				const start = before + tail;
+				const earlier = strictIds(file).slice(1);
+				const inserted = between.replace("null", JSON.stringify(earlier.at(-1)));
+				const write = fsMocks.actualWriteSync!;
+				const readable = () =>
+					readLines(file).flatMap((line) => {
+						try {
+							return [JSON.parse(line).id as string];
+						} catch {
+							return [];
+						}
+					});
+				let length = 1;
+				for (const third of [false, true]) {
+					for (let cut = 0; cut <= length; cut++) {
+						writeFileSync(file, before);
+						const mgr = SessionManager.open(file);
+						writeFileSync(file, tail, { flag: "a" });
+						let id = "";
+						let seen: string[] = [];
+						let next: string | undefined;
+						const finish = () => {
+							seen = readable();
+							if (third) next = SessionManager.open(file).appendSessionInfo("newer name");
+						};
+						// `finish` runs behind the last byte and before the append checks its row.
+						fsMocks.writeSync.mockImplementationOnce(((
+							descriptor: number,
+							data: Buffer,
+							offset: number,
+							size: number,
+						) => {
+							length = size;
+							id = JSON.parse(data.toString("utf8", offset)).id;
+							if (cut > 0) write(descriptor, data, offset, cut);
+							writeFileSync(file, inserted, { flag: "a" });
+							if (cut > 0 && cut < size) {
+								fsMocks.writeSync.mockImplementationOnce(((...args: Parameters<WriteSync>) => {
+									const count = write(...args);
+									finish();
+									return count;
+								}) as never);
+								return cut;
+							}
+							const count = cut || write(descriptor, data, offset, size);
+							finish();
+							return count;
+						}) as never);
+						let saved = true;
+						try {
+							mgr.appendCustomEntryWithRollback("note", {});
+						} catch (error) {
+							expect(String(error)).toContain("interrupted the save");
+							saved = false;
+						}
+						const at = `cut ${cut} of ${length}, third writer ${third}`;
+						const now = readable();
+						expect(now.filter((entry) => entry === id).length, at).toBe(saved ? 1 : 0);
+						expect(now, at).toEqual(expect.arrayContaining(seen));
+						expect(readFileSync(file, "utf8").startsWith(third ? before : start), at).toBe(true);
+						if (next) {
+							const branch = SessionManager.open(file).getBranch(next);
+							expect(
+								branch.map((entry) => entry.id),
+								at,
+							).toEqual(expect.arrayContaining(earlier));
+						}
+					}
+				}
+			});
+		});
+
 		/** Another writer tears a row after the check of the file end. The first `written` bytes of ours come before it. */
 		function tearInBetween(file: string, written = 0) {
 			const write = fsMocks.actualWriteSync!;
@@ -345,6 +434,16 @@ describe("SessionManager append hot path", () => {
 			expect(branch.map((entry) => entry.id)).toEqual(mgr.getBranch().map((entry) => entry.id));
 		});
 
+		it("loses a joined row when the session is opened for writing before the other writer frees it", () => {
+			const { mgr, file } = twoWriters();
+			tearInBetween(file);
+			expect(() => mgr.appendMessage(userMsg("joined"))).toThrow("interrupted the save");
+			// Known limit: the repair on open drops a broken last line, and the reported row with it.
+			SessionManager.open(file);
+			expect(strictIds(file)).toHaveLength(3);
+			expect(readFileSync(file, "utf8")).not.toContain("joined");
+		});
+
 		it("reports a row that another writer cut in two, and leaves nothing of it", () => {
 			const { mgr, file } = twoWriters();
 			tearInBetween(file, 20);
@@ -377,7 +476,7 @@ describe("SessionManager append hot path", () => {
 					write(descriptor, data, offset, 20)) as never)
 				.mockImplementationOnce(((...args: Parameters<WriteSync>) => {
 					const count = write(...args);
-					writeFileSync(file, `${JSON.stringify({ type: "custom", id: "other", parentId: null })}\n`, {
+					writeFileSync(file, `${OTHER}\n`, {
 						flag: "a",
 					});
 					fsMocks.readSync.mockImplementationOnce(() => {
@@ -430,40 +529,6 @@ describe("SessionManager append hot path", () => {
 			expect(branch().map((entry) => entry.id)).toEqual(mgr.getBranch().map((entry) => entry.id));
 		});
 
-		/** The final newline is written apart, and `between` runs before it. */
-		function splitNewline(between: () => void) {
-			const write = fsMocks.actualWriteSync!;
-			fsMocks.writeSync
-				.mockImplementationOnce(((descriptor: number, data: Buffer, offset: number, length: number) =>
-					write(descriptor, data, offset, length - 1)) as never)
-				.mockImplementationOnce(((...args: Parameters<WriteSync>) => {
-					between();
-					return write(...args);
-				}) as never);
-		}
-
-		it("accepts a row that the newline of another writer ends", async () => {
-			const { mgr, file } = twoWriters();
-			await readSessionInfo(file);
-			splitNewline(() =>
-				writeFileSync(file, `\n${JSON.stringify({ type: "custom", id: "other", parentId: null })}\n`, {
-					flag: "a",
-				}),
-			);
-			const id = mgr.appendSessionInfo("saved name");
-			expect(strictIds(file).filter((entry) => entry === id)).toHaveLength(1);
-			expect((await readSessionInfo(file))?.name).toBe("saved name");
-		});
-
-		it("does not accept a row that another writer joined before its newline", () => {
-			const { mgr, file } = twoWriters();
-			splitNewline(() =>
-				writeFileSync(file, `${JSON.stringify({ type: "custom", id: "other", parentId: null })}\n`, { flag: "a" }),
-			);
-			expect(() => mgr.appendSessionInfo("refused name")).toThrow("interrupted the save");
-			expect(SessionManager.open(file).getSessionName()).toBe("name from the other writer");
-		});
-
 		it("does not count a torn tool result that another writer ended", async () => {
 			const { mgr, file } = twoWriters();
 			const before = (await readSessionInfo(file))!.messageCount;
@@ -500,7 +565,7 @@ describe("SessionManager append hot path", () => {
 			const { mgr, file } = twoWriters();
 			fsMocks.writeSync.mockImplementationOnce(((...args: Parameters<WriteSync>) => {
 				const count = fsMocks.actualWriteSync!(...args);
-				writeFileSync(file, `${JSON.stringify({ type: "custom", id: "other", parentId: null })}\n`, { flag: "a" });
+				writeFileSync(file, `${OTHER}\n`, { flag: "a" });
 				return count;
 			}) as never);
 			fsMocks.readSync.mockClear();
@@ -517,19 +582,6 @@ describe("SessionManager append hot path", () => {
 			);
 			expect(() => mgr.appendCustomEntryWithRollback("note", {})).toThrow("disk full");
 			expect(strictIds(file).at(-1)).toBe("other");
-		});
-
-		it("saves its row once when another writer saves a whole one after the check of the file end", () => {
-			const { mgr, file } = twoWriters();
-			const other = SessionManager.open(file);
-			const write = fsMocks.actualWriteSync!;
-			fsMocks.writeSync.mockImplementationOnce(((...args: Parameters<typeof write>) => {
-				other.appendSessionInfo("newer name");
-				return write(...args);
-			}) as never);
-			const id = mgr.appendMessage(userMsg("saved"));
-			expect(readLines(file).filter((line) => line.includes(id))).toHaveLength(1);
-			expect(SessionManager.open(file).getSessionName()).toBe("newer name");
 		});
 
 		it("keeps the next row readable when the torn one could not be blanked", () => {

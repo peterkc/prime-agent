@@ -432,33 +432,30 @@ function appendRowSync(path: string, entry: SessionEntry): void {
 			file = fstatSync(descriptor);
 			let { size } = file;
 			let end = endsWithNewline(descriptor, size) ? 1 : 0;
-			// Where the row ends in the file, without its final newline. Undefined once it is not in one piece.
-			let rowEnd: number | undefined;
+			// Where the row is in the file, without the newlines around it: those can land apart from it.
+			let rowStart = 0;
+			let rowEnd = 0;
 			while (end < bytes.length) {
 				const count = writeSync(descriptor, bytes, end, bytes.length - end);
 				if (count <= 0) throw new Error(`Short write persisting ${path}`);
-				const piece = { at: -1, bytes: bytes.subarray(end, end + count) };
-				pieces.push(piece);
+				const row = bytes.subarray(Math.max(end, 1), Math.min(end + count, bytes.length - 1));
+				const piece = { at: -1, bytes: row };
+				if (row.length > 0) pieces.push(piece);
 				const before = size;
 				size = fstatSync(descriptor).size;
-				// If the file grew by this piece alone, its place needs no file position.
-				piece.at = size === before + count ? before : endOfLastWrite(descriptor) - count;
-				if (end < bytes.length - 1) {
-					const joins = pieces.length === 1 || piece.at === rowEnd;
-					rowEnd = joins ? piece.at + Math.min(count, bytes.length - 1 - end) : undefined;
-					if (!joins) break;
+				// If the file grew by this write alone, its place needs no file position.
+				const at = size === before + count ? before : endOfLastWrite(descriptor) - count;
+				if (row.length > 0) {
+					piece.at = end === 0 ? at + 1 : at;
+					if (pieces.length === 1) rowStart = piece.at;
+					else if (piece.at !== rowEnd) throw new Error(`Another writer interrupted the save of ${path}`);
+					rowEnd = piece.at + row.length;
 				}
 				end += count;
 				whole = end >= bytes.length - 1;
 			}
-			const first = pieces[0];
-			const last = pieces[pieces.length - 1];
-			if (
-				rowEnd === undefined ||
-				!(first.bytes[0] === 0x0a || endsWithNewline(descriptor, first.at)) ||
-				// Our newline can land apart. Then the one of another writer has to end the row.
-				!(last.at + last.bytes.length === rowEnd + 1 || endsWithNewline(descriptor, rowEnd + 1))
-			)
+			// The newlines around the row can be those of another writer.
+			if (!endsWithNewline(descriptor, rowStart) || !endsWithNewline(descriptor, rowEnd + 1))
 				throw new Error(`Another writer interrupted the save of ${path}`);
 		} finally {
 			closeSync(descriptor);
@@ -501,7 +498,6 @@ function blankPieces(path: string, file: Stats, pieces: WrittenPiece[]): boolean
 				const found = Buffer.alloc(bytes.length);
 				if (readSync(descriptor, found, 0, found.length, at) !== found.length || !found.equals(bytes)) return false;
 				const blank = Buffer.alloc(bytes.length, " ");
-				if (bytes[0] === 0x0a) blank[0] = 0x0a;
 				blank[blank.length - 1] = 0x0a;
 				for (let done = 0; done < blank.length; ) {
 					const count = writeSync(descriptor, blank, done, blank.length - done, at + done);
