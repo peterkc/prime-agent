@@ -1199,7 +1199,7 @@ export interface InteractiveModeOptions {
 	onShutdown?: () => void | Promise<void>;
 	/** Allow returning from a full session to the agents view without stopping the daemon-owned agent. */
 	returnToAgentsView?: boolean;
-	/** Enter fullscreen regardless of the persisted fullscreen preference. */
+	/** Use this display mode instead of the fullscreen setting. */
 	forceFullscreen?: boolean;
 	/**
 	 * The agents view already surfaced global startup notices (app/extension updates, tmux setup),
@@ -1943,8 +1943,7 @@ export class InteractiveMode {
 
 		this.ui.start();
 		this.fullscreenEnabled =
-			(this.options.forceFullscreen === true || this.settingsManager.getFullscreen()) &&
-			process.stdout.isTTY === true;
+			(this.options.forceFullscreen ?? this.settingsManager.getFullscreen()) && process.stdout.isTTY === true;
 		if (this.fullscreenEnabled) {
 			this.applyFullscreen(true);
 		}
@@ -7271,6 +7270,16 @@ export class InteractiveMode {
 		}
 		if (this.getGoalState().status === "active") {
 			this.showWarning("A restart would pause the active goal. Run /goal pause first.");
+			return;
+		}
+		try {
+			// No event reports autonomous mode, so ask the session.
+			if ((await this.agentConnection.getState()).autonomousEnabled) {
+				this.showWarning("A restart would turn autonomous mode off. Run /autonomous off first.");
+				return;
+			}
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
 		await this.returnToAgentsView("restart");

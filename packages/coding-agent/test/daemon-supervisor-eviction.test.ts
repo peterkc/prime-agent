@@ -2171,6 +2171,7 @@ describe("#887 unloading one idle session on request", () => {
 		["a busy child session", {}, { isSessionActive: true }, "working"],
 		["a window on the session", { directAttachedClients: 1 }, {}, "Another window"],
 		["a window on a child session", {}, { directAttachedClients: 1 }, "Another window"],
+		["a child with a refinement or an opening window", {}, { hasUnloadBlocker: true }, "Try again shortly"],
 	])("refuses %s and stops nothing", async (_name, root, child, reason) => {
 		const { supervisor } = setup(root, child);
 		await expect(unload(supervisor)).rejects.toThrow(reason);
@@ -2250,6 +2251,28 @@ describe("#887 unloading one idle session on request", () => {
 		const drain = vi.spyOn(mutationDrain, "waitForDrain");
 		await expect(unload(supervisor)).rejects.toThrow("restarting or stopping");
 		expect(drain).not.toHaveBeenCalled();
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["stops", { shuttingDown: true }],
+		["prepares an update", { updateRestartPhase: "draining" }],
+	])("stops nothing when the daemon %s while it asks the session", async (_name, change) => {
+		const { supervisor } = setup();
+		Object.assign(supervisor, {
+			refreshWorkerSummaries: vi.fn(async () => void Object.assign(supervisor, change)),
+		});
+		await expect(unload(supervisor)).rejects.toThrow("restarting or stopping");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("refuses at once while a session is being moved", async () => {
+		const { supervisor } = setup();
+		const moved = new Promise<void>((resolveMoved) => setImmediate(resolveMoved)).then(() => {
+			Object.assign(supervisor, { sessionMoveCount: 0 });
+		});
+		Object.assign(supervisor, { sessionMoveCount: 1, sessionMoves: moved });
+		await expect(unload(supervisor)).rejects.toThrow("being moved");
 		expect(supervisor.stopWorker).not.toHaveBeenCalled();
 	});
 });

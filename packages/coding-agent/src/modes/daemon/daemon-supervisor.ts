@@ -2039,12 +2039,15 @@ export class DaemonSupervisor {
 
 	/** Ends an idle session's process as an idle eviction does: the session stays saved and its jobs stay registered. */
 	private async unloadSession(worker: ResidentWorker): Promise<void> {
+		// The fence would wait for the move, possibly for minutes, after the window has given up.
+		if (this.sessionMoveCount > 0) throw new Error("A session is being moved. Try again when that has finished.");
 		let decided = false;
 		try {
 			await this.withEvictionFence(
 				"The background service is busy. Try again.",
 				async () => {
 					await this.refreshWorkerSummaries(worker, false, true);
+					if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
 					const refusal = this.unloadRefusal(worker);
 					if (refusal) throw new Error(refusal);
 					decided = true;
@@ -2068,6 +2071,9 @@ export class DaemonSupervisor {
 			return "The session or a child session is working.";
 		if (snapshot.sessions.some((session) => session.attachedClients > 0)) {
 			return "Another window is open on this session or a child session.";
+		}
+		if ([...worker.summaries.values()].some((summary) => summary.hasUnloadBlocker === true)) {
+			return "A refinement is running, or another window is opening the session. Try again shortly.";
 		}
 		if (snapshot.hasWakeBlindSchedule) {
 			return "The session has scheduled jobs, and its file is outside the normal session folder.";

@@ -2,6 +2,12 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { initTheme } from "../src/modes/interactive/theme/theme.js";
 
+vi.mock("../src/utils/tools-manager.js", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../src/utils/tools-manager.js")>()),
+	ensureTool: vi.fn(async () => undefined),
+	ensureToolWithStatus: vi.fn(async () => ({ status: "available", path: "rg" })),
+}));
+
 type SubmitContext = {
 	defaultEditor: { onSubmit?: (text: string) => Promise<void> };
 	editor: { getText: () => string; setText: (text: string) => void };
@@ -109,20 +115,24 @@ describe("InteractiveMode no-argument command usage errors", () => {
 		["without messages", { messageCount: 0 }, {}, "no messages"],
 		["while a response runs", { isStreaming: true }, {}, "current work"],
 		["with an active goal", { goal: { status: "active" } }, {}, "/goal pause"],
+		["with autonomous mode", { autonomousEnabled: true }, {}, "/autonomous off"],
 	])("#887 /restart %s", async (_name, state, options, refusal) => {
 		const context = makeSubmitContext();
 		Object.setPrototypeOf(context, InteractiveMode.prototype);
 		const leave = vi.fn(async () => undefined);
+		const { autonomousEnabled, ...shown }: Record<string, unknown> = state;
 		Object.assign(context, {
 			uiServices: { settingsManager: {} },
 			options: { returnToAgentsView: true, ...options },
+			// The window's own copy does not show a change of autonomous mode.
+			agentConnection: { getState: async () => ({ autonomousEnabled }) },
 			connectionState: {
 				activeSessionId: "live",
 				sessionFile: "/tmp/live.jsonl",
 				messageCount: 2,
 				goal: { status: "idle" },
 				sessionActions: {},
-				...state,
+				...shown,
 			},
 			returnToAgentsView: leave,
 			showWarning: vi.fn(),
@@ -136,5 +146,44 @@ describe("InteractiveMode no-argument command usage errors", () => {
 			expect(context.showWarning).not.toHaveBeenCalled();
 			expect(leave).toHaveBeenCalledExactlyOnceWith("restart");
 		}
+	});
+});
+
+describe("#887 display mode of a restarted session", () => {
+	it.each([
+		["the window mode wins over the setting", false, true, false],
+		["fullscreen wins over the setting", true, false, true],
+		["the setting counts without a kept mode", undefined, true, true],
+	])("%s", async (_name, forceFullscreen, setting, expected) => {
+		const slot = { addChild: vi.fn() };
+		const applyFullscreen = vi.fn();
+		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			options: { forceFullscreen },
+			uiServices: { settingsManager: { getQuietStartup: () => true, getFullscreen: () => setting } },
+			ui: { addChild: vi.fn(), setFocus: vi.fn(), start: vi.fn() },
+			...Object.fromEntries(
+				["headerContainer", "mainContainer", "footerSlot", "promptDock"].map((name) => [name, slot]),
+			),
+			registerSignalHandlers: vi.fn(),
+			renderWidgets: vi.fn(),
+			renderRecap: vi.fn(),
+			getPromptContextContainers: () => [],
+			getPromptDockComponents: () => [],
+			setupKeyHandlers: vi.fn(),
+			setupEditorSubmitHandler: vi.fn(),
+			applyFullscreen,
+			rebindCurrentSession: vi.fn(async () => {
+				throw new Error("display mode is set");
+			}),
+		}) as InteractiveMode;
+		const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+		try {
+			await expect(context.init()).rejects.toThrow("display mode is set");
+		} finally {
+			if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
+			else Reflect.deleteProperty(process.stdout, "isTTY");
+		}
+		expect(applyFullscreen.mock.calls).toEqual(expected ? [[true]] : []);
 	});
 });

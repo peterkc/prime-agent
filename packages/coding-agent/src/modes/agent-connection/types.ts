@@ -358,6 +358,8 @@ export interface AgentConnectionState {
 	sessionActions: SessionActionSnapshot;
 	compactionCount: number;
 	goal: GoalState;
+	/** Absent from a session process that started before this field existed. */
+	autonomousEnabled?: boolean;
 	heartbeat?: AgentCronJob | null;
 	scopedModels: AgentConnectionScopedModel[];
 	activeToolNames: string[];

@@ -9576,6 +9576,15 @@ export class AgentSession {
 		return this._userStopLiftedAt;
 	}
 
+	/** A refinement review or plan runs. It does not count as session activity, because turns can go on meanwhile. */
+	get hasBackgroundRefinement(): boolean {
+		return (
+			this._autoRefineOperations.size > 0 ||
+			this._refinePlanInFlight !== undefined ||
+			this._serializedPlanInFlight !== undefined
+		);
+	}
+
 	get isSessionActive(): boolean {
 		return this._hasLiveBackgroundBashHandles() || this._hasActivityBesidesBackgroundBash();
 	}

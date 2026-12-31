@@ -943,6 +943,7 @@ function createFakeConnectionSession(commandName: string): AgentSessionRuntime["
 		autoCompactionEnabled: true,
 		sessionActions: { queuedCount: 0, steering: [], followUps: [] },
 		getSessionActionSnapshot: () => ({ queuedCount: 0, steering: [], followUps: [] }),
+		getAutonomousStatus: () => ({ enabled: false }),
 		getDeferredQuestionnaires: () => ({ forms: [] }),
 		goalState: emptyGoalState(),
 		scopedModels: [],

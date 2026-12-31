@@ -63,6 +63,8 @@ export interface SessionSummary {
 	attachedClients: number;
 	/** Clients attached over the direct worker transport; the supervisor adds these to its own count. */
 	directAttachedClients?: number;
+	/** A refinement runs in the background or a window is still loading. Only a requested unload asks. */
+	hasUnloadBlocker?: boolean;
 	messageCount: number;
 	unfinishedActionCount?: number;
 	sessionActions: SessionActionSnapshot;
@@ -257,6 +259,7 @@ interface SummaryComposeFingerprint {
 	unfinishedActionCount: number;
 	attachedClients: number;
 	directAttachedClients: number;
+	hasUnloadBlocker: boolean;
 	messageCount: number;
 	// References: memoized upstream (usage), replaced on change (model,
 	// summaryState, streamingMessage), or structural (sessionActions,
@@ -345,6 +348,7 @@ export function summaryForActiveSession(
 		unfinishedActionCount: session.unfinishedActionCount,
 		attachedClients: activeSession.clients.size,
 		directAttachedClients,
+		hasUnloadBlocker: session.hasBackgroundRefinement === true || activeSession.pendingAttaches > 0,
 		messageCount: session.messages.length,
 		usage: session.getOwnUsageSummary?.(),
 		model: session.model as Model<Api> | undefined,
@@ -405,6 +409,7 @@ export function summaryForActiveSession(
 		isRunningTools: session.isStreaming && session.state.pendingToolCalls.size > 0,
 		attachedClients: activeSession.clients.size,
 		...(directAttachedClients > 0 ? { directAttachedClients } : {}),
+		...(fingerprint.hasUnloadBlocker ? { hasUnloadBlocker: true } : {}),
 		messageCount: session.messages.length,
 		unfinishedActionCount: session.unfinishedActionCount,
 		sessionActions: session.getSessionActionSnapshot(),

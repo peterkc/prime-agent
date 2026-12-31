@@ -537,7 +537,7 @@ async function restartAgentsViewSession(
 		};
 	} catch (error) {
 		logClientError("Failed to restart session", error);
-		return { type: "open", summary, hasChildren, statusMessage: formatError("Session was not restarted", error) };
+		return { type: "open", summary, hasChildren, statusMessage: formatError("/restart", error) };
 	} finally {
 		client?.close();
 	}

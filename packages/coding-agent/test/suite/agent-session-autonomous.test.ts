@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import * as autonomous from "../../src/core/autonomous.js";
 import {
 	addAutonomousUsage,
@@ -18,6 +19,7 @@ import {
 } from "../../src/core/autonomous.js";
 import { BASH_ACTIVITY_DISPLAY_MIME, ReplKernelManager } from "../../src/core/kernel/index.js";
 import type { IpythonKernelProvisioner } from "../../src/core/tools/ipython.js";
+import { createAgentConnectionState } from "../../src/modes/agent-connection/snapshot.js";
 import { waitForHeadlessCompletion } from "../../src/modes/headless-completion.js";
 import {
 	createHarness,
@@ -189,10 +191,13 @@ describe("AgentSession autonomous mode", () => {
 	it("toggles autonomous mode without calling the model", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
+		const state = () => createAgentConnectionState({ session: harness.session } as unknown as AgentSessionRuntime);
 
 		await harness.session.prompt("/autonomous on");
 		expect(harness.session.getAutonomousStatus().enabled).toBe(true);
+		expect(state().autonomousEnabled).toBe(true);
 		await harness.session.prompt("/autonomous off");
+		expect(state().autonomousEnabled).toBe(false);
 
 		expect(harness.getPendingResponseCount()).toBe(0);
 		expect(harness.session.getAutonomousStatus().enabled).toBe(false);

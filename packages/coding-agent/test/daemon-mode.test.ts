@@ -88,6 +88,7 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 import { parseCommittedQuestionnaire } from "../src/core/tools/questionnaire-open-state.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
+import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { resolveDirectoryAddress } from "../src/modes/daemon/cotal/address.js";
 import { MeshEndpoints } from "../src/modes/daemon/cotal/mesh-endpoints.js";
 import { DaemonCapabilityUnavailableError } from "../src/modes/daemon/daemon-client.js";
@@ -3146,6 +3147,7 @@ describe("daemon mode helpers", () => {
 				activeSessionId: childState.activeSessionId,
 			});
 			await vi.waitFor(() => expect(childState.pendingAttaches).toBe(1));
+			expect(summaryForActiveSession(childState)).toMatchObject({ hasUnloadBlocker: true, attachedClients: 0 });
 			await expect(internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).resolves.toBe(0);
 			expect(internals.sessions.get(childState.activeSessionId)).toBe(childState);
 			expect(parentState.runtime.session.releaseRlmChildSession).not.toHaveBeenCalled();
@@ -3153,6 +3155,7 @@ describe("daemon mode helpers", () => {
 			releaseSnapshot();
 			await attach;
 			expect(childState.pendingAttaches).toBe(0);
+			expect(summaryForActiveSession(childState).hasUnloadBlocker).toBeUndefined();
 			expect(childState.clients).toContain(client);
 			expect(client.attachedActiveSessionIds).toContain(childState.activeSessionId);
 		} finally {
@@ -4043,6 +4046,7 @@ function makeRuntimeSession(
 		getActiveToolNames: vi.fn(() => []),
 		getContextUsage: vi.fn(() => undefined),
 		setCurrentRecap: vi.fn(),
+		getAutonomousStatus: () => ({ enabled: false }),
 		getDeferredQuestionnaires: () => ({
 			sessionId: sessionManager.getSessionId(),
 			leafId: sessionManager.getLeafId(),
@@ -6393,6 +6397,32 @@ describe("mesh worker persistence", () => {
 			await live.cleanup();
 		}
 	});
+
+	it.each(["_autoRefineOperations", "_refinePlanInFlight", "_serializedPlanInFlight"] as const)(
+		"#887 the session summary shows a background refinement (%s)",
+		async (field) => {
+			const { live, state } = await liveFixture();
+			try {
+				Object.assign(state.runtime, { diagnostics: [] });
+				const session = live.session as unknown as Record<string, unknown>;
+				const before = summaryForActiveSession(state);
+				expect(before.hasUnloadBlocker).toBeUndefined();
+				const running = Promise.resolve();
+				const operations = session._autoRefineOperations as Set<Promise<void>>;
+				if (field === "_autoRefineOperations") operations.add(running);
+				else session[field] = running;
+				const during = summaryForActiveSession(state);
+				expect(during).toMatchObject({ hasUnloadBlocker: true, isSessionActive: false });
+				// The roster gets no update when it ends, so it never carries this.
+				expect(workerRosterEntryFromSummary(during).summary).not.toHaveProperty("hasUnloadBlocker");
+				operations.clear();
+				session[field] = field === "_autoRefineOperations" ? operations : undefined;
+				expect(summaryForActiveSession(state).hasUnloadBlocker).toBeUndefined();
+			} finally {
+				await live.cleanup();
+			}
+		},
+	);
 
 	it("#178 carries ordinary notices through two updates without pinning them", async () => {
 		const first = await liveFixture();
