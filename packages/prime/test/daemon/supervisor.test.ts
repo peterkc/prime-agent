@@ -3248,6 +3248,45 @@ function writeRoster(ids: string[]) {
 		),
 	);
 }
+it.each(["release", "SIGTERM"] as const)(
+	"#893 holds ready until every root has reopened, unless a stop came first (%s)",
+	async (end) => {
+		const kill = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("unexpected kill");
+		});
+		onTestFinished(() => kill.mockRestore());
+		writeRoster(["a", "b"]);
+		const held = [heldOpenChild(), heldOpenChild()];
+		let launched = 0;
+		const ready = Promise.withResolvers<void>();
+		const announce = vi.fn(() => ready.resolve());
+		running = supervise(() => held[launched++]!.child, announce, undefined, true);
+		const [first, second] = await Promise.all(held.map((root) => root.opening));
+		const client = await wire(socketPath());
+		try {
+			first!.succeed();
+			client.send("first", { type: "list" });
+			expect(await client.read()).toMatchObject({
+				data: { sessions: [{ state: "running" }, { state: "starting" }] },
+			});
+			expect(announce).not.toHaveBeenCalled();
+			if (end === "release") {
+				second!.succeed();
+				await ready.promise;
+				expect(announce).toHaveBeenCalledOnce();
+				return;
+			}
+			process.emit("SIGTERM");
+			second!.succeed();
+			await running;
+			expect(announce).not.toHaveBeenCalled();
+			expect(kill).not.toHaveBeenCalled();
+		} finally {
+			second!.succeed();
+			client.close();
+		}
+	},
+);
 it.each(["kill", "shutdown"] as const)("finishes %s during a failed roster reopen", async (verb) => {
 	writeRoster(["deleted"]);
 	const held = Promise.withResolvers<() => void>();

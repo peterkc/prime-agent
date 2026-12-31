@@ -56,6 +56,7 @@ import {
 	greeting,
 	type LaunchCommand,
 	type OpenMode,
+	READY_AFTER_RECOVERY,
 	type Reply,
 	readSocketLines,
 	requiresMatchingLocations,
@@ -327,8 +328,11 @@ interface Root {
 }
 export async function supervise(
 	launch = launchWorker,
-	ready: (pid: number, notice?: string) => void = (pid, notice) => process.send?.({ ready: true, pid, notice }),
+	// The command that started this daemon may be gone by now; without a callback that send would end the daemon.
+	ready: (pid: number, notice?: string) => void = (pid, notice) =>
+		process.send?.({ ready: true, pid, notice }, undefined, undefined, () => {}),
 	agentDirFlag?: string,
+	readyAfterRecovery = false,
 ) {
 	const locations = resolveLocations({ agentDir: agentDirFlag, agentSource: "flag" });
 	const { project: projectSelector, sessionSetting, ...selection } = workerLocationFrame(locations);
@@ -1921,7 +1925,8 @@ export async function supervise(
 		lease.assertHeld();
 		renameSync(bound, path);
 		published = true;
-		ready(process.pid, transport.kind === "native" ? transport.notice : undefined);
+		const announce = () => ready(process.pid, transport.kind === "native" ? transport.notice : undefined);
+		if (!readyAfterRecovery) announce();
 		const pending = Array.from(roots.values()).values();
 		async function recover() {
 			for (const root of pending) {
@@ -1937,7 +1942,12 @@ export async function supervise(
 				}
 			}
 		}
-		for (let i = 0; i < ROSTER_OPEN_CONCURRENCY; i++) void recover();
+		const recoveries = Array.from({ length: ROSTER_OPEN_CONCURRENCY }, () => recover());
+		// `pi-agent restart` lists the roots next, so it waits until each one has its outcome.
+		if (readyAfterRecovery)
+			void Promise.all(recoveries).then(() => {
+				if (!stopping) announce();
+			});
 		process.once("SIGTERM", stop);
 		await stopped;
 	} finally {
@@ -1990,7 +2000,8 @@ export async function supervise(
 /** Run the supervisor process started by the CLI. */
 export async function runSupervisor(): Promise<void> {
 	try {
-		await supervise(undefined, undefined, process.argv[2]);
+		const readyAfterRecovery = process.argv[2] === READY_AFTER_RECOVERY;
+		await supervise(undefined, undefined, process.argv[readyAfterRecovery ? 3 : 2], readyAfterRecovery);
 	} catch (error) {
 		process.send?.({ error: String(error), code: (error as NodeJS.ErrnoException)?.code });
 		console.error(error);

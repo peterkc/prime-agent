@@ -120,6 +120,10 @@ export class DaemonError extends Error {
 		this.code = code;
 	}
 }
+/** The daemon's own answer. A connection lost after the command was sent is a plain `DaemonError`. */
+export class DaemonReplyError extends DaemonError {}
+/** Supervisor argument: report ready only once startup recovery has ended. */
+export const READY_AFTER_RECOVERY = "--ready-after-recovery";
 export function decodeCommand(frame: unknown): { id: string; command: Command; locations?: Record<string, string> } {
 	if (!Check(envelope, frame)) throw new DaemonError("invalid_envelope", "Expected a prime.sdk.daemon v2 command");
 	if (!capabilities.some((c) => c === frame.command.type))
@@ -570,7 +574,7 @@ export async function request(command: Command, agentDirFlag?: string, socketFla
 				socket.write(`${JSON.stringify({ type: "command", id, protocol, command, requires, locations })}\n`);
 			} else {
 				if (!Check(reply, frame) || frame.id !== id) break;
-				if (!frame.success) throw new DaemonError(frame.code, frame.error);
+				if (!frame.success) throw new DaemonReplyError(frame.code, frame.error);
 				return frame.data;
 			}
 		}
