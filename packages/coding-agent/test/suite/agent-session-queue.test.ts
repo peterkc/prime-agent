@@ -2307,7 +2307,7 @@ type KernelHostSession = {
 };
 
 type StateRestoreHost = {
-	_onIpythonStateRestored(result: { restored: string[]; failed: string[]; path: string }): void;
+	_onIpythonStateRestored(result: { restored: string[]; failed: string[]; path: string } | undefined): void;
 };
 
 const HEARTBEAT_MARKED_PROMPT = "[heartbeat: every 5m run#0]\n\ncheck progress";
@@ -3152,6 +3152,44 @@ describe("AgentSession queue regressions", () => {
 				content: expect.stringContaining("1 names were restored."),
 				details: { restored: true, lostNames: ["stillLost"] },
 			}),
+		);
+	});
+
+	it.each([
+		{
+			name: "replaces it and the new one",
+			result: { restored: ["revived"], failed: [], path: "/tmp/kernel-state.dill" },
+			contents: ["1 names were restored.", "other staged context"],
+		},
+		{ name: "drops it when the kernel reported nothing", result: undefined, contents: ["other staged context"] },
+	])("#940: a restore notice staged after the new kernel's report: $name", async ({ result, contents }) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const oldNotice = {
+			role: "custom" as const,
+			customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+			content: "old restore notice",
+			display: true,
+			details: { restored: true, lostNames: ["stillLost", "revived"] },
+			timestamp: 1,
+		};
+		(session as unknown as StateRestoreHost)._onIpythonStateRestored(result);
+		session.stagePendingNextTurnMessages(
+			[],
+			[oldNotice, { ...oldNotice, customType: "python_skills_unavailable", content: "other staged context" }],
+		);
+		session.releaseStagedNextTurnMessages();
+
+		harness.setResponses([fauxAssistantMessage("done")]);
+		await session.prompt("next prompt");
+
+		const delivered = conversationMessages(session).filter((message) => message.role === "custom");
+		expect(delivered.map((message) => getMessageText(message)).sort()).toEqual(
+			contents.map((content) => expect.stringContaining(content)),
+		);
+		expect(delivered.filter((message) => message.customType === IPYTHON_STATE_RESTORED_CUSTOM_TYPE)).toEqual(
+			result ? [expect.objectContaining({ details: { restored: true, lostNames: ["stillLost"] } })] : [],
 		);
 	});
 
