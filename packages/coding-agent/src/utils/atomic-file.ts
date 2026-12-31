@@ -78,8 +78,10 @@ export function writeFileAtomicSync(
 		}
 		options.beforeRename?.(tempPath);
 		renameOntoSync(tempPath, path);
-	} finally {
+	} catch (error) {
+		// Only after a failure: once the rename succeeded, a cleanup error must not report a refused write.
 		rmSync(tempPath, { force: true });
+		throw error;
 	}
 	if (options.fsyncDir) {
 		try {

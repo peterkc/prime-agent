@@ -11710,8 +11710,11 @@ describe("mesh worker persistence", () => {
 		).toBe(false);
 		h.written.splice(1);
 		manager.appendCustomEntry("unrelated");
-		expect(h.frames()).toHaveLength(1);
-		(manager as unknown as { _rewriteFile(): void })._rewriteFile();
+		if (mode === "flushed") expect(readFileSync(manager.getSessionFile()!, "utf8")).toContain("agentmsg_stable");
+		else {
+			expect(h.frames()).toHaveLength(1);
+			(manager as unknown as { _rewriteFile(): void })._rewriteFile();
+		}
 		expect(h.frames()[1]).toEqual({ type: "agent_message_persisted", cotalId: "stable", attemptToken: "attempt" });
 		manager.appendCustomEntry("later");
 		expect(h.frames()).toHaveLength(2);

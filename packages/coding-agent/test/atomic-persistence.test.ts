@@ -56,7 +56,7 @@ vi.mock("node:fs", async (importOriginal) => {
 			return actual.linkSync(existing, created);
 		}) as typeof actual.linkSync,
 		rmSync: ((path: Parameters<typeof actual.rmSync>[0], options?: Parameters<typeof actual.rmSync>[1]) => {
-			if (rmFault.error && String(path).includes(".candidate-")) throw rmFault.error;
+			if (rmFault.error && /\.candidate-|\.tmp$/.test(String(path))) throw rmFault.error;
 			return actual.rmSync(path, options);
 		}) as typeof actual.rmSync,
 		writeSync: ((fd: number, data: NodeJS.ArrayBufferView | string, offset?: number, length?: number) => {
@@ -123,6 +123,18 @@ describe("writeFileAtomicSync", () => {
 			renameFault.code = "";
 			vi.restoreAllMocks();
 		}
+	});
+
+	it("reports a published write as done when removing the temp file would fail (peterkc/prime-agent#951)", () => {
+		const path = join(createTempDir(), "state.json");
+		writeFileSync(path, "old");
+		rmFault.error = new Error("cleanup blocked");
+		try {
+			writeFileAtomicSync(path, "new");
+		} finally {
+			rmFault.error = undefined;
+		}
+		expect(readFileSync(path, "utf8")).toBe("new");
 	});
 
 	it("completes short kernel writes and preserves the destination when a write fails", () => {

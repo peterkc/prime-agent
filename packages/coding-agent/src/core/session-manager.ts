@@ -4,7 +4,6 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, ServiceTier, TextContent, Usage } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "crypto";
 import {
-	appendFileSync,
 	chownSync,
 	closeSync,
 	existsSync,
@@ -17,6 +16,7 @@ import {
 	readSync,
 	rmSync,
 	statSync,
+	truncateSync,
 	writeSync,
 } from "fs";
 import { readdir, readFile, stat } from "fs/promises";
@@ -400,6 +400,63 @@ function writeAllSync(descriptor: number, data: string, path: string): void {
 		const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
 		if (written <= 0) throw new Error(`Short write persisting ${path}`);
 		offset += written;
+	}
+}
+
+/** A failed save left bytes of its row in the file. A caller that needs to know what is on disk must stop. */
+export class LeftoverRowError extends Error {
+	constructor(
+		cause: unknown,
+		/** The whole row is there. Saving it again would write its ID twice. */
+		readonly complete: boolean,
+	) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+	}
+}
+
+/**
+ * Appends one row. If the file ends in a broken row, the new one starts on its own line, so that both writers of one
+ * file can read it. After a failure it cuts off what it wrote.
+ */
+function appendRowSync(path: string, entry: SessionEntry): void {
+	const bytes = Buffer.from(`\n${JSON.stringify(entry)}\n`, "utf8");
+	const descriptor = openSync(path, "a+");
+	let start = 1;
+	let end = start;
+	try {
+		try {
+			if (!endsWithNewline(descriptor)) start = end = 0;
+			while (end < bytes.length) {
+				const count = writeSync(descriptor, bytes, end, bytes.length - end);
+				if (count <= 0) throw new Error(`Short write persisting ${path}`);
+				end += count;
+			}
+		} finally {
+			closeSync(descriptor);
+		}
+	} catch (error) {
+		if (end > start && !removeTail(path, bytes.subarray(start, end)))
+			// Without its newline the row is complete too: the next row starts with one.
+			throw new LeftoverRowError(error, end >= bytes.length - 1);
+		throw error;
+	}
+}
+
+function endsWithNewline(descriptor: number): boolean {
+	const { size } = fstatSync(descriptor);
+	const last = Buffer.alloc(1);
+	return size === 0 || (readSync(descriptor, last, 0, 1, size - 1) === 1 && last[0] === 0x0a);
+}
+
+/** Cuts these bytes off if the file still ends with them. Bytes of another writer behind them stay. */
+function removeTail(path: string, tail: Buffer): boolean {
+	try {
+		const start = statSync(path).size - tail.length;
+		if (!readBytesSync(path, start, start + tail.length).equals(tail)) return false;
+		truncateSync(path, start);
+		return true;
+	} catch {
+		return false;
 	}
 }
 
@@ -1278,7 +1335,7 @@ function appendEntryWithoutLease(
 		timestamp: new Date().toISOString(),
 	});
 	mkdirSync(dirname(targetPath), { recursive: true });
-	appendFileSync(targetPath, `${JSON.stringify(entry)}\n`);
+	appendRowSync(targetPath, entry);
 	return entry.id;
 }
 
@@ -2322,8 +2379,13 @@ export class SessionManager {
 		this._notifyPersistListeners();
 	}
 
+	/** Runs after the rows are in the file, so a failure here must not look like a refused save. */
 	private _notifyPersistListeners(): void {
-		this.storageGeneration = this._generation();
+		try {
+			this.storageGeneration = this._generation();
+		} catch (error) {
+			throw new LeftoverRowError(error, true);
+		}
 		if (!this.sessionFile) {
 			return;
 		}
@@ -2437,7 +2499,7 @@ export class SessionManager {
 		}
 
 		// The existsSync check is what lets the next append recover from the session
-		// file being deleted underneath a live session: without it appendFileSync
+		// file being deleted underneath a live session: without it an append
 		// would recreate a headerless stub (pinned by session-state.test.ts's
 		// "rewrites the full session if the session file disappears after flushing").
 		if (!this.flushed || !existsSync(this.sessionFile)) {
@@ -2445,8 +2507,22 @@ export class SessionManager {
 			this.flushed = true;
 		} else {
 			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
-			this.persistedEntryIds.add(entry.id);
+			// After a failed save the parent can be in memory only. Save it first, or a reopen loses the branch before it.
+			const rows = [entry];
+			while (rows[0].parentId !== null && !this.persistedEntryIds.has(rows[0].parentId)) {
+				const parent = this.byId.get(rows[0].parentId);
+				if (!parent) break;
+				rows.unshift(parent);
+			}
+			for (const row of rows) {
+				try {
+					appendRowSync(this.sessionFile, row);
+				} catch (error) {
+					if (error instanceof LeftoverRowError && error.complete) this.persistedEntryIds.add(row.id);
+					throw error;
+				}
+				this.persistedEntryIds.add(row.id);
+			}
 			this._notifyPersistListeners();
 		}
 	}
@@ -2805,9 +2881,9 @@ export class SessionManager {
 		return this._appendEntryWithRollback(() => this.appendCustomMessageEntry(customType, content, display, details));
 	}
 
-	/** The append indexes the entry before persisting it; undo exactly that. False when there is nothing to undo. */
-	private _undoAppendInMemory(previousLeafId: string | null): boolean {
-		if (this.leafId === null || this.leafId === previousLeafId) return false;
+	/** The append indexes the entry before persisting it; undo exactly that. */
+	private _undoAppendInMemory(previousLeafId: string | null): void {
+		if (this.leafId === null || this.leafId === previousLeafId) return;
 		const rolledBackId = this.leafId;
 		this.byId.delete(rolledBackId);
 		this.fileEntries.pop();
@@ -2820,7 +2896,6 @@ export class SessionManager {
 		}
 		this.leafId = previousLeafId;
 		this.leafBranchCache = null;
-		return true;
 	}
 
 	private _appendEntryWithRollback(append: () => string): string {
@@ -2830,17 +2905,8 @@ export class SessionManager {
 			this.flushNow();
 			return entryId;
 		} catch (error) {
-			if (this._undoAppendInMemory(previousLeafId)) {
-				// The failed append may have left a torn line on disk. Restore the file
-				// from the rolled-back entries now; if that also fails (e.g. the disk is
-				// still full), fall back to forcing the next persist to rewrite.
-				this.flushed = false;
-				try {
-					this.flushNow();
-				} catch {
-					this.flushed = false;
-				}
-			}
+			// Never rewrite the file here: it can hold newer rows than memory.
+			this._undoAppendInMemory(previousLeafId);
 			throw error;
 		}
 	}

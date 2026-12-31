@@ -399,6 +399,7 @@ import type {
 import {
 	CURRENT_SESSION_VERSION,
 	getLatestCompactionEntry,
+	LeftoverRowError,
 	type SessionHeader,
 	SessionManager,
 } from "./session-manager.js";
@@ -6471,7 +6472,12 @@ export class AgentSession {
 			});
 			if (!this.sessionManager.isEntryPersisted(markerId)) throw new Error("Guarded origin was not persisted");
 		} catch (error) {
-			if (this.sessionManager.rewritesOnNextPersist() || this.sessionManager.getLeafId() !== leaf.id) throw error;
+			if (
+				error instanceof LeftoverRowError ||
+				this.sessionManager.rewritesOnNextPersist() ||
+				this.sessionManager.getLeafId() !== leaf.id
+			)
+				throw error;
 			this._extensionRunner.emitError({ extensionPath: "guarded-turn", event: "turn_start", error: String(error) });
 			return;
 		}

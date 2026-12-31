@@ -1,5 +1,4 @@
 import {
-	appendFileSync,
 	chmodSync,
 	type chownSync,
 	existsSync,
@@ -14,6 +13,7 @@ import {
 	rmSync,
 	statSync,
 	symlinkSync,
+	type truncateSync,
 	type writeFileSync,
 	type writeSync as writeSyncFs,
 } from "node:fs";
@@ -21,10 +21,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-type AppendFileSync = typeof appendFileSync;
 type FchmodSync = typeof fchmodSync;
 type ChownSync = typeof chownSync;
 type RenameSync = typeof renameSync;
+type TruncateSync = typeof truncateSync;
 type WriteFileSync = typeof writeFileSync;
 type WriteSync = typeof writeSyncFs;
 
@@ -32,10 +32,10 @@ const fsMocks = vi.hoisted(() => ({
 	actualWriteFileSync: undefined as WriteFileSync | undefined,
 	actualWriteSync: undefined as WriteSync | undefined,
 	actualFchmodSync: undefined as FchmodSync | undefined,
-	appendFileSync: vi.fn<AppendFileSync>(),
 	fchmodSync: vi.fn<FchmodSync>(),
 	chownSync: vi.fn<ChownSync>(),
 	renameSync: vi.fn<RenameSync>(),
+	truncateSync: vi.fn<TruncateSync>(),
 	writeFileSync: vi.fn<WriteFileSync>(),
 	writeSync: vi.fn<WriteSync>(),
 }));
@@ -44,18 +44,18 @@ vi.mock("node:fs", async (importOriginal) => {
 	fsMocks.actualWriteFileSync = actual.writeFileSync;
 	fsMocks.actualWriteSync = actual.writeSync;
 	fsMocks.actualFchmodSync = actual.fchmodSync;
-	fsMocks.appendFileSync.mockImplementation(actual.appendFileSync);
 	fsMocks.fchmodSync.mockImplementation(actual.fchmodSync);
 	fsMocks.chownSync.mockImplementation(actual.chownSync);
 	fsMocks.renameSync.mockImplementation(actual.renameSync);
+	fsMocks.truncateSync.mockImplementation(actual.truncateSync);
 	fsMocks.writeFileSync.mockImplementation(actual.writeFileSync);
 	fsMocks.writeSync.mockImplementation(actual.writeSync);
 	return {
 		...actual,
-		appendFileSync: fsMocks.appendFileSync,
 		fchmodSync: fsMocks.fchmodSync,
 		chownSync: fsMocks.chownSync,
 		renameSync: fsMocks.renameSync,
+		truncateSync: fsMocks.truncateSync,
 		writeFileSync: fsMocks.writeFileSync,
 		writeSync: fsMocks.writeSync,
 	};
@@ -363,40 +363,41 @@ function createPersistedSessionForRollbackTest(): { mgr: SessionManager; file: s
 	return { mgr, file, before: readFileSync(file) };
 }
 
-function failNextOutcomeAppend(mgr: SessionManager, file: string): void {
-	const internals = mgr as unknown as { _persist(entry: unknown): void };
-	internals._persist = () => {
-		appendFileSync(file, '{"type":"custom_message","truncat');
-		throw new Error("append failed");
-	};
+/** The next append writes part of its row and then fails. */
+function tearNextAppend(): void {
+	fsMocks.writeSync
+		.mockImplementationOnce(((fd: number, data: Buffer, offset: number) =>
+			fsMocks.actualWriteSync!(fd, data, offset, 33)) as never)
+		.mockImplementationOnce(() => {
+			throw new Error("append failed");
+		});
 }
 
-const failAfterPartialTempWrite: WriteSync = (fd: number, data: NodeJS.ArrayBufferView | string) => {
-	const bytes =
-		typeof data === "string" ? Buffer.from(data) : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-	fsMocks.actualWriteSync!(fd, bytes.subarray(0, 12));
-	throw new Error("repair failed");
-};
-
 describe("SessionManager.isEntryPersisted", () => {
-	it("does not vouch for a failed append on another entry's write, but records full rewrites and loads", () => {
+	it("does not vouch for a failed append until a later append saved it too, and records full rewrites and loads", () => {
 		const { mgr, file } = createPersistedSessionForRollbackTest();
 		const notices: boolean[] = [];
 		let failedId: string;
 		const unsubscribe = mgr.onPersist(() => notices.push(mgr.isEntryPersisted(failedId)));
-		fsMocks.appendFileSync.mockImplementationOnce(() => {
-			throw new Error("append failed");
-		});
+		const failOnce = () =>
+			fsMocks.writeSync.mockImplementationOnce(() => {
+				throw new Error("append failed");
+			});
+		failOnce();
 		expect(() => mgr.appendCustomEntry("mesh_failed")).toThrow("append failed");
 		failedId = mgr.getLeafId()!;
+		failOnce();
+		expect(() => mgr.appendCustomEntry("mesh_failed_too")).toThrow("append failed");
 		expect(mgr.isEntryPersisted(failedId)).toBe(false);
+		expect(notices).toEqual([]);
 		const savedId = mgr.appendCustomEntry("mesh_saved");
 		expect(mgr.isEntryPersisted(savedId)).toBe(true);
-		expect(mgr.isEntryPersisted(failedId)).toBe(false);
-		expect(notices).toEqual([false]);
+		expect(mgr.isEntryPersisted(failedId)).toBe(true);
+		expect(readFileSync(file, "utf8")).toContain(failedId);
+		expect(notices).toEqual([true]);
 		(mgr as unknown as { _rewriteFile(): void })._rewriteFile();
 		expect(mgr.getEntries().every((entry) => mgr.isEntryPersisted(entry.id))).toBe(true);
-		expect(notices).toEqual([false, true]);
+		expect(notices).toEqual([true, true]);
 		unsubscribe();
 		const reopened = SessionManager.open(file);
 		expect(reopened.isEntryPersisted(failedId)).toBe(true);
@@ -454,36 +455,23 @@ describe("SessionManager.appendCustomMessageEntryWithRollback", () => {
 		const file = mgr.getSessionFile()!;
 		const before = readFileSync(file, "utf8");
 
-		const internals = mgr as unknown as { _persist(entry: unknown): void };
-		const originalPersist = internals._persist.bind(mgr);
-		internals._persist = () => {
-			appendFileSync(file, '{"type":"custom_message","truncat');
-			throw new Error("disk full");
-		};
-		expect(() => mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false)).toThrow("disk full");
-		internals._persist = originalPersist;
+		tearNextAppend();
+		expect(() => mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false)).toThrow("append failed");
 
-		// The rollback rewrites the file from the restored in-memory entries, so the
-		// durable session has no torn tail even if the process exits right after.
 		expect(readFileSync(file, "utf8")).toBe(before);
 	});
 
-	it("preserves old history when rollback repair fails", () => {
+	it("preserves old history when the torn row cannot be cut off, and saves the retry", () => {
 		const { mgr, file, before } = createPersistedSessionForRollbackTest();
-		failNextOutcomeAppend(mgr, file);
-		fsMocks.writeSync.mockImplementationOnce(failAfterPartialTempWrite);
+		tearNextAppend();
+		fsMocks.truncateSync.mockImplementationOnce(() => {
+			throw new Error("repair failed");
+		});
 
 		expect(() => mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false)).toThrow("append failed");
 		expect(readFileSync(file).subarray(0, before.length)).toEqual(before);
-	});
-
-	it("repairs a torn tail on the next successful retry", () => {
-		const { mgr, file, before } = createPersistedSessionForRollbackTest();
-		failNextOutcomeAppend(mgr, file);
-		fsMocks.writeSync.mockImplementationOnce(failAfterPartialTempWrite);
-		expect(() => mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false)).toThrow();
-
-		mgr.flushNow();
-		expect(readFileSync(file)).toEqual(before);
+		const id = mgr.appendCustomMessageEntryWithRollback("test.outcome", "details", false);
+		expect(SessionManager.open(file).getEntries()).toEqual(mgr.getEntries());
+		expect(mgr.getLeafId()).toBe(id);
 	});
 });

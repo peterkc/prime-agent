@@ -1,4 +1,5 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import type { AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getApiProvider, type Model } from "@earendil-works/pi-ai";
@@ -607,22 +608,42 @@ describe("AgentSession model and extension characterization", () => {
 		},
 	);
 
-	it("pi-se6nm.10 never emits before the marker write succeeds and uses native repair on failure", async () => {
-		const { h, effects } = await guardedHarness();
-		const persist = h.sessionManager._persist.bind(h.sessionManager);
-		let injected = 0;
-		const failure = vi.spyOn(h.sessionManager, "_persist").mockImplementation((entry) => {
-			if (entry.type === "custom" && entry.customType === GUARDED_ORIGIN) {
-				injected++;
-				appendFileSync(h.session.sessionFile!, '{"type":"custom","torn');
+	/** The first marker append writes part of its row and then fails. */
+	function tearMarkerWrite(repairFails: boolean) {
+		const write = fs.writeSync as (...args: unknown[]) => number;
+		let calls = 0;
+		const writes = vi.spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
+			if (calls === 1) {
+				calls++;
 				throw new Error("fixture marker write failed");
 			}
-			persist(entry);
-		});
+			if (calls > 0 || !String(args[1]).includes(`"customType":"${GUARDED_ORIGIN}"`)) return write(...args);
+			calls++;
+			return write(args[0], args[1], args[2], 22);
+		}) as never);
+		const cut = vi.spyOn(fs, "truncateSync");
+		if (repairFails)
+			cut.mockImplementation(() => {
+				throw new Error("fixture repair failed");
+			});
+		syncBuiltinESMExports();
+		return {
+			torn: () => calls === 2,
+			restore: () => {
+				writes.mockRestore();
+				cut.mockRestore();
+				syncBuiltinESMExports();
+			},
+		};
+	}
+
+	it("never emits a guarded call before the marker write succeeds and uses native repair on failure", async () => {
+		const { h, effects } = await guardedHarness();
+		const failure = tearMarkerWrite(false);
 		try {
 			h.setResponses([guardedProbe(), fauxAssistantMessage("ordinary after repair")]);
 			await h.session.prompt("Read the fixture.");
-			expect(injected).toBe(1);
+			expect(failure.torn()).toBe(true);
 			expect(effects).toEqual([]);
 			expect(conversationMessages(h.session).map((message) => message.role)).toEqual([
 				"user",
@@ -633,31 +654,17 @@ describe("AgentSession model and extension characterization", () => {
 			expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toEqual([]);
 			expect(getAssistantTexts(h).at(-1)).toBe("ordinary after repair");
 		} finally {
-			failure.mockRestore();
+			failure.restore();
 		}
 	});
 
 	it("pi-se6nm.10 stops when native repair cannot establish safe history", async () => {
 		const { h, effects } = await guardedHarness();
-		const persist = h.sessionManager._persist.bind(h.sessionManager);
-		const flush = h.sessionManager.flushNow.bind(h.sessionManager);
-		let torn = false;
-		const failure = vi.spyOn(h.sessionManager, "_persist").mockImplementation((entry) => {
-			if (entry.type === "custom" && entry.customType === GUARDED_ORIGIN) {
-				torn = true;
-				appendFileSync(h.session.sessionFile!, '{"type":"custom","torn');
-				throw new Error("fixture marker write failed");
-			}
-			persist(entry);
-		});
-		const repair = vi.spyOn(h.sessionManager, "flushNow").mockImplementation(() => {
-			if (torn) throw new Error("fixture repair failed");
-			flush();
-		});
+		const failure = tearMarkerWrite(true);
 		try {
 			h.setResponses([guardedProbe(), fauxAssistantMessage("unsafe fallback")]);
 			await h.session.prompt("Read the fixture.");
-			expect(torn).toBe(true);
+			expect(failure.torn()).toBe(true);
 			expect(effects).toEqual([]);
 			expect(h.faux.state.callCount).toBe(1);
 			expect(conversationMessages(h.session).at(-1)).toMatchObject({
@@ -666,10 +673,47 @@ describe("AgentSession model and extension characterization", () => {
 				errorMessage: "fixture marker write failed",
 			});
 		} finally {
-			failure.mockRestore();
-			repair.mockRestore();
+			failure.restore();
 		}
 	});
+
+	it.each(["an append", "a rewrite of a deleted file"])(
+		"peterkc/prime-agent#951 stops a guarded turn when %s saved the marker and then failed",
+		async (path) => {
+			const { h, effects } = await guardedHarness();
+			const append = h.sessionManager.appendCustomEntryWithRollback.bind(h.sessionManager);
+			const marker = vi.spyOn(h.sessionManager, "appendCustomEntryWithRollback").mockImplementation((type, data) => {
+				if (type === GUARDED_ORIGIN && path !== "an append") rmSync(h.session.sessionFile!);
+				return append(type, data);
+			});
+			const write = fs.writeSync as (...args: unknown[]) => number;
+			const stat = vi.spyOn(fs, "statSync");
+			const writes = vi.spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
+				if (String(args[1]).includes(`"customType":"${GUARDED_ORIGIN}"`))
+					stat.mockImplementationOnce(() => {
+						throw new Error("fixture stat failed");
+					});
+				return write(...args);
+			}) as never);
+			syncBuiltinESMExports();
+			try {
+				h.setResponses([guardedProbe(), fauxAssistantMessage("unsafe fallback")]);
+				await h.session.prompt("Read the fixture.");
+				expect(savedEntries(h).filter((entry) => entry.customType === GUARDED_ORIGIN)).toHaveLength(1);
+				expect(effects).toEqual([]);
+				expect(h.faux.state.callCount).toBe(1);
+				expect(conversationMessages(h.session).at(-1)).toMatchObject({
+					stopReason: "error",
+					errorMessage: "fixture stat failed",
+				});
+			} finally {
+				marker.mockRestore();
+				writes.mockRestore();
+				stat.mockRestore();
+				syncBuiltinESMExports();
+			}
+		},
+	);
 
 	it.each([undefined, "denied", "failed"] as const)(
 		"pi-se6nm.10 cannot replay a consumed call even when a provider repeats its ID (mode=%s)",
