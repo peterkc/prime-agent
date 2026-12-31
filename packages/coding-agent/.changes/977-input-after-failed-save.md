@@ -1,0 +1,1 @@
+- Fixed a session that stopped responding when a new message arrived after the last event of a turn could not be saved ([#977](https://github.com/peterkc/prime-agent/issues/977)).

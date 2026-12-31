@@ -1201,6 +1201,38 @@ describe("AgentSession retry and event characterization", () => {
 	});
 
 	it.each([
+		{ failing: "only that save", all: false },
+		{ failing: "every later save too", all: true },
+	])("#977 answers the next message after a quota pause could not be saved ($failing)", async ({ all }) => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 60_000 }), true);
+		harness.setResponses([farReset(), fauxAssistantMessage("second answer"), fauxAssistantMessage("resumed")]);
+		const manager = harness.sessionManager as unknown as { _persist: (entry: { type: string }) => void };
+		const persist = manager._persist.bind(manager);
+		let failed = false;
+		vi.spyOn(manager, "_persist").mockImplementation((entry) => {
+			if (failed ? !all : entry.type !== "custom") return persist(entry);
+			failed = true;
+			throw new Error("ENOSPC: no space left");
+		});
+		// The loop used only microtasks, so no timeout could end it. Stop it after some starts.
+		const pump = harness.session as unknown as { _scheduleSessionInputPump(): void };
+		const schedule = pump._scheduleSessionInputPump.bind(pump);
+		const looped = createDeferred<string>();
+		let starts = 0;
+		vi.spyOn(pump, "_scheduleSessionInputPump").mockImplementation(() => {
+			if (++starts > 50) looped.resolve("looped");
+			else schedule();
+		});
+
+		await expect(harness.session.prompt("first")).rejects.toThrow("ENOSPC");
+		await expect((harness.session as unknown as QuotaParkInternals)._agentEventQueue).rejects.toThrow("ENOSPC");
+		const second = harness.session.prompt("second").then(() => "answered");
+		expect(await Promise.race([second, looped.promise])).toBe("answered");
+		expect(getAssistantTexts(harness)).toContain("second answer");
+		await harness.session.abort();
+	});
+
+	it.each([
 		{ kind: "refusal" as const, retries: 3, calls: 2 },
 		{ kind: "auth" as const, retries: 3, calls: 3 },
 		{ kind: "auth" as const, retries: 0, calls: 2 },

@@ -8544,7 +8544,11 @@ export class AgentSession {
 					}
 					return;
 				}
-				if (!this._hasCancelledDispatchCapture()) await this._agentEventQueue;
+				try {
+					if (!this._hasCancelledDispatchCapture()) await this._agentEventQueue;
+				} catch {
+					// The turn that queued the failed event gets its error. Throwing it here restarts this pump forever.
+				}
 				if (!preselected || preselected.payload.kind === "session_command") await this._waitForRefineIdle();
 				const activity = this._runtimeActivity();
 				const canSelectPreselectedTurn =
