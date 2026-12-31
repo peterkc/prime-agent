@@ -1,0 +1,1 @@
+- Fixed replies that stop before their final event being saved as complete on OpenAI Responses, Azure and Codex connections; they now end with an error ([#357](https://github.com/peterkc/prime-agent/issues/357)).

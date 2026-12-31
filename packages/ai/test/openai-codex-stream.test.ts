@@ -1288,66 +1288,141 @@ describe("openai-codex streaming", () => {
 		expect(global.fetch).not.toHaveBeenCalled();
 	});
 
-	describe.each(["codex-sse", "codex-websocket", "openai", "azure"])("%s tool argument completion", (caller) => {
-		it.each([
-			{ label: "keeps deltas with empty completion payloads", done: "", path: "README.md" },
-			{ label: "uses nonblank arguments.done", done: '{"path":"other.md"}', path: "other.md" },
-		])("$label (omp f33fa1e176)", async ({ done, path }) => {
-			const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "read", arguments: "" };
-			const events = [
-				{ type: "response.output_item.added", output_index: 0, item },
-				{ type: "response.function_call_arguments.delta", output_index: 0, delta: '{"path":' },
-				{ type: "response.function_call_arguments.delta", output_index: 0, delta: '"README.md"}' },
-				{ type: "response.function_call_arguments.done", output_index: 0, arguments: done },
-				{ type: "response.output_item.done", output_index: 0, item },
-				{ type: "response.completed", response: { status: "completed" } },
-			];
-			if (caller === "codex-websocket") {
-				installScriptedCodexWebSocket([(socket) => socket.emit(events)]);
-			} else {
-				const sse = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
-				vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
-					return new Response(sse, { headers: { "content-type": "text/event-stream" } });
-				});
-			}
+	type ResponsesCaller = "codex-sse" | "codex-websocket" | "openai" | "azure";
 
-			const context: Context = { messages: [{ role: "user", content: "Read README.md", timestamp: 1 }] };
-			const model = codexTestModel();
-			let stream: AssistantMessageEventStream;
-			if (caller === "openai") {
-				stream = streamOpenAIResponses(
-					{ ...model, provider: "openai", api: "openai-responses", baseUrl: "https://api.openai.com/v1" },
-					context,
-					{ apiKey: "test-key" },
-				);
-			} else if (caller === "azure") {
-				stream = streamAzureOpenAIResponses(
-					{ ...model, provider: "azure-openai-responses", api: "azure-openai-responses" },
-					context,
-					{
-						apiKey: "test-key",
-						azureBaseUrl: "https://test.openai.azure.com/openai/v1",
-						azureDeploymentName: model.id,
-					},
-				);
-			} else {
-				stream = streamOpenAICodexResponses(model, context, {
-					apiKey: mockToken(),
-					transport: caller === "codex-sse" ? "sse" : "websocket",
-				});
-			}
-
-			const endCalls = [];
-			for await (const event of stream) {
-				if (event.type === "toolcall_end") endCalls.push(event.toolCall);
-			}
-			const result = await stream.result();
-			const expected = { type: "toolCall", id: "call_test|fc_test", name: "read", arguments: { path } };
-			expect(result.stopReason, result.errorMessage).toBe("toolUse");
-			expect(endCalls).toEqual([expected]);
-			expect(result.content).toEqual([expected]);
+	function startResponsesCaller(
+		caller: ResponsesCaller,
+		context: Context,
+		signal?: AbortSignal,
+	): AssistantMessageEventStream {
+		const model = codexTestModel();
+		if (caller === "openai") {
+			return streamOpenAIResponses(
+				{ ...model, provider: "openai", api: "openai-responses", baseUrl: "https://api.openai.com/v1" },
+				context,
+				{ apiKey: "test-key", signal },
+			);
+		}
+		if (caller === "azure") {
+			return streamAzureOpenAIResponses(
+				{ ...model, provider: "azure-openai-responses", api: "azure-openai-responses" },
+				context,
+				{
+					apiKey: "test-key",
+					azureBaseUrl: "https://test.openai.azure.com/openai/v1",
+					azureDeploymentName: model.id,
+					signal,
+				},
+			);
+		}
+		return streamOpenAICodexResponses(model, context, {
+			apiKey: mockToken(),
+			transport: caller === "codex-sse" ? "sse" : "websocket",
+			signal,
 		});
-	});
+	}
+
+	describe.each<ResponsesCaller>(["codex-sse", "codex-websocket", "openai", "azure"])(
+		"%s tool argument completion",
+		(caller) => {
+			it.each([
+				{ label: "keeps deltas with empty completion payloads", done: "", path: "README.md" },
+				{ label: "uses nonblank arguments.done", done: '{"path":"other.md"}', path: "other.md" },
+			])("$label (omp f33fa1e176)", async ({ done, path }) => {
+				const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "read", arguments: "" };
+				const events = [
+					{ type: "response.output_item.added", output_index: 0, item },
+					{ type: "response.function_call_arguments.delta", output_index: 0, delta: '{"path":' },
+					{ type: "response.function_call_arguments.delta", output_index: 0, delta: '"README.md"}' },
+					{ type: "response.function_call_arguments.done", output_index: 0, arguments: done },
+					{ type: "response.output_item.done", output_index: 0, item },
+					{ type: "response.completed", response: { status: "completed" } },
+				];
+				if (caller === "codex-websocket") {
+					installScriptedCodexWebSocket([(socket) => socket.emit(events)]);
+				} else {
+					const sse = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+					vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+						return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+					});
+				}
+
+				const context: Context = { messages: [{ role: "user", content: "Read README.md", timestamp: 1 }] };
+				const stream = startResponsesCaller(caller, context);
+
+				const endCalls = [];
+				for await (const event of stream) {
+					if (event.type === "toolcall_end") endCalls.push(event.toolCall);
+				}
+				const result = await stream.result();
+				const expected = { type: "toolCall", id: "call_test|fc_test", name: "read", arguments: { path } };
+				expect(result.stopReason, result.errorMessage).toBe("toolUse");
+				expect(endCalls).toEqual([expected]);
+				expect(result.content).toEqual([expected]);
+			});
+		},
+	);
+
+	describe.each<ResponsesCaller>(["codex-sse", "openai", "azure"])(
+		"%s stream without a final event (#357)",
+		(caller) => {
+			const context: Context = { messages: [{ role: "user", content: "Read README.md", timestamp: 1 }] };
+			const message = { type: "message", id: "msg_test", role: "assistant", content: [] };
+			const call = { type: "function_call", id: "fc_test", call_id: "call_test", name: "read", arguments: "{}" };
+			const textEvents = [
+				{ type: "response.output_item.added", output_index: 0, item: message },
+				{ type: "response.content_part.added", output_index: 0, part: { type: "output_text", text: "" } },
+				{ type: "response.output_text.delta", output_index: 0, delta: "Partial" },
+			];
+			const callEvents = [
+				{ type: "response.output_item.added", output_index: 0, item: call },
+				{ type: "response.output_item.done", output_index: 0, item: call },
+			];
+			const encode = (events: unknown[]) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+
+			it.each([
+				{ label: "partial text", events: textEvents, content: { type: "text", text: "Partial" } },
+				{ label: "a finished tool call", events: callEvents, content: { type: "toolCall", name: "read" } },
+			])("ends with an error after $label", async ({ events, content }) => {
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					async () => new Response(encode(events), { headers: { "content-type": "text/event-stream" } }),
+				);
+
+				const result = await startResponsesCaller(caller, context).result();
+
+				expect(result.stopReason).toBe("error");
+				expect(result.errorMessage).toContain("stream ended before a terminal response event");
+				expect(result.content).toEqual([expect.objectContaining(content)]);
+			});
+
+			it("still reports an abort as an abort", async () => {
+				const abort = new AbortController();
+				vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+					const body = new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode(encode(textEvents)));
+							init?.signal?.addEventListener("abort", () => {
+								// Both endings reach the check quietly: the OpenAI SDK swallows the abort error of a
+								// broken body, and Codex can see a body that closes just as the abort arrives.
+								if (caller === "codex-sse") controller.close();
+								else controller.error(new DOMException("This operation was aborted", "AbortError"));
+							});
+						},
+					});
+					return new Response(body, { headers: { "content-type": "text/event-stream" } });
+				});
+
+				const stream = startResponsesCaller(caller, context, abort.signal);
+				for await (const event of stream) {
+					if (event.type === "text_delta") abort.abort();
+				}
+				const result = await stream.result();
+
+				expect(result.stopReason).toBe("aborted");
+				expect(result.errorMessage).toBe("Request was aborted");
+			});
+		},
+	);
 
 	function codexTestModel(): Model<"openai-codex-responses"> {
 		return {
@@ -1643,6 +1718,7 @@ describe("openai-responses shared conversions", () => {
 					output_index: 0,
 					item: { ...item, arguments: raw },
 				} as ResponseStreamEvent;
+				yield { type: "response.completed", response: { status: "completed" } } as ResponseStreamEvent;
 			}
 			const output: AssistantMessage = {
 				role: "assistant",
@@ -1758,6 +1834,7 @@ describe("openai-responses shared conversions", () => {
 				output_index: 0,
 				item: { ...item, arguments: final },
 			} as ResponseStreamEvent;
+			yield { type: "response.completed", response: { status: "completed" } } as ResponseStreamEvent;
 		}
 
 		const output: AssistantMessage = {
