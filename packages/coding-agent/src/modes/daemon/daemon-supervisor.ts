@@ -1601,6 +1601,8 @@ export class DaemonSupervisor {
 	 * timer at delay 0.
 	 */
 	private onWorkerResidencyGained(worker: ResidentWorker): void {
+		// A stop during recovery clears this timer. Startup sets it once owners can reconnect.
+		if (this.startupComplete) this.scheduleOwnedWorkerCleanup(worker);
 		worker.heartbeatSnapshotStatus = { kind: "invalidated" };
 		if (worker.heartbeatSnapshotRefresh) worker.heartbeatSnapshotRefreshQueued = true;
 		void this.dropPassiveRowsCoveredByWorkers()
@@ -2216,6 +2218,21 @@ export class DaemonSupervisor {
 		worker.descriptor.updatedAt = new Date().toISOString();
 		const persisted = durableDaemonWorkerDescriptor(worker.descriptor);
 		writeFileAtomicSync(worker.descriptorPath, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
+	}
+
+	/** Recovery works from memory and a restart recovers every saved worker, so a failed write must not end it. */
+	private persistRecoveryState(worker: ResidentWorker): void {
+		try {
+			this.persistWorker(worker);
+		} catch (error) {
+			this.log(`Could not save recovery state for worker ${worker.descriptor.workerId}: ${String(error)}`);
+		}
+	}
+
+	private recoverWorkerInBackground(worker: ResidentWorker): void {
+		void this.recoverWorker(worker).catch((error) =>
+			this.log(`Could not recover worker ${worker.descriptor.workerId}: ${String(error)}`),
+		);
 	}
 
 	private deleteWorkerDescriptor(worker: { descriptorPath: string; descriptor: DaemonWorkerDescriptor }): void {
@@ -4968,7 +4985,7 @@ export class DaemonSupervisor {
 					} catch (cleanupError) {
 						this.reportCleanupFailure(`cancelled worker recovery ${workerId}`, cleanupError);
 					}
-					this.deferWorkerRecovery(existing, error instanceof Error ? error : new Error(String(error)));
+					this.deferWorkerRecovery(existing, error instanceof Error ? error : new Error(String(error)), false);
 				}
 				throw error;
 			}
@@ -5001,7 +5018,7 @@ export class DaemonSupervisor {
 							} catch (cleanupError) {
 								this.reportCleanupFailure(`cancelled worker recovery ${workerId}`, cleanupError);
 							}
-							this.deferWorkerRecovery(worker, recoveryError as Error);
+							this.deferWorkerRecovery(worker, recoveryError as Error, false);
 						}
 						throw recoveryError;
 					}
@@ -5306,7 +5323,7 @@ export class DaemonSupervisor {
 			} catch (error) {
 				worker.descriptor.lifecycle = "failed";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
-				this.persistWorker(worker);
+				this.persistRecoveryState(worker);
 				this.log(`Could not complete intentional stop for worker ${worker.descriptor.workerId}: ${String(error)}`);
 			}
 			return;
@@ -5327,7 +5344,7 @@ export class DaemonSupervisor {
 			worker.descriptor.lifecycle = "ready";
 			worker.descriptor.consecutiveFailures = 0;
 			worker.deferredRecoveryRounds = 0;
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			this.onWorkerResidencyGained(worker);
 		} catch (error) {
 			if (isSupervisorRecoveryCancelled(error)) {
@@ -5350,10 +5367,8 @@ export class DaemonSupervisor {
 			if (isDaemonWorkerProbeTimeout(error) && (identityNow === "current" || identityNow === "unknown")) {
 				worker.descriptor.lifecycle = "recovering";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
-				this.persistWorker(worker);
-				void this.recoverWorker(worker).catch((recoveryError) =>
-					this.log(`Could not recover worker ${worker.descriptor.workerId}: ${String(recoveryError)}`),
-				);
+				this.persistRecoveryState(worker);
+				this.recoverWorkerInBackground(worker);
 				return;
 			}
 			await this.recoverWorker(worker);
@@ -5385,7 +5400,7 @@ export class DaemonSupervisor {
 			// marking and orphan reaping must never run against a possibly-active worker.
 			worker.descriptor.lifecycle = "failed";
 			worker.descriptor.lastError = `Pre-roster worker process ${worker.descriptor.pid} is still running and cannot be replaced safely`;
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			this.markWorkerRosterEntries(worker, "failed");
 			this.log(`Kept pre-roster worker ${worker.descriptor.workerId} failed: ${worker.descriptor.lastError}`);
 			return;
@@ -5444,7 +5459,7 @@ export class DaemonSupervisor {
 			await this.assertRecoveryAllowed();
 		} catch (recoveryError) {
 			if (!isSupervisorGenerationStale(recoveryError)) {
-				this.deferWorkerRecovery(worker, error);
+				this.deferWorkerRecovery(worker, error, false);
 			}
 			return;
 		}
@@ -5453,8 +5468,8 @@ export class DaemonSupervisor {
 		}
 		worker.descriptor.lifecycle = "recovering";
 		worker.descriptor.lastError = error.message;
-		this.persistWorker(worker);
-		void this.recoverWorker(worker);
+		this.persistRecoveryState(worker);
+		this.recoverWorkerInBackground(worker);
 	}
 
 	private isWorkerRecoveryEligible(worker: ResidentWorker): boolean {
@@ -5473,6 +5488,8 @@ export class DaemonSupervisor {
 	}
 
 	private async retryWorkerRecovery(worker: ResidentWorker): Promise<void> {
+		const { intentionalStop, deferredRecoveryRounds } = worker;
+		const descriptor = { ...worker.descriptor };
 		worker.intentionalStop = false;
 		worker.descriptor.stopRequestedAt = undefined;
 		worker.descriptor.stopRequestedBySigterm = undefined;
@@ -5480,7 +5497,14 @@ export class DaemonSupervisor {
 		worker.descriptor.lifecycle = "recovering";
 		worker.descriptor.consecutiveFailures = 0;
 		worker.deferredRecoveryRounds = 0;
-		this.persistWorker(worker);
+		try {
+			// Must be saved: a restart would otherwise finish the stop that this retry cancels.
+			this.persistWorker(worker);
+		} catch (error) {
+			Object.assign(worker, { intentionalStop, deferredRecoveryRounds });
+			Object.assign(worker.descriptor, descriptor);
+			throw error;
+		}
 		await this.recoverWorker(worker);
 	}
 
@@ -5494,23 +5518,26 @@ export class DaemonSupervisor {
 		);
 	}
 
-	private deferWorkerRecovery(worker: ResidentWorker, disconnectError: Error): void {
+	private deferWorkerRecovery(worker: ResidentWorker, disconnectError: Error, probed = true): void {
 		if (worker.deferredRecovery) {
 			return;
 		}
 		// A live-but-silent worker must not probe forever: park it failed (user-visible through the
 		// roster's failed status) and keep its process alive. The park is not terminal: retry_worker,
 		// attach, and create all retry recovery while the process identity stays current.
-		worker.deferredRecoveryRounds = (worker.deferredRecoveryRounds ?? 0) + 1;
-		if (worker.deferredRecoveryRounds > MAX_DEFERRED_RECOVERY_ROUNDS) {
-			worker.descriptor.lifecycle = "failed";
-			worker.descriptor.lastError = `Live session worker did not answer recovery probes for ${MAX_DEFERRED_RECOVERY_ROUNDS} rounds: ${disconnectError.message}`;
-			this.persistWorker(worker);
-			this.markWorkerRosterEntries(worker, "failed");
-			this.log(
-				`Worker ${worker.descriptor.workerId} is unresponsive; parked failed after ${MAX_DEFERRED_RECOVERY_ROUNDS} probe rounds`,
-			);
-			return;
+		// Waiting for a shutdown admission is not a probe, so it does not count.
+		if (probed) {
+			worker.deferredRecoveryRounds = (worker.deferredRecoveryRounds ?? 0) + 1;
+			if (worker.deferredRecoveryRounds > MAX_DEFERRED_RECOVERY_ROUNDS) {
+				worker.descriptor.lifecycle = "failed";
+				worker.descriptor.lastError = `Live session worker did not answer recovery probes for ${MAX_DEFERRED_RECOVERY_ROUNDS} rounds: ${disconnectError.message}`;
+				this.persistRecoveryState(worker);
+				this.markWorkerRosterEntries(worker, "failed");
+				this.log(
+					`Worker ${worker.descriptor.workerId} is unresponsive; parked failed after ${MAX_DEFERRED_RECOVERY_ROUNDS} probe rounds`,
+				);
+				return;
+			}
 		}
 		worker.deferredRecovery = this.resumeDeferredWorkerRecovery(worker, disconnectError).finally(() => {
 			worker.deferredRecovery = undefined;
@@ -5542,8 +5569,8 @@ export class DaemonSupervisor {
 			}
 			worker.descriptor.lifecycle = "recovering";
 			worker.descriptor.lastError = disconnectError.message;
-			this.persistWorker(worker);
-			void this.recoverWorker(worker);
+			this.persistRecoveryState(worker);
+			this.recoverWorkerInBackground(worker);
 			return;
 		}
 	}
@@ -5763,7 +5790,7 @@ export class DaemonSupervisor {
 		if (worker.descriptor.ownerClientId && !worker.launchEnv && !isProcessAlive(worker.descriptor.pid)) {
 			worker.descriptor.lifecycle = "failed";
 			worker.descriptor.lastError = "Waiting for the owning client to reconnect";
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			return;
 		}
 		if (worker.recovery) {
@@ -5801,7 +5828,7 @@ export class DaemonSupervisor {
 							worker.descriptor.lifecycle = "ready";
 							worker.descriptor.consecutiveFailures = 0;
 							worker.deferredRecoveryRounds = 0;
-							this.persistWorker(worker);
+							this.persistRecoveryState(worker);
 							this.onWorkerResidencyGained(worker);
 							return;
 						} catch (error) {
@@ -5828,7 +5855,7 @@ export class DaemonSupervisor {
 						await this.recoverUncertainWorkerOperations(worker);
 						worker.descriptor.lifecycle = "failed";
 						worker.descriptor.lastError = "Waiting for a client with fresh runtime context";
-						this.persistWorker(worker);
+						this.persistRecoveryState(worker);
 						this.markWorkerRosterEntries(worker, "failed");
 						return;
 					}
@@ -5852,7 +5879,7 @@ export class DaemonSupervisor {
 					worker.descriptor.consecutiveFailures++;
 					worker.descriptor.lastFailureAt = new Date().toISOString();
 					worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
-					this.persistWorker(worker);
+					this.persistRecoveryState(worker);
 				}
 			}
 			if (keepProbingLiveWorker) {
@@ -5862,7 +5889,7 @@ export class DaemonSupervisor {
 					return;
 				}
 				worker.descriptor.lifecycle = "recovering";
-				this.persistWorker(worker);
+				this.persistRecoveryState(worker);
 				this.deferWorkerRecovery(
 					worker,
 					new Error(worker.descriptor.lastError ?? "Live session worker did not answer recovery probes"),
@@ -5878,7 +5905,7 @@ export class DaemonSupervisor {
 			// its process intact. A verified-identity survivor is reclaimed by the next fresh create;
 			// an unverifiable one waits for exit — killing a pid we cannot verify as ours is worse.
 			worker.descriptor.lifecycle = "failed";
-			this.persistWorker(worker);
+			this.persistRecoveryState(worker);
 			this.markWorkerRosterEntries(worker, "failed");
 			this.log(`Worker ${worker.descriptor.workerId} failed after three recovery attempts`);
 		})().finally(() => {
@@ -8788,11 +8815,12 @@ export class DaemonSupervisor {
 		recoveryCleanup = false,
 		directChild?: { child: ChildProcess; closed: Promise<void> },
 	): Promise<void> {
-		if (worker.ownerCleanupTimer) {
-			clearTimeout(worker.ownerCleanupTimer);
-			worker.ownerCleanupTimer = undefined;
-		}
+		// A rollback keeps the worker and its owner's cleanup timer. If the timer fires, its stop joins this one.
 		if (!recoveryCleanup) {
+			if (worker.ownerCleanupTimer) {
+				clearTimeout(worker.ownerCleanupTimer);
+				worker.ownerCleanupTimer = undefined;
+			}
 			worker.stopRevision++;
 		}
 		// A retry can rescind this stop and relaunch the worker while we await

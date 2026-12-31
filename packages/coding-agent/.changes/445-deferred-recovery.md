@@ -1,0 +1,1 @@
+- Fixed crashed session recovery stopping, or the background service exiting on Node, when saving the recovery state failed; client-owned sessions running on after recovery without their client; and shutdown waits counting as unanswered recovery probes ([#445](https://github.com/peterkc/prime-agent/issues/445)).
