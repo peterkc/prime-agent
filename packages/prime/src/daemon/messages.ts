@@ -265,9 +265,16 @@ export function familyMessageHostHandlers(
 		message: string,
 		scheduling: AgentMessageSchedulingOptions,
 	) => Promise<AgentMessageReceipt>,
+	onParentReply?: () => void,
 ): HostRequestHandlers {
 	const limiter = new AgentSessionMessageRateLimiter();
 	async function send(target: Member | string, message: string, scheduling: AgentMessageSchedulingOptions) {
+		const receipt = await dispatch(target, message, scheduling);
+		// A receipt means native admission or confirmed storage, however the target was addressed.
+		if (receipt.target.sessionId === current().parentSessionId) onParentReply?.();
+		return receipt;
+	}
+	async function dispatch(target: Member | string, message: string, scheduling: AgentMessageSchedulingOptions) {
 		const key = typeof target === "string" ? target.toLowerCase() : target.endpoint.sessionId;
 		const rate = limiter.tryConsume(key);
 		if (!rate.ok) throw new Error(`Agent messaging rate limit exceeded; retry after ${rate.retryAfterMs}ms`);

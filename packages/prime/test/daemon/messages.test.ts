@@ -1122,6 +1122,29 @@ describe("native admission and scheduling", () => {
 		}
 	});
 
+	it.each([
+		["the parent by role", { receiver_role: "parent" }, 1, undefined],
+		["the parent by name", { receiver_name: "boss" }, 1, undefined],
+		["the whole family", { target: "all" }, 1, undefined],
+		["a sibling", { receiver_role: "sibling", receiver_name: "peer" }, 0, undefined],
+		["the parent with a failed send", { receiver_role: "parent" }, 0, "mesh_not_stored"],
+		["the parent with an uncertain send", { receiver_role: "parent" }, 0, "command_result_uncertain"],
+	] as const)("#874 reports a confirmed parent reply for a send to %s", async (_, payload, count, failure) => {
+		const replied = vi.fn();
+		const host = familyMessageHostHandlers(
+			() => ({ ...saved("me"), parentSessionId: "boss-id" }),
+			async () => [wrap(saved("boss", "boss-id"), "parent"), wrap(saved("peer"), "sibling")],
+			async (target) => {
+				if (failure) throw new DaemonError(failure, failure);
+				return { target: { sessionId: target === "boss" ? "boss-id" : target } } as AgentMessageReceipt;
+			},
+			replied,
+		);
+		if (failure) await expect(send(host, payload)).rejects.toThrow(failure);
+		else await send(host, payload);
+		expect(replied).toHaveBeenCalledTimes(count);
+	});
+
 	it("limits a sender-target pair to three admissions per refill interval", async () => {
 		const time = vi.spyOn(Date, "now").mockReturnValue(1000);
 		try {

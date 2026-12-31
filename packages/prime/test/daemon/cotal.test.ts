@@ -56,6 +56,7 @@ import { acquireSessionLease } from "../../src/daemon/lease.ts";
 import {
 	AGENT_MESSAGE_CUSTOM_TYPE,
 	type AgentMessageDelivery,
+	type AgentMessageReceipt,
 	deliverCotalMessage,
 	familyMessageHostHandlers,
 } from "../../src/daemon/messages.ts";
@@ -164,6 +165,20 @@ function session(id: string, name = id, parent?: string): MeshSession {
 	);
 	return { path, endpoint: { sessionId: id, sessionName: name, runtimeKind: parent ? "subagent" : "top-level" } };
 }
+
+const storedReceipt = (
+	from: AgentMessageReceipt["from"],
+	target: AgentMessageReceipt["target"],
+	message: string,
+): AgentMessageReceipt => ({
+	id: "agentmsg_receipt",
+	source: AGENT_MESSAGE_CUSTOM_TYPE,
+	from,
+	target,
+	message,
+	deliveryStatus: "stored",
+	deliveryMode: "steer",
+});
 
 const receiveNothing = () => {
 	throw new Error("Unexpected mesh delivery");
@@ -4358,8 +4373,10 @@ await agent_message.send("must not arrive", receiver_role="child", receiver_name
 
 it("preserves exact-case native selection of siblings", async () => {
 	const me = { kind: "local" as const, cwd: root, endpoint: session("source").endpoint };
-	const lower = vi.fn();
-	const upper = vi.fn();
+	const lowerTarget = session("lower", "worker").endpoint;
+	const upperTarget = session("upper", "Worker").endpoint;
+	const lower = vi.fn(async (sent: AgentMessageDelivery) => storedReceipt(me.endpoint, lowerTarget, sent.message));
+	const upper = vi.fn(async (sent: AgentMessageDelivery) => storedReceipt(me.endpoint, upperTarget, sent.message));
 	const handlers = familyMessageHostHandlers(
 		() => me,
 		async () => [
@@ -4368,7 +4385,7 @@ it("preserves exact-case native selection of siblings", async () => {
 				relationship: "sibling",
 				active: true,
 				cwd: root,
-				endpoint: session("lower", "worker").endpoint,
+				endpoint: lowerTarget,
 				send: lower,
 			},
 			{
@@ -4376,7 +4393,7 @@ it("preserves exact-case native selection of siblings", async () => {
 				relationship: "sibling",
 				active: true,
 				cwd: root,
-				endpoint: session("upper", "Worker").endpoint,
+				endpoint: upperTarget,
 				send: upper,
 			},
 		],
@@ -4495,7 +4512,9 @@ it("waits for a local child to finish opening before sending through Cotal", asy
 	cleanups.push(() => runtime.close("restart"));
 	const opening = Promise.withResolvers<typeof runtime>();
 	const waiting = Promise.withResolvers<void>();
-	const send = vi.fn();
+	const send = vi.fn(async (_target: string, message: string) =>
+		storedReceipt(parent.endpoint, runtime.current().endpoint, message),
+	);
 	const handlers = familyMessageHostHandlers(
 		() => parent,
 		async () => [

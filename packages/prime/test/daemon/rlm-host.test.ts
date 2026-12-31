@@ -9,7 +9,9 @@ import fs, {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -404,6 +406,535 @@ print('RESULT=' + pack(asdict(initial)))`,
 		} finally {
 			released.resolve();
 		}
+	});
+
+	const reportToParent = `r = await agent_message.send("report", receiver_role="parent")\nprint("RESULT=" + pack(r["deliveryStatus"]))`;
+	function replyingChild(last = fauxAssistantMessage("child answer")) {
+		let turn = 0;
+		return async (context: TranscriptContext) => {
+			if (!isChildTurn(context)) return fauxAssistantMessage("parent ack");
+			return turn++ ? last : toolCell(py(reportToParent));
+		};
+	}
+	const settleAndList = `
+${startChild}
+done = (await rlm.collect(a, timeout_ms=2147483647))[0]
+print('RESULT=' + pack([done.status, done.replied_since_task, [w.replied_since_task for w in await rlm.list_subagents()]]))`;
+	const reports = (session: AgentSession) =>
+		session.messages.filter((m) => m.role === "custom" && m.customType === "agent_message");
+
+	it.each([
+		["done", fauxAssistantMessage("child answer"), []],
+		[
+			"error",
+			fauxAssistantMessage([], { stopReason: "error", errorMessage: "child failed" }),
+			[expect.objectContaining({ customType: "rlm_child_failure" })],
+		],
+	] as const)("#874 marks a child that replied to its parent and ended as %s", async (status, last, notices) => {
+		const f = await host();
+		const respond = replyingChild(last);
+		expect(payload(await f.cell(settleAndList, respond, respond, respond, respond))).toEqual([status, true, [true]]);
+		expect(reports(f.session)).toHaveLength(1);
+		expect(f.session.messages.filter((m) => m.role === "custom" && m.customType.startsWith("rlm_child"))).toEqual(
+			notices,
+		);
+	});
+
+	it("#874 keeps a confirmed reply and reports the failure when its mark cannot be saved", async () => {
+		const f = await host();
+		const write = childStorage.writeChildLedger;
+		vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			if (records.some((record) => "replied" in record)) throw new Error("disk full");
+			write(lease, records);
+		});
+		const logged = vi.spyOn(console, "error");
+		const respond = replyingChild();
+		expect(payload(await f.cell(settleAndList, respond, respond, respond, respond))).toEqual([
+			"done",
+			false,
+			[false],
+		]);
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		expect(diskResult(childSessionPath(f.descriptor.sessionPath, child.id))).toBe("queued");
+		expect(logged).toHaveBeenCalledWith(expect.stringContaining("reply mark was not saved: disk full"));
+		expect(reports(f.session)).toHaveLength(1);
+		expect(terminalNotices(f.session)).toEqual([expect.stringContaining("[child-exited: no-reply child:worker-a]")]);
+	});
+
+	it("#874 keeps the reply mark when the parent reopens before the child settles", async () => {
+		const f = await host({ allowCloseFailure: true });
+		const write = childStorage.writeChildLedger;
+		const lost = Promise.withResolvers<void>();
+		const crash = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			if (records.some((record) => record.status === "done")) {
+				// Model a parent that exits before it can save the settled run.
+				lost.resolve();
+				throw new Error("parent exited");
+			}
+			write(lease, records);
+		});
+		const respond = replyingChild();
+		await f.cell(startChild, respond, respond, respond, respond);
+		await lost.promise;
+		await f.inputController.waitForIdle();
+		await expect(f.close("restart")).rejects.toThrow("parent exited");
+		crash.mockRestore();
+		expect(readChildLedger(f.descriptor.sessionPath)).toMatchObject([{ status: "running" }]);
+		const reopened = await f.open();
+		expect(payload(await f.cellIn(reopened, settleAndList.replace(startChild, "a = 'worker-a'")))).toEqual([
+			"done",
+			true,
+			[true],
+		]);
+		expect(terminalNotices(reopened.session)).toEqual([]);
+	});
+
+	// Holds the child's extension bind until a run that starts there has sent its report.
+	function reportWhileOpening(afterReport?: () => Promise<void>) {
+		const reported = Promise.withResolvers<string>();
+		const bind = AgentSession.prototype.bindExtensions;
+		vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementation(async function (
+			this: AgentSession,
+			...args
+		) {
+			if (this.sessionName === "worker-a") {
+				await this.sendCustomMessage(
+					{ customType: "startup", content: "report while opening", display: false },
+					{ triggerTurn: true },
+				);
+				await reported.promise;
+				await this.waitForIdle();
+				await afterReport?.();
+			}
+			return bind.apply(this, args);
+		});
+		const respond = async (context: TranscriptContext) => {
+			const last = context.messages.at(-1);
+			if (last?.role === "user" && JSON.stringify(last.content).includes("report while opening"))
+				return toolCell(py(reportToParent));
+			// The request that carries the send's result follows the saved mark. A failed send has one too.
+			if (last?.role === "toolResult") reported.resolve(JSON.stringify(last.content));
+			return fauxAssistantMessage(isChildTurn(context) ? "child answer" : "ack");
+		};
+		return { reported: reported.promise, responses: Array.from({ length: 6 }, () => respond) };
+	}
+	// Resolves when the parent saves a child's run with one of these results.
+	function childDone(results = ["done"]) {
+		const done = Promise.withResolvers<void>();
+		const write = childStorage.writeChildLedger;
+		vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			write(lease, records);
+			if (records.some((record) => results.includes(record.status))) done.resolve();
+		});
+		return done.promise;
+	}
+	const collectReply =
+		"r = (await rlm.collect('worker-a'))[0]\nprint('RESULT=' + pack([r.status, r.replied_since_task]))";
+
+	it("#874 keeps a reply mark that is saved while the child is still opening", async () => {
+		const f = await host();
+		const { reported, responses } = reportWhileOpening();
+		const listed = await f.cell(settleAndList, ...responses);
+		expect(await reported).toContain("queued");
+		expect(payload(listed)).toEqual(["done", true, [true]]);
+		expect(terminalNotices(f.session)).toEqual([]);
+	});
+
+	it("#874 does not mark a startup report from a reopened child whose first task already ended", async () => {
+		const f = await host({ allowCloseFailure: true });
+		const write = childStorage.writeChildLedger;
+		const lost = Promise.withResolvers<void>();
+		const fault = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			if (records.some((record) => record.status === "done")) {
+				lost.resolve();
+				throw new Error("disk full");
+			}
+			write(lease, records);
+		});
+		await f.cell(startChild, ...laterReport().responses);
+		await lost.promise;
+		await f.inputController.waitForIdle();
+		await expect(f.close("restart")).rejects.toThrow("disk full");
+		fault.mockRestore();
+		const done = childDone();
+		const { responses } = reportWhileOpening();
+		f.faux.setResponses(responses);
+		const reopened = await f.open();
+		await done;
+		await reopened.inputController.waitForIdle();
+		expect(reports(reopened.session)).toHaveLength(1);
+		expect(terminalNotices(reopened.session)).toEqual([
+			expect.stringContaining("[child-exited: no-reply child:worker-a]"),
+		]);
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual(["done", false]);
+	});
+
+	// Holds the preparation of the child's first `text` prompt until the parent's restart drains it.
+	function holdPrompt(text: string) {
+		const preparing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const bind = DaemonInput.prototype.bind;
+		let held: DaemonInput | undefined;
+		const gate = vi.spyOn(DaemonInput.prototype, "bind").mockImplementation(function (this: DaemonInput, port) {
+			bind.call(this, {
+				...port,
+				run: async (inputs, valid) => {
+					if (!held && inputs.some((input) => input.type === "user" && input.text === text)) {
+						held = this;
+						preparing.resolve();
+						await release.promise;
+					}
+					return port.run(inputs, valid);
+				},
+			});
+		});
+		const wait = DaemonInput.prototype.waitForIdle;
+		const drain = vi.spyOn(DaemonInput.prototype, "waitForIdle").mockImplementation(function (this: DaemonInput) {
+			if (this === held) release.resolve();
+			return wait.call(this);
+		});
+		async function restart(f: Awaited<ReturnType<typeof host>>) {
+			try {
+				await f.close("restart");
+			} finally {
+				release.resolve();
+				drain.mockRestore();
+				gate.mockRestore();
+			}
+		}
+		return { preparing: preparing.promise, restart };
+	}
+
+	it("#874 waits for the held spawn prompt, not an extension's prompt held ahead of it", async () => {
+		const f = await host();
+		const held = holdPrompt("startup task");
+		const bind = AgentSession.prototype.bindExtensions;
+		const startup = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementation(async function (
+			this: AgentSession,
+			...args
+		) {
+			if (this.sessionName === "worker-a") {
+				void this.sendUserMessage("startup task").catch(() => {});
+				await held.preparing;
+			}
+			return bind.apply(this, args);
+		});
+		const queued = Promise.withResolvers<void>();
+		const admit = DaemonInput.prototype.admit;
+		const admitted = vi.spyOn(DaemonInput.prototype, "admit").mockImplementation(function (this: DaemonInput, input) {
+			const ticket = admit.call(this, input);
+			if (input.type === "user" && input.text === childPrompt) queued.resolve();
+			return ticket;
+		});
+		await f.cell(startChild);
+		await queued.promise;
+		await held.restart(f);
+		startup.mockRestore();
+		admitted.mockRestore();
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		const path = childSessionPath(f.descriptor.sessionPath, child.id);
+		expect(JSON.parse(readFileSync(`${path}.held-inputs.json`, "utf8"))).toMatchObject([
+			{ input: { text: "startup task", source: "extension", behavior: "prompt" } },
+			{ input: { text: childPrompt, source: "rpc", behavior: "prompt" } },
+		]);
+		const done = childDone();
+		// The extension's turn is not the child's task, so it gets the quiet answer.
+		const respond = replyingChild();
+		f.faux.setResponses(Array.from({ length: 6 }, () => respond));
+		const reopened = await f.open();
+		await done;
+		await reopened.inputController.waitForIdle();
+		expect(terminalNotices(reopened.session)).toEqual([]);
+		expect(reports(reopened.session)).toHaveLength(1);
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual(["done", true]);
+	});
+
+	it.each(["file", "symlink"])(
+		"#874 marks a startup report while the first prompt is held: %s",
+		async (transcript) => {
+			const f = await host();
+			const held = holdPrompt(childPrompt);
+			await f.cell(startChild);
+			await held.preparing;
+			await held.restart(f);
+			if (transcript === "symlink") {
+				// The child reads its held input beside the real transcript.
+				const [child] = readChildLedger(f.descriptor.sessionPath);
+				const path = childSessionPath(f.descriptor.sessionPath, child.id);
+				const target = join(dir, `${child.id}.jsonl`);
+				for (const suffix of ["", ".held-inputs.json"]) renameSync(`${path}${suffix}`, `${target}${suffix}`);
+				symlinkSync(target, path);
+			}
+			const done = childDone();
+			const { reported, responses } = reportWhileOpening();
+			f.faux.setResponses(responses);
+			const reopened = await f.open();
+			await done;
+			await reopened.inputController.waitForIdle();
+			expect(await reported).toContain('RESULT=\\"delivered\\"');
+			expect(reports(reopened.session)).toHaveLength(1);
+			expect(terminalNotices(reopened.session)).toEqual([]);
+			expect(payload(await f.cellIn(reopened, collectReply))).toEqual(["done", true]);
+		},
+	);
+
+	it.each(["succeeds", "fails"])(
+		"#874 keeps a startup report when a second restart begins during a reopen that %s",
+		async (outcome) => {
+			const f = await host();
+			const held = holdPrompt(childPrompt);
+			await f.cell(startChild);
+			await held.preparing;
+			await held.restart(f);
+			const [child] = readChildLedger(f.descriptor.sessionPath);
+			const childPath = childSessionPath(f.descriptor.sessionPath, child.id);
+			const paused = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { reported, responses } = reportWhileOpening(async () => {
+				paused.resolve();
+				await release.promise;
+			});
+			const recover = DaemonInput.prototype.recover;
+			let failed = false;
+			const failing = vi.spyOn(DaemonInput.prototype, "recover").mockImplementation(function (
+				this: DaemonInput,
+				lease,
+			) {
+				if (outcome === "fails" && lease.sessionPath === childPath) {
+					failed = true;
+					throw new Error("open failed");
+				}
+				return recover.call(this, lease);
+			});
+			f.faux.setResponses(responses);
+			// Cleanups run in reverse: release after the open, so it runs before the host closes and waits for the child.
+			const reopened = await f.open().finally(() => cleanups.push(release.resolve));
+			await paused.promise;
+			// The send is confirmed to the child before the second restart begins.
+			expect(await reported).toContain('RESULT=\\"delivered\\"');
+			const closeStarted = Promise.withResolvers<void>();
+			const close = RlmHost.prototype.close;
+			const observe = vi.spyOn(RlmHost.prototype, "close").mockImplementation(function (this: RlmHost, reason) {
+				const closing = close.call(this, reason);
+				closeStarted.resolve();
+				return closing;
+			});
+			const closed = reopened.close("restart");
+			await closeStarted.promise;
+			release.resolve();
+			await closed;
+			observe.mockRestore();
+			failing.mockRestore();
+			expect(failed).toBe(outcome === "fails");
+			vi.mocked(AgentSession.prototype.bindExtensions).mockRestore();
+			// The scenario holds only if the first prompt still waits for the next reopen.
+			expect(readFileSync(`${childPath}.held-inputs.json`, "utf8")).toContain(childPrompt);
+			const [afterClose] = readChildLedger(f.descriptor.sessionPath);
+			const done = childDone();
+			f.faux.setResponses(
+				Array.from(
+					{ length: 6 },
+					() => (context: TranscriptContext) =>
+						fauxAssistantMessage(isChildTurn(context) ? "child answer" : "ack"),
+				),
+			);
+			const last = await f.open();
+			await done;
+			await last.inputController.waitForIdle();
+			const collected = payload(await f.cellIn(last, collectReply));
+			expect(reports(last.session)).toHaveLength(1);
+			expect({ saved: afterClose.replied, collected, notices: terminalNotices(last.session) }).toEqual({
+				saved: true,
+				collected: ["done", true],
+				notices: [],
+			});
+		},
+	);
+
+	it("#874 saves the mark and keeps the failure notice when a reopen fails after the send", async () => {
+		const f = await host();
+		const held = holdPrompt(childPrompt);
+		await f.cell(startChild);
+		await held.preparing;
+		await held.restart(f);
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		const childPath = childSessionPath(f.descriptor.sessionPath, child.id);
+		const recover = DaemonInput.prototype.recover;
+		vi.spyOn(DaemonInput.prototype, "recover").mockImplementation(function (this: DaemonInput, lease) {
+			if (lease.sessionPath === childPath) throw new Error("open failed");
+			return recover.call(this, lease);
+		});
+		const failed = childDone(["error"]);
+		const { reported, responses } = reportWhileOpening();
+		f.faux.setResponses(responses);
+		const reopened = await f.open();
+		await failed;
+		await reopened.inputController.waitForIdle();
+		expect(await reported).toContain('RESULT=\\"delivered\\"');
+		expect(readChildLedger(f.descriptor.sessionPath)).toMatchObject([{ status: "error", replied: true }]);
+		expect(
+			reopened.session.messages.filter((m) => m.role === "custom" && m.customType === "rlm_child_failure"),
+		).toMatchObject([{ content: "[child-failed child:worker-a]\n\nopen failed" }]);
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual(["error", true]);
+	});
+
+	const heldRow = (text: string, source: string, behavior: string) =>
+		JSON.stringify([{ kind: "local", id: randomUUID(), input: { type: "user", text, source, behavior } }]);
+
+	it.each([
+		["is missing", undefined],
+		["is invalid", "not json"],
+		["holds only an extension prompt", heldRow("startup task", "extension", "prompt")],
+		["holds only a steer", heldRow("go on", "rpc", "steer")],
+	])("#874 does not mark a startup report when the held input file %s", async (_, rows) => {
+		const f = await host();
+		const held = holdPrompt(childPrompt);
+		await f.cell(startChild);
+		await held.preparing;
+		await held.restart(f);
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		const heldFile = `${childSessionPath(f.descriptor.sessionPath, child.id)}.held-inputs.json`;
+		if (rows === undefined) rmSync(heldFile);
+		else writeFileSync(heldFile, rows);
+		let beforeRecovery: string | undefined;
+		const settled = childDone(["done", "error"]);
+		// The parent has read the file by now; the child's own recovery has not.
+		const { reported, responses } = reportWhileOpening(async () => {
+			beforeRecovery = existsSync(heldFile) ? readFileSync(heldFile, "utf8") : undefined;
+		});
+		f.faux.setResponses(responses);
+		const reopened = await f.open();
+		await settled;
+		await reopened.inputController.waitForIdle();
+		expect(await reported).toContain('RESULT=\\"delivered\\"');
+		expect(beforeRecovery).toBe(rows);
+		expect(readChildLedger(f.descriptor.sessionPath)[0]).not.toHaveProperty("replied");
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual([expect.any(String), false]);
+	});
+
+	it("#874 does not mark a startup report for a child whose first task was interrupted", async () => {
+		const f = await host();
+		const running = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		cleanups.push(release.resolve);
+		const respond = async (context: TranscriptContext) => {
+			if (!isChildTurn(context)) return fauxAssistantMessage("parent ack");
+			running.resolve();
+			await release.promise;
+			return toolCell(py("print('more work')"));
+		};
+		await f.cell(startChild, respond, respond);
+		await running.promise;
+		const close = RlmHost.prototype.close;
+		const observe = vi.spyOn(RlmHost.prototype, "close").mockImplementation(function (this: RlmHost, reason) {
+			const closed = close.call(this, reason);
+			release.resolve();
+			return closed;
+		});
+		await f.close("restart");
+		observe.mockRestore();
+		const [child] = readChildLedger(f.descriptor.sessionPath);
+		expect(child.status).toBe("running");
+		const heldFile = `${childSessionPath(f.descriptor.sessionPath, child.id)}.held-inputs.json`;
+		if (existsSync(heldFile)) expect(readFileSync(heldFile, "utf8")).not.toContain(childPrompt);
+		const settled = childDone(["done", "error"]);
+		const { reported, responses } = reportWhileOpening();
+		f.faux.setResponses(responses);
+		const reopened = await f.open();
+		await settled;
+		await reopened.inputController.waitForIdle();
+		expect(await reported).toContain('RESULT=\\"delivered\\"');
+		expect(readChildLedger(f.descriptor.sessionPath)[0]).not.toHaveProperty("replied");
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual([expect.any(String), false]);
+	});
+
+	it("#874 marks a reply from a first prompt that was held and recovered after a restart", async () => {
+		const f = await host();
+		const held = holdPrompt(childPrompt);
+		await f.cell(startChild);
+		await held.preparing;
+		await held.restart(f);
+		const done = childDone();
+		const respond = replyingChild();
+		f.faux.setResponses(Array.from({ length: 6 }, () => respond));
+		const reopened = await f.open();
+		await done;
+		await reopened.inputController.waitForIdle();
+		expect(reports(reopened.session)).toHaveLength(1);
+		expect(terminalNotices(reopened.session)).toEqual([]);
+		expect(payload(await f.cellIn(reopened, collectReply))).toEqual(["done", true]);
+	});
+
+	it("#874 lists a settled child's reply mark before its runtime reopens", async () => {
+		const f = await host();
+		const respond = replyingChild();
+		await f.cell(settleAndList, respond, respond, respond, respond);
+		await f.close("restart");
+		const release = Promise.withResolvers<void>();
+		const reopened = await f.open(undefined, (open) => release.promise.then(open));
+		try {
+			const listed = await f.cellIn(
+				reopened,
+				"print('RESULT=' + pack([[w.active_session_id, w.replied_since_task] for w in await rlm.list_subagents()]))",
+			);
+			expect(payload(listed)).toEqual([[null, true]]);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	// The child finishes its first task quietly and reports only when asked again.
+	function laterReport() {
+		const reported = Promise.withResolvers<void>();
+		const respond = async (context: TranscriptContext) => {
+			const last = context.messages.at(-1);
+			const text = JSON.stringify(last?.content);
+			if (last?.role === "user" && text.includes("report again")) return toolCell(py(reportToParent));
+			if (isChildTurn(context)) return fauxAssistantMessage("child answer");
+			if (last?.role === "toolResult" && text.includes("RESULT=")) reported.resolve();
+			return fauxAssistantMessage("ack");
+		};
+		return { reported: reported.promise, responses: Array.from({ length: 8 }, () => respond) };
+	}
+	const askAgain = 'await agent_message.send("report again", receiver_role="child", receiver_name="worker-a")';
+
+	it("#874 does not mark a reply that a child sends for a later task", async () => {
+		const f = await host();
+		const { reported, responses } = laterReport();
+		await f.cell(`${startChild}\nawait rlm.collect(a, timeout_ms=2147483647)`, ...responses);
+		const before = readChildLedger(f.descriptor.sessionPath);
+		await f.cell(askAgain, ...responses);
+		await reported;
+		await f.inputController.waitForIdle();
+		expect(reports(f.session)).toHaveLength(1);
+		expect(readChildLedger(f.descriptor.sessionPath)).toEqual(before);
+		expect(before[0]).not.toHaveProperty("replied");
+	});
+
+	it("#874 does not mark a later reply after the first run's result could not be saved", async () => {
+		const f = await host({ allowCloseFailure: true });
+		const write = childStorage.writeChildLedger;
+		const lost = Promise.withResolvers<void>();
+		const fault = vi.spyOn(childStorage, "writeChildLedger").mockImplementation((lease, records) => {
+			if (records.some((record) => record.status === "done")) {
+				lost.resolve();
+				throw new Error("disk full");
+			}
+			write(lease, records);
+		});
+		const { reported, responses } = laterReport();
+		await f.cell(startChild, ...responses);
+		await lost.promise;
+		await f.inputController.waitForIdle();
+		fault.mockRestore();
+		await f.cell(askAgain, ...responses);
+		await reported;
+		await f.inputController.waitForIdle();
+		expect(reports(f.session)).toHaveLength(1);
+		const listed = await f.cell(
+			"print('RESULT=' + pack([w.replied_since_task for w in await rlm.list_subagents()]))",
+		);
+		expect(payload(listed)).toEqual([false]);
 	});
 
 	it("rejects malformed inputs on the kernel wire and an unknown collect selector", async () => {
