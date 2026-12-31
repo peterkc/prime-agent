@@ -19,7 +19,7 @@ import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
@@ -9580,8 +9580,8 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["during a switch", "without a switch"] as const)(
-		"peterkc/prime-agent#952 stopping an empty session deletes only its own file: %s",
+	it.each(["during /resume", "during /import", "without a switch"] as const)(
+		"peterkc/prime-agent#952 stopping an empty session keeps the session that replaced it: %s",
 		async (scenario) => {
 			const switching = createDeferred();
 			const releaseSwitch = createDeferred();
@@ -9596,6 +9596,7 @@ describe("mesh worker persistence", () => {
 								switching.resolve();
 								await releaseSwitch.promise;
 							} else {
+								if (scenario !== "without a switch") await live.session.setSessionName("late name");
 								closing.resolve();
 								await releaseClose.promise;
 							}
@@ -9641,17 +9642,25 @@ describe("mesh worker persistence", () => {
 			const saved = SessionManager.create(live.tempDir, join(live.tempDir, "saved"));
 			saved.appendMessage({ role: "user", content: "keep me", timestamp: 1 });
 			saved.appendMessage(fauxAssistantMessage("kept"));
-			const target = saved.getSessionFile()!;
-			const artifacts = getSessionArtifactPathForFile(target);
+			let source = saved.getSessionFile()!;
+			let target = source;
+			if (scenario === "during /import") {
+				// A copy with the empty session's ID shares its artifact folder.
+				const [, ...entries] = readFileSync(source, "utf8").split("\n");
+				source = join(live.tempDir, "saved", "copy.jsonl");
+				writeFileSync(source, [JSON.stringify(live.sessionManager.getHeader()), ...entries].join("\n"));
+				target = join(dirname(draft), "copy.jsonl");
+			}
+			const artifacts = getSessionArtifactPathForFile(scenario === "during /import" ? draft : target);
 			mkdirSync(artifacts, { recursive: true });
-			const artifact = join(artifacts, "note.txt");
-			writeFileSync(artifact, "keep");
-			const before = readFileSync(target, "utf8");
+			writeFileSync(join(artifacts, "note.txt"), "keep");
+			const before = readFileSync(source, "utf8");
 			let replacing: Promise<unknown> | undefined;
 			let stopping: Promise<void> | undefined;
 			try {
-				if (scenario === "during a switch") {
-					replacing = runtime.switchSession(target);
+				if (scenario !== "without a switch") {
+					replacing =
+						scenario === "during /import" ? runtime.importFromJsonl(source) : runtime.switchSession(target);
 					await switching.promise;
 				}
 				stopping = daemon.closeSession(state, "killed");
@@ -9662,9 +9671,11 @@ describe("mesh worker persistence", () => {
 				releaseClose.resolve();
 				await stopping;
 
-				expect(readFileSync(target, "utf8").startsWith(before)).toBe(true); // Opening a session can add entries.
-				expect(existsSync(artifact)).toBe(true);
-				expect(existsSync(draft)).toBe(false);
+				// Opening a session can add entries.
+				for (const file of [source, target]) expect(readFileSync(file, "utf8").startsWith(before)).toBe(true);
+				expect(existsSync(join(artifacts, "note.txt"))).toBe(true);
+				if (replacing) expect(readFileSync(draft, "utf8")).toContain("late name");
+				else expect(existsSync(draft)).toBe(false);
 			} finally {
 				releaseSwitch.resolve();
 				releaseClose.resolve();

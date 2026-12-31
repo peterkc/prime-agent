@@ -1,1 +1,1 @@
-- Fixed stopping an empty session while `/resume` loads a saved one deleting the saved session ([#952](https://github.com/peterkc/prime-agent/issues/952)).
+- Fixed stopping an empty session while `/resume` or `/import` loads another one deleting the loaded session ([#952](https://github.com/peterkc/prime-agent/issues/952)).
