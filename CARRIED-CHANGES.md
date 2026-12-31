@@ -1462,3 +1462,24 @@ still needed, including wiring covered by another entry.
   does not append, and accepts the page title anywhere in the first 512 bytes.
 - **Kind:** upstreamable fix.
 - **Removal condition:** Remove when pi keeps existing files in both exports.
+
+## Resume an exact name (peterkc/prime-agent#894)
+
+- **Files:**
+  - `packages/coding-agent/src/cli/args.ts`
+  - `packages/coding-agent/src/main.ts`
+  - `packages/coding-agent/src/core/session-manager.ts`
+  - `packages/coding-agent/docs/cli.md`
+  - `packages/coding-agent/docs/sessions.md`
+  - `packages/coding-agent/test/args.test.ts`
+  - `packages/coding-agent/test/session-manager/file-operations.test.ts`
+- **Reason:** pi's `--resume` takes no value, so the word after it was sent to
+  the picked session as a prompt. It now names one saved session, as on fork
+  `main`, but matches the exact name only and never offers a fork.
+  `SessionManager.open` takes an optional expected session ID for the local
+  open: a missing, empty or different file is refused at the read, before it is
+  created, repaired or migrated. A hosted open checks the ID in the worker.
+- **Kind:** intentional difference.
+- **Removal condition:** Remove when pi takes a name on `--resume`, never sends
+  it as a prompt, and refuses when the name is not exactly one unchanged session
+  with an existing project folder, or when another session selector is given.

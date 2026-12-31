@@ -1,5 +1,5 @@
 import childProcess, { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { on, once } from "node:events";
 import fs, {
 	chmodSync,
@@ -40,6 +40,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { restoreStdout } from "../../coding-agent/src/core/output-guard.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { run } from "../src/cli.ts";
 import { launchWindow, waitForLaunchDaemon } from "../src/daemon/attach.ts";
@@ -676,6 +677,249 @@ it("AC-36: native startup hands read-only session selections to the host before 
 		expect(openPlain).not.toHaveBeenCalled();
 		expect(create).not.toHaveBeenCalled();
 	} finally {
+		restoreTty();
+	}
+});
+
+function namedSession(path: string, name: string, cwd: string, id: string): void {
+	const timestamp = "2026-01-01T00:00:00.000Z";
+	const rows = [
+		{ type: "session", version: 3, id, cwd, timestamp },
+		{ type: "session_info", id: "named", parentId: null, name, timestamp },
+	];
+	put(path, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+}
+
+it("#894: --resume NAME hands the one session with that name to the host, with its trust decision", async () => {
+	const cwd = realpathSync(dir);
+	const sessions = join(cwd, "sessions");
+	vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+	const spaced = join(sessions, "spaced.jsonl");
+	const likeId = join(sessions, "like-id.jsonl");
+	const likePath = join(sessions, "like-path.jsonl");
+	const existing = join(cwd, "existing.jsonl");
+	namedSession(spaced, "a b", cwd, "spaced-id");
+	namedSession(likeId, "spaced-id", cwd, "like-id");
+	namedSession(likePath, existing, cwd, "like-path-id");
+	namedSession(existing, "other", cwd, "existing-id");
+	symlinkSync(spaced, join(sessions, "alias.jsonl"));
+	// Records without a session ID are not sessions and do not make a name ambiguous.
+	namedSession(join(sessions, "no-id.jsonl"), "a b", cwd, undefined as unknown as string);
+	namedSession(join(sessions, "empty-id.jsonl"), "a b", cwd, "");
+	put(join(cwd, ".prime", "agent", "extensions", "noop.ts"), "export default () => {};");
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const trust: unknown[] = [];
+	const open = vi.fn(async (launch: { resolveTrust(resident: boolean): Promise<unknown> }) => {
+		trust.push(await launch.resolveTrust(false));
+	});
+	try {
+		for (const [args, path, sessionId, input] of [
+			[["--resume", "a b"], spaced, "spaced-id", undefined],
+			[["-r", "a b", "tell it"], spaced, "spaced-id", { files: [], messages: ["tell it"] }],
+			[["--resume", "spaced-id"], likeId, "like-id", undefined],
+			[["--resume", existing], likePath, "like-path-id", undefined],
+			[["--session", spaced], spaced, "spaced-id", undefined],
+		] as const) {
+			open.mockClear();
+			await main([...args], {
+				extensionFactories: [
+					(pi) => {
+						pi.on("project_trust", () => ({ trusted: "no" }));
+					},
+				],
+				interactiveLaunch: { open },
+			});
+			expect(open).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({ cwd, input, target: { type: "open", path, sessionId } }),
+			);
+		}
+		expect(trust).toEqual(Array(5).fill({ kind: "choice", trusted: false }));
+	} finally {
+		restoreTty();
+	}
+});
+
+it.each(["hosted", "print", "plain"] as const)(
+	"#894: --resume NAME refuses before anything opens (%s)",
+	async (mode) => {
+		const cwd = realpathSync(dir);
+		const sessions = join(cwd, "sessions");
+		vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+		const project = join(cwd, "project");
+		const target = join(sessions, "target.jsonl");
+		const copy = join(cwd, "copy.jsonl");
+		const seed = () => {
+			rmSync(sessions, { recursive: true, force: true });
+			rmSync(project, { recursive: true, force: true });
+			mkdirSync(project);
+			namedSession(target, "target", project, "target-id");
+			namedSession(join(sessions, "a.jsonl"), "twice", cwd, "first-id");
+			namedSession(join(sessions, "b.jsonl"), "twice", project, "second-id");
+		};
+		const removeProject = () => rmSync(project, { recursive: true });
+		const fileProject = () => {
+			removeProject();
+			put(project, "");
+		};
+		const restoreTty = interactiveSessionLaunch(cwd);
+		const open = vi.fn();
+		const refused = new Error("refused");
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw refused;
+		});
+		const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+		const create = vi.spyOn(SessionManager, "create");
+		const openPlain = vi.spyOn(SessionManager, "open");
+		const listAll = SessionManager.listAll.bind(SessionManager);
+		const list = vi.spyOn(SessionManager, "listAll");
+		const statSync = fs.statSync;
+		const access = fs.promises.access;
+		let atCheck: (() => void) | undefined;
+		let afterCheck: (() => void) | undefined;
+		let atRead: (() => void) | undefined;
+		const stat = vi.spyOn(fs, "statSync").mockImplementation(((path: string, options?: object) => {
+			const event = path === target ? atCheck : undefined;
+			if (event) atCheck = undefined;
+			event?.();
+			const found = statSync(path, options);
+			// The folder is the last thing checked before an open.
+			const later = path === project ? afterCheck : undefined;
+			if (later) afterCheck = undefined;
+			later?.();
+			return found;
+		}) as typeof fs.statSync);
+		const read = vi.spyOn(fs.promises, "access").mockImplementation(async (path, mode) => {
+			if (path === note) atRead?.();
+			return access(path, mode);
+		});
+		syncBuiltinESMExports();
+		const note = join(cwd, "note.md");
+		put(note, "note");
+		const changed = `Session file changed after lookup: ${target}`;
+		const missing = `Session project folder does not exist: ${project}`;
+		const rows: {
+			args: string[];
+			error: string | string[];
+			before?: () => void;
+			after?: () => void;
+			checking?: () => void;
+			checked?: () => void;
+			reading?: () => void;
+		}[] = [
+			{ args: ["fix", "the", "bug"], error: "No session is named 'fix'. Use --resume without a name to pick one" },
+			{ args: ["twice"], error: [`first-id  ${cwd}  ${join(sessions, "a.jsonl")}`, `second-id  ${project}`] },
+			...[undefined, ""].map((id) => ({
+				args: ["target"],
+				before: () => namedSession(target, "target", project, id as string),
+				error: "No session is named 'target'",
+			})),
+			{ args: ["target", "--session", ""], error: "--resume NAME cannot be combined with --session" },
+			{ args: ["target", "--fork", ""], error: "--resume NAME cannot be combined with --fork" },
+			...["--session", "--continue", "--session-id", "--fork", "--no-session"].map((flag) => ({
+				args: ["target", flag, ...(flag === "--continue" || flag === "--no-session" ? [] : ["target-id"])],
+				error: flag === "--fork" || flag === "--session-id" ? "cannot be combined with" : `--resume NAME cannot`,
+			})),
+			{ args: ["target"], before: removeProject, error: missing },
+			{ args: ["target"], before: fileProject, error: missing },
+			{ args: ["target"], after: removeProject, error: missing },
+			{ args: ["target"], after: () => rmSync(target), error: changed },
+			{ args: ["target"], after: () => writeFileSync(target, ""), error: changed },
+			{ args: ["target"], after: () => namedSession(target, "target", project, "other-id"), error: changed },
+			{
+				args: ["target"],
+				// Swapped as it is checked: the lookup itself would follow a link made any earlier.
+				checking: () => {
+					namedSession(copy, "target", project, "target-id");
+					rmSync(target);
+					symlinkSync(copy, target);
+				},
+				error: changed,
+			},
+			{ args: ["target"], checked: removeProject, error: missing },
+		];
+		// Only a hosted launch reads `@file` arguments between the lookup and the open.
+		if (mode === "hosted") {
+			for (const [reading, error] of [
+				[() => rmSync(target), changed],
+				[() => writeFileSync(target, ""), changed],
+				[() => namedSession(target, "target", project, "other-id"), changed],
+				[removeProject, missing],
+			] as const)
+				rows.push({ args: ["target", "@note.md"], reading, error });
+		}
+		try {
+			for (const { args, error, before, after, checking, checked, reading } of rows) {
+				seed();
+				before?.();
+				let left = snapshot(sessions);
+				list.mockImplementation(async (...options: unknown[]) => {
+					const found = await listAll(options[0] as string);
+					after?.();
+					left = snapshot(sessions);
+					const noted = (event?: () => void) =>
+						event &&
+						(() => {
+							event();
+							left = snapshot(sessions);
+						});
+					atCheck = noted(checking);
+					afterCheck = noted(checked);
+					atRead = noted(reading);
+					return found;
+				});
+				diagnostic.mockClear();
+				await expect(
+					main(
+						["--resume", ...args, ...(mode === "print" ? ["-p"] : [])],
+						mode === "plain" ? undefined : { interactiveLaunch: { open } },
+					),
+				).rejects.toBe(refused);
+				restoreStdout();
+				for (const part of [error].flat()) expect(diagnostic.mock.calls.join("\n")).toContain(part);
+				expect(snapshot(sessions)).toEqual(left);
+			}
+			expect(open).not.toHaveBeenCalled();
+			expect(create).not.toHaveBeenCalled();
+			// Outside a hosted launch, only the folder removed after the check gets as far as the open.
+			expect(openPlain).toHaveBeenCalledTimes(mode === "hosted" ? 0 : 1);
+		} finally {
+			restoreStdout();
+			read.mockRestore();
+			stat.mockRestore();
+			syncBuiltinESMExports();
+			exit.mockRestore();
+			restoreTty();
+		}
+	},
+);
+
+it.each([
+	// An older format without a final newline: opening it would repair and migrate it.
+	{ swapped: "another session", text: '{"type":"session","id":"other-id","cwd":"/","timestamp":"2026-01-01"}' },
+	{ swapped: "an empty file", text: "" },
+])("#894: a named session swapped for $swapped as it is opened is refused and unchanged", async ({ text }) => {
+	const cwd = realpathSync(dir);
+	const sessions = join(cwd, "sessions");
+	vi.stubEnv("PI_AGENT_CODING_AGENT_SESSION_DIR", sessions);
+	const target = join(sessions, "target.jsonl");
+	namedSession(target, "target", cwd, "target-id");
+	const restoreTty = interactiveSessionLaunch(cwd);
+	const refused = new Error("refused");
+	const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+		throw refused;
+	});
+	const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+	const openPlain = SessionManager.open.bind(SessionManager);
+	vi.spyOn(SessionManager, "open").mockImplementation((...options) => {
+		writeFileSync(target, text);
+		return openPlain(...options);
+	});
+	try {
+		await expect(main(["--resume", "target"])).rejects.toBe(refused);
+		expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining(`Session file changed after lookup: ${target}`));
+		expect(readFileSync(target, "utf8")).toBe(text);
+	} finally {
+		exit.mockRestore();
 		restoreTty();
 	}
 });
@@ -1668,6 +1912,55 @@ export default () => writeFileSync(${JSON.stringify(output)}, JSON.stringify([pr
 		expect(readFileSync(path, "utf8")).toBe(before);
 	});
 
+	it("#894: --resume NAME opens that session, also while the daemon runs it, without a prompt", () => {
+		const fixture = launchInputFixture();
+		const session = SessionManager.create(join(dir, "project"), fixture.env.PI_AGENT_CODING_AGENT_SESSION_DIR);
+		session.appendMessage({ role: "user", content: "saved history", timestamp: 0 });
+		session.appendSessionInfo("pi next");
+		const path = session.getSessionFile()!;
+		startDaemon(fixture.env);
+		for (const launchNumber of [1, 2]) {
+			const result = launchInteractiveSteps(
+				[...fixture.args, "--resume", "pi next"],
+				[["Press ctrl+o to show full startup help", "/quit\r"]],
+				fixture.env,
+			);
+			expect(result.status, `${launchNumber}: ${result.error?.message ?? result.stdout}`).toBe(0);
+			const roster = JSON.parse(successful(["daemon", "list"], fixture.env)).sessions;
+			expect(roster).toMatchObject([{ sessionPath: path }]);
+			successful(["daemon", "wait", roster[0].activeSessionId], fixture.env);
+		}
+		expect(fixture.events()).toEqual([]);
+		expect(readFileSync(path, "utf8").match(/"type":"message"/g)).toHaveLength(1);
+	});
+
+	it.each([
+		{ args: ["--resume", "fix", "the", "bug"], error: "pi-agent daemon attach NAME" },
+		{ args: ["--resume", "twice"], error: "More than one session is named 'twice'" },
+		{ args: ["--resume", "gone"], error: "Session project folder does not exist" },
+		{ args: ["--resume", "once", "--no-session", "text"], error: "cannot be combined with --no-session" },
+		{ args: ["--resume=once"], error: "Unknown option: --resume" },
+	])("#894: a refused $args sends nothing and contacts no daemon", async ({ args, error }) => {
+		const fixture = launchInputFixture();
+		const sessions = fixture.env.PI_AGENT_CODING_AGENT_SESSION_DIR;
+		const project = join(dir, "project");
+		for (const [name, cwd] of [
+			["once", project],
+			["twice", project],
+			["twice", dir],
+			["gone", join(dir, "no-project")],
+		] as const)
+			namedSession(join(sessions, `${name}-${filesUnder(sessions).length}.jsonl`), name, cwd, randomUUID());
+		const before = snapshot(sessions);
+		const daemon = await watchDaemonContact();
+		const result = launchInteractiveSteps([...fixture.args, ...args], [], { ...fixture.env, ...daemon.env });
+		expect(result.status, result.error?.message ?? result.stdout).toBe(1);
+		expect(result.stdout).toContain(error);
+		expect(fixture.events()).toEqual([]);
+		expect(snapshot(sessions)).toEqual(before);
+		await daemon.expectUnused();
+	});
+
 	it.each([
 		{ answer: "yes", keys: "\r", stored: true },
 		{ answer: "no", keys: "jjj\r", stored: false },
@@ -1785,7 +2078,7 @@ export default pi => { pi.on('session_start', () => writeFileSync(${JSON.stringi
 		const events = fixture.events();
 		put(settings, '{"sessionDir":"project-sessions"}');
 		const result = launchInteractiveSteps(
-			["--resume", "Denied launch input"],
+			["--resume", "--", "Denied launch input"],
 			[["Do not trust (this session only)", "jjjj\r"], ["Picker row", "\r", settings], done],
 			env,
 		);
@@ -4742,7 +5035,7 @@ async function openGate(agent: string) {
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
 	cleanups.push(async () => {
-		for (const socket of sockets) socket.end("go");
+		for (const socket of sockets) if (!socket.writableEnded) socket.end("go");
 		server.close();
 	});
 	put(
