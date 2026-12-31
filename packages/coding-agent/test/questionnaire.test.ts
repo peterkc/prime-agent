@@ -495,6 +495,37 @@ describe("committed deferred questionnaire inventory", () => {
 			expect(openRecords(session.sessionManager)).toBe(0);
 		});
 
+		it("refuses to dismiss a form that only its saved answer closed", async () => {
+			const failed = await failAnswerSave(true);
+			const [{ openedId }] = failed.getDeferredQuestionnaires().forms;
+			const { session } = await sessionFor(
+				undefined,
+				SessionManager.open(failed.sessionManager.getSessionFile()!, failed.sessionManager.getSessionDir()),
+			);
+			const { sessionId, leafId } = session.getDeferredQuestionnaires();
+			await expect(
+				session.resolveDeferredQuestionnaire({ sessionId, leafId, openedId, resolution: "dismissed" }),
+			).rejects.toThrow(/changed/i);
+			expect(session.sessionManager.getLeafId()).toBe(leafId);
+		});
+
+		it.each([
+			{ result: "an error result with answers", details: submitted, isError: true },
+			{ result: "a second deferral whose record cannot be saved", details: deferredDetails, isError: false },
+		])("keeps the form open after $result", async ({ details, isError }) => {
+			const { session } = await sessionFor(undefined, true);
+			session.sessionManager.appendMessage(assistantMsg("form"));
+			await commitForm(session, deferredDetails);
+			const { forms } = session.getDeferredQuestionnaires();
+			expect(forms).toHaveLength(1);
+			vi.spyOn(session.sessionManager, "appendCustomEntryWithRollback").mockImplementationOnce(() => {
+				throw new Error("disk full");
+			});
+			await commitForm(session, details, isError);
+			expect(session.sessionManager.getLeafEntry()).toMatchObject({ message: { role: "toolResult", isError } });
+			expect(session.getDeferredQuestionnaires().forms).toEqual(forms);
+		});
+
 		const compactionExtension: ExtensionFactory = (pi) =>
 			pi.on("session_before_compact", async (event) => ({
 				compaction: {
@@ -545,6 +576,15 @@ describe("committed deferred questionnaire inventory", () => {
 			expect(openRecords(compacted.manager)).toBe(open);
 		});
 
+		it("keeps the form open when a compaction follows an answer that is not on disk", async () => {
+			const session = await failAnswerSave(false, compactionExtension);
+			const rotate = vi.spyOn(session.sessionManager, "rotateAfterCompaction");
+			await compactLargeSession(session);
+			expect(rotate).not.toHaveBeenCalled();
+			expect(session.getDeferredQuestionnaires().forms).toHaveLength(1);
+			expect(openRecords(session.sessionManager)).toBe(1);
+		});
+
 		it.each(["answer not marked as saved", "record cannot be written"])(
 			"compacts without archiving the only proof of the answer (%s)",
 			async (reason) => {
@@ -559,6 +599,8 @@ describe("committed deferred questionnaire inventory", () => {
 					});
 				}
 				const compacted = await compactLargeSession(session);
+				expect(compacted.archived).toBe(false);
+				expect(openRecords(compacted.manager)).toBe(1);
 				const { session: reopened } = await sessionFor(compactionExtension, compacted.manager);
 				expect(reopened.getDeferredQuestionnaires().forms).toEqual([]);
 				const again = await compactLargeSession(reopened);
@@ -570,6 +612,10 @@ describe("committed deferred questionnaire inventory", () => {
 
 	it("retains the result but reports a failed inventory write", async () => {
 		const { session, ui } = await sessionFor();
+		const counts: number[] = [];
+		session.subscribe((event) => {
+			if (event.type === "deferred_questionnaires_changed") counts.push(event.count);
+		});
 		const flush = vi.spyOn(session.sessionManager, "flushNow").mockImplementationOnce(() => {
 			throw new Error("disk full");
 		});
@@ -578,6 +624,7 @@ describe("committed deferred questionnaire inventory", () => {
 			const leaf = session.sessionManager.getLeafEntry();
 			expect(leaf).toMatchObject({ type: "message", message: { role: "toolResult", details: deferredDetails } });
 			expect(ui.notify).toHaveBeenCalledWith(expect.stringContaining("could not be saved"), "warning");
+			expect(counts).toEqual([]);
 			expect(session.getDeferredQuestionnaires().forms).toEqual([]);
 		} finally {
 			flush.mockRestore();

@@ -2667,6 +2667,8 @@ export class AgentSession {
 						: "Questionnaire finished, but its Questions tray change could not be saved.",
 					"warning",
 				);
+			// The saved answer closes the form without this record. A form that could not be recorded changes nothing.
+			if (!matching) return;
 		}
 		this._publishDeferredQuestionnairesChanged();
 	}
