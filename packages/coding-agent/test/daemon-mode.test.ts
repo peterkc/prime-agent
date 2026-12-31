@@ -4118,48 +4118,65 @@ describe("daemon replacement resume state", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#911 retains old turns after the resume marker fails to persist", async () => {
-		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-readonly-")));
-		const file = f.parentSessionFile;
-		try {
-			const saved = SessionManager.open(file);
-			saved.appendMessage(userMsg("old question"));
-			saved.appendMessage(fauxAssistantMessage("old answer"));
-			f.archiveParent();
-			const state = await f.daemon.createRuntime({ type: "create" });
-			const create = f.createRuntime.getMockImplementation()!;
-			const observePersistence = (manager: SessionManager) => vi.spyOn(manager, "_persist");
-			let persistence: ReturnType<typeof observePersistence> | undefined;
-			f.createRuntime.mockImplementationOnce(async (options) => {
-				persistence = observePersistence(options.sessionManager);
-				return create(options);
-			});
-			const fileMode = statSync(file).mode & 0o777;
-			chmodSync(file, 0o400);
+	// test-policy: allow conditional-or-disabled-test -- File modes do not refuse writes by root.
+	it.skipIf(process.getuid?.() === 0).each(["resume", "open"] as const)(
+		"peterkc/prime-agent#911 keeps every saved row and the old turns when the active mark is refused on %s",
+		async (action) => {
+			const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-readonly-")));
+			const file = f.parentSessionFile;
 			try {
-				await expect(f.switchTo(state)).resolves.toMatchObject({ success: true, data: { sessionFile: file } });
-				expect(persistence?.mock.results).toContainEqual({
-					type: "throw",
-					value: expect.objectContaining({ code: "EACCES" }),
+				const saved = SessionManager.open(file);
+				saved.appendMessage(userMsg("old question"));
+				saved.appendMessage(fauxAssistantMessage("old answer"));
+				f.archiveParent();
+				const other = action === "resume" ? await f.daemon.createRuntime({ type: "create" }) : undefined;
+				const create = f.createRuntime.getMockImplementation()!;
+				const observePersistence = (manager: SessionManager) => vi.spyOn(manager, "_persist");
+				let persistence: ReturnType<typeof observePersistence> | undefined;
+				const fileMode = statSync(file).mode & 0o777;
+				let before: { text: string; inode: number } | undefined;
+				f.createRuntime.mockImplementationOnce(async (options) => {
+					persistence = observePersistence(options.sessionManager);
+					// Another writer saves a row that this manager has not loaded.
+					SessionManager.open(file).appendSessionInfo("saved elsewhere");
+					before = { text: readFileSync(file, "utf8"), inode: statSync(file).ino };
+					chmodSync(file, 0o400);
+					return create(options);
 				});
+				let state = other;
+				try {
+					if (other) {
+						await expect(f.switchTo(other)).resolves.toMatchObject({
+							success: true,
+							data: { sessionFile: file },
+						});
+					} else state = await f.daemon.createRuntime({ type: "create", sessionPath: file });
+					expect(persistence?.mock.results).toContainEqual({
+						type: "throw",
+						value: expect.objectContaining({ code: "EACCES" }),
+					});
+					expect({ text: readFileSync(file, "utf8"), inode: statSync(file).ino }).toEqual(before);
+				} finally {
+					chmodSync(file, fileMode);
+					persistence?.mockRestore();
+				}
+				const resumed = state!.runtime.session.sessionManager;
+				resumed.appendMessage(userMsg("new question"));
+				resumed.appendMessage(fauxAssistantMessage("new answer"));
+				expect(readFileSync(file, "utf8").startsWith(before!.text)).toBe(true);
+				expect(before!.text).toContain("saved elsewhere");
 				expect(await readSessionInfo(file)).toMatchObject({ state: { status: "archived" } });
+				expect(SessionManager.open(file).buildSessionContext().messages.map(getMessageText)).toEqual([
+					"old question",
+					"old answer",
+					"new question",
+					"new answer",
+				]);
 			} finally {
-				chmodSync(file, fileMode);
-				persistence?.mockRestore();
+				await f.close();
 			}
-			const resumed = state.runtime.session.sessionManager;
-			resumed.appendMessage(userMsg("new question"));
-			resumed.appendMessage(fauxAssistantMessage("new answer"));
-			expect(SessionManager.open(file).buildSessionContext().messages.map(getMessageText)).toEqual([
-				"old question",
-				"old answer",
-				"new question",
-				"new answer",
-			]);
-		} finally {
-			await f.close();
-		}
-	});
+		},
+	);
 
 	it("peterkc/prime-agent#911 keeps the leaf and transcript when reopening an already active file", async () => {
 		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-active-")));
