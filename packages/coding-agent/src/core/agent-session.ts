@@ -10130,9 +10130,9 @@ export class AgentSession {
 			fingerprint,
 			context: this._unrestoredNextTurn([...ordinary, ...messages]),
 		};
-		this.saveUserStopInput();
 		const isRestoreNotice = ({ customType }: CustomMessage) => customType === IPYTHON_STATE_RESTORED_CUSTOM_TYPE;
 		if (this._nextTurnRecovery.context.ordinary.some(isRestoreNotice)) this._repeatRestoreReport?.();
+		this.saveUserStopInput();
 	}
 
 	releaseStagedNextTurnMessages(options: { wake?: boolean } = {}): boolean {

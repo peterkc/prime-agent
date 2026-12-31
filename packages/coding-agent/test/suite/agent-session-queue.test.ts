@@ -3193,6 +3193,38 @@ describe("AgentSession queue regressions", () => {
 		);
 	});
 
+	it("#940: context staged without a restore notice does not repeat the report that a turn already took", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const { session } = harness;
+		const restoreNotices = () =>
+			conversationMessages(session).filter(
+				(message) => message.role === "custom" && message.customType === IPYTHON_STATE_RESTORED_CUSTOM_TYPE,
+			);
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		(session as unknown as StateRestoreHost)._onIpythonStateRestored({
+			restored: ["alpha"],
+			failed: [],
+			path: "/tmp/kernel-state.dill",
+		});
+		await session.prompt("first prompt");
+		expect(restoreNotices()).toHaveLength(1);
+
+		const otherContext = {
+			role: "custom" as const,
+			customType: "python_skills_unavailable",
+			content: "other staged context",
+			display: true,
+			timestamp: 1,
+		};
+		session.stagePendingNextTurnMessages([], [otherContext]);
+		session.releaseStagedNextTurnMessages();
+		await session.prompt("second prompt");
+
+		expect(conversationMessages(session)).toContainEqual(otherContext);
+		expect(restoreNotices()).toHaveLength(1);
+	});
+
 	it("#2068: consumes shell steering at the next tool boundary without waiting for idle", async () => {
 		const started = createDeferred();
 		const release = createDeferred();
