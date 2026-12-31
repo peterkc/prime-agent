@@ -53,6 +53,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
+import { computeOwnAndTotalUsage } from "../../src/core/context-tree.js";
 import {
 	appendSessionInfoToExistingFile,
 	LeftoverRowError,
@@ -856,5 +857,27 @@ describe("peterkc/prime-agent#977 a refused save", () => {
 			thinkingLevel: "high",
 			messages: [{ content: "question" }, { role: "assistant" }, { content: "next" }],
 		});
+	});
+
+	it.each([
+		["leaves with its refused row", false],
+		["stays with a row that the next save writes", true],
+	])("child usage %s", (_name, rewrite) => {
+		const { mgr, answer, file } = answered();
+		const usage = (count: number) => ({ ...assistantMsg("").usage, input: count, output: count });
+		const usageOf = (manager: SessionManager) => {
+			const result = computeOwnAndTotalUsage(manager.getBranch(), manager.getEntries(), manager.getHeader());
+			return { own: result.ownUsage.input, total: result.totalUsage.input };
+		};
+		mgr.appendChildUsageAttribution(answer, usage(2), usage(3));
+		if (rewrite) renameSync(file, `${file}.away`);
+		refuse(() => mgr.appendChildUsageAttribution(answer, usage(5), usage(8)));
+		const expected = { own: 1, total: rewrite ? 8 : 3 };
+		expect(usageOf(mgr)).toEqual(expected);
+
+		// The next save writes the whole file, with the usage that is in memory.
+		if (!rewrite) renameSync(file, `${file}.away`);
+		mgr.appendMessage(userMsg("next"));
+		expect(usageOf(SessionManager.open(file))).toEqual(expected);
 	});
 });

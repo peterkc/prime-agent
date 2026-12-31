@@ -2759,7 +2759,6 @@ export class SessionManager {
 			throw new Error(`Assistant message entry ${targetId} not found`);
 		}
 
-		target.message.usage = cloneUsage(aggregateUsage);
 		const entry: ChildUsageAttributionEntry = {
 			type: "child_usage_attributed",
 			id: this._newEntryId(),
@@ -2770,7 +2769,15 @@ export class SessionManager {
 			aggregateUsage: cloneUsage(aggregateUsage),
 			...(origin ? { origin } : {}),
 		};
-		this._appendEntry(entry);
+		const previousUsage = target.message.usage;
+		target.message.usage = cloneUsage(aggregateUsage);
+		try {
+			this._appendEntry(entry);
+		} catch (error) {
+			// Without its row, nothing would subtract the child's share from the aggregate again.
+			if (!this.byId.has(entry.id)) target.message.usage = previousUsage;
+			throw error;
+		}
 		return entry.id;
 	}
 

@@ -15745,6 +15745,12 @@ export class AgentSession {
 						unindexedUsage
 					) {
 						subtractAssistantUsage(unindexedUsage, childUsage);
+					} else if (!indexed && unindexedUsage) {
+						// No row will ever subtract this share, so an export or a rewrite must not save it as the parent's own.
+						subtractAssistantUsage(unindexedUsage, childUsage);
+						const contextTokens = liveUsage.totalTokens;
+						subtractAssistantUsage(liveUsage, childUsage);
+						liveUsage.totalTokens = contextTokens;
 					}
 					this._ownUsageMemo = undefined;
 				}
