@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -561,5 +562,41 @@ describe("TM-57 extension behavior port", () => {
 		sm.appendMessage(assistant);
 		expect(await f.run(messages)).toEqual(messages);
 		expect(customs(sm)).toEqual([]);
+	});
+});
+
+describe("peterkc/prime-agent#977 refused cycle decision", () => {
+	it.each(["reply", "retry"])("sends the full result, then a saved %s decides the cycle", async (next) => {
+		const root = mkdtempSync(join(tmpdir(), "observation-refused-"));
+		try {
+			const sm = SessionManager.create(root, root);
+			const message = tool();
+			const kept = sm.appendMessage(message);
+			sm.appendMessage(assistant);
+			sm.appendCompaction("summary", kept, 20000);
+			const context = await runner(root, sm);
+			// A directory in place of the session file makes the real append fail.
+			const file = sm.getSessionFile()!;
+			renameSync(file, `${file}.aside`);
+			mkdirSync(file);
+			expect(await context.emitContext([message, assistant])).toEqual([message, assistant]);
+			expect(existsSync(archive(sm, message))).toBe(true);
+			expect(entries(sm, "observation-pack-cycle")).toEqual([]);
+			rmSync(file, { recursive: true });
+			renameSync(`${file}.aside`, file);
+			if (next === "reply") sm.appendMessage(assistant);
+			const second = await context.emitContext([message, assistant]);
+			expect(second[0]).toEqual(
+				next === "reply"
+					? message
+					: {
+							...message,
+							content: [{ type: "text", text: expect.stringMatching(/^\[large tool result shrunk/) }],
+						},
+			);
+			expect(entries(sm, "observation-pack-cycle")).toHaveLength(next === "reply" ? 0 : 1);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });
