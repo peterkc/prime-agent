@@ -1393,7 +1393,7 @@ describe("rlm.collect typed fan-in", () => {
 		}
 	});
 
-	it("peterkc/prime-agent#416 waits for a settled target's delete while collecting multiple targets", async () => {
+	it.each(["named", "all"])("peterkc/prime-agent#416 waits for a settled child's delete: %s", async (scope) => {
 		const parent = makeParent();
 		const idle = await settledChild(parent, "idle-worker");
 		const active = await settledChild(parent, "active-worker");
@@ -1409,7 +1409,7 @@ describe("rlm.collect typed fan-in", () => {
 			await sendFollowUp(parent, active.child);
 			await gate.started;
 			vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-			const collected = parent.collectRlmChildren([idle.id, active.id], 100);
+			const collected = parent.collectRlmChildren(scope === "all" ? [] : [idle.id, active.id], 100);
 			const returned = vi.fn();
 			void collected.then(returned, returned);
 			deleting = parent.deleteRlmSubagent(idle.id);
