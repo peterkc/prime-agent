@@ -3147,7 +3147,10 @@ describe("daemon mode helpers", () => {
 				activeSessionId: childState.activeSessionId,
 			});
 			await vi.waitFor(() => expect(childState.pendingAttaches).toBe(1));
-			expect(summaryForActiveSession(childState)).toMatchObject({ hasUnloadBlocker: true, attachedClients: 0 });
+			expect(summaryForActiveSession(childState)).toMatchObject({
+				unloadBlocker: expect.stringContaining("opening the session"),
+				attachedClients: 0,
+			});
 			await expect(internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).resolves.toBe(0);
 			expect(internals.sessions.get(childState.activeSessionId)).toBe(childState);
 			expect(parentState.runtime.session.releaseRlmChildSession).not.toHaveBeenCalled();
@@ -3155,7 +3158,7 @@ describe("daemon mode helpers", () => {
 			releaseSnapshot();
 			await attach;
 			expect(childState.pendingAttaches).toBe(0);
-			expect(summaryForActiveSession(childState).hasUnloadBlocker).toBeUndefined();
+			expect(summaryForActiveSession(childState).unloadBlocker).toBeUndefined();
 			expect(childState.clients).toContain(client);
 			expect(client.attachedActiveSessionIds).toContain(childState.activeSessionId);
 		} finally {
@@ -6406,23 +6409,43 @@ describe("mesh worker persistence", () => {
 				Object.assign(state.runtime, { diagnostics: [] });
 				const session = live.session as unknown as Record<string, unknown>;
 				const before = summaryForActiveSession(state);
-				expect(before.hasUnloadBlocker).toBeUndefined();
+				expect(before.unloadBlocker).toBeUndefined();
 				const running = Promise.resolve();
 				const operations = session._autoRefineOperations as Set<Promise<void>>;
 				if (field === "_autoRefineOperations") operations.add(running);
 				else session[field] = running;
 				const during = summaryForActiveSession(state);
-				expect(during).toMatchObject({ hasUnloadBlocker: true, isSessionActive: false });
+				expect(during).toMatchObject({
+					unloadBlocker: expect.stringContaining("A refinement is running"),
+					isSessionActive: false,
+				});
 				// The roster gets no update when it ends, so it never carries this.
-				expect(workerRosterEntryFromSummary(during).summary).not.toHaveProperty("hasUnloadBlocker");
+				expect(workerRosterEntryFromSummary(during).summary).not.toHaveProperty("unloadBlocker");
 				operations.clear();
 				session[field] = field === "_autoRefineOperations" ? operations : undefined;
-				expect(summaryForActiveSession(state).hasUnloadBlocker).toBeUndefined();
+				expect(summaryForActiveSession(state).unloadBlocker).toBeUndefined();
 			} finally {
 				await live.cleanup();
 			}
 		},
 	);
+
+	it("#887 the session summary shows autonomous mode, but only for the main session", async () => {
+		const { live, state } = await liveFixture();
+		try {
+			Object.assign(state.runtime, { diagnostics: [] });
+			const blocker = () => summaryForActiveSession(state).unloadBlocker;
+			await live.session.prompt("/autonomous on");
+			expect(state.runtime.metadata?.kind).toBe("subagent");
+			expect(blocker()).toBeUndefined();
+			Object.assign(state.runtime, { metadata: { kind: "top-level", createdAt: 1 } });
+			expect(blocker()).toContain("/autonomous off");
+			await live.session.prompt("/autonomous off");
+			expect(blocker()).toBeUndefined();
+		} finally {
+			await live.cleanup();
+		}
+	});
 
 	it("#178 carries ordinary notices through two updates without pinning them", async () => {
 		const first = await liveFixture();

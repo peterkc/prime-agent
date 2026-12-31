@@ -115,24 +115,20 @@ describe("InteractiveMode no-argument command usage errors", () => {
 		["without messages", { messageCount: 0 }, {}, "no messages"],
 		["while a response runs", { isStreaming: true }, {}, "current work"],
 		["with an active goal", { goal: { status: "active" } }, {}, "/goal pause"],
-		["with autonomous mode", { autonomousEnabled: true }, {}, "/autonomous off"],
 	])("#887 /restart %s", async (_name, state, options, refusal) => {
 		const context = makeSubmitContext();
 		Object.setPrototypeOf(context, InteractiveMode.prototype);
 		const leave = vi.fn(async () => undefined);
-		const { autonomousEnabled, ...shown }: Record<string, unknown> = state;
 		Object.assign(context, {
 			uiServices: { settingsManager: {} },
 			options: { returnToAgentsView: true, ...options },
-			// The window's own copy does not show a change of autonomous mode.
-			agentConnection: { getState: async () => ({ autonomousEnabled }) },
 			connectionState: {
 				activeSessionId: "live",
 				sessionFile: "/tmp/live.jsonl",
 				messageCount: 2,
 				goal: { status: "idle" },
 				sessionActions: {},
-				...shown,
+				...state,
 			},
 			returnToAgentsView: leave,
 			showWarning: vi.fn(),

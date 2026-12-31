@@ -63,8 +63,8 @@ export interface SessionSummary {
 	attachedClients: number;
 	/** Clients attached over the direct worker transport; the supervisor adds these to its own count. */
 	directAttachedClients?: number;
-	/** A refinement runs in the background or a window is still loading. Only a requested unload asks. */
-	hasUnloadBlocker?: boolean;
+	/** Why a requested unload must wait, for work that does not count as session activity. */
+	unloadBlocker?: string;
 	messageCount: number;
 	unfinishedActionCount?: number;
 	sessionActions: SessionActionSnapshot;
@@ -259,7 +259,7 @@ interface SummaryComposeFingerprint {
 	unfinishedActionCount: number;
 	attachedClients: number;
 	directAttachedClients: number;
-	hasUnloadBlocker: boolean;
+	unloadBlocker: string | undefined;
 	messageCount: number;
 	// References: memoized upstream (usage), replaced on change (model,
 	// summaryState, streamingMessage), or structural (sessionActions,
@@ -292,6 +292,17 @@ interface SummaryComposeFingerprint {
 	modified: string | undefined;
 	lastActivityAt: string | undefined;
 	firstMessage: string | undefined;
+}
+
+function unloadBlockerFor({ runtime, pendingAttaches }: ActiveSessionState): string | undefined {
+	// The user can switch it off only in the main session.
+	if (runtime.metadata?.kind !== "subagent" && runtime.session.getAutonomousStatus?.().enabled) {
+		return "Turn autonomous mode off first (/autonomous off).";
+	}
+	if (runtime.session.hasBackgroundRefinement || pendingAttaches > 0) {
+		return "A refinement is running, or another window is opening the session. Try again shortly.";
+	}
+	return undefined;
 }
 
 export function summaryForActiveSession(
@@ -348,7 +359,7 @@ export function summaryForActiveSession(
 		unfinishedActionCount: session.unfinishedActionCount,
 		attachedClients: activeSession.clients.size,
 		directAttachedClients,
-		hasUnloadBlocker: session.hasBackgroundRefinement === true || activeSession.pendingAttaches > 0,
+		unloadBlocker: unloadBlockerFor(activeSession),
 		messageCount: session.messages.length,
 		usage: session.getOwnUsageSummary?.(),
 		model: session.model as Model<Api> | undefined,
@@ -409,7 +420,7 @@ export function summaryForActiveSession(
 		isRunningTools: session.isStreaming && session.state.pendingToolCalls.size > 0,
 		attachedClients: activeSession.clients.size,
 		...(directAttachedClients > 0 ? { directAttachedClients } : {}),
-		...(fingerprint.hasUnloadBlocker ? { hasUnloadBlocker: true } : {}),
+		...(fingerprint.unloadBlocker ? { unloadBlocker: fingerprint.unloadBlocker } : {}),
 		messageCount: session.messages.length,
 		unfinishedActionCount: session.unfinishedActionCount,
 		sessionActions: session.getSessionActionSnapshot(),

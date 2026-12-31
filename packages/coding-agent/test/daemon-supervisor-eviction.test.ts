@@ -2171,7 +2171,7 @@ describe("#887 unloading one idle session on request", () => {
 		["a busy child session", {}, { isSessionActive: true }, "working"],
 		["a window on the session", { directAttachedClients: 1 }, {}, "Another window"],
 		["a window on a child session", {}, { directAttachedClients: 1 }, "Another window"],
-		["a child with a refinement or an opening window", {}, { hasUnloadBlocker: true }, "Try again shortly"],
+		["a child session that reports a reason", {}, { unloadBlocker: "Try again shortly." }, "Try again shortly."],
 	])("refuses %s and stops nothing", async (_name, root, child, reason) => {
 		const { supervisor } = setup(root, child);
 		await expect(unload(supervisor)).rejects.toThrow(reason);

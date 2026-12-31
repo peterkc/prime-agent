@@ -7272,16 +7272,6 @@ export class InteractiveMode {
 			this.showWarning("A restart would pause the active goal. Run /goal pause first.");
 			return;
 		}
-		try {
-			// No event reports autonomous mode, so ask the session.
-			if ((await this.agentConnection.getState()).autonomousEnabled) {
-				this.showWarning("A restart would turn autonomous mode off. Run /autonomous off first.");
-				return;
-			}
-		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			return;
-		}
 		await this.returnToAgentsView("restart");
 	}
 

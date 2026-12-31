@@ -49,7 +49,6 @@ export function createAgentConnectionState(
 		sessionActions: session.getSessionActionSnapshot(),
 		compactionCount: sessionManager.getEntries().filter((entry) => entry.type === "compaction").length,
 		goal: session.goalState,
-		autonomousEnabled: session.getAutonomousStatus().enabled,
 		scopedModels: session.scopedModels.map((scoped) => ({
 			model: toConnectionModel(scoped.model),
 			thinkingLevel: scoped.thinkingLevel,

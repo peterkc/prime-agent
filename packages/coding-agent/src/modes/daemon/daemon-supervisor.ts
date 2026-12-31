@@ -2072,9 +2072,8 @@ export class DaemonSupervisor {
 		if (snapshot.sessions.some((session) => session.attachedClients > 0)) {
 			return "Another window is open on this session or a child session.";
 		}
-		if ([...worker.summaries.values()].some((summary) => summary.hasUnloadBlocker === true)) {
-			return "A refinement is running, or another window is opening the session. Try again shortly.";
-		}
+		const blocked = [...worker.summaries.values()].find((summary) => summary.unloadBlocker);
+		if (blocked) return blocked.unloadBlocker;
 		if (snapshot.hasWakeBlindSchedule) {
 			return "The session has scheduled jobs, and its file is outside the normal session folder.";
 		}
