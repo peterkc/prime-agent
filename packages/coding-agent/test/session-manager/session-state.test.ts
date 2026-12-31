@@ -49,6 +49,24 @@ import { createHarness } from "../suite/harness.js";
 import { assistantMsg, userMsg } from "../utilities.js";
 
 describe("SessionManager session state", () => {
+	it("peterkc/prime-agent#911 reads the last usable state past rows without one", () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "session-state-incomplete-"));
+		onTestFinished(() => rmSync(tempDir, { recursive: true, force: true }));
+		const saved = SessionManager.create(tempDir, join(tempDir, "sessions"));
+		saved.appendMessage(userMsg("hello"));
+		saved.appendMessage(assistantMsg("hi"));
+		const parentId = saved.appendSessionState({ status: "archived" });
+		const row = { type: "session_state", timestamp: "2026-01-01T00:00:00.000Z" };
+		appendFileSync(
+			saved.getSessionFile()!,
+			`${JSON.stringify({ ...row, id: "no-state", parentId })}\n${JSON.stringify({ ...row, id: "null-state", parentId: "no-state", state: null })}\n`,
+		);
+
+		const opened = SessionManager.open(saved.getSessionFile()!);
+		expect(opened.getLeafId()).toBe("null-state");
+		expect(opened.getSessionState()).toEqual({ status: "archived" });
+	});
+
 	it("peterkc/prime-agent#911 leaves an empty session empty when its first state row is refused", () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "session-state-refused-"));
 		onTestFinished(() => rmSync(tempDir, { recursive: true, force: true }));

@@ -2680,7 +2680,7 @@ export class SessionManager {
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i];
 			if (entry.type === "session_state") {
-				const status = normalizeSessionStateStatus(entry.state.status);
+				const status = normalizeSessionStateStatus(entry.state?.status);
 				if (status) {
 					return { status };
 				}

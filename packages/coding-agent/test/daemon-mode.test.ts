@@ -4465,8 +4465,11 @@ describe("daemon replacement resume state", () => {
 				{ kind: "subagent", createdAt: 1, rlmChildId: f.childId },
 			);
 			const state = await f.daemon.addRuntime(runtime);
+			appendSessionStateToExistingFile(f.grandchildSessionFile, { status: "archived" }, cwd);
+			const before = readFileSync(f.grandchildSessionFile, "utf8");
 			await expect(f.switchTo(state, f.grandchildSessionFile)).resolves.toMatchObject({ success: true });
-			expect((await readSessionInfo(f.grandchildSessionFile))?.state).toBeUndefined();
+			expect(state.runtime.session.sessionFile).toBe(f.grandchildSessionFile);
+			expect(readFileSync(f.grandchildSessionFile, "utf8")).toBe(before);
 		} finally {
 			await f.close();
 		}
