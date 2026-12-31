@@ -1203,9 +1203,21 @@ describe("AgentSession retry and event characterization", () => {
 	it.each([
 		{ failing: "only that save", all: false },
 		{ failing: "every later save too", all: true },
-	])("#977 answers the next message after a quota pause could not be saved ($failing)", async ({ all }) => {
+		{ failing: "only that save, then a user stop", all: false, stop: true },
+	])("#977 takes the next message after a quota pause could not be saved ($failing)", async ({ all, stop }) => {
 		const harness = await parkHarness(parkSettings({ maxPauseMs: 60_000 }), true);
-		harness.setResponses([farReset(), fauxAssistantMessage("second answer"), fauxAssistantMessage("resumed")]);
+		const answering = createDeferred<string>();
+		harness.setResponses([
+			fauxAssistantMessage("earlier answer"),
+			farReset(),
+			async (_context, options) => {
+				answering.resolve("answering");
+				if (stop) await new Promise((resolve) => options?.signal?.addEventListener("abort", resolve));
+				return fauxAssistantMessage("second answer");
+			},
+			fauxAssistantMessage("resumed"),
+		]);
+		await harness.session.prompt("earlier");
 		const manager = harness.sessionManager as unknown as { _persist: (entry: { type: string }) => void };
 		const persist = manager._persist.bind(manager);
 		let failed = false;
@@ -1227,9 +1239,18 @@ describe("AgentSession retry and event characterization", () => {
 		await expect(harness.session.prompt("first")).rejects.toThrow("ENOSPC");
 		await expect((harness.session as unknown as QuotaParkInternals)._agentEventQueue).rejects.toThrow("ENOSPC");
 		const second = harness.session.prompt("second").then(() => "answered");
-		expect(await Promise.race([second, looped.promise])).toBe("answered");
+		expect(await Promise.race([answering.promise, looped.promise])).toBe("answering");
+		if (stop) harness.session.requestAbort({ userStop: true });
+		await second;
+		await harness.session.waitForIdle();
+		expect([harness.session.isUserStopped, harness.session.isStreaming]).toEqual([stop === true, false]);
+		if (stop) return;
 		expect(getAssistantTexts(harness)).toContain("second answer");
-		await harness.session.abort();
+		if (all) return;
+		// The refused row is not the parent of the next one, so a reopen still finds the earlier turns.
+		const reopened = SessionManager.open(harness.session.sessionFile!).buildSessionContext().messages;
+		const text = reopened.map((message) => ("content" in message ? JSON.stringify(message.content) : "")).join("\n");
+		expect(text).toMatch(/"earlier".*"earlier answer".*"first".*"second".*"second answer"/s);
 	});
 
 	it.each([
