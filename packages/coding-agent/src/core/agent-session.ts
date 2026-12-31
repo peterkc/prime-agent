@@ -2726,10 +2726,7 @@ export class AgentSession {
 			if (this._disposed || !this._rememberLateIpythonSentAgentMessage(toolCallId, message)) {
 				return;
 			}
-			this.sessionManager.appendCustomEntryWithRollback(IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_ENTRY, {
-				toolCallId,
-				message,
-			});
+			this.sessionManager.appendCustomEntry(IPYTHON_SENT_AGENT_MESSAGE_CUSTOM_ENTRY, { toolCallId, message });
 			this._emit({ type: "ipython_sent_agent_message", toolCallId, message });
 		};
 		this._enqueueAgentEvent(record);
@@ -15741,7 +15738,7 @@ export class AgentSession {
 					parentAssistantForUsage.usage = liveUsage;
 					const indexed = this.sessionManager.getEntries()[entryCount];
 					const unindexedUsage = this._rlmUnindexedChildUsage.get(parentAssistantForUsage);
-					// _persist can throw after indexing. That row already participates in live own-usage subtraction.
+					// A failed rewrite of the whole file keeps the row. It already participates in live own-usage subtraction.
 					if (
 						indexed?.type === "child_usage_attributed" &&
 						indexed.targetId === parentEntryIdForUsage &&
@@ -16795,7 +16792,7 @@ export class AgentSession {
 			...(jobId !== undefined ? { jobId } : {}),
 			...(timer !== undefined ? { timer } : {}),
 		};
-		this.sessionManager.appendCustomEntryWithRollback(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
+		this.sessionManager.appendCustomEntry(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
 			resumeAt: new Date(resumeAtMs).toISOString(),
 			parkCount,
 			...(jobId !== undefined ? { jobId } : {}),
@@ -17046,7 +17043,7 @@ export class AgentSession {
 	private async _endQuotaPark(outcome: "wake-failed" | "wake-aborted" | "wake-error"): Promise<void> {
 		await this._cancelQuotaParkWake(this._quotaPark);
 		this._quotaPark = undefined;
-		this.sessionManager.appendCustomEntryWithRollback(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
+		this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
 	}
 
 	/**
@@ -17071,7 +17068,7 @@ export class AgentSession {
 		park.timer = this._scheduleQuotaResumeTimer(park.resumeAtMs);
 		// Record the replacement wake, or a restart reads the spent park entry,
 		// drops the park, and leaves this retry job armed with no owner to cancel.
-		this.sessionManager.appendCustomEntryWithRollback(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
+		this.sessionManager.appendCustomEntry(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
 			resumeAt: new Date(park.resumeAtMs).toISOString(),
 			parkCount: park.parkCount,
 			...(park.jobId !== undefined ? { jobId: park.jobId } : {}),
@@ -17166,15 +17163,6 @@ export class AgentSession {
 			if (jobId === "user-cancelled") {
 				return;
 			}
-			if (jobId !== undefined && jobId !== entry.data.jobId) {
-				// A rebuilt wake replaces the cancelled one: record it, so the next
-				// restore reuses this job instead of arming another one beside it.
-				this.sessionManager.appendCustomEntryWithRollback(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
-					resumeAt: entry.data.resumeAt,
-					parkCount: entry.data.parkCount,
-					jobId,
-				});
-			}
 			// A wake already due belongs to its durable job (the daemon delivers it,
 			// or the next turn settles it): keep the park so its count still bounds
 			// the episode, and arm no timer that would race that delivery. With no
@@ -17189,6 +17177,16 @@ export class AgentSession {
 					? { waking: true }
 					: { timer: this._scheduleQuotaResumeTimer(resumeAtMs) }),
 			};
+			if (jobId !== undefined && jobId !== entry.data.jobId) {
+				// A rebuilt wake replaces the cancelled one: record it, so the next
+				// restore reuses this job instead of arming another one beside it. The
+				// park is set first, so a refused record leaves the job with an owner.
+				this.sessionManager.appendCustomEntry(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
+					resumeAt: entry.data.resumeAt,
+					parkCount: entry.data.parkCount,
+					jobId,
+				});
+			}
 			return;
 		}
 	}
@@ -17210,7 +17208,7 @@ export class AgentSession {
 		const wasWaking = park.waking === true || delivered;
 		const restoredModel = this._restorePrimaryModelAfterBackup();
 		this._quotaPark = undefined;
-		this.sessionManager.appendCustomEntryWithRollback(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, {
+		this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, {
 			outcome: wasWaking ? "wake" : "early",
 			...(restoredModel ? { restoredModel } : {}),
 		});

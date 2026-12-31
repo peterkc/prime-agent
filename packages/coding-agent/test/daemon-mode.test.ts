@@ -11687,7 +11687,8 @@ describe("mesh worker persistence", () => {
 		await h.internals.receiveMeshMessage(h.client, command);
 		expect(h.frames()).toMatchObject([{ command: "worker_deliver_message", success: true }]);
 		expect(accepted.details.id).toBe("agentmsg_stable");
-		expect(manager.getSessionName()).toBe("holder-newer");
+		// A refused append undoes the rename. A name that waits for a rewrite of the whole file stays.
+		expect(manager.getSessionName()).toBe(mode === "flushed" ? "disk-known" : "holder-newer");
 		if (mode === "unreadable") expect(log).toHaveBeenCalledWith(expect.stringContaining(manager.getSessionId()));
 		else expect(log).not.toHaveBeenCalled();
 		expect(log.mock.calls.flat().join()).not.toContain("private-json-fragment");

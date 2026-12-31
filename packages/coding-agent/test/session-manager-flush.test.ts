@@ -377,7 +377,7 @@ describe("SessionManager.isEntryPersisted", () => {
 		fsMocks.writeSync.mockImplementationOnce(() => {
 			throw new Error("append failed");
 		});
-		expect(() => mgr.appendCustomEntry("mesh_failed")).toThrow("append failed");
+		expect(() => mgr.appendCustomMessageEntry("mesh_failed", "text", false)).toThrow("append failed");
 		failedId = mgr.getLeafId()!;
 		expect(mgr.isEntryPersisted(failedId)).toBe(false);
 		const savedId = mgr.appendCustomEntry("mesh_saved");

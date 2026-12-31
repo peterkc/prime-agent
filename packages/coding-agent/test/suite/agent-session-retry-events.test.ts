@@ -1483,6 +1483,40 @@ describe("AgentSession retry and event characterization", () => {
 		expect(quotaEntries(harness, "provider_quota_resume")[0]?.outcome).toBe("wake");
 	});
 
+	it("#977 keeps one wake when the record of a rebuilt park could not be saved", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 60_000 }), true);
+		harness.setResponses([farReset()]);
+		await promptParked(harness, "do the work");
+		const parkedLeaf = harness.sessionManager.getLeafId()!;
+		await harness.session.navigateTree(lastUserEntryId(harness));
+
+		const append = harness.sessionManager.appendCustomEntry.bind(harness.sessionManager);
+		const manager = harness.sessionManager as unknown as { _persist: (entry: unknown) => void };
+		vi.spyOn(harness.sessionManager, "appendCustomEntry").mockImplementationOnce((type, data) => {
+			vi.spyOn(manager, "_persist").mockImplementationOnce(() => {
+				throw new Error("ENOSPC: no space left");
+			});
+			return append(type, data);
+		});
+		await expect(harness.session.navigateTree(parkedLeaf)).rejects.toThrow("ENOSPC");
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(
+			harness.sessionManager.getSessionId(),
+			harness.sessionManager.getSessionArtifactDir()!,
+		);
+		const activeJobs = () =>
+			store
+				.list()
+				.filter((job) => job.status === "active")
+				.map((job) => job.id);
+		expect(activeJobs()).toEqual([quotaPark(harness)?.jobId]);
+
+		await harness.session.navigateTree(lastUserEntryId(harness));
+		expect(activeJobs()).toEqual([]);
+		await harness.session.navigateTree(parkedLeaf);
+		expect(activeJobs()).toEqual([quotaPark(harness)?.jobId]);
+	});
+
 	function savedGoal(h: Harness) {
 		return restoreGoalState(SessionManager.open(h.session.sessionFile!).getBranch());
 	}
