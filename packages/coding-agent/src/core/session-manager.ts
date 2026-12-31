@@ -2649,9 +2649,11 @@ export class SessionManager {
 	}
 
 	appendSessionState(state: SessionState): string {
-		const entry = buildSessionStateEntry(state, this.appendEntrySeed());
-		this._appendEntry(entry);
-		return entry.id;
+		return this._appendEntryWithRollback(() => {
+			const entry = buildSessionStateEntry(state, this.appendEntrySeed());
+			this._appendEntry(entry);
+			return entry.id;
+		});
 	}
 
 	getSessionName(): string | undefined {

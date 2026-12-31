@@ -4058,6 +4058,7 @@ describe("daemon replacement resume state", () => {
 	function resumeFixture(tempDir: string) {
 		const fixture = makePersistedRlmDaemonFixture(tempDir);
 		const daemon = fixture.daemon as unknown as {
+			agentMessageTransport: "native";
 			sessions: Map<string, ActiveSessionState>;
 			cronStore: AgentCronJobStore;
 			cronScheduler: AgentCronScheduler;
@@ -4068,6 +4069,7 @@ describe("daemon replacement resume state", () => {
 			registerCronStoreForState(state: ActiveSessionState): Promise<void>;
 			closeSession(state: ActiveSessionState, reason: "shutdown" | "killed"): Promise<void>;
 		};
+		daemon.agentMessageTransport = "native";
 		const switchTo = (state: ActiveSessionState, sessionPath = fixture.parentSessionFile) =>
 			daemon.handleCommand(makeClient("window", state.activeSessionId), {
 				type: "switch_session",
@@ -4088,44 +4090,93 @@ describe("daemon replacement resume state", () => {
 		return { ...fixture, daemon, switchTo, archiveParent, close };
 	}
 
-	it.each(["writes active", "write fails"] as const)(
-		"peterkc/prime-agent#911 resumes an archived root: %s",
-		async (scenario) => {
-			const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-")));
+	it("peterkc/prime-agent#911 marks an archived root active before registering jobs on resume", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-")));
+		try {
+			f.archiveParent();
+			expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: { status: "archived" } });
+			const state = await f.daemon.createRuntime({ type: "create" });
+			let stateAtRegistration: SessionInfo["state"];
+			const registerStore = f.daemon.registerCronStoreForState.bind(f.daemon);
+			const register = vi.spyOn(f.daemon, "registerCronStoreForState").mockImplementationOnce(async (state) => {
+				stateAtRegistration = (await readSessionInfo(f.parentSessionFile))?.state;
+				await registerStore(state);
+			});
 			try {
-				f.archiveParent();
-				expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: { status: "archived" } });
-				const state = await f.daemon.createRuntime({ type: "create" });
-				let stateAtRegistration: SessionInfo["state"];
-				const registerStore = f.daemon.registerCronStoreForState.bind(f.daemon);
-				const register = vi.spyOn(f.daemon, "registerCronStoreForState").mockImplementationOnce(async (state) => {
-					stateAtRegistration = (await readSessionInfo(f.parentSessionFile))?.state;
-					await registerStore(state);
+				await expect(f.switchTo(state)).resolves.toMatchObject({
+					success: true,
+					data: { sessionFile: f.parentSessionFile },
 				});
-				const failedWrite =
-					scenario === "write fails"
-						? vi.spyOn(SessionManager.prototype, "appendSessionState").mockImplementationOnce(() => {
-								throw new Error("state write failed");
-							})
-						: undefined;
-				try {
-					await expect(f.switchTo(state)).resolves.toMatchObject({
-						success: true,
-						data: { sessionFile: f.parentSessionFile },
-					});
-					if (failedWrite) expect(failedWrite).toHaveBeenCalledExactlyOnceWith({ status: "active" });
-					const expected = { status: failedWrite ? "archived" : "active" };
-					expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: expected });
-					expect(stateAtRegistration).toEqual(expected);
-				} finally {
-					failedWrite?.mockRestore();
-					register.mockRestore();
-				}
+				const expected = { status: "active" };
+				expect(await readSessionInfo(f.parentSessionFile)).toMatchObject({ state: expected });
+				expect(stateAtRegistration).toEqual(expected);
 			} finally {
-				await f.close();
+				register.mockRestore();
 			}
-		},
-	);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it("peterkc/prime-agent#911 retains old turns after the resume marker fails to persist", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-readonly-")));
+		const file = f.parentSessionFile;
+		try {
+			const saved = SessionManager.open(file);
+			saved.appendMessage(userMsg("old question"));
+			saved.appendMessage(fauxAssistantMessage("old answer"));
+			f.archiveParent();
+			const state = await f.daemon.createRuntime({ type: "create" });
+			const create = f.createRuntime.getMockImplementation()!;
+			const observePersistence = (manager: SessionManager) => vi.spyOn(manager, "_persist");
+			let persistence: ReturnType<typeof observePersistence> | undefined;
+			f.createRuntime.mockImplementationOnce(async (options) => {
+				persistence = observePersistence(options.sessionManager);
+				return create(options);
+			});
+			const fileMode = statSync(file).mode & 0o777;
+			chmodSync(file, 0o400);
+			try {
+				await expect(f.switchTo(state)).resolves.toMatchObject({ success: true, data: { sessionFile: file } });
+				expect(persistence?.mock.results).toContainEqual({
+					type: "throw",
+					value: expect.objectContaining({ code: "EACCES" }),
+				});
+				expect(await readSessionInfo(file)).toMatchObject({ state: { status: "archived" } });
+			} finally {
+				chmodSync(file, fileMode);
+				persistence?.mockRestore();
+			}
+			const resumed = state.runtime.session.sessionManager;
+			resumed.appendMessage(userMsg("new question"));
+			resumed.appendMessage(fauxAssistantMessage("new answer"));
+			expect(SessionManager.open(file).buildSessionContext().messages.map(getMessageText)).toEqual([
+				"old question",
+				"old answer",
+				"new question",
+				"new answer",
+			]);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it("peterkc/prime-agent#911 keeps the leaf and transcript when reopening an already active file", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-active-")));
+		try {
+			const file = f.parentSessionFile;
+			const saved = SessionManager.open(file);
+			saved.appendMessage(userMsg("keep this leaf"));
+			const leaf = saved.appendMessage(fauxAssistantMessage("keep this answer"));
+			const before = readFileSync(file, "utf8");
+			const state = await f.daemon.createRuntime({ type: "create" });
+			await expect(f.switchTo(state)).resolves.toMatchObject({ success: true, data: { sessionFile: file } });
+			expect(state.runtime.session.sessionManager.getLeafId()).toBe(leaf);
+			expect(readFileSync(file, "utf8")).toBe(before);
+		} finally {
+			await f.close();
+		}
+	});
 
 	it("peterkc/prime-agent#911 runs a retained unloaded child's heartbeat that becomes due after resume", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "prime-daemon-resume-heartbeat-"));
@@ -4264,27 +4315,119 @@ describe("daemon replacement resume state", () => {
 		},
 	);
 
-	it("peterkc/prime-agent#911 can still discard an empty replacement draft", async () => {
+	it("peterkc/prime-agent#911 leaves consecutive native new-session drafts unsaved", async () => {
 		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-empty-")));
 		try {
 			const state = await f.daemon.createRuntime({ type: "create", sessionPath: f.parentSessionFile });
-			await expect(
+			const newSession = () =>
 				f.daemon.handleCommand(makeClient("window", state.activeSessionId), {
 					type: "new_session",
 					activeSessionId: state.activeSessionId,
-				}),
-			).resolves.toMatchObject({ success: true });
-			const { session } = state.runtime;
-			session.sessionManager.flushNow();
-			expect(session.sessionFile).not.toBe(f.parentSessionFile);
-			expect(existsSync(session.sessionFile!)).toBe(true);
-			expect(f.daemon.isDiscardableDraft(state)).toBe(true);
-			await f.daemon.closeSession(state, "killed");
-			expect(existsSync(session.sessionFile!)).toBe(false);
+				});
+			await expect(newSession()).resolves.toMatchObject({ success: true });
+			const first = state.runtime.session.sessionFile!;
+			await expect(newSession()).resolves.toMatchObject({ success: true });
+			const second = state.runtime.session.sessionFile!;
+			expect(new Set([first, second, f.parentSessionFile]).size).toBe(3);
+			expect(existsSync(first)).toBe(false);
+			expect(existsSync(second)).toBe(false);
 		} finally {
 			await f.close();
 		}
 	});
+
+	it("peterkc/prime-agent#911 still creates and discards the active draft of a new window", async () => {
+		const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-new-window-draft-")));
+		try {
+			const state = await f.daemon.createRuntime({ type: "create" });
+			const session = state.runtime.session;
+			const file = session.sessionFile!;
+			const rows = readFileSync(file, "utf8")
+				.trimEnd()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(rows).toMatchObject([
+				{ type: "session", id: session.sessionId },
+				{ type: "session_state", parentId: null, state: { status: "active" } },
+			]);
+			expect(f.daemon.isDiscardableDraft(state)).toBe(true);
+			await f.daemon.closeSession(state, "killed");
+			expect(existsSync(file)).toBe(false);
+		} finally {
+			await f.close();
+		}
+	});
+
+	it.each(["replacement closed", "replacement closing", "new window closed"] as const)(
+		"peterkc/prime-agent#911 keeps the archive when delayed activation finishes after stop: %s",
+		async (scenario) => {
+			const f = resumeFixture(mkdtempSync(join(tmpdir(), "prime-daemon-resume-race-")));
+			const binding = createDeferred();
+			const releaseBinding = createDeferred();
+			const disposing = createDeferred();
+			const releaseDisposal = createDeferred();
+			const pending: Promise<unknown>[] = [];
+			try {
+				f.archiveParent();
+				const state =
+					scenario === "new window closed" ? undefined : await f.daemon.createRuntime({ type: "create" });
+				if (state) {
+					const create = f.createRuntime.getMockImplementation()!;
+					f.createRuntime.mockImplementationOnce(async (options) => {
+						const result = await create(options);
+						vi.spyOn(result.session, "bindExtensions").mockImplementationOnce(async () => {
+							binding.resolve();
+							await releaseBinding.promise;
+						});
+						if (scenario === "replacement closing") {
+							vi.spyOn(result.session, "disposeAsync").mockImplementationOnce(async () => {
+								disposing.resolve();
+								await releaseDisposal.promise;
+							});
+						}
+						return result;
+					});
+				} else {
+					const register = f.daemon.registerCronStoreForState.bind(f.daemon);
+					vi.spyOn(f.daemon, "registerCronStoreForState").mockImplementationOnce(async (state) => {
+						binding.resolve();
+						await releaseBinding.promise;
+						await register(state);
+					});
+				}
+				const opening = state
+					? f.switchTo(state)
+					: f.daemon.createRuntime({ type: "create", sessionPath: f.parentSessionFile });
+				pending.push(opening);
+				expect(await Promise.race([binding.promise.then(() => true), opening.then(() => false)])).toBe(true);
+				const resident = state ?? [...f.daemon.sessions.values()][0]!;
+				const before = readFileSync(f.parentSessionFile, "utf8");
+				const closing = f.daemon.closeSession(resident, "killed");
+				pending.push(closing);
+				if (scenario === "replacement closing") {
+					expect(await Promise.race([disposing.promise.then(() => true), closing.then(() => false)])).toBe(true);
+				} else {
+					await closing;
+				}
+				const archived = readFileSync(f.parentSessionFile, "utf8");
+				expect(archived.startsWith(before)).toBe(true);
+				expect(JSON.parse(archived.slice(before.length))).toMatchObject({
+					type: "session_state",
+					state: { status: "archived" },
+				});
+				releaseBinding.resolve();
+				await opening;
+				expect(readFileSync(f.parentSessionFile, "utf8")).toBe(archived);
+				releaseDisposal.resolve();
+				await closing;
+			} finally {
+				releaseBinding.resolve();
+				releaseDisposal.resolve();
+				await Promise.allSettled(pending);
+				await f.close();
+			}
+		},
+	);
 
 	it("peterkc/prime-agent#911 does not write a resume entry for a subagent replacement", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "prime-daemon-resume-child-"));

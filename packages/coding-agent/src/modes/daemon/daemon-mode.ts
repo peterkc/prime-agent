@@ -1950,7 +1950,7 @@ export class AgentDaemon {
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
 		if (runtime.metadata.kind !== "subagent") {
-			this.markSessionActive(runtime);
+			this.markSessionActive(state);
 		}
 		// Restore the last persisted status so it shows before the first sweep.
 		this.summarizer.seed(state);
@@ -1958,9 +1958,10 @@ export class AgentDaemon {
 		return state;
 	}
 
-	private markSessionActive(runtime: AgentSessionRuntime): void {
+	private markSessionActive(state: ActiveSessionState): void {
+		if (this.sessions.get(state.activeSessionId) !== state || this.closingSessions.has(state.activeSessionId)) return;
 		try {
-			runtime.session.sessionManager.appendSessionState({ status: "active" });
+			state.runtime.session.sessionManager.appendSessionState({ status: "active" });
 		} catch {
 			// Marking is best-effort; a failed write must not block the open.
 		}
@@ -1979,8 +1980,8 @@ export class AgentDaemon {
 		if (state.runtime.metadata.kind === "subagent") {
 			const summaryState = state.summaryState as ActiveSessionState["summaryState"];
 			state.runtime.session.setCurrentRecap(summaryState?.summary);
-		} else {
-			this.markSessionActive(state.runtime);
+		} else if (state.runtime.session.sessionManager.getSessionState()?.status === "archived") {
+			this.markSessionActive(state);
 		}
 		await this.registerCronStoreForState(state);
 		await this.rebindCronJobsToState(state);
