@@ -79,6 +79,8 @@ Use `!!` when you want to run a command without sending its output to the model.
 
 Press `Ctrl+X` or run `/copy` to copy the last assistant response. Use `/export` to save the session as HTML or JSONL.
 
+`/export` writes JSONL for a path that ends in `.jsonl`, in any letter case, and refuses a path that already exists. For any other path it writes HTML. That replaces an existing file only if the file is empty or starts like an exported page, with the title `Session Export`, and refuses any other existing file. If the write is interrupted, the page it replaces can be lost, so use a new file name to keep it.
+
 Use `/share` to upload the session and get a viewer link. By default, Radius authentication makes the artifact visible to your Radius organization; otherwise, Pi creates a private GitHub gist through the GitHub CLI. The [`sessionShareDestination`](settings.md#sessions-and-context) setting can force either destination. Review the session first because it can contain prompts, tool output, file contents, and credentials exposed during the conversation.
 
 ## Adjust the terminal

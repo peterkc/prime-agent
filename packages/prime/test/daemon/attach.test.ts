@@ -2606,11 +2606,18 @@ it("runs native model, effort, Bash, settings, login and export actions in the h
 	await window.rendered(/Select authentication method:|answer-\/login/, loggingIn);
 	expect(window.output().slice(loggingIn)).toContain("Select authentication method:");
 	expect(JSON.parse(readFileSync(settings, "utf8")).compaction.enabled, window.output()).toBe(true);
-	const exported = join(f.dir, "disposable-export.jsonl");
+	// Mixed case takes the JSONL export too (#840), which never replaces a file.
+	const exported = join(f.dir, "disposable-export.JSONL");
 	const exporting = window.output().length;
 	window.send(`\x1b[27u/export ${exported}\r`);
 	await window.rendered(/Session exported to:|Failed to export session:/, exporting);
-	expect(readFileSync(exported, "utf8")).toContain("selected model witness");
+	const jsonl = readFileSync(exported, "utf8");
+	expect(JSON.parse(jsonl.slice(0, jsonl.indexOf("\n")))).toMatchObject({ type: "session" });
+	expect(jsonl).toContain("selected model witness");
+	const again = window.output().length;
+	window.send(`/export ${exported}\r`);
+	await window.rendered(/Failed to export session: File already exists/, again);
+	expect(readFileSync(exported, "utf8")).toBe(jsonl);
 });
 
 it.for(["tree", "compact"] as const)("runs native /%s against the hosted transcript", async (command, ctx) => {

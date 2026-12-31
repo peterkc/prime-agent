@@ -50,6 +50,8 @@ Pi resolves `@path` from the current working directory. The working directory al
 | `--mode rpc` | Read JSONL commands from stdin and write responses and events to stdout until shutdown |
 | `--export <input> [output]` | Export a session file to HTML and exit; derive the destination when `output` is omitted |
 
+`--export` always writes HTML, whatever the output file is called. It replaces an existing file only if the file is empty or starts like an exported page, with the title `Session Export`. It refuses any other existing file. If the write is interrupted, the page it replaces can be lost.
+
 RPC mode rejects `@file` arguments. JSON and RPC modes reserve stdout for protocol records. See [JSON Event Stream](json.md) and [RPC Protocol](rpc.md).
 
 <a id="model-options"></a>
