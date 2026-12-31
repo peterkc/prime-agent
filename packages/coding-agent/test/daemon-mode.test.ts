@@ -9580,13 +9580,14 @@ describe("mesh worker persistence", () => {
 		}
 	});
 
-	it.each(["during /resume", "during /import", "without a switch"] as const)(
+	it.each(["during /resume", "during /import", "during job cancellation", "without a switch"] as const)(
 		"peterkc/prime-agent#952 stopping an empty session keeps the session that replaced it: %s",
 		async (scenario) => {
 			const switching = createDeferred();
 			const releaseSwitch = createDeferred();
 			const closing = createDeferred();
 			const releaseClose = createDeferred();
+			const early = scenario === "during job cancellation";
 			const live = await createHarness({
 				persistSession: true,
 				extensionFactories: [
@@ -9596,7 +9597,7 @@ describe("mesh worker persistence", () => {
 								switching.resolve();
 								await releaseSwitch.promise;
 							} else {
-								if (scenario !== "without a switch") await live.session.setSessionName("late name");
+								if (scenario !== "without a switch" && !early) await live.session.setSessionName("late name");
 								closing.resolve();
 								await releaseClose.promise;
 							}
@@ -9635,8 +9636,17 @@ describe("mesh worker persistence", () => {
 			const daemon = h.internals as unknown as {
 				addRuntime(runtime: AgentSessionRuntime): Promise<ActiveSessionState>;
 				closeSession(state: ActiveSessionState, reason: "killed"): Promise<void>;
+				cronStore: AgentCronJobStore;
 			};
 			const state = await daemon.addRuntime(runtime);
+			if (early) {
+				const cancelJobs = daemon.cronStore.cancelJobsForSession.bind(daemon.cronStore);
+				vi.spyOn(daemon.cronStore, "cancelJobsForSession").mockImplementation(async (target) => {
+					closing.resolve();
+					await releaseClose.promise;
+					return cancelJobs(target);
+				});
+			}
 			const draft = live.session.sessionFile!;
 			writeFileSync(draft, `${JSON.stringify(live.sessionManager.getHeader())}\n`);
 			const saved = SessionManager.create(live.tempDir, join(live.tempDir, "saved"));
@@ -9644,6 +9654,8 @@ describe("mesh worker persistence", () => {
 			saved.appendMessage(fauxAssistantMessage("kept"));
 			let source = saved.getSessionFile()!;
 			let target = source;
+			// The stop would take a loaded session without messages for the empty one.
+			if (early) writeFileSync(source, `${JSON.stringify(saved.getHeader())}\n`);
 			if (scenario === "during /import") {
 				// A copy with the empty session's ID shares its artifact folder.
 				const [, ...entries] = readFileSync(source, "utf8").split("\n");
@@ -9674,8 +9686,8 @@ describe("mesh worker persistence", () => {
 				// Opening a session can add entries.
 				for (const file of [source, target]) expect(readFileSync(file, "utf8").startsWith(before)).toBe(true);
 				expect(existsSync(join(artifacts, "note.txt"))).toBe(true);
-				if (replacing) expect(readFileSync(draft, "utf8")).toContain("late name");
-				else expect(existsSync(draft)).toBe(false);
+				expect(existsSync(draft)).toBe(Boolean(replacing));
+				if (replacing && !early) expect(readFileSync(draft, "utf8")).toContain("late name");
 			} finally {
 				releaseSwitch.resolve();
 				releaseClose.resolve();

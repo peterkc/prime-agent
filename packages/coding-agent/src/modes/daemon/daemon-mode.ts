@@ -8369,6 +8369,7 @@ export class AgentDaemon {
 		if (!this.sessions.has(state.activeSessionId)) {
 			return;
 		}
+		const closingSession = state.runtime.session;
 		this.retireGoalUiForSession(state);
 		if (reason === "killed") {
 			await this.cancelScheduledJobsForSession(state);
@@ -8386,7 +8387,6 @@ export class AgentDaemon {
 		// draft closed via kill/completed is never wiped.
 		const keepsResumeEntry = this.closeKeepsResumeEntry(reason);
 		const isEmptyDraftSession = !keepsResumeEntry && this.isEmptyDraftContent(state);
-		const closingSession = state.runtime.session;
 		let persistError: unknown;
 		// Clean shutdown leaves the session un-archived so it stays in the resume list.
 		if (!keepsResumeEntry && !isEmptyDraftSession) {
