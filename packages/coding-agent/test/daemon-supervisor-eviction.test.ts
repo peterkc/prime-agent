@@ -1298,8 +1298,7 @@ describe("daemon supervisor scheduled-session wake", () => {
 		expect(existsSync(join(getSessionArtifactPathForFile(root.file, root.id), SESSION_SCHEDULED_JOBS_FILENAME))).toBe(
 			false,
 		);
-		const timer = vi.spyOn(globalThis, "setTimeout");
-		vi.useFakeTimers({ toFake: ["Date"], now });
+		vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now });
 		try {
 			await supervisor.wakeDueScheduledSessions(now);
 			if (archived) expect(create).not.toHaveBeenCalled();
@@ -1312,11 +1311,14 @@ describe("daemon supervisor scheduled-session wake", () => {
 				await expect(create.mock.results[0]?.value).rejects.toThrow();
 				await supervisor.scheduledWakeRecompute;
 				expect(supervisor.log).toHaveBeenCalledWith(expect.stringContaining("Scheduled wake failed"));
-				expect(timer).toHaveBeenCalledWith(expect.any(Function), 60_000);
+				const retry = vi.spyOn(supervisor, "wakeDueScheduledSessions").mockResolvedValue(undefined);
+				await vi.advanceTimersByTimeAsync(59_999);
+				expect(retry).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(retry).toHaveBeenCalledOnce();
 			}
 		} finally {
 			supervisor.clearScheduledWakeTimer();
-			timer.mockRestore();
 			vi.useRealTimers();
 		}
 	});
