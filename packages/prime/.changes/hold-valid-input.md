@@ -1,0 +1,1 @@
+- Fixed one unreadable queued input losing all queued input when a session closed; the others are saved, and the close reports how many were not ([#222](https://github.com/peterkc/prime-agent/issues/222)).

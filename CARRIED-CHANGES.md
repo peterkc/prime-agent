@@ -1109,6 +1109,9 @@ still needed, including wiring covered by another entry.
   paths remain in the submitted draft. Remove this hosted-only attachment path when upstream delivers
   clipboard image content on submit with the same refusal and queued-input behavior. The coding-agent
   entry point also exposes the editor and resume reporter so only the window owns the real terminal.
+- **Held input with a bad row (#222):** Close saves each held input on its own. One that cannot be
+  encoded, or could not be read back, is reported undelivered by count, without its text, and the close
+  still fails. Remove this when a replacement saves the other inputs in the same way.
 - **Reason:** Own long-lived sessions behind a local socket, fence transcript
   writers, restore stopped and restarted workers, and bind the remote terminal
   and its dialogs to one worker. A move commits only after the target is ready

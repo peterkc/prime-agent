@@ -1737,6 +1737,55 @@ it("replays a queued custom message without display on the next prompt", async (
 	]);
 });
 
+it("saves the good held rows beside unreadable ones and runs them once after reopen (#222)", async () => {
+	const model = await localModel();
+	const worker = workerFixture();
+	const session = await openWorkerSession(worker);
+	await worker.prompt("hold");
+	await model.held;
+	// The property name is what the circular encoding error quotes.
+	const circular: Record<string, unknown> = {};
+	circular.PRIVATE = circular;
+	const note = (content: string, details?: unknown) =>
+		session.sendCustomMessage({ customType: "note", content, display: true, details }, { deliverAs: "nextTurn" });
+	await note("first good");
+	await note("PRIVATE bigint", 1n);
+	await note("PRIVATE circular", circular);
+	await note("PRIVATE schema", {
+		toJSON: () => {
+			throw new Error("PRIVATE toJSON");
+		},
+	});
+	// Readable as the live object, but not as the text it encodes to.
+	const content = [{ type: "text" as const, text: "PRIVATE" }];
+	await session.sendCustomMessage(
+		{ customType: "note", content: Object.assign(content, { toJSON: () => [{ type: "PRIVATE" }] }), display: true },
+		{ deliverAs: "nextTurn" },
+	);
+	await note("second good");
+	await worker.prompt("saved");
+	const error = vi.spyOn(console, "error");
+	const reason = "Hold session input: Error: Invalid held inputs not saved: 4";
+	expect(await worker.close()).toMatchObject({ success: false, error: reason });
+	expect(error.mock.calls.flat().join("\n")).not.toContain("PRIVATE");
+	const saved = readFileSync(heldPath(worker.root), "utf8");
+	expect(saved).not.toContain("PRIVATE");
+	expect(JSON.parse(saved)).toMatchObject([
+		{ input: { message: { content: "first good" } } },
+		{ input: { message: { content: "second good" } } },
+		{ input: { text: "saved" } },
+	]);
+	const reopened = workerFixture(worker.root.sessionPath);
+	expect(await reopened.open("reopen")).toMatchObject({ success: true });
+	await reopened.wait();
+	expect(users(worker.root)).toEqual(["hold", "saved"]);
+	expect(transcript(worker.root).flatMap((m) => (m.role === "custom" ? [m.content] : []))).toEqual([
+		"first good",
+		"second good",
+	]);
+	expect(existsSync(`${heldPath(worker.root)}.rejected`)).toBe(false);
+});
+
 function nextTurnNote(content: string) {
 	return {
 		type: "custom",
@@ -2727,6 +2776,31 @@ it("does not hold a written input still tracked by its running ticket", () => {
 	f.controller.suspend("restart");
 	f.controller.hold(f.lease);
 	expect(f.messages()).toEqual([]);
+});
+
+it.each([false, true])("rejects a bad row's ticket and holds only owned rows, paused %s (#222)", async (paused) => {
+	const f = controllerFixture({ busy: () => true });
+	const written = { type: "user", behavior: "prompt", text: "written" } as const;
+	f.controller.admit(written);
+	f.controller.delivered(written);
+	void f.controller
+		.admitCotal({ customType: "agent_message", content: "broker", display: true }, "followUp")
+		.catch(() => {});
+	const bad = nextTurnNote("bad");
+	(bad.message as { details?: unknown }).details = 1n;
+	const ticket = f.controller.admit(bad);
+	const refused = Promise.all(
+		[ticket.completed, ticket.delivered].map((result) =>
+			expect(result).rejects.toMatchObject({ code: "input_not_delivered" }),
+		),
+	);
+	if (paused) f.controller.suspend("user-stop");
+	f.controller.suspend("restart");
+	expect(() => f.controller.hold(f.lease)).toThrow("Invalid held inputs not saved: 1");
+	await refused;
+	expect(JSON.parse(readFileSync(`${f.lease.sessionPath}.held-inputs.json`, "utf8"))).toEqual(
+		paused ? { paused: true } : [],
+	);
 });
 
 it("restores the file if synchronous submission fails after a durable dequeue", () => {

@@ -8,7 +8,7 @@ import type {
 	SessionInputPort,
 } from "@earendil-works/pi-coding-agent";
 
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
 import type { SessionLease } from "./lease.ts";
 import { AGENT_MESSAGE_CUSTOM_TYPE } from "./messages.ts";
@@ -66,14 +66,13 @@ const inputSchema = Type.Union([
 		behavior: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followUp"), Type.Literal("nextTurn")])),
 	}),
 ]);
-const heldSchema = Type.Array(
-	Type.Object({
-		kind: Type.Literal("local"),
-		id: Type.String({ minLength: 1 }),
-		input: inputSchema,
-		paused: Type.Optional(Type.Boolean()),
-	}),
-);
+const heldRowSchema = Type.Object({
+	kind: Type.Literal("local"),
+	id: Type.String({ minLength: 1 }),
+	input: inputSchema,
+	paused: Type.Optional(Type.Boolean()),
+});
+const heldSchema = Type.Array(heldRowSchema);
 
 const pausedQueue = Type.Object({ paused: Type.Literal(true) }, { additionalProperties: false });
 
@@ -539,10 +538,21 @@ export class DaemonInput implements SessionInputController {
 	}
 	/** Snapshot only admitted local work whose transcript append has not completed. */
 	hold(lease: SessionLease) {
-		const pending = Array.from(this.actions.values()).flatMap((action) => {
-			const row = toHeldRow(action, this.paused);
-			return row ? [{ action, row }] : [];
-		});
+		const pending: { action: Action; row: Static<typeof heldRowSchema> }[] = [];
+		const invalid: Action[] = [];
+		for (const action of this.actions.values()) {
+			try {
+				const row = toHeldRow(action, this.paused);
+				if (!row) continue;
+				// Check what the next open will read: one unreadable row would quarantine the whole file.
+				const stored: unknown = JSON.parse(JSON.stringify(row));
+				if (Check(heldRowSchema, stored)) pending.push({ action, row: stored });
+				else invalid.push(action);
+			} catch {
+				// An encoding error can quote the input, so only the count is reported.
+				invalid.push(action);
+			}
+		}
 		// The broker holds its own messages, so a paused queue may have no local rows.
 		writeHeldFile(
 			lease,
@@ -552,6 +562,10 @@ export class DaemonInput implements SessionInputController {
 		// Close has joined preparation only for actions that the run or drain already took.
 		const queued = new Set(this.queue);
 		for (const { action } of pending) if (!queued.has(action)) action.accepted.resolve("queued");
+		if (!invalid.length) return;
+		const error = new DaemonError("input_not_delivered", `Invalid held inputs not saved: ${invalid.length}`);
+		for (const a of invalid) this.notDelivered(a.input, { error });
+		throw error;
 	}
 	/** Dequeue durably before submitting; a crash may lose the item but cannot replay it. */
 	recover(lease: SessionLease): { input: SessionInput; ticket: InputTicket }[] {
