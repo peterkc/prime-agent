@@ -1119,6 +1119,9 @@ still needed, including wiring covered by another entry.
   Eligible interactive launches start or join the selected daemon and use the same window
   relay as explicit attach. Retire this routing when upstream offers the same selectors,
   project trust, plain opt-outs and startup custody. `cli.ts` also sets up the kernel and handles `notify`.
+  `pi-agent restart` replaces one daemon after consent and reports each root, so it alone holds the ready
+  reply until startup recovery ends. It takes the word `restart` from the prompt arguments. Retire it when
+  upstream restarts a hosted daemon with the same consent, refusals and per-root report.
 - **Kind:** required integration
 - **Removal condition:** Retire each path only when the replacement preserves
   its socket and transcript custody, stop and recovery behavior, remote input

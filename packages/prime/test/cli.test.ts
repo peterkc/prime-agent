@@ -1,6 +1,6 @@
 import childProcess, { execFile, execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import fs, {
 	chmodSync,
 	existsSync,
@@ -48,6 +48,7 @@ import { acquireSessionLease } from "../src/daemon/lease.ts";
 import * as daemonProtocol from "../src/daemon/protocol.ts";
 import { DaemonStorage } from "../src/daemon/storage.ts";
 import { bootstrapBroker, reserveLoopback, startBroker, writeMeshConfig } from "./daemon/fixtures.ts";
+import { wire } from "./daemon/wire.ts";
 
 const provider = "openai-codex";
 const freshCredential: OAuthCredential = {
@@ -844,6 +845,8 @@ function launch(
 		encoding: "utf8",
 		input,
 		timeout: LAUNCH_HANG_GUARD_MS,
+		// A command with a SIGTERM listener that never yields would outlive the default signal.
+		killSignal: "SIGKILL",
 	});
 }
 
@@ -3060,7 +3063,8 @@ export default pi => pi.registerCommand("try-new", { description: "Fixture new s
 			["--no-approve", "--model", "fixture-model", "--no-mcp"],
 			[
 				["Press ctrl+o to show full startup help", "/resume\r"],
-				["writer-fixture", "\x12"],
+				// Rename is ignored until the list has loaded.
+				["◉ Current Folder", "\x12"],
 				["Rename Session", "refused-rename\r"],
 				["Failed to rename", "\x1b"],
 				["Press ctrl+o to show full startup help", "/quit\r"],
@@ -4296,4 +4300,470 @@ export default (pi) => pi.on("session_start", () => writeFileSync(${JSON.stringi
 		expect(second.stdout).not.toContain("Updated to v");
 		expect(readFileSync(settings, "utf8")).toBe(original);
 	});
+
+	describe("#893 pi-agent restart", () => {
+		/** `follow` options for a command that runs beside this process's fixtures. */
+		const beside = (env: NodeJS.ProcessEnv) => ({
+			// `launch` creates this folder; a command spawned here directly needs it too.
+			cwd: dir,
+			env: { PATH: process.env.PATH, USER: process.env.USER, TMPDIR: process.env.TMPDIR, HOME: dir, ...env },
+		});
+		const create = (env: NodeJS.ProcessEnv, name: string, options: string[] = [], cwd?: string) =>
+			JSON.parse(
+				successful(
+					["daemon", "create", "--model", "fixture-model", "--name", name, ...options],
+					env,
+					undefined,
+					cwd,
+				),
+			).activeSessionId as string;
+		const daemonList = (env: NodeJS.ProcessEnv, options: string[] = []) =>
+			JSON.parse(successful(["daemon", "list", ...options], env));
+		/** Environment that loads `source` into every Node process the command starts. */
+		const preload = (name: string, source: string) => {
+			put(join(dir, name), source);
+			return { NODE_OPTIONS: `--import=${join(dir, name)}` };
+		};
+		const stopIfListening = (env: NodeJS.ProcessEnv, socket: string, options: string[] = []) =>
+			cleanups.push(async () => {
+				if (existsSync(socket)) successful(["daemon", "stop", ...options], env);
+			});
+
+		it("warns, restarts on a yes and reports every root after recovery; the old window can reattach", async () => {
+			const env = { ...writerEnv(join(dir, "sessions")), NODE_DISABLE_COMPILE_CACHE: "1" };
+			stopIfListening(env, env.PI_AGENT_DAEMON_SOCKET);
+			const gate = await openGate(env.PI_AGENT_CODING_AGENT_DIR);
+			const link = join(dir, "bin", "pi-agent");
+			mkdirSync(dirname(link), { recursive: true });
+			symlinkSync(binEntry, link);
+			expect(launch(["daemon", "start"], env, "", undefined, link).status).toBe(0);
+			const names = ["one", "two", "three"];
+			const ids = names.map((name) => create(env, name));
+			const attach = interactiveInvocation(["daemon", "attach", ids[0]!], [], env, link);
+			const window = follow(attach.python, attach.argv, attach.options);
+			await window.seen("Press ctrl+o to show full startup help");
+
+			const command = interactiveInvocation(["restart"], [["[y/N]", "y\r"]], { ...env, ...gate.env }, link);
+			const restart = follow(command.python, command.argv, command.options);
+			const first = [await gate.held(restart), await gate.held(restart)];
+			expect(daemonList(env).sessions).toMatchObject([
+				{ state: "starting" },
+				{ state: "starting" },
+				{ state: "stopped" },
+			]);
+			expect(restart.output()).not.toContain(`${ids[0]}  one  reopened`);
+			for (const socket of first) socket.end("go");
+			(await gate.held(restart)).end("go");
+			expect(await restart.exit, restart.output()).toBe(0);
+			const output = restart.output();
+			const order = [
+				ids[2]!,
+				"Finish open questions first",
+				"[y/N]",
+				"Restarting. Sessions",
+				`${ids[2]}  three  reopened`,
+			];
+			const found = order.map((text) => output.indexOf(text));
+			expect(found, output).toEqual([...found].sort((a, b) => a - b));
+			expect(found[0]).toBeGreaterThan(-1);
+			for (const [index, id] of ids.entries()) expect(output).toContain(`${id}  ${names[index]}  reopened`);
+			// This daemon came from PI_AGENT_DAEMON_SOCKET, so the suggestion names that socket.
+			expect(output).toContain(`pi-agent daemon list --socket '${env.PI_AGENT_DAEMON_SOCKET}'`);
+			expect(await window.exit, window.output()).toBe(1);
+			expect(window.output()).toContain("Hosted session closed. Input was not resent.");
+			const again = launchInteractiveSteps(
+				["daemon", "attach", ids[0]!],
+				[["Press ctrl+o to show full startup help", "/quit\r"]],
+				env,
+			);
+			expect(again.status, again.error?.message ?? again.stdout).toBe(0);
+		});
+
+		it("returns from a plain `daemon start` while a held root is still recovering", async () => {
+			const env = writerEnv(join(dir, "sessions"));
+			// An agent folder named like the supervisor's hold argument must not turn the hold on.
+			const named = "--ready-after-recovery";
+			symlinkSync(env.PI_AGENT_CODING_AGENT_DIR, join(dir, named));
+			stopIfListening(env, env.PI_AGENT_DAEMON_SOCKET);
+			const gate = await openGate(env.PI_AGENT_CODING_AGENT_DIR);
+			successful(["daemon", "start"], env);
+			create(env, "root");
+			successful(["daemon", "stop"], env);
+			const args = [binEntry, "--agent-dir", named, "daemon", "start"];
+			const start = follow(process.execPath, args, beside({ ...env, ...gate.env }));
+			expect(await start.exit, start.output()).toBe(0);
+			expect(daemonList(env).sessions).toMatchObject([{ state: "starting" }]);
+		});
+
+		it.each(["selected socket", "dead socket"] as const)("does nothing when no daemon listens (%s)", async (kind) => {
+			const { PI_AGENT_DAEMON_SOCKET: dead, ...env } = writerEnv(join(dir, "sessions"));
+			const selected = join(dir, "b", "b.sock");
+			const socket = kind === "selected socket" ? selected : dead;
+			if (kind === "dead socket") {
+				const server = net.createServer();
+				server.listen(join(dir, "live.sock"));
+				await once(server, "listening");
+				// Closing unlinks only the name it bound, so the renamed socket stays with nothing behind it.
+				fs.renameSync(join(dir, "live.sock"), dead);
+				await new Promise<void>((done) => server.close(() => done()));
+			}
+			const before = kind === "dead socket" ? statSync(dead).ino : undefined;
+			const result = launch(["restart", "--socket", socket], env);
+			expect(result.status, result.stderr).toBe(0);
+			expect(result.stdout).toContain(`No daemon is listening on ${socket}`);
+			expect(existsSync(dirname(selected))).toBe(false);
+			expect(existsSync(join(dir, "pi", "daemon"))).toBe(false);
+			if (before !== undefined) expect(statSync(dead).ino).toBe(before);
+		});
+
+		it("leaves the daemon untouched without consent, from under it, or with unreadable ancestry", async () => {
+			const env = writerEnv(join(dir, "sessions"));
+			stopIfListening(env, env.PI_AGENT_DAEMON_SOCKET);
+			const nested = join(dir, "nested.json");
+			put(
+				join(env.PI_AGENT_CODING_AGENT_DIR, "extensions", "nested.js"),
+				`import { execFile } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+export default (pi) => pi.on("session_start", () => {
+	const output = process.env.FIXTURE_NESTED;
+	if (!output || existsSync(output)) return;
+	writeFileSync(output, "");
+	return new Promise((done) => execFile(process.execPath, [${JSON.stringify(binEntry)}, "restart", "--force"], (error, _stdout, stderr) => {
+		writeFileSync(output, JSON.stringify([error?.code ?? 0, stderr]));
+		done();
+	}));
+});`,
+			);
+			successful(["daemon", "start"], { ...env, FIXTURE_NESTED: nested });
+			create(env, "root");
+			const [code, stderr] = JSON.parse(readFileSync(nested, "utf8"));
+			expect([code, stderr]).toEqual([1, expect.stringContaining("runs under the daemon")]);
+			const { pid } = daemonList(env);
+
+			const unattended = launch(["restart"], env, "y\n");
+			expect(unattended.status, unattended.stderr).toBe(1);
+			expect(unattended.stderr).toContain("Use --force");
+			const declined = launchInteractiveSteps(["restart"], [["[y/N]", "n\r"]], env);
+			expect(declined.status, declined.stdout).toBe(0);
+			expect(declined.stdout).toContain("Restart cancelled");
+			// `ps` that fails, one whose table does not hold this process, one with a parent below 0, one whose chain
+			// ends before PID 1, as for a parent outside a container, one with a parent that is not a number, and one
+			// with a cycle. `launch` stops a command that follows the cycle forever.
+			for (const [index, script] of [
+				"exit 1",
+				"echo 1 0",
+				'echo "$PPID -1"',
+				'echo "$PPID 0"',
+				'echo "$PPID x"',
+				'echo "$PPID $PPID"',
+			].entries()) {
+				const ps = join(dir, `ps-${index}`, "ps");
+				put(ps, `#!/bin/sh\n${script}\n`);
+				chmodSync(ps, 0o700);
+				const unread = launch(["restart", "--force"], {
+					...env,
+					PATH: `${dirname(ps)}${delimiter}${process.env.PATH}`,
+				});
+				expect(unread.status, unread.stderr).toBe(1);
+				expect(unread.stderr).toContain("process ancestry");
+			}
+			const file = join(dir, "ordinary");
+			put(file, "kept");
+			for (const [args, message] of [
+				[["--socket", ""], "Usage: pi-agent restart"],
+				[["--socket"], "Usage: pi-agent restart"],
+				[["the", "server"], "Usage: pi-agent restart"],
+				[["--socket", file], "not a socket"],
+			] as const) {
+				const result = launch(["restart", "--force", ...args], env);
+				expect(result.status, result.stdout).toBe(1);
+				expect(result.stderr).toContain(message);
+			}
+			expect(readFileSync(file, "utf8")).toBe("kept");
+			expect(daemonList(env)).toMatchObject({ pid, sessions: [{ state: "running" }] });
+		});
+
+		it.each(["matched error", "lost reply", "matched error, lease held", "refused list"] as const)(
+			"starts a replacement only after a matched stop reply (%s)",
+			async (stop) => {
+				const env = writerEnv(join(dir, "sessions"));
+				const socket = env.PI_AGENT_DAEMON_SOCKET;
+				stopIfListening(env, socket);
+				// The fixture daemon's PID: a real process that is not a parent of the command.
+				const idle = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+					stdio: ["pipe", "ignore", "ignore"],
+				});
+				const exited = once(idle, "exit");
+				const server = net.createServer((client) => {
+					client.on("error", allowClientGone);
+					client.write(`${JSON.stringify(daemonProtocol.greeting)}\n`);
+					createInterface({ input: client }).once("line", (line) => {
+						const { id, command } = JSON.parse(line);
+						if (command.type === "list" && stop === "refused list") {
+							// A reply is not an absent daemon, whatever code it carries.
+							const refused = { id, success: false, code: "ENOENT", error: "fixture list error" };
+							client.end(`${JSON.stringify(refused)}\n`);
+							return;
+						}
+						if (command.type === "list") {
+							client.end(`${JSON.stringify({ id, success: true, data: { pid: idle.pid, sessions: [] } })}\n`);
+							return;
+						}
+						// Removes the socket before the reply, so a wrongly started daemon could bind it.
+						server.close();
+						const failure = {
+							id,
+							success: false,
+							code: "command_result_uncertain",
+							error: "fixture close error",
+						};
+						client.end(stop === "lost reply" ? "" : `${JSON.stringify(failure)}\n`);
+					});
+				});
+				server.listen(socket);
+				await once(server, "listening");
+				const lease =
+					stop === "matched error, lease held" ? acquireSessionLease(join(dir, "sdk-v1.sock")) : undefined;
+				try {
+					const restart = follow(process.execPath, [binEntry, "restart", "--force"], beside(env));
+					expect(await restart.exit, restart.output()).toBe(1);
+					const output = restart.output();
+					const status = `pi-agent daemon status --socket '${socket}'`;
+					if (stop === "refused list") {
+						expect(output).toContain("ENOENT: fixture list error");
+						expect(output).not.toContain("No daemon is listening");
+						return;
+					}
+					if (stop === "lost reply") {
+						expect(output).toContain("no replacement was started");
+						expect(output).toContain(status);
+						expect(existsSync(socket)).toBe(false);
+						expect(existsSync(join(dir, "sdk-v1.sock.lock"))).toBe(false);
+						return;
+					}
+					expect(output).toContain("command_result_uncertain: fixture close error");
+					if (stop === "matched error") {
+						expect(daemonList(env).pid).not.toBe(idle.pid);
+						return;
+					}
+					expect(output).toContain("could not start its replacement");
+					expect(output).toContain(status);
+					expect(output).not.toContain("is stopped");
+					expect(output).not.toContain("pi-agent daemon start");
+				} finally {
+					// Before the cleanups, whose `daemon stop` would wait on this process.
+					server.close();
+					lease?.release();
+					idle.kill();
+					await exited;
+				}
+			},
+		);
+
+		it("names each root that does not reopen, and suggests no start after a failed one", () => {
+			const { PI_AGENT_DAEMON_SOCKET: _socket, ...env } = writerEnv(join(dir, "sessions"));
+			const agent = env.PI_AGENT_CODING_AGENT_DIR;
+			const socket = join(dir, "pi", "daemon", "sdk-v1.sock");
+			stopIfListening(env, socket);
+			successful(["daemon", "start"], env);
+			const kept = create(env, "kept");
+			const gone = create(env, "gone");
+			// The replacement's worker for one root exits as it is asked to open it.
+			const lost = preload(
+				"lost-worker.mjs",
+				`if (process.argv[1].endsWith('/daemon/worker.js'))
+	process.on('message', (frame) => {
+		if (frame.command?.type === 'open' && frame.command.descriptor.name === 'gone') process.exit(3);
+	});`,
+			);
+			const partial = launch(["restart", "--force"], { ...env, ...lost });
+			expect(partial.status, partial.stderr).toBe(1);
+			expect(partial.stdout).toContain(`${kept}  kept  reopened`);
+			expect(partial.stdout).toContain(`${gone}  gone  did not reopen: `);
+
+			// A ready message naming another process stands for a daemon that took over the socket.
+			const replaced = preload(
+				"other-daemon.mjs",
+				`if (process.argv[1].endsWith('/daemon/supervisor.js')) {
+	const send = process.send;
+	process.send = function (frame, ...args) {
+		return send.call(this, frame.ready ? { ...frame, pid: ${process.pid} } : frame, ...args);
+	};
+}`,
+			);
+			const other = launch(["restart", "--force"], { ...env, ...replaced });
+			expect(other.status, other.stdout).toBe(1);
+			expect(other.stderr).toContain("Another daemon now answers");
+			expect(other.stderr).toContain(`pi-agent daemon status --socket '${socket}'`);
+			expect(other.stdout).not.toContain("reopened");
+
+			const exits = preload(
+				"supervisor-exit.mjs",
+				`if (process.argv[1].endsWith('/daemon/supervisor.js')) process.exit(42);`,
+			);
+			// `launch` runs in the project folder, so this agent folder is relative to it.
+			const relativeAgent = relative(join(dir, "project"), agent);
+			const failed = launch(["--agent-dir", relativeAgent, "restart", "--force"], { ...env, ...exits });
+			expect(failed.status, failed.stderr).toBe(1);
+			const prefix = `pi-agent --agent-dir '${agent}' daemon`;
+			expect(failed.stderr).toContain("could not start its replacement");
+			expect(failed.stderr).toContain(`Not reopened by this restart: ${kept}, ${gone}`);
+			expect(failed.stderr).toContain(`${prefix} status --socket '${socket}'`);
+			// A free socket does not show that nobody holds the lease, so neither a stop nor a start is named.
+			expect(failed.stderr).not.toContain("is stopped");
+			expect(failed.stderr).not.toContain(`${prefix} start`);
+		});
+
+		it("keeps the selected daemon listable and stoppable during recovery, and survives a cancelled restart", async () => {
+			const env = writerEnv(join(dir, "sessions"));
+			const socket = join(dir, "b", "b.sock");
+			const selected = ["--socket", socket];
+			stopIfListening(env, env.PI_AGENT_DAEMON_SOCKET);
+			stopIfListening(env, socket, selected);
+			const gate = await openGate(env.PI_AGENT_CODING_AGENT_DIR);
+			successful(["daemon", "start"], env);
+			successful(["daemon", "start", ...selected], env);
+			const other = daemonList(env).pid;
+			const id = create(env, "root", selected);
+			const restartSelected = (extra: NodeJS.ProcessEnv = {}) =>
+				follow(
+					process.execPath,
+					[binEntry, "restart", "--force", ...selected],
+					beside({ ...env, ...gate.env, ...extra }),
+				);
+
+			const restart = restartSelected();
+			const held = await gate.held(restart);
+			expect(restart.output()).toContain(`pi-agent daemon list --socket '${socket}'`);
+			expect(daemonList(env, selected).sessions).toMatchObject([{ state: "starting" }]);
+			const client = await wire(socket);
+			try {
+				client.send("stop", { type: "shutdown" });
+				client.send("barrier", { type: "list" });
+				expect(await client.read()).toMatchObject({ id: "barrier", code: "command_not_dispatched" });
+				held.end("go");
+				expect(await client.read()).toMatchObject({ id: "stop", success: true });
+			} finally {
+				client.close();
+			}
+			expect(await restart.exit, restart.output()).toBe(1);
+			expect(restart.output()).toContain("could not start its replacement");
+			expect(restart.output()).not.toContain(`${id}  root  reopened`);
+			expect(daemonList(env).pid).toBe(other);
+
+			successful(["daemon", "start", ...selected], env);
+			const witness = net.createServer();
+			const connected = once(witness, "connection");
+			witness.listen(0, "127.0.0.1");
+			await once(witness, "listening");
+			cleanups.push(async () => {
+				witness.close();
+			});
+			// Reports once the replacement survived sending ready to a command that is gone.
+			const reports = preload(
+				"ready-sent.mjs",
+				`import net from 'node:net';
+if (process.argv[1].endsWith('/daemon/supervisor.js')) {
+	const socket = net.createConnection(${(witness.address() as AddressInfo).port}, '127.0.0.1');
+	socket.unref();
+	const send = process.send;
+	process.send = function (frame, ...args) {
+		if (frame.ready) setImmediate(() => socket.write('sent'));
+		return send.call(this, frame, ...args);
+	};
+}`,
+			);
+			const cancelled = restartSelected(reports);
+			const waiting = await gate.held(cancelled);
+			const [report] = (await connected) as [Socket];
+			report.on("error", allowClientGone);
+			cancelled.child.kill("SIGKILL");
+			await cancelled.exit;
+			const sent = Promise.race([
+				once(report, "data").then(([data]) => String(data)),
+				once(report, "close").then(() => "the replacement exited"),
+			]);
+			waiting.end("go");
+			expect(await sent).toBe("sent");
+			expect(daemonList(env, selected).sessions).toMatchObject([{ activeSessionId: id, state: "running" }]);
+		});
+
+		it("keeps `daemon restart ID` and a literal restart message as they are", async () => {
+			const send = vi.spyOn(daemonProtocol, "request").mockResolvedValue({});
+			vi.spyOn(console, "log").mockImplementation(() => {});
+			const entry = vi.fn(async () => {});
+			await run(["--", "restart"], entry);
+			expect(send).not.toHaveBeenCalled();
+			expect(entry).toHaveBeenCalledExactlyOnceWith(["--", "restart"], expect.anything());
+			await run(["daemon", "restart", "id"], entry);
+			expect(send).toHaveBeenCalledExactlyOnceWith({ type: "restart", activeSessionId: "id" }, undefined, undefined);
+			expect(entry).toHaveBeenCalledTimes(1);
+		});
+	});
 });
+
+/** Follows a spawned command's output, so a test can wait for a line or for the exit. */
+function follow(command: string, args: readonly string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) {
+	const child = spawn(command, args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"] });
+	let output = "";
+	for (const stream of [child.stdout, child.stderr])
+		stream.on("data", (data) => {
+			output += String(data);
+		});
+	const exit = once(child, "close").then(([code]) => code as number | null);
+	cleanups.push(async () => {
+		child.kill("SIGKILL");
+		await exit;
+	});
+	return {
+		child,
+		exit,
+		output: () => output,
+		async seen(text: string) {
+			while (!output.includes(text))
+				await Promise.race([
+					once(child.stdout, "data"),
+					exit.then(() => {
+						throw new Error(`Exited before "${text}": ${output}`);
+					}),
+				]);
+		},
+	};
+}
+
+/** Holds each session_start in a daemon started with `env` until the test answers its connection. */
+async function openGate(agent: string) {
+	const sockets = new Set<Socket>();
+	const server = net.createServer((socket) => {
+		sockets.add(socket);
+		socket.on("error", allowClientGone);
+	});
+	const connections = on(server, "connection");
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	cleanups.push(async () => {
+		for (const socket of sockets) socket.end("go");
+		server.close();
+	});
+	put(
+		join(agent, "extensions", "gate.js"),
+		`import { once } from "node:events";
+import net from "node:net";
+export default (pi) => pi.on("session_start", async () => {
+	if (!process.env.FIXTURE_HOLD) return;
+	const socket = net.createConnection(Number(process.env.FIXTURE_HOLD), "127.0.0.1");
+	await once(socket, "data");
+	socket.end();
+});`,
+	);
+	return {
+		env: { FIXTURE_HOLD: String((server.address() as AddressInfo).port) },
+		held: async (command: ReturnType<typeof follow>) =>
+			(await Promise.race([
+				connections.next().then(({ value }) => value[0]),
+				command.exit.then(() => {
+					throw new Error(`Exited before a session was held: ${command.output()}`);
+				}),
+			])) as Socket,
+	};
+}

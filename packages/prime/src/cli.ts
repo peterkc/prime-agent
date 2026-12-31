@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { lstatSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import {
 	APP_NAME,
@@ -21,11 +23,11 @@ import { attachWindow, launchWindow } from "./daemon/attach.ts";
 import { meshError } from "./daemon/cotal-names.ts";
 import { withPlainSessionWrite } from "./daemon/lease.ts";
 import { normalizeAgentSessionMessage } from "./daemon/messages.ts";
-import { type Command, DaemonError, request } from "./daemon/protocol.ts";
+import { type Command, DaemonError, DaemonReplyError, READY_AFTER_RECOVERY, request } from "./daemon/protocol.ts";
 import ipython from "./ipython.ts";
 import { runKernelSetup } from "./kernel-setup.ts";
 import { applyNetworkDefault } from "./network.ts";
-import { forkDaemonRole } from "./utils/child-process.ts";
+import { execFileSyncHidden, forkDaemonRole } from "./utils/child-process.ts";
 
 export const SUPERVISOR_ENTRY = new URL("./daemon/supervisor.js", import.meta.url);
 
@@ -33,8 +35,10 @@ const ATTACHED = Symbol("attached");
 const DAEMON_USAGE =
 	"Usage: pi-agent daemon start|stop|status|list|create [--name NAME] [--model MODEL] [--session PATH] [PROMPT]|prompt ID TEXT|attach ID_OR_NAME|wait ID|kill ID|delete ID|restart ID [--socket PATH]";
 
+const RESTART_USAGE = "Usage: pi-agent restart [--force] [--socket PATH]";
+
 /** `--socket` may sit anywhere before `--`; prompt text after `--` is never read as an option. */
-function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
+function takeSocketOption(args: string[], usage = DAEMON_USAGE): { socket?: string; args: string[] } {
 	// The other string options are declared so that their values are not read as `--socket`.
 	const option = { type: "string" } as const;
 	const options = { socket: option, name: option, model: option, session: option };
@@ -46,11 +50,11 @@ function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
 		const separate = token.inlineValue ? undefined : token.value;
 		if (token.name !== "socket") {
 			// Taking the selector as a value would drop it, and `stop` would then reach the default daemon.
-			if (separate?.startsWith("--socket")) throw new DaemonError("usage", DAEMON_USAGE);
+			if (separate?.startsWith("--socket")) throw new DaemonError("usage", usage);
 			continue;
 		}
 		if (token.value === undefined || separate === "" || separate?.startsWith("-"))
-			throw new DaemonError("usage", DAEMON_USAGE);
+			throw new DaemonError("usage", usage);
 		socket = token.value;
 		taken.add(token.index);
 		if (!token.inlineValue) taken.add(token.index + 1);
@@ -58,7 +62,13 @@ function takeSocketOption(args: string[]): { socket?: string; args: string[] } {
 	return { socket, args: args.filter((_, index) => !taken.has(index)) };
 }
 
-async function daemon(input: string[], agentDir?: string): Promise<unknown> {
+function nothingListens(error: unknown): boolean {
+	// A peer that replied is listening, whatever code its reply carries.
+	if (error instanceof DaemonReplyError) return false;
+	return error instanceof Error && "code" in error && ["ENOENT", "ECONNREFUSED"].includes(String(error.code));
+}
+
+async function daemon(input: string[], agentDir?: string, readyAfterRecovery = false): Promise<unknown> {
 	const { socket, args } = takeSocketOption(input);
 	const [verb, ...rest] = args;
 	const send = (command: Command) => request(command, agentDir, socket);
@@ -79,7 +89,10 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 		const variable = `${ENV_PREFIX}_DAEMON_SOCKET`;
 		// Workers and their shells read a selection from the environment, so hand it down as an absolute path.
 		if (socket !== undefined || env[variable] !== undefined) env[variable] = getDaemonSocket(socket);
-		const child = forkDaemonRole(SUPERVISOR_ENTRY, agentDir === undefined ? [] : [agentDir], {
+		const roleArgs = readyAfterRecovery ? [READY_AFTER_RECOVERY] : [];
+		// Resolved, so that a folder's name cannot be read as the hold argument.
+		if (agentDir !== undefined) roleArgs.push(selected.agent.path);
+		const child = forkDaemonRole(SUPERVISOR_ENTRY, roleArgs, {
 			env,
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -129,13 +142,7 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 		try {
 			return await send({ type: "list", ...(verb === "status" ? { status: true } : {}) });
 		} catch (error) {
-			if (
-				verb === "status" &&
-				error instanceof Error &&
-				"code" in error &&
-				["ENOENT", "ECONNREFUSED"].includes(String(error.code))
-			)
-				return { stopped: true };
+			if (verb === "status" && nothingListens(error)) return { stopped: true };
 			throw error;
 		}
 	}
@@ -154,6 +161,160 @@ async function daemon(input: string[], agentDir?: string): Promise<unknown> {
 			return send({ type: "prompt", activeSessionId, message: message.join(" ") });
 	}
 	throw new DaemonError("usage", DAEMON_USAGE);
+}
+
+const restartRoster = Type.Object({
+	pid: Type.Integer({ minimum: 1 }),
+	sessions: Type.Array(
+		Type.Object({
+			activeSessionId: Type.Optional(Type.String()),
+			name: Type.Optional(Type.String()),
+			runtimeKind: Type.Optional(Type.String()),
+			state: Type.String(),
+			error: Type.Optional(Type.String()),
+		}),
+	),
+});
+
+/** Why this process may not restart the daemon `daemonPid`. An ancestry that cannot be read is a reason too. */
+function ancestryRefusal(daemonPid: number): string | undefined {
+	const unreadable = "Cannot read this command's process ancestry.";
+	try {
+		const rows = execFileSyncHidden("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
+		const parents = new Map(
+			rows
+				.trim()
+				.split("\n")
+				.map((row) => row.trim().split(/\s+/).map(Number) as [number, number]),
+		);
+		const seen = new Set<number>();
+		for (let pid = process.pid; pid > 0; ) {
+			if (pid === daemonPid) return "This command runs under the daemon it would restart.";
+			if (pid === 1) return;
+			const parent = parents.get(pid);
+			if (parent === undefined || !Number.isInteger(parent) || parent < 1 || seen.has(pid)) return unreadable;
+			seen.add(pid);
+			pid = parent;
+		}
+	} catch (error) {
+		return `${unreadable} ${String(error)}`;
+	}
+}
+
+/** Anything but yes, including a closed input, is no. */
+async function confirm(question: string): Promise<boolean> {
+	const prompt = createInterface({ input: process.stdin, output: process.stdout });
+	try {
+		return await new Promise((resolve) => {
+			prompt.once("close", () => resolve(false));
+			prompt.question(question, (answer) => resolve(/^y(es)?$/i.test(answer.trim())));
+		});
+	} finally {
+		prompt.close();
+	}
+}
+
+async function restart(input: string[], agentDir?: string): Promise<void> {
+	const { socket, args } = takeSocketOption(input, RESTART_USAGE);
+	const force = args[0] === "--force";
+	if (args.length > (force ? 1 : 0)) throw new DaemonError("usage", RESTART_USAGE);
+	const { agent, daemonSocket } = resolveLocations({
+		agentDir,
+		agentSource: agentDir === undefined ? undefined : "flag",
+		daemonSocketFlag: socket,
+	});
+	const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+	const command = `pi-agent ${agentDir === undefined ? "" : `--agent-dir ${quote(agent.path)} `}daemon`;
+	const selected = ` --socket ${quote(daemonSocket.path)}`;
+	const status = `${command} status${selected}`;
+	const list = async () => {
+		const reply = await request({ type: "list" }, agentDir, socket);
+		if (!Check(restartRoster, reply)) throw new DaemonError("invalid_envelope", "Unreadable session list");
+		return { pid: reply.pid, roots: reply.sessions.filter((session) => session.runtimeKind === undefined) };
+	};
+	// Some systems refuse a connection to an ordinary file exactly as to a socket nothing listens on.
+	if (lstatSync(daemonSocket.path, { throwIfNoEntry: false })?.isSocket() === false)
+		throw new DaemonError("command_not_dispatched", "Daemon path is not a socket");
+	let before: Awaited<ReturnType<typeof list>>;
+	try {
+		before = await list();
+	} catch (error) {
+		if (!nothingListens(error)) throw error;
+		console.log(`No daemon is listening on ${daemonSocket.path}; nothing to restart.`);
+		return;
+	}
+	const refusal = ancestryRefusal(before.pid);
+	if (refusal) throw new DaemonError("restart_refused", `${refusal} Run restart from a terminal outside the daemon.`);
+	console.log(`Restarting the daemon on ${daemonSocket.path} with ${before.roots.length} session(s):`);
+	for (const root of before.roots) console.log(`  ${root.activeSessionId}  ${root.name ?? "-"}  ${root.state}`);
+	console.log(
+		"Active turns are cut off and attached windows close. Open questions and unsaved work can be lost.\n" +
+			"Finish open questions first: closing can lose a waiting prompt or save a refusal you did not give.",
+	);
+	if (!force) {
+		if (!process.stdin.isTTY)
+			throw new DaemonError("restart_refused", "There is no terminal to confirm in. Use --force to skip it.");
+		if (!(await confirm("Restart this daemon? [y/N] "))) {
+			console.log("Restart cancelled.");
+			return;
+		}
+	}
+	console.log(
+		`Restarting. Sessions are reported once the new daemon has tried to reopen each one. To watch, run: ${command} list${selected}`,
+	);
+	try {
+		await request({ type: "shutdown" }, agentDir, socket);
+	} catch (error) {
+		// Without the daemon's answer it may still be running, so a second one must not be started.
+		if (!(error instanceof DaemonReplyError)) {
+			console.error(`The daemon did not confirm the stop, so no replacement was started. ${String(error)}`);
+			console.error(`Check it with: ${status}`);
+			process.exitCode = 1;
+			return;
+		}
+		console.error(`The old daemon reported an error while stopping: ${error.code}: ${error.message}`);
+		process.exitCode = 1;
+	}
+	let started: unknown;
+	try {
+		started = await daemon(["start", ...(socket === undefined ? [] : [`--socket=${socket}`])], agentDir, true);
+	} catch (error) {
+		process.exitCode = 1;
+		console.error(`This restart could not start its replacement: ${String(error)}`);
+		console.error(`Not reopened by this restart: ${before.roots.map((root) => root.activeSessionId).join(", ")}`);
+		console.error(`Check it with: ${status}`);
+		return;
+	}
+	let after: Awaited<ReturnType<typeof list>>;
+	try {
+		after = await list();
+	} catch (error) {
+		process.exitCode = 1;
+		console.error(`The daemon restarted, but its sessions could not be listed: ${String(error)}`);
+		console.error(`Check it with: ${status}`);
+		return;
+	}
+	const { pid, notice } = started as { pid: number; notice?: string };
+	if (after.pid !== pid) {
+		process.exitCode = 1;
+		console.error(
+			`Another daemon now answers on ${daemonSocket.path}, not the one this restart started; no session is reported as reopened.`,
+		);
+		console.error(`Check it with: ${status}`);
+		return;
+	}
+	for (const { activeSessionId, name } of before.roots) {
+		const root = after.roots.find((candidate) => candidate.activeSessionId === activeSessionId);
+		const session = `  ${activeSessionId}  ${name ?? "-"}  `;
+		if (root?.state === "running" && !root.error) console.log(`${session}reopened`);
+		else {
+			process.exitCode = 1;
+			const outcome = root?.state === "running" ? "reopened with an error" : "did not reopen";
+			console.log(`${session}${outcome}: ${root ? (root.error ?? root.state) : "no longer listed"}`);
+		}
+	}
+	if (notice) console.log(notice);
+	console.log("Daemon restarted.");
 }
 
 const notifyReceipt = Type.Object({
@@ -229,7 +390,7 @@ export async function run(
 		const parsed = applyAgentDirArg(argv);
 		if (parsed.kind === "error") throw new LocationError(parsed.message);
 		const { args } = parsed;
-		daemonCommand = args[0] === "daemon";
+		daemonCommand = args[0] === "daemon" || args[0] === "restart";
 		configureHttpDispatcher();
 		const setupExitCode =
 			args[0] === "kernel" && args[1] === "setup"
@@ -246,7 +407,8 @@ export async function run(
 			return;
 		}
 		applyNetworkDefault(args);
-		if (daemonCommand) {
+		if (args[0] === "restart") await restart(args.slice(1), parsed.agentDir);
+		else if (daemonCommand) {
 			const result = await daemon(args.slice(1), parsed.agentDir);
 			if (result !== ATTACHED) console.log(JSON.stringify(result));
 		} else {
