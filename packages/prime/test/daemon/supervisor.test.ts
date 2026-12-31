@@ -43,6 +43,7 @@ import {
 	TERMINAL_BACKLOG_BYTES,
 	TERMINAL_CLOSE_REASON_CHARS,
 	TERMINAL_OUTPUT_LIMIT_NOTICE,
+	type WorkerCommand,
 	type WorkerRequest,
 	workerLocationFrame,
 } from "../../src/daemon/protocol.ts";
@@ -4025,4 +4026,379 @@ it("launches no worker for a restart that loses the lease while the old worker c
 	expect(await restarted).toMatchObject({ message: expect.stringContaining("Session lease not held") });
 	expect(launch).toHaveBeenCalledTimes(1);
 	expect(await request({ type: "list" })).toMatchObject({ sessions: [{ activeSessionId, state: "stopped" }] });
+});
+
+// The window's environment (#857). Dummy values only; assert on single names, never a whole environment.
+function environmentDaemon() {
+	const commands: WorkerCommand[] = [];
+	const control: { fail?: string; hold?: boolean; held?: () => void } = {};
+	let opening = Promise.withResolvers<void>();
+	const launch = vi.fn((_env?: NodeJS.ProcessEnv) =>
+		sessionChild((child, { id, command }) => {
+			commands.push(command);
+			if (command.type === "project_fork") {
+				child.emit("message", { id, success: true, data: { entries: [], parentSession: "source" } });
+				return true;
+			}
+			if (command.type !== "open") return;
+			const { activeSessionId, sessionPath, cwd } = command.descriptor;
+			const succeed = () => {
+				if (command.mode === "create" && !existsSync(sessionPath)) {
+					mkdirSync(dirname(sessionPath), { recursive: true });
+					const header = { type: "session", id: activeSessionId, cwd, rlmDepth: 0 };
+					writeFileSync(sessionPath, `${JSON.stringify(header)}\n`);
+				}
+				const { id: sessionId } = JSON.parse(readFileSync(sessionPath, "utf8").split("\n")[0]) as { id: string };
+				child.emit("message", { id, success: true, data: { endpoint: { activeSessionId, sessionId } } });
+			};
+			if (control.fail) child.emit("message", { id, success: false, code: "open_failed", error: control.fail });
+			else if (control.hold) {
+				control.held = succeed;
+				opening.resolve();
+			} else succeed();
+			return true;
+		}),
+	);
+	return {
+		launch,
+		commands,
+		control,
+		async held() {
+			await opening.promise;
+			opening = Promise.withResolvers();
+		},
+		/** One name in the fork environment of the newest worker. */
+		value: (name = "DUMMY_NAME") => launch.mock.calls.at(-1)![0]?.[name],
+		child: (index = -1) => launch.mock.results.at(index)!.value as ChildProcess,
+		exit(index = -1) {
+			const child = this.child(index);
+			Object.assign(child, { connected: false, signalCode: "SIGKILL" });
+			child.emit("exit", null, "SIGKILL");
+		},
+	};
+}
+
+async function launchWith(environment: unknown, target: object, options = {}) {
+	const client = await wire(socketPath());
+	sendLaunch(client, target, { ...options, ...(environment === undefined ? {} : { environment }) });
+	return client;
+}
+
+/** Launch a window with these values, wait for the attachment and close it. */
+async function launchAndDetach(value: string | undefined, target: object, options = {}) {
+	const client = await launchWith(value === undefined ? undefined : { DUMMY_NAME: value }, target, options);
+	try {
+		const attached = await nextWireWindow(client);
+		await client.end();
+		return attached;
+	} finally {
+		client.close();
+	}
+}
+
+async function launchReply(client: Awaited<ReturnType<typeof wire>>) {
+	for (;;) {
+		const frame = await client.read();
+		if (typeof frame === "object" && frame !== null && "success" in frame) return frame;
+	}
+}
+
+it("#857: joins and attach leave the kept environment, and every reopen reuses it", async () => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const target = { type: "open", path: transcript("kept"), sessionId: "kept" };
+	const { activeSessionId } = await launchAndDetach("first", target);
+	expect(daemon.value()).toBe("first");
+
+	await launchAndDetach("joining-running", target);
+	const viewer = await wire(socketPath());
+	await attachWireWindow(viewer, activeSessionId, workerLocationFrame(resolveLocations()), "kept");
+	await viewer.end();
+	expect(daemon.launch).toHaveBeenCalledTimes(1);
+
+	await request({ type: "restart", activeSessionId });
+	expect(daemon.value()).toBe("first");
+
+	daemon.exit();
+	daemon.control.hold = true;
+	const woken = request({ type: "wait_for_idle", activeSessionId });
+	await daemon.held();
+	const joiner = await launchWith({ DUMMY_NAME: "joining-opening" }, target);
+	// The join has been read once a later command on the same socket is answered.
+	joiner.send("seen", { type: "list" });
+	await expect(joiner.read()).resolves.toMatchObject({ id: "seen", success: true });
+	daemon.control.hold = false;
+	daemon.control.held!();
+	await woken;
+	await nextWireWindow(joiner);
+	await joiner.end();
+	expect(daemon.value()).toBe("first");
+	expect(daemon.launch).toHaveBeenCalledTimes(3);
+	await request({ type: "restart", activeSessionId });
+	expect(daemon.value()).toBe("first");
+
+	// A family message wakes the stopped root.
+	const sender = await openTranscript(transcript("sender"));
+	const senderWorker = daemon.child();
+	daemon.exit(-2);
+	const sent = once(senderWorker, "family-result");
+	senderWorker.emit("message", {
+		type: "family_send",
+		id: "wake",
+		target: activeSessionId,
+		delivery: { id: "message", message: "hello" },
+	});
+	await sent;
+	expect(sender.activeSessionId).not.toBe(activeSessionId);
+	expect(daemon.value()).toBe("first");
+
+	expect(daemon.commands.map(({ type }) => type)).toEqual(expect.arrayContaining(["open", "apply_launch_options"]));
+	expect(JSON.stringify(daemon.commands)).not.toMatch(/DUMMY_NAME|"environment":/);
+});
+
+it("#857: only a successful worker open replaces the kept environment", async () => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const target = { type: "open", path: transcript("kept"), sessionId: "kept" };
+	const { activeSessionId } = await launchAndDetach("first", target);
+	daemon.exit();
+
+	daemon.control.fail = "startup failed: first";
+	const client = await launchWith({ DUMMY_NAME: "second" }, target);
+	try {
+		await expect(launchReply(client)).resolves.toMatchObject({
+			success: false,
+			code: "open_failed",
+			error: "startup failed: first",
+		});
+	} finally {
+		client.close();
+	}
+	// One attempt, with the supplied values and no fallback.
+	expect(daemon.launch).toHaveBeenCalledTimes(2);
+	expect(daemon.value()).toBe("second");
+
+	daemon.control.fail = undefined;
+	await request({ type: "wait_for_idle", activeSessionId });
+	expect(daemon.value()).toBe("first");
+	daemon.exit();
+	await launchAndDetach("third", target);
+	await request({ type: "restart", activeSessionId });
+	expect(daemon.value()).toBe("third");
+});
+
+it.each(["kill", "delete"] as const)("#857: %s drops the kept environment", async (verb) => {
+	if (verb === "delete") {
+		const transport = vi.spyOn(cotal, "selectMessageTransport").mockReturnValue({
+			kind: "cotal",
+			meshRoot: dir,
+			config: { space: "fixture", server: "nats://127.0.0.1:1" },
+			followUp: false,
+		});
+		const proof = { sessionId: "kept", path: "", principal: "", lifecycleUid: "", publishedName: undefined };
+		const enrollment = vi.spyOn(cotal.CotalMesh.prototype, "rootEnrollment").mockReturnValue(proof);
+		const remove = vi
+			.spyOn(cotal.CotalMesh.prototype, "deleteOwnedRoot")
+			.mockImplementation(async (_proof, assertCustody, unlink) => {
+				assertCustody();
+				unlink();
+			});
+		onTestFinished(() => {
+			for (const spy of [transport, enrollment, remove]) spy.mockRestore();
+		});
+	}
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const { activeSessionId } = await launchAndDetach("first", { type: "create" }, { name: "kept" });
+	const [{ sessionPath }] = ((await request({ type: "list" })) as { sessions: Descriptor[] }).sessions;
+	await request({ type: verb, activeSessionId });
+	await request({ type: "create", cwd: dir, ...(verb === "kill" && { sessionPath }), name: "kept" });
+	expect(daemon.launch).toHaveBeenCalledTimes(2);
+	expect(daemon.launch.mock.calls[1][0]).toBeUndefined();
+});
+
+it.each([
+	{ move: "new", expected: "source" },
+	{ move: "fork", expected: "source" },
+	{ move: "fork of a missing project", expected: "source" },
+	{ move: "import", expected: undefined },
+	{ move: "import from another folder", expected: undefined },
+	{ move: "switch to a root with values", expected: "own" },
+	{ move: "switch to a root without values", expected: undefined },
+])("#857: $move gives the target environment $expected", async ({ move, expected }) => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const other = join(dir, "other");
+	mkdirSync(other);
+	const saved = (name: string, cwd: string) => {
+		const path = join(dir, `${name}.jsonl`);
+		writeFileSync(path, `${JSON.stringify({ type: "session", id: name, cwd })}\n`);
+		return path;
+	};
+	let existing: string | undefined;
+	if (move === "switch to a root with values")
+		existing = (await launchAndDetach("own", { type: "open", path: saved("hosted", dir), sessionId: "hosted" }))
+			.activeSessionId;
+	if (move === "switch to a root without values")
+		existing = (await openTranscript(saved("hosted", dir))).activeSessionId;
+	// The target's worker is gone, so the switch starts it.
+	if (existing) daemon.exit();
+	const client = await launchWith(
+		{ DUMMY_NAME: "source" },
+		{ type: "open", path: saved("source", dir), sessionId: "source" },
+	);
+	try {
+		const source = await nextWireWindow(client);
+		const sourceWorker = daemon.child();
+		let operation: object = { type: "new" };
+		if (move === "fork") operation = { type: "fork", entryId: "entry", position: "before" };
+		if (existing) operation = { type: "switch", targetId: existing };
+		if (move === "import") operation = { type: "import", path: saved("imported", dir) };
+		if (move === "import from another folder") operation = { type: "import", path: saved("imported", other) };
+		if (move === "fork of a missing project") {
+			const cwd = join(dir, "removed");
+			operation = { type: "fork_missing", target: { path: saved("missing", cwd), cwd, sessionId: "missing" } };
+		}
+		const started = daemon.launch.mock.calls.length;
+		const reply = moveFrom(sourceWorker, source.bindingId, "move", operation);
+		const reserved = (await client.read()) as { bindingId: string; activeSessionId: string };
+		client.sendFrame({
+			type: "terminal_capabilities",
+			bindingId: reserved.bindingId,
+			columns: 120,
+			rows: 24,
+			kittyProtocolActive: false,
+			trueColor: false,
+			hyperlinks: false,
+			images: null,
+		});
+		await expect(reply).resolves.toMatchObject({ id: "move", success: true });
+		expect(daemon.launch).toHaveBeenCalledTimes(started + 1);
+		expect(daemon.value()).toBe(expected);
+		await request({ type: "restart", activeSessionId: reserved.activeSessionId });
+		expect(reserved.activeSessionId).not.toBe(source.activeSessionId);
+		expect(daemon.value()).toBe(expected);
+	} finally {
+		client.close();
+	}
+});
+
+it.each([
+	{ home: "another", anchored: true },
+	{ home: "no", anchored: true },
+	{ home: "the daemon's", anchored: false },
+])("#857: a window with $home HOME keeps the daemon's default product home for child commands", async (row) => {
+	const product = join(dir, ".pi-agent");
+	vi.stubEnv("HOME", dir);
+	vi.stubEnv("PI_AGENT_HOME", undefined);
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const selected = resolveLocations();
+	expect(selected.product).toEqual({ path: product, source: "default" });
+	const window: Record<string, string> = { PI_AGENT_HOME: join(dir, "not-this") };
+	if (row.home !== "no") window.HOME = row.anchored ? join(dir, "window-home") : dir;
+	const client = await launchWith(window, { type: "create" });
+	try {
+		await nextWireWindow(client);
+	} finally {
+		client.close();
+	}
+	expect(daemon.value("PI_AGENT_HOME")).toBe(row.anchored ? product : undefined);
+	// What a command started by the worker resolves.
+	for (const name of ["HOME", "PI_AGENT_HOME"]) vi.stubEnv(name, daemon.value(name));
+	const child = resolveLocations();
+	vi.stubEnv("HOME", dir);
+	expect([child.product.path, child.daemonSocket.path, child.sessionRoot.path]).toEqual([
+		product,
+		selected.daemonSocket.path,
+		selected.sessionRoot.path,
+	]);
+});
+
+it("#857: an empty environment is not a missing one", async () => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const target = { type: "open", path: transcript("empty"), sessionId: "empty" };
+	const client = await launchWith({}, target);
+	try {
+		await nextWireWindow(client);
+	} finally {
+		client.close();
+	}
+	// Only the daemon's own location entries.
+	expect(Object.keys(daemon.launch.mock.calls[0][0] ?? {}).length).toBe(2);
+	expect(daemon.value(ENV_AGENT_DIR)).toBe(dir);
+	await create("windowless");
+	expect(daemon.launch.mock.calls[1][0]).toBeUndefined();
+});
+
+it.each(["DUMMY\nNAME", ""])("#857: accepts the environment name %j", async (name) => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const client = await launchWith({ [name]: "kept" }, { type: "create" });
+	try {
+		await nextWireWindow(client);
+	} finally {
+		client.close();
+	}
+	expect(daemon.value(name)).toBe("kept");
+});
+
+it.each([
+	{ shape: "a string", environment: "DUMMY_NAME=dummy-secret" },
+	{ shape: "a number value", environment: { DUMMY_NAME: 857 } },
+	{ shape: "a number under a name with a newline", environment: { "DUMMY_NAME\n": 857 } },
+	{ shape: "a name with =", environment: { "PI_AGENT_SETTINGS_FILE=/dummy": "dummy-secret" } },
+	{ shape: "a name with NUL", environment: { "DUMMY\0NAME": "dummy-secret" } },
+	{ shape: "a value with NUL", environment: { DUMMY_NAME: "dummy\0secret" } },
+])("#857: refuses an environment that is $shape without naming its content", async ({ environment }) => {
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const client = await launchWith(environment, { type: "create" });
+	try {
+		expect(await client.read()).toEqual({
+			id: "launch",
+			success: false,
+			code: "invalid_command",
+			error: "Invalid command arguments",
+		});
+	} finally {
+		client.close();
+	}
+	expect(daemon.launch).not.toHaveBeenCalled();
+});
+
+it("#857: the daemon writes no environment to a file, a reply or its output", async () => {
+	const output = (["log", "warn", "error"] as const).map((level) => vi.spyOn(console, level));
+	onTestFinished(() => {
+		for (const spy of output) spy.mockRestore();
+	});
+	const daemon = environmentDaemon();
+	await start(daemon.launch);
+	const target = { type: "open", path: transcript("private"), sessionId: "private" };
+	const replies: unknown[] = [];
+	for (const environment of [{ DUMMY_NAME: "dummy-secret" }, { DUMMY_NAME: "dummy-secret" }, { DUMMY_NAME: 857 }]) {
+		const client = await launchWith(environment, target);
+		const read = client.read;
+		client.read = async () => {
+			const frame = await read();
+			replies.push(frame);
+			return frame;
+		};
+		try {
+			if (typeof environment.DUMMY_NAME === "number") await launchReply(client);
+			else await nextWireWindow(client);
+			await client.end();
+		} finally {
+			client.close();
+		}
+	}
+	replies.push(await request({ type: "list", status: true }));
+	await request({ type: "shutdown" });
+	await running;
+	const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+	expect(files.map((entry) => entry.name)).toContain("roster.json");
+	const written = files.map((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8"));
+	for (const text of [...written, JSON.stringify(replies), JSON.stringify(output.map((spy) => spy.mock.calls))])
+		expect(text).not.toMatch(/DUMMY_NAME|dummy-secret/);
 });

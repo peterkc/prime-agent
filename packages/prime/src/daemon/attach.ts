@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { watch, writeSync } from "node:fs";
+import { lstatSync, watch, writeSync } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname } from "node:path";
 import type { Writable } from "node:stream";
@@ -462,7 +462,18 @@ export async function launchWindow(launch: NativeLaunch, start: () => Promise<un
 		thinking: args.thinking,
 		input: input && { files: [...input.files], messages: [...input.messages] },
 		trust: await launch.resolveTrust(resident),
+		// Read last, so that it holds what this CLI and its startup extensions set. process.env holds strings only.
+		environment: { ...process.env } as Record<string, string>,
 	};
+	// The supervisor's rules for its folder and socket, because the launch carries secrets. Parent folders are not checked.
+	const uid = process.getuid?.();
+	const folder = lstatSync(dirname(path));
+	const entry = lstatSync(path);
+	if (!folder.isDirectory() || folder.uid !== uid || folder.mode & 0o077 || !entry.isSocket() || entry.uid !== uid)
+		throw new DaemonError(
+			"unsafe_socket_directory",
+			`The environment was not sent: ${path} must be your own socket, in a directory of your own that group and others cannot access`,
+		);
 	await attachSelectedWindow(command, locations, programResumeToken, onOpened);
 }
 

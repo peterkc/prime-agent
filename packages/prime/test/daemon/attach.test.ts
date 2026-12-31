@@ -3,7 +3,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import {
 	appendFileSync,
+	chmodSync,
 	existsSync,
+	lchmodSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -30,7 +32,8 @@ import {
 	type SessionEntry,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { expect, it, type TestContext, vi } from "vitest";
+import { expect, it, onTestFinished, type TestContext, vi } from "vitest";
+import { launchWindow } from "../../src/daemon/attach.ts";
 import {
 	type Command,
 	type Descriptor,
@@ -39,6 +42,7 @@ import {
 	request,
 	TERMINAL_BACKLOG_BYTES,
 	TERMINAL_INPUT_BYTES,
+	TERMINAL_LINE_BYTES,
 	type WorkerInbound,
 	type WorkerOutbound,
 	type WorkerRequest,
@@ -626,10 +630,10 @@ export default (pi) => {
 	async function startDaemon() {
 		const ready = Promise.withResolvers<void>();
 		daemon = supervise(
-			() => {
+			(launched?: NodeJS.ProcessEnv) => {
 				const child = fork(new URL("../../dist/daemon/worker.js", import.meta.url), [], {
 					cwd: dir,
-					env: {
+					env: launched ?? {
 						...env,
 						PATH: process.env.PATH,
 						USER: process.env.USER,
@@ -2288,6 +2292,112 @@ function cliTerminal(
 		},
 	};
 }
+
+it("#857: a window started in another folder passes its shell's environment to the new worker", async (ctx) => {
+	// Dummy values only. ONLY_A stands for a value only the daemon has.
+	vi.stubEnv("ONLY_A", "a");
+	const f = await fixture(ctx);
+	const agent = f.env[ENV_AGENT_DIR];
+	const witness = join(f.dir, "environment.json");
+	writeFileSync(
+		join(agent, "extensions", "environment.ts"),
+		`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(witness)}, JSON.stringify(Object.fromEntries(["ONLY_A", "ONLY_B", "AI_AGENT", "HTTP_PROXY"].map((name) => [name, process.env[name] ?? null]))));
+export default function () {}
+`,
+	);
+	// The window fills this into its own environment at startup.
+	const settings = join(agent, "settings.json");
+	writeFileSync(
+		settings,
+		JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), httpProxy: "http://127.0.0.1:9" }),
+	);
+	const shell = join(f.dir, "shell-project");
+	mkdirSync(shell);
+	const window = cliTerminal(f, ["--model", "local/echo"], { ONLY_B: "b" }, shell);
+	await window.rendered(completeWindowRepaint);
+	expect(JSON.parse(readFileSync(witness, "utf8"))).toEqual({
+		ONLY_A: null,
+		ONLY_B: "b",
+		AI_AGENT: "pi",
+		HTTP_PROXY: "http://127.0.0.1:9",
+	});
+});
+
+/** An in-process launch against a socket that only greets and counts what it receives. */
+async function launchAgainstGreeting(mode: number, link?: "socket" | "folder") {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "at-")));
+	const folder = link === "folder" ? `${dir}-link` : dir;
+	const path = join(folder, "s.sock");
+	const received = { bytes: 0 };
+	const closed: Promise<unknown>[] = [];
+	const server = createSocketServer((socket) => {
+		closed.push(once(socket, "close"));
+		socket.on("data", (data) => {
+			received.bytes += data.length;
+			socket.end();
+		});
+		socket.write(`${JSON.stringify(greeting)}\n`);
+	});
+	onTestFinished(async () => {
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		if (link === "folder") rmSync(folder, { force: true });
+		rmSync(dir, { recursive: true, force: true });
+	});
+	server.listen(join(dir, link === "socket" ? "real.sock" : "s.sock"));
+	await once(server, "listening");
+	if (link === "socket") symlinkSync("real.sock", path);
+	if (link === "folder") symlinkSync(dir, folder);
+	// Only macOS gives a link its own mode. A private one shows that the folder check does not rely on it.
+	if (link === "folder" && process.platform === "darwin") lchmodSync(folder, 0o700);
+	chmodSync(dir, mode);
+	vi.stubEnv(ENV_AGENT_DIR, dir);
+	vi.stubEnv("PI_AGENT_HOME", dir);
+	vi.stubEnv("PI_AGENT_DAEMON_SOCKET", path);
+	const launch = () =>
+		launchWindow(
+			{
+				locations: resolveLocations(),
+				cwd: dir,
+				target: { type: "create" },
+				args: {} as Parameters<typeof launchWindow>[0]["args"],
+				input: undefined,
+				programResumeToken: undefined,
+				resolveTrust: async () => undefined,
+				onOpened: () => {},
+			},
+			async () => {},
+		);
+	return { launch, received, closed };
+}
+
+it("#857: the window refuses an environment over its frame limit before writing it", async () => {
+	const daemon = await launchAgainstGreeting(0o700);
+	vi.stubEnv("DUMMY_LARGE", "x".repeat(TERMINAL_LINE_BYTES));
+	await expect(daemon.launch()).rejects.toMatchObject({ code: "terminal_frame_too_large" });
+	await Promise.all(daemon.closed);
+	expect(daemon.received.bytes).toBe(0);
+});
+
+it.each([
+	{ socket: "in a folder open to others", mode: 0o705, otherUser: false, link: undefined },
+	{ socket: "in a folder open to the group", mode: 0o750, otherUser: false, link: undefined },
+	{ socket: "in a symlinked folder", mode: 0o700, otherUser: false, link: "folder" },
+	{ socket: "of another user", mode: 0o700, otherUser: true, link: undefined },
+	{ socket: "behind a symlink", mode: 0o700, otherUser: false, link: "socket" },
+] as const)("#857: the window sends no launch to a socket $socket", async ({ mode, otherUser, link }) => {
+	const daemon = await launchAgainstGreeting(mode, link);
+	const uid = process.getuid!();
+	if (otherUser) vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+	await expect(daemon.launch()).rejects.toMatchObject({
+		code: "unsafe_socket_directory",
+		message: expect.stringContaining("environment was not sent"),
+	});
+	await Promise.all(daemon.closed);
+	expect(daemon.received.bytes).toBe(0);
+});
 
 const editorCases = ["composer", "extension", "hosted bug report", "plain bug report"] as const;
 it.for(editorCases)("opens the real window-side editor from the %s", async (entry, ctx) => {

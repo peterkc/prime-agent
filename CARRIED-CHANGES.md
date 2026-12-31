@@ -1483,3 +1483,21 @@ still needed, including wiring covered by another entry.
 - **Removal condition:** Remove when pi takes a name on `--resume`, never sends
   it as a prompt, and refuses when the name is not exactly one unchanged session
   with an existing project folder, or when another session selector is given.
+
+## Hosted workers start with the window's environment (peterkc/prime-agent#857)
+
+- **Files:**
+  - `packages/prime/src/daemon/attach.ts`
+  - `packages/prime/src/daemon/protocol.ts`
+  - `packages/prime/src/daemon/supervisor.ts`
+  - `packages/prime/README.md`
+  - `packages/prime/docs/privacy.md`
+- **Reason:** A daemon keeps the variables of the shell that started it, so a
+  session opened in another project could see that project's keys. A launching
+  window sends its environment, and a worker it starts gets that environment with
+  the daemon's location variables. The daemon keeps it in memory for the root.
+  Fork `main` instead overlays the window's values on the daemon's, refreshes
+  repository defaults and keeps the daemon's values for names the window lacks.
+- **Kind:** intentional difference (differs from fork `main`; Prime-only files).
+- **Removal condition:** Remove when pi's hosted runtime gives each worker the
+  environment of the client that starts it.

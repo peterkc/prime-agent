@@ -6,6 +6,7 @@ import {
 	globSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -198,6 +199,7 @@ function fixture(signal: AbortSignal) {
 		dir,
 		agent,
 		path,
+		env: env as NodeJS.ProcessEnv,
 		cli,
 		run,
 		start,
@@ -1823,6 +1825,101 @@ it("AC-36: a real launch keeps its notices on the painted window", async () => {
 		client.close();
 	}
 });
+
+it.each([{ selector: "cfg" }, { selector: undefined }])(
+	"#857: a new worker starts with the window's environment (project selector $selector)",
+	async ({ selector }) => {
+		// Dummy values only. The extension records these names when a worker first loads it.
+		const names = [
+			"ONLY_A",
+			"ONLY_B",
+			"AI_AGENT",
+			"PI_CODING_AGENT",
+			"PI_OFFLINE",
+			"HTTP_PROXY",
+			"RLM_MAX_DEPTH",
+			"PI_AGENT_CODING_AGENT_DIR",
+			"PI_AGENT_SETTINGS_FILE",
+			"PI_AGENT_DAEMON_SOCKET",
+			"PI_AGENT_PROJECT_DIR",
+		];
+		const witness = join(f.dir, "environment.jsonl");
+		mkdirSync(join(f.agent, "extensions"));
+		writeFileSync(
+			join(f.agent, "extensions", "environment.ts"),
+			`import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(witness)}, JSON.stringify(Object.fromEntries(${JSON.stringify(names)}.map((name) => [name, process.env[name] ?? null]))) + "\\n");
+export default function () {}
+`,
+		);
+		const seen = () => JSON.parse(readFileSync(witness, "utf8").trim().split("\n").at(-1)!) as object;
+		vi.stubEnv("PI_AGENT_PROJECT_DIR", selector);
+		f.env.PI_AGENT_PROJECT_DIR = selector;
+		f.env.ONLY_A = "a";
+		// A dummy, so the restarted daemon cannot put a real proxy value in the witness file.
+		f.env.HTTP_PROXY = "http://127.0.0.1:8";
+		const first = await f.launchSupervisor();
+		const client = await wire(f.path);
+		const window = {
+			HOME: f.dir,
+			TMPDIR: f.dir,
+			PATH: process.env.PATH!,
+			ONLY_B: "b",
+			AI_AGENT: "window-agent",
+			PI_CODING_AGENT: "window-coding",
+			PI_OFFLINE: "1",
+			HTTP_PROXY: "http://127.0.0.1:9",
+			RLM_MAX_DEPTH: "7",
+			PI_AGENT_CODING_AGENT_DIR: join(f.dir, "window-agent"),
+			PI_AGENT_SETTINGS_FILE: join(f.dir, "window-settings.json"),
+			PI_AGENT_DAEMON_SOCKET: join(f.dir, "window.sock"),
+			PI_AGENT_PROJECT_DIR: "window-project",
+		};
+		const fromWindow = {
+			ONLY_A: null,
+			ONLY_B: "b",
+			AI_AGENT: "window-agent",
+			PI_CODING_AGENT: "window-coding",
+			PI_OFFLINE: "1",
+			HTTP_PROXY: "http://127.0.0.1:9",
+			RLM_MAX_DEPTH: null,
+			PI_AGENT_CODING_AGENT_DIR: f.agent,
+			PI_AGENT_SETTINGS_FILE: null,
+			PI_AGENT_DAEMON_SOCKET: null,
+			PI_AGENT_PROJECT_DIR: selector ?? null,
+		};
+		let activeSessionId: string;
+		try {
+			client.send(
+				"launch",
+				{ type: "launch", window: true, cwd: f.dir, target: { type: "create" }, name: "kept", environment: window },
+				["launch"],
+				workerLocationFrame(resolveLocations()),
+			);
+			({ activeSessionId } = await nextWireWindow(client));
+			expect(seen()).toEqual(fromWindow);
+			await client.end();
+		} finally {
+			client.close();
+		}
+
+		await request({ type: "restart", activeSessionId });
+		expect(seen()).toEqual(fromWindow);
+
+		await request({ type: "shutdown" });
+		await first.closed;
+		// Neither the daemon nor the worker saved a window value.
+		for (const entry of readdirSync(f.dir, { recursive: true, withFileTypes: true })) {
+			const file = join(entry.parentPath, entry.name);
+			if (entry.isFile() && file !== witness)
+				expect(readFileSync(file, "utf8"), file).not.toMatch(/window-agent|window-coding/);
+		}
+		await f.launchSupervisor();
+		// Joins the recovery open.
+		await request({ type: "wait_for_idle", activeSessionId });
+		expect(seen()).toMatchObject({ ONLY_A: "a", ONLY_B: null, HTTP_PROXY: "http://127.0.0.1:8" });
+	},
+);
 
 it.each([
 	{ trusted: true, answer: false, outcome: "refuse" },
