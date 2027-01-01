@@ -1,0 +1,1 @@
+- Changed a hosted session started from a window to run with that window's shell environment instead of the daemon's. After updating, finish active work and run `pi-agent restart`; an older daemon refuses the launch ([#857](https://github.com/peterkc/prime-agent/issues/857)).

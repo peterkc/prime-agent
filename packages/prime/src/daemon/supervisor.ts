@@ -16,9 +16,11 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	APP_NAME,
 	assertValidSessionId,
+	ENV_PREFIX,
 	type HostedMissingProject,
 	type HostedWindowDraft,
 	type HostedWindowOperation,
+	locationEnvironment,
 	MissingHostedProjectError,
 	readSessionHeader as readNativeSessionHeader,
 	resolveLocations,
@@ -124,8 +126,31 @@ async function bounded<T>(
 }
 export const WORKER_ENTRY = new URL("./worker.js", import.meta.url);
 
-function launchWorker() {
+// A window's values for these are not used: the daemon's own location entries replace them.
+const DAEMON_SELECTED = [
+	...[
+		"CODING_AGENT_DIR",
+		"HOME",
+		"CODING_AGENT_SESSION_DIR",
+		"DAEMON_SOCKET",
+		"KERNEL_VENV",
+		"KERNEL_PYTHON",
+		"SETTINGS_FILE",
+		"AUTH_FILE",
+		"MODELS_FILE",
+		"MCP_CONFIG",
+		"MESH_DIR",
+		"SKILLS_DIR",
+		"EXTENSIONS_DIR",
+		"PROJECT_DIR",
+	].map((name) => `${ENV_PREFIX}_${name}`),
+	"RLM_MAX_DEPTH",
+];
+
+/** Without an environment, the worker inherits the daemon's. */
+function launchWorker(env?: NodeJS.ProcessEnv) {
 	return forkDaemonRole(WORKER_ENTRY, [], {
+		env,
 		stdio: ["ignore", "ignore", "inherit", "ipc"],
 		execArgv: [],
 	});
@@ -305,6 +330,8 @@ interface WindowRequest {
 	readonly socket: Socket;
 	readonly id: string;
 	readonly source?: Attachment;
+	/** The window's environment for a worker that this request starts. */
+	environment?: Record<string, string>;
 	reservation?: Attachment;
 	draft?: HostedWindowDraft;
 	parking?: Promise<void>;
@@ -314,6 +341,8 @@ interface Root {
 	attachment?: Attachment;
 	renamingTo?: string;
 	descriptor: Descriptor;
+	/** The environment of the last window-started worker. Memory only: never put it on the descriptor. */
+	environment?: Record<string, string>;
 	endpoint?: AgentSessionMessageEndpoint;
 	worker?: RootWorker;
 	opening?: Promise<RootWorker>;
@@ -361,6 +390,16 @@ export async function supervise(
 	const deletions = new Set<Promise<unknown>>();
 	const attachments = new Map<Socket, Attachment>();
 	let stopping = false;
+	function workerEnvironment(window: Record<string, string>): NodeJS.ProcessEnv {
+		const env: NodeJS.ProcessEnv = { ...window };
+		for (const name of DAEMON_SELECTED) delete env[name];
+		Object.assign(env, locationEnvironment(locations));
+		// Child commands derive the default product home from HOME, and the window can have another one.
+		if (env.HOME !== process.env.HOME) env[`${ENV_PREFIX}_HOME`] = locations.product.path;
+		// A default selector is not an entry, and a relative one stays relative to the session's project.
+		if (locations.project.source === "environment") env[`${ENV_PREFIX}_PROJECT_DIR`] = locations.project.path;
+		return env;
+	}
 	const persist = () => {
 		lease.assertHeld();
 		writeAtomic(roster, JSON.stringify(Array.from(roots.values(), (r) => r.descriptor)));
@@ -686,8 +725,9 @@ export async function supervise(
 		// Recovery, wakes and restarts get here after awaiting; only the state folder's owner starts workers.
 		lease.assertHeld();
 		let renamed = false;
+		const environment = window?.environment ?? root.environment;
 		const worker = new RootWorker(
-			launch(),
+			launch(environment && workerEnvironment(environment)),
 			() => {
 				disconnectAttachment(root, worker, { reason: "Session worker disconnected. Input was not resent." });
 				if (root.worker === worker) {
@@ -869,6 +909,7 @@ export async function supervise(
 				// Queue open before yielding to the terminal profile reply on the socket.
 				if (window?.source) parkMoveSource(window);
 				const result = (await opened) as WorkerOpened;
+				root.environment = environment;
 				root.lastError = undefined;
 				if (!renamed) root.endpoint = result?.endpoint;
 				return worker;
@@ -1114,7 +1155,7 @@ export async function supervise(
 		assertSocketOpen(socket);
 		if (attachments.has(socket))
 			throw new DaemonError("session_already_active", "An answering window is already attached");
-		const { input, ...options } = command;
+		const { input, environment, ...options } = command;
 		const { cwd, target } = options;
 		if (input?.files.some((path) => !isAbsolute(path)))
 			throw new DaemonError("invalid_command", "Launch input file paths must be absolute");
@@ -1187,6 +1228,7 @@ export async function supervise(
 			let warning: string | undefined;
 			let trustNotice: string | undefined;
 			if (!root) {
+				window.environment = environment;
 				await createRoot({ type: "create", cwd, name, sessionPath: path }, { launch }, window);
 			} else if (launch.target.type === "open") {
 				const sessionId = launch.target.sessionId;
@@ -1206,7 +1248,10 @@ export async function supervise(
 					warning = applied.warning;
 					if (launch.trust?.kind === "choice" && launch.trust.trusted !== applied.trusted)
 						trustNotice = `The running session stays ${applied.trusted ? "trusted" : "untrusted"}.`;
-				} else await open(root, "reopen", undefined, { launch }, window);
+				} else {
+					window.environment = environment;
+					await open(root, "reopen", undefined, { launch }, window);
+				}
 			}
 			const binding = window.reservation;
 			if (!binding) throw new DaemonError("command_not_dispatched", "Window was disconnected while opening");
@@ -1321,6 +1366,7 @@ export async function supervise(
 				assertAttachment(source);
 				checkMissingProject(operation.target);
 				const forkCwd = canonicalSessionPath(cwd);
+				window.environment = source.root.environment;
 				({ root: created } = await createRoot(
 					{ type: "create", cwd: forkCwd },
 					{
@@ -1337,12 +1383,15 @@ export async function supervise(
 					bindingId,
 				})) as ForkProjection;
 				assertAttachment(source);
+				// /fork and /new stay in the source's folder, so they keep its environment.
+				window.environment = source.root.environment;
 				({ root: created } = await createRoot({ type: "create", cwd }, { fork }, window));
 				target = created;
 				draft = fork.draft;
 			} else {
 				await source.worker.send({ type: "before_switch", bindingId, reason: "new" });
 				assertAttachment(source);
+				window.environment = source.root.environment;
 				({ root: created } = await createRoot({ type: "create", cwd }, undefined, window));
 				target = created;
 			}

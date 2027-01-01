@@ -71,6 +71,12 @@ const commandSchema = Type.Union([
 				),
 			]),
 			name: Type.Optional(text),
+			// A name with "=" would set the shorter name before it, so it could get past the daemon's removed names.
+			environment: Type.Optional(
+				Type.Record(Type.String({ pattern: "^[^=\\0]*$" }), Type.String({ pattern: "^[^\\0]*$" }), {
+					additionalProperties: false,
+				}),
+			),
 			provider: Type.Optional(text),
 			model: Type.Optional(text),
 			thinking: Type.Optional(thinking),
