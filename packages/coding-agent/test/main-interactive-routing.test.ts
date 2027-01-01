@@ -1248,6 +1248,7 @@ describe("startup model discovery", () => {
 				}),
 			);
 		} finally {
+			vi.mocked(modes.runAgentsViewMode).mockReset();
 			if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
 			else Reflect.deleteProperty(process.stdin, "isTTY");
 			fixture.cleanup();
