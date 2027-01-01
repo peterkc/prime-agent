@@ -8544,7 +8544,11 @@ export class AgentSession {
 					}
 					return;
 				}
-				if (!this._hasCancelledDispatchCapture()) await this._agentEventQueue;
+				try {
+					if (!this._hasCancelledDispatchCapture()) await this._agentEventQueue;
+				} catch {
+					// This wait is only for the order of events. An error thrown here would restart this pump forever.
+				}
 				if (!preselected || preselected.payload.kind === "session_command") await this._waitForRefineIdle();
 				const activity = this._runtimeActivity();
 				const canSelectPreselectedTurn =
@@ -15734,13 +15738,19 @@ export class AgentSession {
 					parentAssistantForUsage.usage = liveUsage;
 					const indexed = this.sessionManager.getEntries()[entryCount];
 					const unindexedUsage = this._rlmUnindexedChildUsage.get(parentAssistantForUsage);
-					// _persist can throw after indexing. That row already participates in live own-usage subtraction.
+					// A failed rewrite of the whole file keeps the row. It already participates in live own-usage subtraction.
 					if (
 						indexed?.type === "child_usage_attributed" &&
 						indexed.targetId === parentEntryIdForUsage &&
 						unindexedUsage
 					) {
 						subtractAssistantUsage(unindexedUsage, childUsage);
+					} else if (!indexed && unindexedUsage) {
+						// No row will ever subtract this share, so an export or a rewrite must not save it as the parent's own.
+						subtractAssistantUsage(unindexedUsage, childUsage);
+						const contextTokens = liveUsage.totalTokens;
+						subtractAssistantUsage(liveUsage, childUsage);
+						liveUsage.totalTokens = contextTokens;
 					}
 					this._ownUsageMemo = undefined;
 				}
@@ -17159,15 +17169,6 @@ export class AgentSession {
 			if (jobId === "user-cancelled") {
 				return;
 			}
-			if (jobId !== undefined && jobId !== entry.data.jobId) {
-				// A rebuilt wake replaces the cancelled one: record it, so the next
-				// restore reuses this job instead of arming another one beside it.
-				this.sessionManager.appendCustomEntry(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
-					resumeAt: entry.data.resumeAt,
-					parkCount: entry.data.parkCount,
-					jobId,
-				});
-			}
 			// A wake already due belongs to its durable job (the daemon delivers it,
 			// or the next turn settles it): keep the park so its count still bounds
 			// the episode, and arm no timer that would race that delivery. With no
@@ -17182,6 +17183,16 @@ export class AgentSession {
 					? { waking: true }
 					: { timer: this._scheduleQuotaResumeTimer(resumeAtMs) }),
 			};
+			if (jobId !== undefined && jobId !== entry.data.jobId) {
+				// A rebuilt wake replaces the cancelled one: record it, so the next
+				// restore reuses this job instead of arming another one beside it. The
+				// park is set first, so a refused record leaves the job with an owner.
+				this.sessionManager.appendCustomEntry(QUOTA_PARK_CUSTOM_ENTRY_TYPE, {
+					resumeAt: entry.data.resumeAt,
+					parkCount: entry.data.parkCount,
+					jobId,
+				});
+			}
 			return;
 		}
 	}

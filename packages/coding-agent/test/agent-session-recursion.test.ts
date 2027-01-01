@@ -27,6 +27,7 @@ import {
 	type RlmChildAgentSnapshot,
 } from "../src/core/agent-session.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { computeOwnAndTotalUsage } from "../src/core/context-tree.js";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.js";
 import { type HostRequestHandler, type HostRequestHandlers, ReplKernelManager } from "../src/core/kernel/index.js";
 import {
@@ -2279,6 +2280,62 @@ describe("AgentSession rlm recursion", () => {
 		expect(attribution.childUsage.input).toBe(7);
 		expect(attribution.childUsage.output).toBe(3);
 		expect(attribution.aggregateUsage.cost.total).toBe(10);
+	});
+
+	it.each([
+		{ name: "an export", kept: false, children: 1, own: 8, total: 8 },
+		{ name: "a rewrite of the file", kept: false, children: 1, own: 8, total: 8 },
+		{ name: "a rewrite after a second child", kept: false, children: 2, own: 15, total: 22 },
+		{ name: "a rewrite that also saves the kept row", kept: true, children: 1, own: 8, total: 15 },
+	])("peterkc/prime-agent#977 saves the right own usage after a refused child row: $name", async (row) => {
+		const root = createSession();
+		const manager = root.sessionManager;
+		const parentAssistant = assistantMessage("running ipython", usage(1, 1));
+		root.agent.state.messages.push(parentAssistant);
+		const parentId = manager.appendMessage(parentAssistant);
+		const file = manager.getSessionFile()!;
+		const persist = manager._persist.bind(manager);
+		let refused = false;
+		vi.spyOn(manager, "_persist").mockImplementation((entry) => {
+			if (entry.type !== "child_usage_attributed" || refused) return persist(entry);
+			refused = true;
+			// Without its file, the failed save was a rewrite of the whole file, so the row stays.
+			if (row.kept) rmSync(file);
+			throw new Error("ENOSPC");
+		});
+		const savedAnswers = () =>
+			manager
+				.getEntries()
+				.filter(
+					(entry) =>
+						entry.type === "message" && entry.message.role === "assistant" && manager.isEntryPersisted(entry.id),
+				).length;
+
+		for (let child = 1; child <= row.children; child++) {
+			await root.runRlmChild(`task ${child}`);
+			// The child's result starts one own turn of the parent.
+			await waitFor(() => refused && savedAnswers() === child + 1 && !root.isStreaming);
+		}
+		if (row.children === 2)
+			await waitFor(() => manager.getEntries().some((entry) => entry.type === "child_usage_attributed"));
+		expect(root.getOwnUsageSummary()?.inputTokens).toBe(row.own);
+		const parentEntry = manager.getEntry(parentId);
+		expect(parentEntry).toMatchObject({ message: { usage: { totalTokens: usage(1, 1).totalTokens } } });
+
+		let saved = file;
+		if (row.name === "an export") {
+			saved = root.exportToJsonl(join(tempDir, "copy.jsonl"));
+		} else {
+			rmSync(file, { force: true });
+			manager.appendMessage({ role: "user", content: "next", timestamp: 1 });
+		}
+		const reopened = SessionManager.open(saved, join(tempDir, "sessions"));
+		const { ownUsage, totalUsage } = computeOwnAndTotalUsage(
+			reopened.getBranch(),
+			reopened.getEntries(),
+			reopened.getHeader(),
+		);
+		expect({ own: ownUsage.input, total: totalUsage.input }).toEqual({ own: row.own, total: row.total });
 	});
 
 	it("coalesces the admitted task's tool-loop turns into one flushed spawn-usage attribution", async () => {

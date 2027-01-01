@@ -53,6 +53,7 @@ vi.mock("node:fs", async (importOriginal) => {
 	};
 });
 
+import { computeOwnAndTotalUsage } from "../../src/core/context-tree.js";
 import {
 	appendSessionInfoToExistingFile,
 	LeftoverRowError,
@@ -797,5 +798,86 @@ describe("SessionManager append hot path", () => {
 		const lines = readLines(file);
 		expect(lines).toHaveLength(5);
 		expect(JSON.parse(lines[4]!).message.role).toBe("assistant");
+	});
+});
+
+describe("peterkc/prime-agent#977 a refused save", () => {
+	function answered() {
+		const dir = createTempDir();
+		const mgr = SessionManager.create(dir, join(dir, "sessions"));
+		const question = mgr.appendMessage(userMsg("question"));
+		const answer = mgr.appendMessage(assistantMsg("answer"));
+		return { mgr, question, answer, file: mgr.getSessionFile()! };
+	}
+
+	function refuse(append: () => unknown) {
+		fsMocks.writeSync.mockImplementationOnce(() => {
+			throw new Error("ENOSPC");
+		});
+		expect(append).toThrow("ENOSPC");
+	}
+
+	it.each<[string, (mgr: SessionManager, answer: string) => unknown]>([
+		["custom", (mgr) => mgr.appendCustomEntry("note", {})],
+		["model_change", (mgr) => mgr.appendModelChange("openai", "other")],
+		["git_state", (mgr) => mgr.appendGitState({ branch: "main" } as never)],
+		["session_info", (mgr) => mgr.appendSessionInfo("name")],
+		["label", (mgr, answer) => mgr.appendLabelChange(answer, "mark")],
+		["compaction", (mgr, answer) => mgr.appendCompaction("summary", answer, 1)],
+	])("keeps the earlier branch when the next message follows a refused %s", (_type, append) => {
+		const { mgr, question, answer, file } = answered();
+		refuse(() => append(mgr, answer));
+		expect(mgr.getLeafId()).toBe(answer);
+
+		const next = mgr.appendMessage(userMsg("next"));
+		for (const manager of [mgr, SessionManager.open(file)])
+			expect(manager.getBranch().map((entry) => entry.id)).toEqual([question, answer, next]);
+	});
+
+	it("stays on the old branch when a branch summary is refused", () => {
+		const { mgr, question, answer } = answered();
+		refuse(() => mgr.branchWithSummary(question, "summary"));
+		expect(mgr.getBranch().map((entry) => entry.id)).toEqual([question, answer]);
+	});
+
+	it("keeps a refused message in memory", () => {
+		const { mgr } = answered();
+		refuse(() => mgr.appendMessage(userMsg("unsaved")));
+		expect(mgr.getLeafEntry()).toMatchObject({ type: "message", message: { content: "unsaved" } });
+		refuse(() => mgr.appendCustomMessageEntry("note", "unsaved note", true));
+		expect(mgr.getLeafEntry()).toMatchObject({ type: "custom_message", content: "unsaved note" });
+	});
+
+	it("keeps a refused row that the next save writes with the whole file", () => {
+		const { mgr, file } = answered();
+		renameSync(file, `${file}.away`);
+		refuse(() => mgr.appendThinkingLevelChange("high"));
+		mgr.appendMessage(userMsg("next"));
+		expect(SessionManager.open(file).buildSessionContext()).toMatchObject({
+			thinkingLevel: "high",
+			messages: [{ content: "question" }, { role: "assistant" }, { content: "next" }],
+		});
+	});
+
+	it.each([
+		["leaves with its refused row", false],
+		["stays with a row that the next save writes", true],
+	])("child usage %s", (_name, rewrite) => {
+		const { mgr, answer, file } = answered();
+		const usage = (count: number) => ({ ...assistantMsg("").usage, input: count, output: count });
+		const usageOf = (manager: SessionManager) => {
+			const result = computeOwnAndTotalUsage(manager.getBranch(), manager.getEntries(), manager.getHeader());
+			return { own: result.ownUsage.input, total: result.totalUsage.input };
+		};
+		mgr.appendChildUsageAttribution(answer, usage(2), usage(3));
+		if (rewrite) renameSync(file, `${file}.away`);
+		refuse(() => mgr.appendChildUsageAttribution(answer, usage(5), usage(8)));
+		const expected = { own: 1, total: rewrite ? 8 : 3 };
+		expect(usageOf(mgr)).toEqual(expected);
+
+		// The next save writes the whole file, with the usage that is in memory.
+		if (!rewrite) renameSync(file, `${file}.away`);
+		mgr.appendMessage(userMsg("next"));
+		expect(usageOf(SessionManager.open(file))).toEqual(expected);
 	});
 });

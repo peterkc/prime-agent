@@ -1201,6 +1201,59 @@ describe("AgentSession retry and event characterization", () => {
 	});
 
 	it.each([
+		{ failing: "only that save", all: false },
+		{ failing: "every later save too", all: true },
+		{ failing: "only that save, then a user stop", all: false, stop: true },
+	])("#977 takes the next message after a quota pause could not be saved ($failing)", async ({ all, stop }) => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 60_000 }), true);
+		const answering = createDeferred<string>();
+		harness.setResponses([
+			fauxAssistantMessage("earlier answer"),
+			farReset(),
+			async (_context, options) => {
+				answering.resolve("answering");
+				if (stop) await new Promise((resolve) => options?.signal?.addEventListener("abort", resolve));
+				return fauxAssistantMessage("second answer");
+			},
+			fauxAssistantMessage("resumed"),
+		]);
+		await harness.session.prompt("earlier");
+		const manager = harness.sessionManager as unknown as { _persist: (entry: { type: string }) => void };
+		const persist = manager._persist.bind(manager);
+		let failed = false;
+		vi.spyOn(manager, "_persist").mockImplementation((entry) => {
+			if (failed ? !all : entry.type !== "custom") return persist(entry);
+			failed = true;
+			throw new Error("ENOSPC: no space left");
+		});
+		// The loop used only microtasks, so no timeout could end it. Stop it after some starts.
+		const pump = harness.session as unknown as { _scheduleSessionInputPump(): void };
+		const schedule = pump._scheduleSessionInputPump.bind(pump);
+		const looped = createDeferred<string>();
+		let starts = 0;
+		vi.spyOn(pump, "_scheduleSessionInputPump").mockImplementation(() => {
+			if (++starts > 50) looped.resolve("looped");
+			else schedule();
+		});
+
+		await expect(harness.session.prompt("first")).rejects.toThrow("ENOSPC");
+		await expect((harness.session as unknown as QuotaParkInternals)._agentEventQueue).rejects.toThrow("ENOSPC");
+		const second = harness.session.prompt("second").then(() => "answered");
+		expect(await Promise.race([answering.promise, looped.promise])).toBe("answering");
+		if (stop) harness.session.requestAbort({ userStop: true });
+		await second;
+		await harness.session.waitForIdle();
+		expect([harness.session.isUserStopped, harness.session.isStreaming]).toEqual([stop === true, false]);
+		if (stop) return;
+		expect(getAssistantTexts(harness)).toContain("second answer");
+		if (all) return;
+		// The refused row is not the parent of the next one, so a reopen still finds the earlier turns.
+		const reopened = SessionManager.open(harness.session.sessionFile!).buildSessionContext().messages;
+		const text = reopened.map((message) => ("content" in message ? JSON.stringify(message.content) : "")).join("\n");
+		expect(text).toMatch(/"earlier".*"earlier answer".*"first".*"second".*"second answer"/s);
+	});
+
+	it.each([
 		{ kind: "refusal" as const, retries: 3, calls: 2 },
 		{ kind: "auth" as const, retries: 3, calls: 3 },
 		{ kind: "auth" as const, retries: 0, calls: 2 },
@@ -1428,6 +1481,40 @@ describe("AgentSession retry and event characterization", () => {
 		await resumed().finally(() => vi.useRealTimers());
 		expect([harness.session.isQuotaParked, harness.faux.state.callCount]).toEqual([false, 2]);
 		expect(quotaEntries(harness, "provider_quota_resume")[0]?.outcome).toBe("wake");
+	});
+
+	it("#977 keeps one wake when the record of a rebuilt park could not be saved", async () => {
+		const harness = await parkHarness(parkSettings({ maxPauseMs: 60_000 }), true);
+		harness.setResponses([farReset()]);
+		await promptParked(harness, "do the work");
+		const parkedLeaf = harness.sessionManager.getLeafId()!;
+		await harness.session.navigateTree(lastUserEntryId(harness));
+
+		const append = harness.sessionManager.appendCustomEntry.bind(harness.sessionManager);
+		const manager = harness.sessionManager as unknown as { _persist: (entry: unknown) => void };
+		vi.spyOn(harness.sessionManager, "appendCustomEntry").mockImplementationOnce((type, data) => {
+			vi.spyOn(manager, "_persist").mockImplementationOnce(() => {
+				throw new Error("ENOSPC: no space left");
+			});
+			return append(type, data);
+		});
+		await expect(harness.session.navigateTree(parkedLeaf)).rejects.toThrow("ENOSPC");
+		const store = AgentCronJobStore.forSessionArtifacts();
+		store.registerSessionArtifact(
+			harness.sessionManager.getSessionId(),
+			harness.sessionManager.getSessionArtifactDir()!,
+		);
+		const activeJobs = () =>
+			store
+				.list()
+				.filter((job) => job.status === "active")
+				.map((job) => job.id);
+		expect(activeJobs()).toEqual([quotaPark(harness)?.jobId]);
+
+		await harness.session.navigateTree(lastUserEntryId(harness));
+		expect(activeJobs()).toEqual([]);
+		await harness.session.navigateTree(parkedLeaf);
+		expect(activeJobs()).toEqual([quotaPark(harness)?.jobId]);
 	});
 
 	function savedGoal(h: Harness) {

@@ -163,6 +163,15 @@ function hasAssistantInCycle(entries: readonly SessionEntry[], compactionId: str
 	return false;
 }
 
+function findDecision(entries: readonly SessionEntry[], compactionId: string): CycleDecision | undefined {
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== "observation-pack-cycle") continue;
+		const data = entry.data as CycleDecision | undefined;
+		if (data?.compactionId === compactionId) return data;
+	}
+	return undefined;
+}
+
 function onContext(state: State, event: ContextEvent, ctx: ExtensionContext) {
 	const projected = [...event.messages];
 	const sessionDir = ctx.sessionManager.getSessionDir();
@@ -175,13 +184,7 @@ function onContext(state: State, event: ContextEvent, ctx: ExtensionContext) {
 	if (cycleIndex < 0) return { messages: projected };
 	const compactionId = branch[cycleIndex].id;
 	const entries = ctx.sessionManager.getEntries();
-	const decisionEntry = entries.find(
-		(entry) =>
-			entry.type === "custom" &&
-			entry.customType === "observation-pack-cycle" &&
-			(entry.data as CycleDecision | undefined)?.compactionId === compactionId,
-	);
-	const decision = decisionEntry?.type === "custom" ? (decisionEntry.data as CycleDecision) : undefined;
+	const decision = findDecision(entries, compactionId);
 	if (!decision && hasAssistantInCycle(entries, compactionId)) return { messages: projected };
 	const keptCallIds = new Set(
 		branch
@@ -240,11 +243,13 @@ function onContext(state: State, event: ContextEvent, ctx: ExtensionContext) {
 		}
 	}
 	if (!decision && hasEligibleKeptResult) {
-		// Keep this projection if appendEntry records the decision and then throws.
 		try {
 			state.pi.appendEntry("observation-pack-cycle", { compactionId, noteIds });
 		} catch {
 			warnFailure(state, ctx, sessionKey);
+			// A refused decision is gone, so after the next reply this cycle shows full results.
+			// Send them full now too. A decision that is still recorded keeps its notes.
+			if (!findDecision(ctx.sessionManager.getEntries(), compactionId)) return { messages: event.messages };
 		}
 	}
 	return { messages: projected };

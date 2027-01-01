@@ -2592,10 +2592,19 @@ export class SessionManager {
 		if (entry.type === "message" && entry.message.role === "assistant") {
 			this.hasAssistantEntry = true;
 		}
+		const previousLeafId = this.leafId;
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
-		this._persist(entry);
-		// After _persist: a throwing persist rolls the append back, and the cache must
+		try {
+			this._persist(entry);
+		} catch (error) {
+			// A later row must not name a refused row as its parent, or a reopen loses the branch before it.
+			// A message stays, because its turn goes on. So does any row that the next save writes with the whole file.
+			const isMessage = entry.type === "message" || entry.type === "custom_message";
+			if (!isMessage && this.flushed && existsSync(this.sessionFile!)) this._undoAppendInMemory(previousLeafId);
+			throw error;
+		}
+		// After _persist: a throwing persist can undo the append, and the cache must
 		// not grow past a leaf that never survived it.
 		this._extendLeafBranchCache(entry);
 	}
@@ -2750,7 +2759,6 @@ export class SessionManager {
 			throw new Error(`Assistant message entry ${targetId} not found`);
 		}
 
-		target.message.usage = cloneUsage(aggregateUsage);
 		const entry: ChildUsageAttributionEntry = {
 			type: "child_usage_attributed",
 			id: this._newEntryId(),
@@ -2761,7 +2769,15 @@ export class SessionManager {
 			aggregateUsage: cloneUsage(aggregateUsage),
 			...(origin ? { origin } : {}),
 		};
-		this._appendEntry(entry);
+		const previousUsage = target.message.usage;
+		target.message.usage = cloneUsage(aggregateUsage);
+		try {
+			this._appendEntry(entry);
+		} catch (error) {
+			// Without its row, nothing would subtract the child's share from the aggregate again.
+			if (!this.byId.has(entry.id)) target.message.usage = previousUsage;
+			throw error;
+		}
 		return entry.id;
 	}
 
@@ -3705,8 +3721,6 @@ export class SessionManager {
 		if (branchFromId !== null && !this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
-		this.leafId = branchFromId;
-		this.leafBranchCache = null;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: this._newEntryId(),

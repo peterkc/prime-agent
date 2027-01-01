@@ -1,0 +1,2 @@
+- Fixed a session that stopped responding when a new message arrived after the last event of a turn could not be saved ([#977](https://github.com/peterkc/prime-agent/issues/977)).
+- Fixed a session that lost its earlier turns after a reopen, when a record other than a message could not be saved and a message followed. The refused record is now undone in memory too ([#977](https://github.com/peterkc/prime-agent/issues/977)).
