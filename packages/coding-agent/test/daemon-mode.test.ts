@@ -1320,6 +1320,8 @@ describe("daemon mode helpers", () => {
 					sessionName: state.activeSessionId,
 					sessionFile: `/tmp/${state.activeSessionId}.jsonl`,
 					sessionManager: {
+						isPersisted: () => true,
+						getEntries: () => [],
 						getCwd: () => "/tmp",
 						getHeader: () => ({ created: new Date(0).toISOString() }),
 						getSessionArtifactDir: () => undefined,
@@ -5001,6 +5003,8 @@ function makeAgentFamilyState(
 			messages: [],
 			state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 			sessionManager: {
+				isPersisted: () => true,
+				getEntries: () => [],
 				getCwd: () => "/tmp",
 				getHeader: () => ({ created: new Date(0).toISOString() }),
 			},
