@@ -514,13 +514,12 @@ export function resolveAgentsViewOpenCwd(
 export interface AgentsViewRestart {
 	summary: SessionSummary;
 	fullscreen: boolean;
-	hasChildren?: boolean;
 }
 
 /** Ends the session's process. If that is refused, the result opens the same live session again. */
 async function restartAgentsViewSession(
 	options: AgentsViewModeOptions,
-	{ summary, hasChildren }: AgentsViewRestart,
+	{ summary }: AgentsViewRestart,
 ): Promise<Extract<AgentsViewRunResult, { type: "open" }>> {
 	let client: DaemonClient | undefined;
 	try {
@@ -532,12 +531,11 @@ async function restartAgentsViewSession(
 		return {
 			type: "open",
 			summary: { ...summary, activeSessionId: undefined },
-			hasChildren,
 			statusMessage: "Restarted this session's process",
 		};
 	} catch (error) {
 		logClientError("Failed to restart session", error);
-		return { type: "open", summary, hasChildren, statusMessage: formatError("/restart", error) };
+		return { type: "open", summary, statusMessage: formatError("/restart", error) };
 	} finally {
 		client?.close();
 	}
@@ -791,7 +789,6 @@ async function runAgentsViewLoop(
 					nextRestart = {
 						summary: returnedSession,
 						fullscreen: interactiveResult.fullscreen === true,
-						hasChildren: result.hasChildren,
 					};
 				}
 			} catch (error) {
@@ -808,7 +805,10 @@ async function runAgentsViewLoop(
 		} catch (error) {
 			await opened?.connection.dispose().catch(() => undefined);
 			logClientError("Failed to open agent", error);
-			persistentState.statusMessage = formatError("Failed to open agent", error);
+			persistentState.statusMessage = combineAgentsViewStartupNotices(
+				restart ? result.statusMessage : undefined,
+				formatError("Failed to open agent", error),
+			);
 		}
 	}
 }

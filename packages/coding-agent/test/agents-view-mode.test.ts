@@ -680,6 +680,24 @@ describe("#887 restarting a session", () => {
 		expect(view).toHaveBeenCalledOnce();
 	});
 
+	it("shows both the restart and reopen errors", async () => {
+		modeMocks.clientRequest.mockReset().mockRejectedValueOnce(new Error("Lost stop reply"));
+		vi.mocked(DaemonAgentConnection.attach).mockRejectedValueOnce(new Error("Cannot attach"));
+		const view = vi.spyOn(AgentsViewMode.prototype, "run").mockImplementation(async function (this: AgentsViewMode) {
+			const message = Reflect.get(this, "persistentState").statusMessage;
+			expect(message).toContain("Lost stop reply");
+			expect(message).toContain("Cannot attach");
+			return { type: "exit" };
+		});
+		await runAgentsViewMode({
+			socketPath: "/tmp/fake-daemon.sock",
+			config,
+			uiServices: createUiServices(),
+			restart: { summary: summary(), fullscreen: false },
+		});
+		expect(view).toHaveBeenCalledOnce();
+	});
+
 	it("opens the same live session with the reason when the restart is refused", async () => {
 		vi.spyOn(AgentsViewMode.prototype, "run")
 			.mockResolvedValueOnce({ type: "open", summary: summary() })

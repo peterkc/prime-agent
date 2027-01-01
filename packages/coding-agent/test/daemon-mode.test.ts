@@ -6434,6 +6434,7 @@ describe("mesh worker persistence", () => {
 		const { live, state } = await liveFixture();
 		try {
 			Object.assign(state.runtime, { diagnostics: [] });
+			live.session.sessionManager.appendMessage(fauxAssistantMessage("saved reply"));
 			const blocker = () => summaryForActiveSession(state).unloadBlocker;
 			await live.session.prompt("/autonomous on");
 			expect(state.runtime.metadata?.kind).toBe("subagent");

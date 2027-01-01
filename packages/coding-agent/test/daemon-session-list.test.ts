@@ -1,11 +1,14 @@
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import type { RlmChildAgentSnapshot } from "../src/core/agent-session.js";
 import type { AgentSessionRuntimeDiagnostic } from "../src/core/agent-session-services.js";
 import type { AgentCronJob } from "../src/core/cron-jobs.js";
 import type { SessionActionSnapshot } from "../src/core/session-action-store.js";
-import type { AgentStatus, SessionInfo } from "../src/core/session-manager.js";
+import { type AgentStatus, type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import type { SessionUsageSummary } from "../src/core/usage.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { passivatedWorkerRosterEntry, workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
@@ -20,6 +23,72 @@ import {
 	sessionDisplayLabels,
 	summaryForActiveSession,
 } from "../src/modes/daemon/daemon-session-list.js";
+
+describe("#887 worker restart refusals", () => {
+	it.for(["top-level", "subagent"] as const)(
+		"refuses a failed %s message append even after a later append succeeds",
+		(kind, { onTestFinished }) => {
+			const dir = mkdtempSync(join(tmpdir(), "restart-append-"));
+			onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+			const manager = SessionManager.create(dir, dir);
+			const file = manager.getSessionFile()!;
+			const state = makeState({ activeSessionId: kind, sessionFile: file, metadata: { kind, createdAt: 1 } });
+			if (kind === "subagent") {
+				manager.appendModelChange("test", "model");
+				manager.appendThinkingLevelChange("off");
+				manager.appendSessionInfo("child");
+				Object.assign(state.runtime.session, { sessionManager: manager });
+				expect(summaryForActiveSession(state).unloadBlocker).toBeUndefined();
+			}
+			manager.appendMessage(fauxAssistantMessage("saved reply"));
+			Object.assign(state.runtime.session, { sessionManager: manager });
+			const blocker = () => summaryForActiveSession(state).unloadBlocker;
+			expect(blocker()).toBeUndefined();
+			renameSync(file, join(dir, "saved"));
+			mkdirSync(file);
+			expect(() => manager.appendMessage({ role: "user", content: "unsaved", timestamp: Date.now() })).toThrow();
+			renameSync(file, join(dir, "obstruction"));
+			renameSync(join(dir, "saved"), file);
+			expect(manager.rewritesOnNextPersist()).toBe(false);
+			expect(blocker()).toContain(kind === "subagent" ? "child session" : "saved");
+			manager.appendMessage(fauxAssistantMessage("later reply"));
+			expect(blocker()).toContain("saved");
+			manager.flushNow();
+			expect(blocker()).toContain("saved");
+		},
+	);
+	it("blocks a buffered message, a failed rewrite and a missing file, then clears after recovery", ({
+		onTestFinished,
+	}) => {
+		const dir = mkdtempSync(join(tmpdir(), "restart-save-"));
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+		const manager = SessionManager.create(dir, dir);
+		const file = manager.getSessionFile()!;
+		const state = makeState({ activeSessionId: "root", sessionFile: file });
+		Object.assign(state.runtime.session, { sessionManager: manager });
+		const blocker = () => summaryForActiveSession(state).unloadBlocker;
+		manager.appendMessage({ role: "user", content: "pending", timestamp: Date.now() });
+		expect(blocker()).toContain("saved");
+		mkdirSync(file);
+		expect(() => manager.appendMessage(fauxAssistantMessage("reply"))).toThrow();
+		expect(blocker()).toContain("saved");
+		renameSync(file, join(dir, "obstruction"));
+		manager.flushNow();
+		expect(blocker()).toBeUndefined();
+		renameSync(file, join(dir, "moved"));
+		expect(blocker()).toContain("saved");
+		manager.flushNow();
+		expect(blocker()).toBeUndefined();
+	});
+
+	it("checks the live goal again even when the messages did not change", () => {
+		const state = makeState({ activeSessionId: "root" });
+		Object.assign(state.runtime.session, { goalState: { status: "active" } });
+		expect(summaryForActiveSession(state).unloadBlocker).toContain("/goal pause");
+		Object.assign(state.runtime.session, { goalState: { status: "paused" } });
+		expect(summaryForActiveSession(state).unloadBlocker ?? "").not.toContain("/goal pause");
+	});
+});
 
 describe("buildSessionList", () => {
 	const oneMessage = [{ role: "user", content: "hi" }] as unknown as AgentMessage[];
@@ -863,6 +932,8 @@ function makeState(options: StateOptions): ActiveSessionState {
 				rlmDepth: options.rlmDepth ?? 0,
 				sessionName: `session ${options.activeSessionId}`,
 				sessionManager: {
+					isPersisted: () => true,
+					getEntries: () => [],
 					getCwd: () => "/tmp/project",
 					getHeader: () => ({ timestamp: "2026-05-01T00:00:00.000Z" }),
 					getSessionDir: () => "/tmp/sessions",

@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -295,9 +295,20 @@ interface SummaryComposeFingerprint {
 }
 
 function unloadBlockerFor({ runtime, pendingAttaches }: ActiveSessionState): string | undefined {
-	// The user can switch it off only in the main session.
-	if (runtime.metadata?.kind !== "subagent" && runtime.session.getAutonomousStatus?.().enabled) {
-		return "Turn autonomous mode off first (/autonomous off).";
+	const { session } = runtime;
+	const child = runtime.metadata?.kind === "subagent";
+	if (!child) {
+		if (session.getAutonomousStatus?.().enabled) return "Turn autonomous mode off first (/autonomous off).";
+		if (session.goalState?.status === "active")
+			return "A restart would pause the active goal. Run /goal pause first.";
+		if (!session.sessionFile || !session.sessionManager.isPersisted() || !existsSync(session.sessionFile)) {
+			return "This session has not been saved to disk yet.";
+		}
+	}
+	if (session.sessionManager.getEntries().some((entry) => !session.sessionManager.isEntryPersisted(entry.id))) {
+		return child
+			? "A child session has unsaved entries. Restarting would lose them."
+			: "Some session entries are not saved. Restarting would lose them.";
 	}
 	if (runtime.session.hasBackgroundRefinement || pendingAttaches > 0) {
 		return "A refinement is running, or another window is opening the session. Try again shortly.";

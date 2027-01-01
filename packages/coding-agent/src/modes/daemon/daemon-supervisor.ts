@@ -952,6 +952,7 @@ export class DaemonSupervisor {
 	private idleEvictionTimer?: ReturnType<typeof setTimeout>;
 	private idleEvictionSweep?: Promise<void>;
 	private idleEvictionFence?: Promise<void>;
+	private unloadFinalization?: Promise<void>;
 	private heartbeatsChangedBroadcastTimer?: ReturnType<typeof setTimeout>;
 	private scheduledWakeTimer?: ReturnType<typeof setTimeout>;
 	private scheduledWakeRecompute?: Promise<void>;
@@ -1995,7 +1996,13 @@ export class DaemonSupervisor {
 
 	/** Waits for any held eviction fence, then takes the slot; release clears it only if still ours. */
 	private async acquireIdleEvictionFence(): Promise<() => void> {
-		while (this.idleEvictionFence) await this.idleEvictionFence;
+		while (this.idleEvictionFence || this.unloadFinalization || this.sessionMoveCount > 0) {
+			// The unload owns its mutation slot through finalization. Wait outside the fence
+			// so other commands can run, then check again before taking the slot.
+			if (this.idleEvictionFence) await this.idleEvictionFence;
+			else if (this.unloadFinalization) await Promise.allSettled([this.unloadFinalization]);
+			else await this.sessionMoves;
+		}
 		let releaseFence: () => void = () => {};
 		const fence = new Promise<void>((resolveFence) => {
 			releaseFence = resolveFence;
@@ -2009,8 +2016,8 @@ export class DaemonSupervisor {
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
 	private async withEvictionFence(drainMessage: string, action: () => Promise<void>, remaining = 0): Promise<void> {
-		// A large move takes minutes; a fence held while waiting for it would block every other mutation.
-		while (this.sessionMoveCount > 0) await this.sessionMoves;
+		// An admitted unload holds a mutation slot that the current fence needs to drain.
+		if (remaining > 0 && (this.idleEvictionFence || this.unloadFinalization)) throw new Error(drainMessage);
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
 			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
@@ -2051,14 +2058,27 @@ export class DaemonSupervisor {
 					const refusal = this.unloadRefusal(worker);
 					if (refusal) throw new Error(refusal);
 					decided = true;
-					await this.stopWorker(worker, true);
+					try {
+						await this.stopWorker(worker, true);
+					} catch (error) {
+						if (error instanceof WorkerStopTimeoutError && worker.stopFinalization) {
+							this.unloadFinalization = Promise.race([
+								worker.stopFinalization,
+								delay(UNLOAD_FINALIZATION_TIMEOUT_MS),
+							]);
+						}
+						throw error;
+					}
 				},
 				1, // This command is itself an admitted mutation.
 			);
 		} catch (error) {
-			if (!(error instanceof WorkerStopTimeoutError) || !worker.stopFinalization) throw error;
-			// The process can still be saving its Python state. The finalizer ends it if that takes too long.
-			await Promise.race([worker.stopFinalization, delay(UNLOAD_FINALIZATION_TIMEOUT_MS)]);
+			if (!(error instanceof WorkerStopTimeoutError) || !this.unloadFinalization) throw error;
+			try {
+				await this.unloadFinalization;
+			} finally {
+				this.unloadFinalization = undefined;
+			}
 			if (this.workers.get(worker.descriptor.workerId) === worker) throw error;
 		}
 		if (!decided) throw new Error("The background service is restarting or stopping.");
@@ -2071,6 +2091,12 @@ export class DaemonSupervisor {
 			return "The session or a child session is working.";
 		if (snapshot.sessions.some((session) => session.attachedClients > 0)) {
 			return "Another window is open on this session or a child session.";
+		}
+		if (
+			worker.descriptor.createCommand.noSession ||
+			!worker.summaries.get(worker.descriptor.rootActiveSessionId)?.sessionFile
+		) {
+			return "Only a saved session can be restarted.";
 		}
 		const blocked = [...worker.summaries.values()].find((summary) => summary.unloadBlocker);
 		if (blocked) return blocked.unloadBlocker;
@@ -3248,6 +3274,12 @@ export class DaemonSupervisor {
 			}
 			case "unload_session": {
 				const match = await this.findWorkerForClient(client, command.activeSessionId);
+				if (
+					match.summary.runtimeKind === "subagent" ||
+					(match.summary.activeSessionId ?? match.summary.id) !== match.worker.descriptor.rootActiveSessionId
+				) {
+					throw new Error("Restart the main session instead of a child session.");
+				}
 				await this.unloadSession(match.worker);
 				return success(command.id, command.type);
 			}
