@@ -47,6 +47,7 @@ export const DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY = "mesh_follow_up";
 
 export const DAEMON_WORKER_RESTART_READINESS_CAPABILITY = "restart_readiness";
 export const DAEMON_WORKER_RESTART_POLICY_CAPABILITY = "restart_policy";
+export const DAEMON_WORKER_RESTART_CONFIG_CAPABILITY = "restart_config";
 
 /** The worker keeps sending roster heartbeats until its sessions are closed, so silence during a kill means it hangs. */
 export const DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY = "closing_heartbeat";
@@ -81,6 +82,14 @@ export type DaemonWorkerFrameHeader =
 	  };
 
 export type DaemonCreateCommand = Extract<DaemonCommand, { type: "create" }>;
+
+/** Private handoff; neither the public response nor the durable create record carries it. */
+export interface WorkerRestartConfig {
+	readonly sessionPath: string;
+	readonly config: NonNullable<DaemonCreateCommand["config"]> & { cwd: string; agentDir: string };
+	readonly env?: DaemonCreateCommand["env"];
+	readonly cliApiKeyProvider?: string;
+}
 
 export interface DurableDaemonCreateCommand {
 	type: "create";
@@ -177,6 +186,7 @@ export type DaemonWorkerCommand =
 			revision: number;
 	  }
 	| { id?: string; type: "worker_restart_readiness"; dueBefore: number; includeBlockers?: true }
+	| { id?: string; type: "worker_restart_config"; activeSessionId: string; sessionId: string }
 	| { id?: string; type: "worker_prepare_update"; checkpointTimeoutMs?: number; restartPolicy?: RestartPolicy }
 	| { id?: string; type: "worker_commit_update" }
 	| { id?: string; type: "worker_cancel_update" };

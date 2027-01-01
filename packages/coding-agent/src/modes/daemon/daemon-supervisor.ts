@@ -224,6 +224,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_CONFIG_CAPABILITY,
 	DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
@@ -242,6 +243,7 @@ import {
 	ROSTER_HEARTBEAT_INTERVAL_MS,
 	SESSION_LEASE_OWNER_ID_ENV,
 	SESSION_LEASES_ENABLED_ENV,
+	type WorkerRestartConfig,
 } from "./daemon-worker-protocol.js";
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
 import {
@@ -297,7 +299,7 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 	"mesh_replacement",
 	"session_move",
 	"restart_readiness",
-	"unload_session",
+	"restart_session",
 	"restart_policy",
 	"worker_source_auth",
 	"heartbeat_catalog_partial",
@@ -422,6 +424,7 @@ interface ResidentWorker {
 	meshReplacementCapable?: boolean;
 	restartReadinessCapable?: boolean;
 	restartPolicyCapable?: boolean;
+	restartConfigCapable?: boolean;
 	closingHeartbeatCapable?: boolean;
 	/** In-flight replacement connection during authentication; an allowed frame source alongside client. */
 	pendingClient?: DaemonWorkerClient;
@@ -2016,7 +2019,7 @@ export class DaemonSupervisor {
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
 	private async withEvictionFence(drainMessage: string, action: () => Promise<void>, remaining = 0): Promise<void> {
-		// An admitted unload holds a mutation slot that the current fence needs to drain.
+		// An admitted restart holds a mutation slot that the current fence needs to drain.
 		if (remaining > 0 && (this.idleEvictionFence || this.unloadFinalization)) throw new Error(drainMessage);
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
@@ -2044,62 +2047,126 @@ export class DaemonSupervisor {
 		this.log(describeEvicted());
 	}
 
-	/** Ends an idle session's process as an idle eviction does: the session stays saved and its jobs stay registered. */
-	private async unloadSession(worker: ResidentWorker): Promise<void> {
-		// The fence would wait for the move, possibly for minutes, after the window has given up.
+	private async restartSession(
+		worker: ResidentWorker,
+		command: Extract<DaemonCommand, { type: "restart_session" }>,
+	): Promise<SessionSummary> {
+		// Waiting for a move can outlast the window's request.
 		if (this.sessionMoveCount > 0) throw new Error("A session is being moved. Try again when that has finished.");
-		let decided = false;
-		try {
-			await this.withEvictionFence(
-				"The background service is busy. Try again.",
-				async () => {
-					await this.refreshWorkerSummaries(worker, false, true);
-					if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
-					const refusal = this.unloadRefusal(worker);
-					if (refusal) throw new Error(refusal);
-					decided = true;
-					try {
-						await this.stopWorker(worker, true);
-					} catch (error) {
-						if (error instanceof WorkerStopTimeoutError && worker.stopFinalization) {
-							this.unloadFinalization = Promise.race([
-								worker.stopFinalization,
-								delay(UNLOAD_FINALIZATION_TIMEOUT_MS),
-							]);
-						}
-						throw error;
+		let key: string | undefined;
+		let saved: WorkerRestartConfig | undefined;
+		const stopped = this.withEvictionFence(
+			"The background service is busy. Try again.",
+			async () => {
+				await this.refreshWorkerSummaries(worker, false, true);
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				const refusal = this.restartRefusal(worker);
+				if (refusal) throw new Error(refusal);
+				const root = worker.summaries.get(command.activeSessionId);
+				if (!root?.sessionFile || root.sessionId !== command.sessionId)
+					throw new Error("The saved main session changed or is no longer active.");
+				if (!worker.restartConfigCapable)
+					throw new Error("This older session process does not support safe restart.");
+				const path = canonicalSessionPath(root.sessionFile);
+				if (this.openingWorkers.has(path)) throw new Error("Another window is opening this session. Try again.");
+				key = path;
+				this.openingWorkers.set(key, opening);
+				this.catalogOpeningWorkers.set(key, opening);
+				const link = this.requireAvailableWorkerClient(worker);
+				const reply = await link.requestWorker(
+					{
+						type: "worker_restart_config",
+						activeSessionId: command.activeSessionId,
+						sessionId: command.sessionId,
+					},
+					5000,
+				);
+				if (!reply.success) throw new Error(reply.error);
+				const handoff = reply.data as WorkerRestartConfig | undefined;
+				if (
+					!handoff ||
+					typeof handoff.sessionPath !== "string" ||
+					canonicalSessionPath(handoff.sessionPath) !== key ||
+					typeof handoff.config?.cwd !== "string" ||
+					!statSync(handoff.config.cwd, { throwIfNoEntry: false })?.isDirectory() ||
+					typeof handoff.config.agentDir !== "string" ||
+					(handoff.config.apiKey && !handoff.cliApiKeyProvider) ||
+					worker.client !== link
+				) {
+					throw new Error("The session's original startup options or working directory are unavailable.");
+				}
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				const changed = this.restartRefusal(worker);
+				if (changed) throw new Error(changed);
+				saved = handoff;
+				try {
+					await this.stopWorker(worker, true);
+				} catch (error) {
+					if (error instanceof WorkerStopTimeoutError && worker.stopFinalization) {
+						this.unloadFinalization = Promise.race([
+							worker.stopFinalization,
+							delay(UNLOAD_FINALIZATION_TIMEOUT_MS),
+						]);
 					}
-				},
-				1, // This command is itself an admitted mutation.
-			);
-		} catch (error) {
-			if (!(error instanceof WorkerStopTimeoutError) || !this.unloadFinalization) throw error;
-			try {
-				await this.unloadFinalization;
-			} finally {
-				this.unloadFinalization = undefined;
+					throw error;
+				}
+			},
+			1, // This command is itself an admitted mutation.
+		);
+		const opening: Promise<ResidentWorker> = stopped
+			.catch(async (error: unknown) => {
+				if (!(error instanceof WorkerStopTimeoutError) || !this.unloadFinalization) throw error;
+				try {
+					await this.unloadFinalization;
+				} finally {
+					this.unloadFinalization = undefined;
+				}
+				if (this.workers.get(worker.descriptor.workerId) === worker) throw error;
+			})
+			.then(() => {
+				if (!saved) throw new Error("The background service is restarting or stopping.");
+				if (!statSync(saved.sessionPath, { throwIfNoEntry: false })?.isFile())
+					throw new Error("The saved session file is unavailable.");
+				this.log(`Unloaded session worker ${worker.descriptor.workerId} on request`);
+				return this.launchWorker({
+					type: "create",
+					sessionPath: saved.sessionPath,
+					config: saved.config,
+					env: saved.env,
+					restart: { sessionId: command.sessionId, cliApiKeyProvider: saved.cliApiKeyProvider },
+				});
+			});
+		try {
+			const replacement = await opening;
+			const root = this.roster().byActiveSessionId(replacement.descriptor.rootActiveSessionId);
+			if (!root || root.summary.sessionId !== command.sessionId)
+				throw new Error("The replacement session is unavailable.");
+			return this.publicSummary(replacement, sessionSummaryFromRosterEntry(root));
+		} finally {
+			if (key !== undefined) {
+				if (this.openingWorkers.get(key) === opening) this.openingWorkers.delete(key);
+				if (this.catalogOpeningWorkers.get(key) === opening) this.catalogOpeningWorkers.delete(key);
 			}
-			if (this.workers.get(worker.descriptor.workerId) === worker) throw error;
 		}
-		if (!decided) throw new Error("The background service is restarting or stopping.");
-		this.log(`Unloaded session worker ${worker.descriptor.workerId} on request`);
 	}
 
-	private unloadRefusal(worker: ResidentWorker): string | undefined {
+	private restartRefusal(worker: ResidentWorker): string | undefined {
 		const snapshot = this.workerEvictionSnapshot(worker);
 		if (snapshot.sessions.some((session) => session.isSessionActive))
 			return "The session or a child session is working.";
 		if (snapshot.sessions.some((session) => session.attachedClients > 0)) {
 			return "Another window is open on this session or a child session.";
 		}
-		if (
-			worker.descriptor.createCommand.noSession ||
-			!worker.summaries.get(worker.descriptor.rootActiveSessionId)?.sessionFile
-		) {
+		const root = worker.summaries.get(worker.descriptor.rootActiveSessionId);
+		if (worker.descriptor.createCommand.noSession || !root?.sessionFile) {
 			return "Only a saved session can be restarted.";
 		}
-		const blocked = [...worker.summaries.values()].find((summary) => summary.unloadBlocker);
-		if (blocked) return blocked.unloadBlocker;
+		if (root.unloadBlocker !== null) {
+			return root.unloadBlocker || "This session process does not support safe restart.";
+		}
+		for (const summary of worker.summaries.values()) {
+			if (summary.unloadBlocker) return summary.unloadBlocker;
+		}
 		if (snapshot.hasWakeBlindSchedule) {
 			return "The session has scheduled jobs, and its file is outside the normal session folder.";
 		}
@@ -3042,6 +3109,8 @@ export class DaemonSupervisor {
 			case "list_saved_sessions":
 				return this.handleSavedSessionList(client, command);
 			case "create": {
+				if (command.restart !== undefined)
+					throw new Error("Restart configuration is private to the background service.");
 				const worker = await this.createOrReuseWorker(this.protocolClientId(client), command);
 				const requestedSummary = command.sessionPath
 					? this.findSummaryInWorker(worker, command.sessionPath)
@@ -3272,7 +3341,7 @@ export class DaemonSupervisor {
 				await this.stopWorker(match.worker, true);
 				return success(command.id, command.type);
 			}
-			case "unload_session": {
+			case "restart_session": {
 				const match = await this.findWorkerForClient(client, command.activeSessionId);
 				if (
 					match.summary.runtimeKind === "subagent" ||
@@ -3280,8 +3349,7 @@ export class DaemonSupervisor {
 				) {
 					throw new Error("Restart the main session instead of a child session.");
 				}
-				await this.unloadSession(match.worker);
-				return success(command.id, command.type);
+				return success(command.id, command.type, await this.restartSession(match.worker, command));
 			}
 			case "promote_owned_session": {
 				const match = await this.findWorkerForClient(client, command.activeSessionId);
@@ -4590,11 +4658,16 @@ export class DaemonSupervisor {
 		const ownerClientId = command.lifecycle === "client_owned" ? clientId : undefined;
 		if (command.sessionPath) {
 			const activeMatches = this.matchWorkers(command.sessionPath);
-			if (
-				activeMatches.length === 1 &&
-				!(await this.reclaimStaleWorkerRegistration(activeMatches[0]!.worker, command.launchEnv !== undefined))
-			) {
-				return this.reuseWorkerForCreate(activeMatches[0]!.worker, ownerClientId, command.sessionPath);
+			if (activeMatches.length === 1) {
+				const { worker, summary } = activeMatches[0]!;
+				const key = summary.sessionFile && canonicalSessionPath(summary.sessionFile);
+				const pending = () => (key ? this.openingWorkers.get(key) : undefined);
+				const before = pending();
+				if (before) return this.joinOpeningWorker(before, ownerClientId, command.sessionPath);
+				const reclaimed = await this.reclaimStaleWorkerRegistration(worker, command.launchEnv !== undefined);
+				const after = pending();
+				if (after) return this.joinOpeningWorker(after, ownerClientId, command.sessionPath);
+				if (!reclaimed) return this.reuseWorkerForCreate(worker, ownerClientId, command.sessionPath);
 			}
 			if (activeMatches.length > 1) {
 				throw new Error(`Ambiguous active session "${command.sessionPath}"`);
@@ -4614,20 +4687,22 @@ export class DaemonSupervisor {
 		}
 		if (createCommand.sessionPath) {
 			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
-				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
-			}
-			// The reclaim await may have let a concurrent opener register; join it instead of double-launching.
+			const reclaimed =
+				existing && (await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined));
+			// A restart or open may reserve this path while the reclaim is in flight.
 			const opened = this.openingWorkers.get(key);
-			if (opened) {
-				return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
-			}
+			if (opened) return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
+			if (existing && !reclaimed)
+				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
 		}
 		if (createCommand.sessionPath) {
 			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
+			const reclaimed =
+				existing && (await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined));
+			const opened = this.openingWorkers.get(key);
+			if (opened) return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
+			if (existing && !reclaimed)
 				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
-			}
 		}
 		const opening = (async () => {
 			if (!createCommand.name) return this.launchWorker(createCommand, undefined, ownerClientId);
@@ -4853,7 +4928,9 @@ export class DaemonSupervisor {
 		const launchEnv = command.launchEnv ?? existing?.launchEnv;
 		const createCommand: DaemonCreateCommand = {
 			...withoutSupervisorCreateFields(command),
-			config: mergeAgentSessionRuntimeConfig(this.defaultSessionConfig, command.config),
+			config: command.restart
+				? command.config
+				: mergeAgentSessionRuntimeConfig(this.defaultSessionConfig, command.config),
 		};
 		const workerId = existing?.descriptor.workerId ?? createActiveSessionId();
 		const rootActiveSessionId = existing?.descriptor.rootActiveSessionId ?? createActiveSessionId();
@@ -5022,6 +5099,8 @@ export class DaemonSupervisor {
 				child.unref();
 			}
 			const client = await this.connectWorker(worker, WORKER_CONNECT_TIMEOUT_MS);
+			if (createCommand.restart && !worker.restartConfigCapable)
+				throw new Error("The replacement process does not support safe restart.");
 			if (createCommand.sessionPath && this.activeSessionMoves.has(canonicalSessionPath(createCommand.sessionPath)))
 				throw new Error("Cannot open session while it is being moved");
 			const response = await client.request(withoutCommandId(createCommand), WORKER_REQUEST_TIMEOUT_MS);
@@ -5207,6 +5286,9 @@ export class DaemonSupervisor {
 					worker.restartPolicyCapable =
 						Array.isArray(authData?.capabilities) &&
 						authData.capabilities.includes(DAEMON_WORKER_RESTART_POLICY_CAPABILITY);
+					worker.restartConfigCapable =
+						Array.isArray(authData?.capabilities) &&
+						authData.capabilities.includes(DAEMON_WORKER_RESTART_CONFIG_CAPABILITY);
 					worker.closingHeartbeatCapable =
 						Array.isArray(authData?.capabilities) &&
 						authData.capabilities.includes(DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY);

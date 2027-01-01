@@ -258,6 +258,7 @@ import {
 	DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 	DAEMON_WORKER_PEER_TRANSPORT_CAPABILITY,
 	DAEMON_WORKER_RECOVERY_JOURNAL_ENV,
+	DAEMON_WORKER_RESTART_CONFIG_CAPABILITY,
 	DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 	DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
 	DAEMON_WORKER_ROLE_ENV,
@@ -273,6 +274,7 @@ import {
 	ROSTER_HEARTBEAT_INTERVAL_MS,
 	SESSION_LEASE_OWNER_ID_ENV,
 	SESSION_LEASES_ENABLED_ENV,
+	type WorkerRestartConfig,
 } from "./daemon-worker-protocol.js";
 import { MutationDrainLatch } from "./mutation-drain-latch.js";
 import {
@@ -2035,7 +2037,9 @@ export class AgentDaemon {
 		command: Extract<DaemonCommand, { type: "create" }>,
 		runtimeOpenGuard?: RuntimeOpenGuard,
 	): Promise<ActiveSessionState> {
-		const config = mergeAgentSessionRuntimeConfig(this.options.defaultSessionConfig, command.config);
+		const config = command.restart
+			? (command.config ?? {})
+			: mergeAgentSessionRuntimeConfig(this.options.defaultSessionConfig, command.config);
 		if (!config.cwd) {
 			throw new Error("Active session config is missing cwd");
 		}
@@ -2178,6 +2182,12 @@ export class AgentDaemon {
 					: // continueRecent reaches here only with no recent session. A second scan could open
 						// another daemon's new file before any lease.
 						SessionManager.create(cwd, config.sessionDir);
+			if (
+				command.restart &&
+				(!sessionManager.isPersisted() || sessionManager.getSessionId() !== command.restart.sessionId)
+			) {
+				throw new Error("The saved session changed or is unavailable.");
+			}
 		} catch (error) {
 			sessionLease?.release();
 			releaseOpenReservation();
@@ -2216,6 +2226,8 @@ export class AgentDaemon {
 					sessionManager,
 					sessionConfig: config,
 					runtimeMetadata: command.runtimeMetadata,
+					cliApiKeyProvider: command.restart?.cliApiKeyProvider,
+					keepSessionModel: command.restart !== undefined,
 					sessionLease,
 					sessionOptions: {
 						rlmHeartbeatController: {
@@ -4266,6 +4278,7 @@ export class AgentDaemon {
 							DAEMON_WORKER_MESH_FOLLOW_UP_CAPABILITY,
 							DAEMON_WORKER_MESH_REPLACEMENT_CAPABILITY,
 							DAEMON_WORKER_RESTART_READINESS_CAPABILITY,
+							DAEMON_WORKER_RESTART_CONFIG_CAPABILITY,
 							DAEMON_WORKER_RESTART_POLICY_CAPABILITY,
 							DAEMON_WORKER_CLOSING_HEARTBEAT_CAPABILITY,
 							...(this.options.worker.workerInstanceId !== undefined
@@ -4607,6 +4620,57 @@ export class AgentDaemon {
 						this.sampleRestartReadiness(command.dueBefore, command.includeBlockers === true),
 					);
 					return;
+				case "worker_restart_config": {
+					if (!this.supervisorClaims.has(client))
+						throw new Error("Restart requires the authenticated daemon link.");
+					const state = this.sessions.get(command.activeSessionId);
+					const session = state?.runtime.session;
+					if (
+						!state ||
+						!session?.sessionFile ||
+						session.sessionId !== command.sessionId ||
+						state.runtime.metadata.kind !== "top-level"
+					) {
+						throw new Error("The saved main session changed or is no longer active.");
+					}
+					for (const candidate of this.sessions.values()) {
+						const summary = summaryForActiveSession(candidate);
+						if (summary.unloadBlocker) throw new Error(summary.unloadBlocker);
+						if (summary.directAttachedClients)
+							throw new Error("Another window is open or opening on this session or a child session.");
+						if (summary.isSessionActive || this.hasPendingSessionAdmission(candidate))
+							throw new Error("The session or a child session is working.");
+					}
+					const { runtimeConfig, cliApiKeyProvider, services } = state.runtime;
+					if (!runtimeConfig) throw new Error("The session's original startup options are unavailable.");
+					if (
+						runtimeConfig.apiKey &&
+						(!cliApiKeyProvider || !services.modelRegistry.hasProvider(cliApiKeyProvider))
+					) {
+						throw new Error("The provider of the session's command-line API key is unknown.");
+					}
+					session.saveModelForRestart();
+					this.writeWorkerSuccess(client, command, {
+						sessionPath: resolve(session.sessionFile),
+						config: {
+							...runtimeConfig,
+							cwd: session.sessionManager.getCwd(),
+							agentDir: services.agentDir,
+							...(runtimeConfig.sessionDir
+								? { sessionDir: absoluteRestartPath(session.sessionManager.getSessionDir()) }
+								: {}),
+							systemPrompt: runtimeConfig.systemPrompt
+								? absoluteRestartPromptFile(runtimeConfig.systemPrompt)
+								: runtimeConfig.systemPrompt,
+							appendSystemPrompt: runtimeConfig.appendSystemPrompt?.map(absoluteRestartPromptFile),
+							autonomous: { ...runtimeConfig.autonomous, enabled: false },
+							initialGoal: undefined,
+						},
+						env: state.clientEnv,
+						cliApiKeyProvider,
+					} satisfies WorkerRestartConfig);
+					return;
+				}
 				case "worker_prepare_update": {
 					const policy =
 						command.restartPolicy === undefined ? undefined : parseRestartPolicy(command.restartPolicy);
@@ -4909,6 +4973,9 @@ export class AgentDaemon {
 			}
 
 			case "create": {
+				if (command.restart !== undefined && !this.supervisorClaims.has(client)) {
+					throw new Error("Restart configuration requires the authenticated daemon link.");
+				}
 				const state = await this.createRuntime(command);
 				return success(command.id, "create", summaryForActiveSession(state));
 			}
@@ -7962,9 +8029,7 @@ export class AgentDaemon {
 		// A subagent's config is its parent's; only its metadata names its own folder.
 		const { runtimeConfig, metadata } = state.runtime;
 		const isSubagent = metadata.kind === "subagent";
-		// Not resolve(): it drops a final "." or "..", and artifacts live beside the folder as written.
-		const folder = session.sessionManager.getSessionDir();
-		const sessionDir = isAbsolute(folder) ? folder : `${process.cwd()}/${folder}`;
+		const sessionDir = absoluteRestartPath(session.sessionManager.getSessionDir());
 		return {
 			activeSessionId: state.activeSessionId,
 			sessionId: session.sessionId,
@@ -9674,6 +9739,16 @@ export function shouldSendDaemonOutboundToClient(client: DaemonSocketClient, mes
 		!isDaemonDialogExtensionUiRequest(message.method) ||
 		daemonClientSupportsExtensionUi(client, message.activeSessionId)
 	);
+}
+
+function absoluteRestartPath(path: string): string {
+	// Keep dot segments: artifact lookup uses the written parent and prompt paths may cross symlinks.
+	return isAbsolute(path) ? path : `${process.cwd()}/${path}`;
+}
+
+function absoluteRestartPromptFile(input: string): string {
+	// Like the resource loader, interpret an input as a path only if it exists in this process's cwd.
+	return existsSync(input) ? absoluteRestartPath(input) : input;
 }
 
 export async function resolveDaemonSessionPath(selector: string, cwd: string, sessionDir?: string): Promise<string> {

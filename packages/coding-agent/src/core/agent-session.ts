@@ -10135,6 +10135,28 @@ export class AgentSession {
 		return (this._nextTurnRecovery?.context.recovered.length ?? 0) > 0 || this._recoveredNextTurnMessages.length > 0;
 	}
 
+	/** Saves the in-use model and thinking level, including before the first reply. */
+	saveModelForRestart(): void {
+		if (this._backupModel && modelsAreEqual(this.model, this._backupModel.backup)) {
+			throw new Error("Choose a model with /model before restarting from a temporary backup model.");
+		}
+		const { model: saved, thinkingLevel } = this.sessionManager.buildSessionContext();
+		const model = this.model;
+		if (model && hasResolvedModel(model) && (saved?.provider !== model.provider || saved.modelId !== model.id)) {
+			this.sessionManager.appendModelChange(model.provider, model.id);
+		}
+		if (thinkingLevel !== this.thinkingLevel) this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
+		this.sessionManager.flushNow();
+	}
+
+	get hasNonRegenerableNextTurnContext(): boolean {
+		// Avoid building a recovery snapshot on routine idle summary reads.
+		if (!this._pendingNextTurnMessages.length && !this._preparingNextTurn && this.unfinishedActionCount === 0) {
+			return this.hasRecoveredNextTurnContext;
+		}
+		return this.getNextTurnRecoverySnapshot().recovered.length > 0;
+	}
+
 	getPendingNextTurnMessageSnapshots(): readonly CustomMessage[] {
 		const { ordinary, recovered } = this.getNextTurnRecoverySnapshot();
 		return [...ordinary, ...recovered];

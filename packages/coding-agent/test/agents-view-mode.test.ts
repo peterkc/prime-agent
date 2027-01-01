@@ -20,6 +20,7 @@ import {
 	resolveAgentsViewLeftResult,
 	type UnifiedSessionRecord,
 } from "../src/modes/agents-view/agents-view-state.js";
+import { DaemonCapabilityUnavailableError } from "../src/modes/daemon/daemon-client.js";
 import { DaemonSessionRecoveringError, DaemonUpdateRestartingError } from "../src/modes/daemon/daemon-errors.js";
 import { DAEMON_PROTOCOL_INFO, DAEMON_SCHEMA_REVISION } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonControlPlaneTransportError } from "../src/modes/daemon/daemon-routed-client.js";
@@ -58,7 +59,11 @@ vi.mock("../src/modes/daemon/daemon-client.js", async (importOriginal) => {
 
 vi.mock("../src/modes/agent-connection/daemon-agent-connection.js", () => ({
 	DaemonAgentConnection: Object.assign(function DaemonAgentConnection() {}, {
-		attach: vi.fn(async () => ({ prompt: modeMocks.connectionPrompt, dispose: modeMocks.dispose })),
+		attach: vi.fn(async (_client: unknown, activeSessionId: string) => ({
+			prompt: modeMocks.connectionPrompt,
+			dispose: modeMocks.dispose,
+			getState: async () => summary({ activeSessionId }),
+		})),
 	}),
 }));
 
@@ -635,6 +640,7 @@ describe("#887 restarting a session", () => {
 	};
 	const config = {
 		cwd: "/tmp",
+		telemetryDisabled: true,
 		tools: ["ipython"],
 		provider: "start-provider",
 		model: "start-model",
@@ -646,13 +652,14 @@ describe("#887 restarting a session", () => {
 	it.each([
 		["window", false],
 		["fullscreen", true],
-	])("ends the process, then opens the saved session without the start options (%s)", async (_mode, fullscreen) => {
+	])("attaches the replacement with the window's telemetry preference (%s)", async (_mode, fullscreen) => {
 		const view = vi.spyOn(AgentsViewMode.prototype, "run").mockResolvedValue({ type: "exit" });
 		const promptStashStore = new ClientPromptStashStore();
 		modeMocks.clientRequest.mockReset();
-		modeMocks.clientRequest
-			.mockResolvedValueOnce({ success: true })
-			.mockResolvedValueOnce({ success: true, data: summary({ id: "new", activeSessionId: "new" }) });
+		modeMocks.clientRequest.mockResolvedValueOnce({
+			success: true,
+			data: summary({ id: "new", activeSessionId: "new" }),
+		});
 		modeMocks.interactiveOptions.mockClear();
 		modeMocks.interactiveRun.mockResolvedValueOnce(interactive("agents_view", fullscreen));
 		await runAgentsViewMode({
@@ -662,12 +669,16 @@ describe("#887 restarting a session", () => {
 			promptStashStore,
 			restart: { summary: summary(), fullscreen },
 		});
-		const sent = modeMocks.clientRequest.mock.calls as unknown as [Record<string, unknown>][];
-		expect(sent.map(([command]) => command)).toEqual([
-			{ type: "unload_session", activeSessionId: "scope-active" },
-			{ type: "create", sessionPath: "/tmp/scope.jsonl", config: { tools: ["ipython"] } },
-		]);
-		expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(expect.anything(), "new", expect.anything());
+		expect(modeMocks.clientRequest).toHaveBeenCalledExactlyOnceWith({
+			type: "restart_session",
+			activeSessionId: "scope-active",
+			sessionId: "scope-session",
+		});
+		expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(
+			expect.anything(),
+			"new",
+			expect.objectContaining({ telemetryDisabled: true }),
+		);
 		expect(modeMocks.interactiveOptions).toHaveBeenCalledExactlyOnceWith(
 			expect.objectContaining({
 				forceFullscreen: fullscreen,
@@ -680,51 +691,83 @@ describe("#887 restarting a session", () => {
 		expect(view).toHaveBeenCalledOnce();
 	});
 
-	it("shows both the restart and reopen errors", async () => {
-		modeMocks.clientRequest.mockReset().mockRejectedValueOnce(new Error("Lost stop reply"));
-		vi.mocked(DaemonAgentConnection.attach).mockRejectedValueOnce(new Error("Cannot attach"));
-		const view = vi.spyOn(AgentsViewMode.prototype, "run").mockImplementation(async function (this: AgentsViewMode) {
-			const message = Reflect.get(this, "persistentState").statusMessage;
-			expect(message).toContain("Lost stop reply");
-			expect(message).toContain("Cannot attach");
-			return { type: "exit" };
-		});
-		await runAgentsViewMode({
-			socketPath: "/tmp/fake-daemon.sock",
-			config,
-			uiServices: createUiServices(),
-			restart: { summary: summary(), fullscreen: false },
-		});
-		expect(view).toHaveBeenCalledOnce();
-	});
+	it.each(["missing original", "failed replacement attach", "telemetry mismatch", "lost reply"])(
+		"does not create a session on %s and shows the manual-reopen warning",
+		async (scenario) => {
+			modeMocks.clientRequest.mockReset();
+			const attach = vi.mocked(DaemonAgentConnection.attach);
+			attach.mockClear();
+			const attachError =
+				scenario === "telemetry mismatch"
+					? "Cannot attach to this active agent while telemetry is disabled"
+					: "Unknown active session: test";
+			if (scenario === "lost reply") modeMocks.clientRequest.mockRejectedValueOnce(new Error("Lost restart reply"));
+			else {
+				modeMocks.clientRequest.mockResolvedValueOnce(
+					scenario === "missing original"
+						? { success: false, error: "Original process is no longer active" }
+						: { success: true, data: summary({ id: "new", activeSessionId: "new" }) },
+				);
+				attach.mockRejectedValueOnce(new Error(attachError));
+			}
+			const view = vi.spyOn(AgentsViewMode.prototype, "run").mockImplementation(async function (
+				this: AgentsViewMode,
+			) {
+				const message = Reflect.get(this, "persistentState").statusMessage;
+				expect(message).toContain("The conversation remains saved");
+				expect(message).toContain("may change the account");
+				if (scenario === "lost reply") expect(message).toContain("Lost restart reply");
+				else expect(message).toContain(attachError);
+				if (scenario === "missing original") expect(message).toContain("Original process is no longer active");
+				return { type: "exit" };
+			});
+			await runAgentsViewMode({
+				socketPath: "/tmp/fake-daemon.sock",
+				config,
+				uiServices: createUiServices(),
+				restart: { summary: summary(), fullscreen: false },
+			});
+			expect(modeMocks.clientRequest).toHaveBeenCalledTimes(1);
+			expect(attach).toHaveBeenCalledTimes(scenario === "lost reply" ? 0 : 1);
+			expect(view).toHaveBeenCalledOnce();
+		},
+	);
 
-	it("opens the same live session with the reason when the restart is refused", async () => {
-		vi.spyOn(AgentsViewMode.prototype, "run")
-			.mockResolvedValueOnce({ type: "open", summary: summary() })
-			.mockResolvedValue({ type: "exit" });
-		modeMocks.clientRequest.mockReset();
-		modeMocks.clientRequest.mockResolvedValueOnce({ success: false, error: "Another window is open" });
-		modeMocks.interactiveOptions.mockClear();
-		modeMocks.interactiveRun
-			.mockResolvedValueOnce(interactive("restart", false))
-			.mockResolvedValueOnce(interactive("agents_view", false));
-		await runAgentsViewMode({ socketPath: "/tmp/fake-daemon.sock", config, uiServices: createUiServices() });
-		expect(modeMocks.clientRequest).toHaveBeenCalledExactlyOnceWith({
-			type: "unload_session",
-			activeSessionId: "scope-active",
-		});
-		expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(
-			expect.anything(),
-			"scope-active",
-			expect.anything(),
-		);
-		expect(modeMocks.interactiveOptions).toHaveBeenLastCalledWith(
-			expect.objectContaining({
-				forceFullscreen: false,
-				startupNotice: expect.stringContaining("Another window is open"),
-			}),
-		);
-	});
+	it.each(["Another window is open", "older background service"])(
+		"opens the same live session with the reason when restart is refused: %s",
+		async (reason) => {
+			vi.spyOn(AgentsViewMode.prototype, "run")
+				.mockResolvedValueOnce({ type: "open", summary: summary() })
+				.mockResolvedValue({ type: "exit" });
+			modeMocks.clientRequest.mockReset();
+			if (reason === "older background service") {
+				modeMocks.clientRequest.mockRejectedValueOnce(
+					new DaemonCapabilityUnavailableError("restart_session", "restart_session"),
+				);
+			} else modeMocks.clientRequest.mockResolvedValueOnce({ success: false, error: reason });
+			modeMocks.interactiveOptions.mockClear();
+			modeMocks.interactiveRun
+				.mockResolvedValueOnce(interactive("restart", false))
+				.mockResolvedValueOnce(interactive("agents_view", false));
+			await runAgentsViewMode({ socketPath: "/tmp/fake-daemon.sock", config, uiServices: createUiServices() });
+			expect(modeMocks.clientRequest).toHaveBeenCalledExactlyOnceWith({
+				type: "restart_session",
+				activeSessionId: "scope-active",
+				sessionId: "scope-session",
+			});
+			expect(DaemonAgentConnection.attach).toHaveBeenLastCalledWith(
+				expect.anything(),
+				"scope-active",
+				expect.objectContaining({ telemetryDisabled: true }),
+			);
+			expect(modeMocks.interactiveOptions).toHaveBeenLastCalledWith(
+				expect.objectContaining({
+					forceFullscreen: false,
+					startupNotice: expect.stringContaining(reason),
+				}),
+			);
+		},
+	);
 });
 
 describe("AgentsViewMode persistent catalog state", () => {

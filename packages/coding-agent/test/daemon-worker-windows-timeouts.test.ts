@@ -2,7 +2,7 @@ import type { Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as sessionLease from "../src/core/session-lease.js";
 import { DaemonClient, type DaemonCommandBody } from "../src/modes/daemon/daemon-client.js";
-import { DAEMON_PROTOCOL_INFO } from "../src/modes/daemon/daemon-protocol.js";
+import { DAEMON_PROTOCOL_INFO, DAEMON_SCHEMA_REVISION } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient, DaemonWorkerProbeTimeoutError } from "../src/modes/daemon/daemon-worker-client.js";
 import { DAEMON_WORKER_ROSTER_CAPABILITY } from "../src/modes/daemon/daemon-worker-protocol.js";
@@ -145,27 +145,33 @@ describe("daemon request timeouts", () => {
 		{ platform: "linux", command: "create", override: undefined, expected: 30_000 },
 		{ platform: "darwin", command: "create", override: undefined, expected: 30_000 },
 		{ platform: "win32", command: "create", override: 1234, expected: 1234 },
+		{ platform: "win32", command: "restart_session", override: undefined, expected: 120_000 },
+		{ platform: "linux", command: "restart_session", override: undefined, expected: 30_000 },
+		{ platform: "win32", command: "restart_session", override: 1234, expected: 1234 },
 	] as const)(
-		"times out $platform $command with override=$override after $expected ms",
+		"#887 selects $expected ms for $platform $command with override=$override",
 		async ({ platform, command, override, expected }) => {
 			vi.useFakeTimers();
+			const schedule = vi.spyOn(globalThis, "setTimeout");
 			Object.defineProperty(process, "platform", { value: platform });
 			const socket = { destroyed: false, write: vi.fn(), end: vi.fn(), destroy: vi.fn() } as unknown as Socket;
 			const client = new DaemonClient(hello.socketPath);
-			Object.assign(client, { socket, helloMessage: hello });
-			let settled = false;
-			const request = client.request({ type: command } as DaemonCommandBody, override);
-			const failed = expect(request).rejects.toThrow(`Timed out after ${expected}ms`);
-			void request.catch(() => {
-				settled = true;
+			Object.assign(client, {
+				socket,
+				helloMessage: { ...hello, schemaRevision: DAEMON_SCHEMA_REVISION, serverCapabilities: ["restart_session"] },
 			});
-			await vi.advanceTimersByTimeAsync(expected - 1);
-			expect(settled).toBe(false);
-			expect(socket.write).toHaveBeenCalledOnce();
-			await vi.advanceTimersByTimeAsync(1);
-			await failed;
-			expect(settled).toBe(true);
-			client.close();
+			const body: DaemonCommandBody =
+				command === "restart_session"
+					? { type: command, activeSessionId: "active", sessionId: "saved" }
+					: { type: command };
+			const request = client.request(body, override);
+			try {
+				expect(schedule).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expected);
+				expect(socket.write).toHaveBeenCalledOnce();
+			} finally {
+				client.close();
+				await Promise.allSettled([request]);
+			}
 		},
 	);
 });

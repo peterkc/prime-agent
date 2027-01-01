@@ -1131,33 +1131,48 @@ describe("supervisor session move", () => {
 		expect(await harness(restarted).recoverSessionMoves()).toEqual([]);
 	});
 
-	it.each(["manual", "repository"])("AC-19 old protocol-7 client lists on new %s daemon", async (kind) => {
-		const f = await fixture(false);
-		const root = join(f.root, "checkout");
-		fs.mkdirSync(root);
-		vi.stubEnv("TMPDIR", f.root);
-		vi.spyOn(process, "cwd").mockReturnValue(root);
-		const socket = kind === "repository" ? repositorySocketPath(root) : f.socket;
-		await start(f.root, f.sourceDir, socket);
-		const client = new DaemonClient(socket);
-		clients.push(client);
-		await client.connect();
-		const hello = await client.waitForHello();
-		expect(hello.schemaRevision).toBe(DAEMON_SCHEMA_REVISION);
-		expect(hello.root).toBe(kind === "repository" ? root : undefined);
-		expect(hello.serverCapabilities).toContain("session_move");
-		expect(hello.serverCapabilities).toContain("unload_session");
-		const wire = createDaemonCommandEnvelope({ type: "list" }, "old-client", "old-client", 7);
-		const response = await new Promise<DaemonResponse>((done) => {
-			const off = client.onMessage((message) => {
-				if (message.type === "response" && message.id === wire.id) {
-					off();
-					done(message);
-				}
+	it.each(["manual", "repository"])(
+		"AC-19/#887 old protocol-7 client lists and draft unload is refused on new %s daemon",
+		async (kind) => {
+			const f = await fixture(false);
+			const root = join(f.root, "checkout");
+			fs.mkdirSync(root);
+			vi.stubEnv("TMPDIR", f.root);
+			vi.spyOn(process, "cwd").mockReturnValue(root);
+			const socket = kind === "repository" ? repositorySocketPath(root) : f.socket;
+			await start(f.root, f.sourceDir, socket);
+			const client = new DaemonClient(socket);
+			clients.push(client);
+			await client.connect();
+			const hello = await client.waitForHello();
+			expect(hello.schemaRevision).toBe(DAEMON_SCHEMA_REVISION);
+			expect(hello.root).toBe(kind === "repository" ? root : undefined);
+			expect(hello.serverCapabilities).toContain("session_move");
+			expect(hello.serverCapabilities).toContain("restart_session");
+			expect(hello.serverCapabilities).not.toContain("unload_session");
+			const request = (wire: { id: string }) =>
+				new Promise<DaemonResponse>((done) => {
+					const off = client.onMessage((message) => {
+						if (message.type === "response" && message.id === wire.id) {
+							off();
+							done(message);
+						}
+					});
+					const socket = Reflect.get(client, "socket") as Socket;
+					socket.write(serializeJsonLine(wire));
+				});
+			const wire = createDaemonCommandEnvelope({ type: "list" }, "old-client", "old-client", 7);
+			await expect(request(wire)).resolves.toMatchObject({ success: true, data: { sessions: [] } });
+			const obsolete = {
+				...wire,
+				id: "draft-unload",
+				command: { type: "unload_session", activeSessionId: "draft" },
+			};
+			await expect(request(obsolete)).resolves.toMatchObject({
+				command: "unload_session",
+				success: false,
+				error: expect.stringContaining("Unknown daemon command"),
 			});
-			const socket = Reflect.get(client, "socket") as Socket;
-			socket.write(serializeJsonLine(wire));
-		});
-		expect(response).toMatchObject({ success: true, data: { sessions: [] } });
-	});
+		},
+	);
 });

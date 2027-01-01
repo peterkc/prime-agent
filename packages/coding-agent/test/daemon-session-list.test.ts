@@ -38,13 +38,14 @@ describe("#887 worker restart refusals", () => {
 				manager.appendThinkingLevelChange("off");
 				manager.appendSessionInfo("child");
 				Object.assign(state.runtime.session, { sessionManager: manager });
-				expect(summaryForActiveSession(state).unloadBlocker).toBeUndefined();
+				expect(summaryForActiveSession(state).unloadBlocker).toBeNull();
 			}
 			manager.appendMessage(fauxAssistantMessage("saved reply"));
 			Object.assign(state.runtime.session, { sessionManager: manager });
 			const blocker = () => summaryForActiveSession(state).unloadBlocker;
-			expect(blocker()).toBeUndefined();
+			expect(blocker()).toBeNull();
 			renameSync(file, join(dir, "saved"));
+			if (kind === "subagent") expect(blocker()).toContain("child session file");
 			mkdirSync(file);
 			expect(() => manager.appendMessage({ role: "user", content: "unsaved", timestamp: Date.now() })).toThrow();
 			renameSync(file, join(dir, "obstruction"));
@@ -74,11 +75,11 @@ describe("#887 worker restart refusals", () => {
 		expect(blocker()).toContain("saved");
 		renameSync(file, join(dir, "obstruction"));
 		manager.flushNow();
-		expect(blocker()).toBeUndefined();
+		expect(blocker()).toBeNull();
 		renameSync(file, join(dir, "moved"));
 		expect(blocker()).toContain("saved");
 		manager.flushNow();
-		expect(blocker()).toBeUndefined();
+		expect(blocker()).toBeNull();
 	});
 
 	it("checks the live goal again even when the messages did not change", () => {

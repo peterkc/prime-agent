@@ -63,8 +63,8 @@ export interface SessionSummary {
 	attachedClients: number;
 	/** Clients attached over the direct worker transport; the supervisor adds these to its own count. */
 	directAttachedClients?: number;
-	/** Why a requested unload must wait, for work that does not count as session activity. */
-	unloadBlocker?: string;
+	/** A live worker sends null when checked and clear. Older workers and passive rows omit this. */
+	unloadBlocker?: string | null;
 	messageCount: number;
 	unfinishedActionCount?: number;
 	sessionActions: SessionActionSnapshot;
@@ -305,10 +305,19 @@ function unloadBlockerFor({ runtime, pendingAttaches }: ActiveSessionState): str
 			return "This session has not been saved to disk yet.";
 		}
 	}
-	if (session.sessionManager.getEntries().some((entry) => !session.sessionManager.isEntryPersisted(entry.id))) {
+	const entries = session.sessionManager.getEntries();
+	if (entries.some((entry) => !session.sessionManager.isEntryPersisted(entry.id))) {
 		return child
 			? "A child session has unsaved entries. Restarting would lose them."
 			: "Some session entries are not saved. Restarting would lose them.";
+	}
+	if (child && entries.length > 0 && (!session.sessionFile || !existsSync(session.sessionFile))) {
+		return "The child session file is missing. Restarting would lose its history.";
+	}
+	if (session.hasNonRegenerableNextTurnContext) {
+		return child
+			? "A child session has a note waiting for its next turn."
+			: "A note is waiting for the next turn. Send a message first.";
 	}
 	if (runtime.session.hasBackgroundRefinement || pendingAttaches > 0) {
 		return "A refinement is running, or another window is opening the session. Try again shortly.";
@@ -431,7 +440,7 @@ export function summaryForActiveSession(
 		isRunningTools: session.isStreaming && session.state.pendingToolCalls.size > 0,
 		attachedClients: activeSession.clients.size,
 		...(directAttachedClients > 0 ? { directAttachedClients } : {}),
-		...(fingerprint.unloadBlocker ? { unloadBlocker: fingerprint.unloadBlocker } : {}),
+		unloadBlocker: fingerprint.unloadBlocker ?? null,
 		messageCount: session.messages.length,
 		unfinishedActionCount: session.unfinishedActionCount,
 		sessionActions: session.getSessionActionSnapshot(),

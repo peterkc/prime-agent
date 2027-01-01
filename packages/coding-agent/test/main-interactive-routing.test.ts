@@ -918,6 +918,34 @@ describe("startup model discovery", () => {
 		}
 	}
 
+	test.each([true, false])("#887 restores the saved model and level with an original CLI key: %s", async (hasKey) => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			base.sessionManager.appendModelChange(otherModel.provider, otherModel.id);
+			base.sessionManager.appendThinkingLevelChange("off");
+			const created = await createDefaultRuntimeFactory({ apiKey: "wrong-default-key", provider: "openai" })({
+				...base,
+				keepSessionModel: true,
+				cliApiKeyProvider: hasKey ? provider : undefined,
+				sessionConfig: {
+					model: `${provider}/static-latest`,
+					thinking: "high",
+					apiKey: hasKey ? "cli-key" : undefined,
+					initialGoal: { objective: "Do not replay" },
+					noExtensions: true,
+				},
+			});
+			try {
+				expect(created.session.model?.id).toBe(otherModel.id);
+				expect(created.session.model?.provider).toBe(otherModel.provider);
+				expect(created.session.thinkingLevel).toBe("off");
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(hasKey ? scoped : unbound);
+				expect(created.session.goalState.status).not.toBe("active");
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
 	test("gives subagents the CLI key only for the provider it was given for (#246)", async () => {
 		await withKeyScope(async ({ fixture, otherModel, base }) => {
 			const root = await createAgentSessionRuntime(createDefaultRuntimeFactory({ noExtensions: true }), {

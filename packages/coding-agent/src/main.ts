@@ -812,8 +812,11 @@ export function createDefaultRuntimeFactory(
 		runtimeMetadata,
 		modelOnReplacement,
 		cliApiKeyProvider,
+		keepSessionModel,
 	}) => {
-		const config = mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
+		const config = keepSessionModel
+			? { ...sessionConfig, model: undefined, thinking: undefined, initialGoal: undefined }
+			: mergeAgentSessionRuntimeConfig(runtimeDefaultSessionConfig, sessionConfig);
 		const prepared = await prepareRuntimeServices({
 			config,
 			cwd,
@@ -824,6 +827,7 @@ export function createDefaultRuntimeFactory(
 			rehydratedSubagent: runtimeMetadata?.rehydratedCompleted,
 			modelOnReplacement,
 			cliApiKeyProvider,
+			keepSessionModel,
 			derivedRuntime: modelOnReplacement !== undefined || runtimeMetadata?.kind === "subagent",
 		});
 		const { services, sessionOptions, diagnostics } = prepared;
@@ -878,6 +882,7 @@ async function prepareRuntimeServices(options: {
 	rehydratedSubagent?: boolean;
 	modelOnReplacement?: ModelOnReplacement;
 	cliApiKeyProvider?: string;
+	keepSessionModel?: boolean;
 	/** A replacement or subagent runtime, whose session model does not say whose --api-key it is. */
 	derivedRuntime?: boolean;
 	servicesOnly?: true;
@@ -938,7 +943,9 @@ async function prepareRuntimeServices(options: {
 		(findCliProvider(modelRegistry, config.provider) ??
 			(config.provider.toLowerCase() === PRIME_INFERENCE_PROVIDER_ID ? PRIME_INFERENCE_PROVIDER_ID : undefined));
 	// Even an unknown --provider stops the session model's provider from getting the key.
-	let cliApiKeyProvider = options.cliApiKeyProvider ?? namedProvider ?? config.provider;
+	let cliApiKeyProvider = options.keepSessionModel
+		? options.cliApiKeyProvider
+		: (options.cliApiKeyProvider ?? namedProvider ?? config.provider);
 	if (config.apiKey && cliApiKeyProvider) authStorage.setRuntimeApiKey(cliApiKeyProvider, config.apiKey);
 
 	const modelPatterns = config.models ?? settingsManager.getEnabledModels();
@@ -963,7 +970,7 @@ async function prepareRuntimeServices(options: {
 	diagnostics.push(...sessionOptionDiagnostics);
 
 	const effectiveSessionModel = options.sessionOptionsOverride?.model ?? sessionOptions.model;
-	if (config.apiKey) {
+	if (config.apiKey && !options.keepSessionModel) {
 		const effectiveProvider =
 			effectiveSessionModel?.provider ?? (modelFallback === "saved" ? existingSession.model?.provider : undefined);
 		if (effectiveProvider === undefined && !options.rehydratedSubagent && !modelFallback) {
