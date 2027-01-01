@@ -6310,6 +6310,106 @@ describe("mesh worker persistence", () => {
 		expect(fixture.internals.sessions.size).toBe(0);
 	});
 
+	it.each([
+		["missing settings", undefined, "priority"],
+		["stale settings", "flex", "priority"],
+		["no explicit default tier", undefined, "default"],
+	] as const)(
+		"#887 restores live thinking and requested service tier when the selected branch has %s",
+		async (_scenario, savedTier, requestedTier) => {
+			const h = restartFixture();
+			try {
+				await h.setup();
+				const saved = SessionManager.create(h.root);
+				if (savedTier !== undefined) {
+					saved.appendThinkingLevelChange("medium");
+					saved.appendServiceTierChange(savedTier);
+				}
+				const branchPoint = saved.appendMessage({
+					...fauxAssistantMessage("saved reply"),
+					provider: restartBootProvider,
+					model: "boot-model",
+				});
+				const state = await openRestartFixtureSession(h, saved);
+				const { session } = state.runtime;
+				session.settingsManager.setDefaultThinkingLevel("medium");
+				await session.settingsManager.flush();
+				session.setThinkingLevel("off", { persist: false });
+				session.setServiceTier(requestedTier);
+				expect(await session.navigateTree(branchPoint)).toMatchObject({ cancelled: false });
+				expect(session.thinkingLevel).toBe("off");
+				expect(session.serviceTier).toBe("default");
+				session.sessionManager.flushNow();
+
+				const capture = await h.request(restartCapture(state));
+				expect(capture, capture?.error).toMatchObject({ id: "capture", success: true });
+				const { sessionPath, config, cliApiKeyProvider }: WorkerRestartConfig = capture.data;
+				const branch = SessionManager.open(sessionPath).getBranch();
+				expect(branch.filter((entry) => entry.type === "thinking_level_change").at(-1)).toMatchObject({
+					thinkingLevel: "off",
+				});
+				expect(branch.filter((entry) => entry.type === "service_tier_change").at(-1)).toMatchObject({
+					serviceTier: requestedTier,
+				});
+				await state.runtime.dispose({ kernelSnapshot: false });
+				h.internals.sessions.delete(state.activeSessionId);
+				const reopened = await h.request({
+					id: "reopen",
+					type: "create",
+					sessionPath,
+					config,
+					restart: { sessionId: saved.getSessionId(), cliApiKeyProvider },
+				});
+				expect(reopened, reopened?.error).toMatchObject({
+					id: "reopen",
+					success: true,
+					data: { thinkingLevel: "off" },
+				});
+				const restored = [...h.internals.sessions.values()][0]!;
+				expect(restored.runtime.session.serviceTier).toBe("default");
+				const transcript = readFileSync(sessionPath, "utf8");
+				expect(await h.request(restartCapture(restored))).toMatchObject({ id: "capture", success: true });
+				expect(readFileSync(sessionPath, "utf8")).toBe(transcript);
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	it.each(["delegated child work", "pending input admission"] as const)(
+		"#887 refuses restart capture for an otherwise idle session with %s",
+		async (busyReason) => {
+			const h = restartFixture();
+			try {
+				await h.setup();
+				const saved = SessionManager.create(h.root);
+				saved.appendMessage(fauxAssistantMessage("saved reply"));
+				const state = await openRestartFixtureSession(h, saved);
+				const { session } = state.runtime;
+				const sessionPath = saved.getSessionFile()!;
+				const transcript = readFileSync(sessionPath, "utf8");
+				const blocker =
+					busyReason === "delegated child work"
+						? vi.spyOn(session, "hasRunningRlmChildren").mockReturnValue(true)
+						: vi.spyOn(session, "hasPendingAdmissionWaiters", "get").mockReturnValue(true);
+				try {
+					expect(summaryForActiveSession(state)).toMatchObject({ isSessionActive: false, unloadBlocker: null });
+					expect(await h.request(restartCapture(state))).toMatchObject({
+						id: "capture",
+						success: false,
+						error: expect.stringContaining("is working"),
+					});
+					expect(readFileSync(sessionPath, "utf8")).toBe(transcript);
+				} finally {
+					blocker.mockRestore();
+				}
+				expect(await h.request(restartCapture(state))).toMatchObject({ id: "capture", success: true });
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
 	it("#887 refuses worker restart from a temporary backup model", async () => {
 		const h = restartFixture();
 		try {

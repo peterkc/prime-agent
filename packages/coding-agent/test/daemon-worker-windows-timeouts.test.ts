@@ -1,7 +1,7 @@
 import type { Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as sessionLease from "../src/core/session-lease.js";
-import { DaemonClient, type DaemonCommandBody } from "../src/modes/daemon/daemon-client.js";
+import { DaemonClient, type DaemonCommandBody, DaemonRequestTimeoutError } from "../src/modes/daemon/daemon-client.js";
 import { DAEMON_PROTOCOL_INFO, DAEMON_SCHEMA_REVISION } from "../src/modes/daemon/daemon-protocol.js";
 import { DaemonSupervisor } from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerClient, DaemonWorkerProbeTimeoutError } from "../src/modes/daemon/daemon-worker-client.js";
@@ -16,6 +16,7 @@ const hostPlatform = vi.hoisted(() => {
 });
 Object.defineProperty(process, "platform", hostPlatform);
 
+const fakePid = Number.MAX_SAFE_INTEGER;
 const hello = {
 	type: "daemon_hello" as const,
 	socketPath: "unused-test-socket",
@@ -90,7 +91,7 @@ describe("Windows worker connection timing", () => {
 		vi.spyOn(childProcess, "isProcessAlive").mockReturnValue(true);
 		vi.spyOn(sessionLease, "getProcessStartId").mockReturnValue("start-id");
 		const worker = {
-			descriptor: { pid: 123, processStartId: "start-id", rootActiveSessionId: "root", lifecycle: "recovering" },
+			descriptor: { pid: fakePid, processStartId: "start-id", rootActiveSessionId: "root", lifecycle: "recovering" },
 		};
 		const connectWorker = vi.fn(async () => undefined);
 		const supervisor = Object.assign(Object.create(DaemonSupervisor.prototype), {
@@ -117,9 +118,10 @@ describe("Windows worker connection timing", () => {
 			checks.push(Date.now() - started);
 			return "start-id";
 		});
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
 		const signal = vi.spyOn(childProcess, "signalProcessGroupOrProcess").mockImplementation(() => {});
 		const worker = {
-			descriptor: { workerId: "worker", pid: 123, processStartId: "start-id", stopRequestedAt: "stopped" },
+			descriptor: { workerId: "worker", pid: fakePid, processStartId: "start-id", stopRequestedAt: "stopped" },
 			stopRevision: 1,
 		};
 		const stopWorker = vi.fn(async () => {});
@@ -133,7 +135,8 @@ describe("Windows worker connection timing", () => {
 		await vi.advanceTimersByTimeAsync(6000);
 		await stopped;
 		expect(checks).toEqual([0, 3000, 5000]);
-		expect(signal).toHaveBeenCalledWith(123, "SIGKILL");
+		expect(signal).toHaveBeenCalledWith(fakePid, "SIGKILL");
+		expect(kill).not.toHaveBeenCalled();
 		expect(stopWorker).toHaveBeenCalledOnce();
 	});
 });
@@ -142,17 +145,20 @@ describe("daemon request timeouts", () => {
 	it.each([
 		{ platform: "win32", command: "create", override: undefined, expected: 120_000 },
 		{ platform: "win32", command: "list", override: undefined, expected: 30_000 },
-		{ platform: "linux", command: "create", override: undefined, expected: 30_000 },
-		{ platform: "darwin", command: "create", override: undefined, expected: 30_000 },
-		{ platform: "win32", command: "create", override: 1234, expected: 1234 },
 		{ platform: "win32", command: "restart_session", override: undefined, expected: 120_000 },
+		{ platform: "linux", command: "create", override: undefined, expected: 30_000 },
+		{ platform: "linux", command: "list", override: undefined, expected: 30_000 },
 		{ platform: "linux", command: "restart_session", override: undefined, expected: 30_000 },
+		{ platform: "darwin", command: "create", override: undefined, expected: 30_000 },
+		{ platform: "darwin", command: "list", override: undefined, expected: 30_000 },
+		{ platform: "darwin", command: "restart_session", override: undefined, expected: 30_000 },
+		{ platform: "win32", command: "create", override: 1234, expected: 1234 },
+		{ platform: "win32", command: "list", override: 1234, expected: 1234 },
 		{ platform: "win32", command: "restart_session", override: 1234, expected: 1234 },
 	] as const)(
-		"#887 selects $expected ms for $platform $command with override=$override",
+		"#887 times out at $expected ms for $platform $command with override=$override",
 		async ({ platform, command, override, expected }) => {
 			vi.useFakeTimers();
-			const schedule = vi.spyOn(globalThis, "setTimeout");
 			Object.defineProperty(process, "platform", { value: platform });
 			const socket = { destroyed: false, write: vi.fn(), end: vi.fn(), destroy: vi.fn() } as unknown as Socket;
 			const client = new DaemonClient(hello.socketPath);
@@ -164,13 +170,20 @@ describe("daemon request timeouts", () => {
 				command === "restart_session"
 					? { type: command, activeSessionId: "active", sessionId: "saved" }
 					: { type: command };
-			const request = client.request(body, override);
+			const fulfilled = vi.fn();
+			const rejected = vi.fn();
+			const request = client.request(body, override).then(fulfilled, rejected);
 			try {
-				expect(schedule).toHaveBeenCalledExactlyOnceWith(expect.any(Function), expected);
 				expect(socket.write).toHaveBeenCalledOnce();
+				await vi.advanceTimersByTimeAsync(expected - 1);
+				expect(fulfilled).not.toHaveBeenCalled();
+				expect(rejected).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(1);
+				expect(fulfilled).not.toHaveBeenCalled();
+				expect(rejected).toHaveBeenCalledExactlyOnceWith(expect.any(DaemonRequestTimeoutError));
 			} finally {
 				client.close();
-				await Promise.allSettled([request]);
+				await request;
 			}
 		},
 	);

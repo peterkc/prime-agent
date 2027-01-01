@@ -365,6 +365,7 @@ const IDLE_EVICTION_MIN_SWEEP_INTERVAL_MS = 60_000;
 const IDLE_EVICTION_DRAIN_TIMEOUT_MS = 5_000;
 /** A timed-out stop is killed after about 5 s; this leaves room for its cleanup. */
 const UNLOAD_FINALIZATION_TIMEOUT_MS = 10_000;
+const SESSION_RESTART_BUSY_MESSAGE = "The background service is busy. Try again.";
 const CHILD_PASSIVATION_PER_WORKER_CAP = 2;
 const SCHEDULED_WAKE_RETRY_MS = 60_000;
 const SCHEDULED_WAKE_MAX_TIMEOUT_MS = 2_147_483_647;
@@ -955,7 +956,7 @@ export class DaemonSupervisor {
 	private idleEvictionTimer?: ReturnType<typeof setTimeout>;
 	private idleEvictionSweep?: Promise<void>;
 	private idleEvictionFence?: Promise<void>;
-	private unloadFinalization?: Promise<void>;
+	private restartReplacement?: Promise<ResidentWorker>;
 	private heartbeatsChangedBroadcastTimer?: ReturnType<typeof setTimeout>;
 	private scheduledWakeTimer?: ReturnType<typeof setTimeout>;
 	private scheduledWakeRecompute?: Promise<void>;
@@ -1999,11 +2000,11 @@ export class DaemonSupervisor {
 
 	/** Waits for any held eviction fence, then takes the slot; release clears it only if still ours. */
 	private async acquireIdleEvictionFence(): Promise<() => void> {
-		while (this.idleEvictionFence || this.unloadFinalization || this.sessionMoveCount > 0) {
-			// The unload owns its mutation slot through finalization. Wait outside the fence
+		while (this.idleEvictionFence || this.restartReplacement || this.sessionMoveCount > 0) {
+			// Restart owns its mutation slot through replacement. Wait outside the fence
 			// so other commands can run, then check again before taking the slot.
 			if (this.idleEvictionFence) await this.idleEvictionFence;
-			else if (this.unloadFinalization) await Promise.allSettled([this.unloadFinalization]);
+			else if (this.restartReplacement) await Promise.allSettled([this.restartReplacement]);
 			else await this.sessionMoves;
 		}
 		let releaseFence: () => void = () => {};
@@ -2019,8 +2020,6 @@ export class DaemonSupervisor {
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
 	private async withEvictionFence(drainMessage: string, action: () => Promise<void>, remaining = 0): Promise<void> {
-		// An admitted restart holds a mutation slot that the current fence needs to drain.
-		if (remaining > 0 && (this.idleEvictionFence || this.unloadFinalization)) throw new Error(drainMessage);
 		const releaseFence = await this.acquireIdleEvictionFence();
 		try {
 			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
@@ -2047,16 +2046,30 @@ export class DaemonSupervisor {
 		this.log(describeEvicted());
 	}
 
+	private assertSessionRestartAvailable(): void {
+		// Waiting for a move can outlast the window's request.
+		if (this.sessionMoveCount > 0) throw new Error("A session is being moved. Try again when that has finished.");
+		// An admitted restart holds a mutation slot that the current fence needs to drain.
+		if (this.idleEvictionFence || this.restartReplacement) throw new Error(SESSION_RESTART_BUSY_MESSAGE);
+	}
+
 	private async restartSession(
 		worker: ResidentWorker,
 		command: Extract<DaemonCommand, { type: "restart_session" }>,
 	): Promise<SessionSummary> {
-		// Waiting for a move can outlast the window's request.
-		if (this.sessionMoveCount > 0) throw new Error("A session is being moved. Try again when that has finished.");
+		this.assertSessionRestartAvailable();
+		if (this.openingWorkers.size > 0) {
+			const sessionFile = worker.summaries.get(command.activeSessionId)?.sessionFile;
+			if (sessionFile && this.openingWorkers.has(canonicalSessionPath(sessionFile))) {
+				throw new Error("Another window is opening this session. Try again.");
+			}
+			throw new Error(SESSION_RESTART_BUSY_MESSAGE);
+		}
 		let key: string | undefined;
 		let saved: WorkerRestartConfig | undefined;
+		let stopFinalization: Promise<void> | undefined;
 		const stopped = this.withEvictionFence(
-			"The background service is busy. Try again.",
+			SESSION_RESTART_BUSY_MESSAGE,
 			async () => {
 				await this.refreshWorkerSummaries(worker, false, true);
 				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
@@ -2072,6 +2085,7 @@ export class DaemonSupervisor {
 				key = path;
 				this.openingWorkers.set(key, opening);
 				this.catalogOpeningWorkers.set(key, opening);
+				this.restartReplacement = opening;
 				const link = this.requireAvailableWorkerClient(worker);
 				const reply = await link.requestWorker(
 					{
@@ -2103,10 +2117,7 @@ export class DaemonSupervisor {
 					await this.stopWorker(worker, true);
 				} catch (error) {
 					if (error instanceof WorkerStopTimeoutError && worker.stopFinalization) {
-						this.unloadFinalization = Promise.race([
-							worker.stopFinalization,
-							delay(UNLOAD_FINALIZATION_TIMEOUT_MS),
-						]);
+						stopFinalization = Promise.race([worker.stopFinalization, delay(UNLOAD_FINALIZATION_TIMEOUT_MS)]);
 					}
 					throw error;
 				}
@@ -2115,12 +2126,8 @@ export class DaemonSupervisor {
 		);
 		const opening: Promise<ResidentWorker> = stopped
 			.catch(async (error: unknown) => {
-				if (!(error instanceof WorkerStopTimeoutError) || !this.unloadFinalization) throw error;
-				try {
-					await this.unloadFinalization;
-				} finally {
-					this.unloadFinalization = undefined;
-				}
+				if (!(error instanceof WorkerStopTimeoutError) || !stopFinalization) throw error;
+				await stopFinalization;
 				if (this.workers.get(worker.descriptor.workerId) === worker) throw error;
 			})
 			.then(() => {
@@ -2143,6 +2150,7 @@ export class DaemonSupervisor {
 				throw new Error("The replacement session is unavailable.");
 			return this.publicSummary(replacement, sessionSummaryFromRosterEntry(root));
 		} finally {
+			if (this.restartReplacement === opening) this.restartReplacement = undefined;
 			if (key !== undefined) {
 				if (this.openingWorkers.get(key) === opening) this.openingWorkers.delete(key);
 				if (this.catalogOpeningWorkers.get(key) === opening) this.catalogOpeningWorkers.delete(key);
@@ -2857,7 +2865,8 @@ export class DaemonSupervisor {
 			);
 			return;
 		}
-		if (mutation && !UPDATE_RESTART_DRAIN_COMMANDS.has(command.type)) {
+		// Restart reports busy rather than queueing behind another eviction or restart.
+		if (mutation && command.type !== "restart_session" && !UPDATE_RESTART_DRAIN_COMMANDS.has(command.type)) {
 			const idleEvictionFence = this.idleEvictionFence;
 			if (idleEvictionFence) {
 				await idleEvictionFence;
@@ -3342,6 +3351,7 @@ export class DaemonSupervisor {
 				return success(command.id, command.type);
 			}
 			case "restart_session": {
+				this.assertSessionRestartAvailable();
 				const match = await this.findWorkerForClient(client, command.activeSessionId);
 				if (
 					match.summary.runtimeKind === "subagent" ||
@@ -4685,24 +4695,17 @@ export class DaemonSupervisor {
 		if (pending) {
 			return this.joinOpeningWorker(pending, ownerClientId, createCommand.sessionPath ?? key);
 		}
-		if (createCommand.sessionPath) {
-			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			const reclaimed =
-				existing && (await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined));
-			// A restart or open may reserve this path while the reclaim is in flight.
-			const opened = this.openingWorkers.get(key);
-			if (opened) return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
-			if (existing && !reclaimed)
-				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
-		}
-		if (createCommand.sessionPath) {
-			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			const reclaimed =
-				existing && (await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined));
-			const opened = this.openingWorkers.get(key);
-			if (opened) return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
-			if (existing && !reclaimed)
-				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
+		const sessionPath = createCommand.sessionPath;
+		if (sessionPath) {
+			// After reclaiming, look up the path again in case another worker registered during the wait.
+			for (let lookup = 0; lookup < 2; lookup++) {
+				const existing = this.findWorkerBySessionFile(sessionPath);
+				if (!existing) break;
+				const reclaimed = await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined);
+				const opened = this.openingWorkers.get(key);
+				if (opened) return this.joinOpeningWorker(opened, ownerClientId, sessionPath);
+				if (!reclaimed) return this.reuseWorkerForCreate(existing, ownerClientId, sessionPath);
+			}
 		}
 		const opening = (async () => {
 			if (!createCommand.name) return this.launchWorker(createCommand, undefined, ownerClientId);

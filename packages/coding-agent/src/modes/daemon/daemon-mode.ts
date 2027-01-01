@@ -169,6 +169,7 @@ import {
 	writeToClientSocket,
 } from "./active-session-state.js";
 import {
+	isSessionSummaryBusy,
 	passivatedWorkerRosterEntry,
 	type RosterSessionSummary,
 	rosterAgentIdForSummary,
@@ -4638,7 +4639,7 @@ export class AgentDaemon {
 						if (summary.unloadBlocker) throw new Error(summary.unloadBlocker);
 						if (summary.directAttachedClients)
 							throw new Error("Another window is open or opening on this session or a child session.");
-						if (summary.isSessionActive || this.hasPendingSessionAdmission(candidate))
+						if (isSessionSummaryBusy(summary) || this.hasPendingSessionAdmission(candidate))
 							throw new Error("The session or a child session is working.");
 					}
 					const { runtimeConfig, cliApiKeyProvider, services } = state.runtime;

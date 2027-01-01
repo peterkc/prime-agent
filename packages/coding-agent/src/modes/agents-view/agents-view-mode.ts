@@ -715,7 +715,6 @@ async function runAgentsViewLoop(
 		try {
 			if (restart) {
 				result = await restartAgentsViewSession(options, restart);
-				if (result.statusMessage) persistentState.statusMessage = result.statusMessage;
 			}
 			// An auto-update can fence session opens as "preparing an update
 			// restart" at the exact moment the user hits enter; the restart is a
@@ -745,7 +744,7 @@ async function runAgentsViewLoop(
 				opened.cwdFallbackNotice,
 				opened.updateRestartWaitNotice,
 			);
-			if (openStartupNotice) {
+			if (!restart && openStartupNotice) {
 				persistentState.statusMessage = combineAgentsViewStartupNotices(result.statusMessage, openStartupNotice);
 			}
 			const uiServices = await resolveAgentsViewSessionUiServices(options, opened.summary);
