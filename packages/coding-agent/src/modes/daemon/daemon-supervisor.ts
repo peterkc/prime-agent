@@ -1966,41 +1966,48 @@ export class DaemonSupervisor {
 		);
 		if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
 
-		await this.withEvictionFence("Timed out draining daemon mutations for idle eviction", async () => {
-			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
-			await Promise.all(
-				candidates.map((worker) => this.refreshWorkerSummaries(worker).catch(() => refreshed.delete(worker))),
-			);
-			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
-			const evictable = candidates.filter(
-				(worker) =>
-					refreshed.has(worker) &&
-					this.workers.get(worker.descriptor.workerId) === worker &&
-					canEvictWorker(this.workerEvictionSnapshot(worker), idleEvictionMinutes, now),
-			);
-			// Promise.all may reject and release the fence while sibling stops are still
-			// finishing. That is safe: a racing mutation either reaches a live worker or
-			// gets a clean disconnected/unknown-session error.
-			await Promise.all(
-				evictable.map(async (worker) => {
-					if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
-					const snapshot = this.workerEvictionSnapshot(worker);
-					const idleMinutes = Math.floor(
-						Math.min(...snapshot.sessions.map((session) => now - session.lastActivityAt)) / 60_000,
-					);
-					const root = worker.summaries.get(worker.descriptor.rootActiveSessionId);
-					await this.stopWorker(worker, true);
-					this.log(
-						`Evicted idle worker ${worker.descriptor.workerId} root=${root?.sessionId ?? worker.descriptor.rootSessionId ?? worker.descriptor.rootActiveSessionId} idleMinutes=${idleMinutes} sessions=${snapshot.sessions.length}`,
-					);
-				}),
-			);
-		});
+		await this.withEvictionFence(
+			"Timed out draining daemon mutations for idle eviction",
+			async () => {
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				await Promise.all(
+					candidates.map((worker) => this.refreshWorkerSummaries(worker).catch(() => refreshed.delete(worker))),
+				);
+				if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+				const evictable = candidates.filter(
+					(worker) =>
+						refreshed.has(worker) &&
+						this.workers.get(worker.descriptor.workerId) === worker &&
+						canEvictWorker(this.workerEvictionSnapshot(worker), idleEvictionMinutes, now),
+				);
+				// Promise.all may reject and release the fence while sibling stops are still
+				// finishing. That is safe: a racing mutation either reaches a live worker or
+				// gets a clean disconnected/unknown-session error.
+				await Promise.all(
+					evictable.map(async (worker) => {
+						if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+						const snapshot = this.workerEvictionSnapshot(worker);
+						const idleMinutes = Math.floor(
+							Math.min(...snapshot.sessions.map((session) => now - session.lastActivityAt)) / 60_000,
+						);
+						const root = worker.summaries.get(worker.descriptor.rootActiveSessionId);
+						await this.stopWorker(worker, true);
+						this.log(
+							`Evicted idle worker ${worker.descriptor.workerId} root=${root?.sessionId ?? worker.descriptor.rootSessionId ?? worker.descriptor.rootActiveSessionId} idleMinutes=${idleMinutes} sessions=${snapshot.sessions.length}`,
+						);
+					}),
+				);
+			},
+			0,
+			"skip",
+		);
 	}
 
-	/** Waits for any held eviction fence, then takes the slot; release clears it only if still ours. */
-	private async acquireIdleEvictionFence(): Promise<() => void> {
+	/** Waits for the eviction slot unless the caller skips a pending replacement. */
+	private async acquireIdleEvictionFence(replacementWait: "wait" | "skip"): Promise<(() => void) | undefined> {
 		while (this.idleEvictionFence || this.restartReplacement || this.sessionMoveCount > 0) {
+			// Shutdown joins the periodic sweep, so the sweep must not wait for a replacement launch.
+			if (replacementWait === "skip" && this.restartReplacement) return;
 			// Restart owns its mutation slot through replacement. Wait outside the fence
 			// so other commands can run, then check again before taking the slot.
 			if (this.idleEvictionFence) await this.idleEvictionFence;
@@ -2019,8 +2026,14 @@ export class DaemonSupervisor {
 	}
 
 	/** Runs a passivation decision under the eviction fence after draining admitted mutations. */
-	private async withEvictionFence(drainMessage: string, action: () => Promise<void>, remaining = 0): Promise<void> {
-		const releaseFence = await this.acquireIdleEvictionFence();
+	private async withEvictionFence(
+		drainMessage: string,
+		action: () => Promise<void>,
+		remaining = 0,
+		replacementWait: "wait" | "skip" = "wait",
+	): Promise<void> {
+		const releaseFence = await this.acquireIdleEvictionFence(replacementWait);
+		if (!releaseFence) return;
 		try {
 			// The daemon can start to stop during these waits; its shutdown must not wait for a drain too.
 			if (this.shuttingDown || this.updateRestartPhase !== undefined) return;

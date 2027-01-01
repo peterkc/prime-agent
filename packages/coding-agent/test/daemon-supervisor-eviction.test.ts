@@ -76,7 +76,9 @@ interface SupervisorInternals {
 	workers: Map<string, WorkerFixture>;
 	clients: Set<{ id: string; attachedActiveSessionIds: Set<string> }>;
 	idleEvictionFence?: Promise<void>;
+	idleEvictionSweep?: Promise<void>;
 	shuttingDown: boolean;
+	settingsManager: { reload(): Promise<void>; getIdleEvictionMinutes(): number | "off" };
 	startupComplete: boolean;
 	server?: Server;
 	consumeWorkerRosterDelta(worker: WorkerFixture, payload: Buffer): void;
@@ -107,12 +109,16 @@ interface SupervisorInternals {
 	broadcastHeartbeatsChanged(): void;
 	scheduleIdleEvictionSweep(): void;
 	runIdleEvictionSweep(now?: number): Promise<void>;
+	acquireIdleEvictionFence(replacementWait: "wait" | "skip"): Promise<(() => void) | undefined>;
 	evictEmptySessionOnLastDetach(activeSessionId: string): Promise<void>;
 	collectPassiveScheduledJobs(): Promise<Array<{ rootSessionFile: string; job: AgentCronJob }>>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
 	sampleRestartReadiness(horizonMinutes: number): Promise<{ sessions: Array<{ dueJobs: unknown[] }> }>;
-	shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true }): Promise<never>;
+	shutdown(
+		exitCode: number,
+		fate: { kind: "handoff"; relaunch?: true } | { kind: "archive"; force: boolean },
+	): Promise<never>;
 	handleLine(client: object, line: string): Promise<void>;
 	handleCommand(client: object, command: object): Promise<unknown>;
 	writeRosterEntry(entry: object, worker?: object): unknown;
@@ -2342,6 +2348,72 @@ describe("#887 restarting one idle session on request", () => {
 					stopped.resolve();
 					release.resolve();
 					await Promise.allSettled(pending);
+				}
+			},
+		);
+
+		it.each([
+			["direct", false],
+			["queued", true],
+		] as const)(
+			"#887 lets shutdown reach worker fate during a stalled replacement (%s sweep, force=%s)",
+			async (entry, force) => {
+				const { supervisor, launch, worker } = setup();
+				const { started, release } = holdLaunch(launch);
+				const reload = createDeferred();
+				const restartDraining = createDeferred();
+				const drained = createDeferred();
+				const reachedFence = createDeferred();
+				vi.spyOn(supervisor.settingsManager, "getIdleEvictionMinutes").mockReturnValue(90);
+				vi.spyOn(supervisor.settingsManager, "reload").mockReturnValue(reload.promise);
+				vi.spyOn(supervisor, "persistWorker").mockImplementation(() => undefined);
+				const drain = vi.spyOn(supervisor.mutationDrain, "waitForDrain");
+				if (entry === "queued") {
+					drain.mockImplementationOnce(() => {
+						restartDraining.resolve();
+						return drained.promise;
+					});
+				}
+				const commitWorkerFate = vi.fn(async () => undefined);
+				Object.assign(supervisor, { commitWorkerFate, runCleanupStep: vi.fn(async () => undefined) });
+				supervisor.catalog.stop = vi.fn(async () => undefined);
+				const exit = new Error("test exit");
+				vi.spyOn(process, "exit").mockImplementation(() => {
+					throw exit;
+				});
+
+				// The sweep starts before the restart can take the fence, but its reload holds it back.
+				const sweep = supervisor.runIdleEvictionSweep(now);
+				supervisor.idleEvictionSweep = sweep;
+				const restarting = restart(supervisor);
+				let shutdown: Promise<unknown> | undefined;
+				try {
+					// In the queued case the restart owns the fence but hasn't reserved the replacement yet.
+					await Promise.race([entry === "queued" ? restartDraining.promise : started.promise, restarting]);
+					const acquire = supervisor.acquireIdleEvictionFence.bind(supervisor);
+					const sweepFence = vi.spyOn(supervisor, "acquireIdleEvictionFence").mockImplementationOnce((...args) => {
+						reachedFence.resolve();
+						return acquire(...args);
+					});
+					reload.resolve();
+					await Promise.race([reachedFence.promise, sweep]);
+					expect(sweepFence).toHaveBeenCalledOnce();
+					drained.resolve();
+					await Promise.race([started.promise, restarting]);
+					expect(launch).toHaveBeenCalledOnce();
+
+					shutdown = supervisor.shutdown(0, { kind: "archive", force }).catch((error: unknown) => error);
+					// Drain runnable microtasks without waiting for the launch or timing out on the old code.
+					await settleAsyncWork();
+					expect(commitWorkerFate).toHaveBeenCalledOnce();
+					expect(drain).toHaveBeenCalledOnce();
+					expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+					await expect(shutdown).resolves.toBe(exit);
+				} finally {
+					reload.resolve();
+					drained.resolve();
+					release.resolve();
+					await Promise.allSettled([sweep, restarting, shutdown]);
 				}
 			},
 		);
