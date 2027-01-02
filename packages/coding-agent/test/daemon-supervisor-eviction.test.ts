@@ -15,7 +15,7 @@ import { createServer, type Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { lock } from "proper-lockfile";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { DAEMON_EXIT_WHEN_IDLE_ENV } from "../src/cli/subprocess-launch.js";
 import { getSessionsDir } from "../src/config.js";
 import { type AgentCronJob, AgentCronJobStore, SESSION_SCHEDULED_JOBS_FILENAME } from "../src/core/cron-jobs.js";
@@ -24,9 +24,13 @@ import { acquireSessionLease, canonicalSessionPath, SESSION_LEASES_ENABLED_ENV }
 import * as sessionFiles from "../src/core/session-manager.js";
 import { getSessionArtifactPathForFile, type SessionInfo, SessionManager } from "../src/core/session-manager.js";
 import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
-import { success } from "../src/modes/daemon/daemon-protocol.js";
+import { createDaemonCommandEnvelope, type DaemonCommand, success } from "../src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
-import { DaemonSupervisor, idleEvictionSweepIntervalMs } from "../src/modes/daemon/daemon-supervisor.js";
+import {
+	DaemonSupervisor,
+	idleEvictionSweepIntervalMs,
+	WorkerStopTimeoutError,
+} from "../src/modes/daemon/daemon-supervisor.js";
 import { ROSTER_HEARTBEAT_INTERVAL_MS } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import * as childProcess from "../src/utils/child-process.js";
@@ -72,7 +76,9 @@ interface SupervisorInternals {
 	workers: Map<string, WorkerFixture>;
 	clients: Set<{ id: string; attachedActiveSessionIds: Set<string> }>;
 	idleEvictionFence?: Promise<void>;
+	idleEvictionSweep?: Promise<void>;
 	shuttingDown: boolean;
+	settingsManager: { reload(): Promise<void>; getIdleEvictionMinutes(): number | "off" };
 	startupComplete: boolean;
 	server?: Server;
 	consumeWorkerRosterDelta(worker: WorkerFixture, payload: Buffer): void;
@@ -84,11 +90,17 @@ interface SupervisorInternals {
 	clearIdleEvictionTimer(): void;
 	clearHeartbeatsChangedBroadcast(): void;
 	clearRosterWatchdogTimer(): void;
-	mutationDrain: { begin(): void; end(): void };
+	mutationDrain: {
+		begin(): void;
+		end(): void;
+		waitForDrain(remaining: number, signal: AbortSignal, message: string): Promise<void>;
+	};
 	catalog: { resolve: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn>; list?: ReturnType<typeof vi.fn> };
 	rlmSpawnLedgerInstance?: { family: ReturnType<typeof vi.fn>; liveEdges: ReturnType<typeof vi.fn> };
 	updateRestartPhase?: "draining" | "fencing" | "prepared";
-	createOrReuseWorker: ReturnType<typeof vi.fn>;
+	createOrReuseWorker: Mock<
+		(clientId: string, command: { type: "create"; sessionPath: string }) => Promise<WorkerFixture>
+	>;
 	stopWorker: ReturnType<typeof vi.fn>;
 	log: ReturnType<typeof vi.fn>;
 	scheduledWakeTimer?: ReturnType<typeof setTimeout>;
@@ -97,11 +109,17 @@ interface SupervisorInternals {
 	broadcastHeartbeatsChanged(): void;
 	scheduleIdleEvictionSweep(): void;
 	runIdleEvictionSweep(now?: number): Promise<void>;
+	acquireIdleEvictionFence(replacementWait: "wait" | "skip"): Promise<(() => void) | undefined>;
+	evictEmptySessionOnLastDetach(activeSessionId: string): Promise<void>;
 	collectPassiveScheduledJobs(): Promise<Array<{ rootSessionFile: string; job: AgentCronJob }>>;
 	recomputeScheduledSessionWake(): Promise<void>;
 	wakeDueScheduledSessions(now?: number): Promise<void>;
 	sampleRestartReadiness(horizonMinutes: number): Promise<{ sessions: Array<{ dueJobs: unknown[] }> }>;
-	shutdown(exitCode: number, fate: { kind: "handoff"; relaunch?: true }): Promise<never>;
+	shutdown(
+		exitCode: number,
+		fate: { kind: "handoff"; relaunch?: true } | { kind: "archive"; force: boolean },
+	): Promise<never>;
+	handleLine(client: object, line: string): Promise<void>;
 	handleCommand(client: object, command: object): Promise<unknown>;
 	writeRosterEntry(entry: object, worker?: object): unknown;
 	cancelEphemeralWorkerScheduledJobs(worker: WorkerFixture): Promise<boolean>;
@@ -2121,5 +2139,700 @@ describe("daemon supervisor scheduled-session wake", () => {
 		expect(response).toMatchObject({ success: true });
 		expect(store.list().map((job) => job.status)).toEqual(["active"]);
 		expect(existsSync(stopped.descriptorPath)).toBe(false);
+	});
+});
+
+describe("#887 restarting one idle session on request", () => {
+	const now = Date.parse("2026-08-01T12:00:00.000Z");
+	const client = { id: "window", attachedActiveSessionIds: new Set<string>() };
+
+	beforeEach(() => {
+		vi.spyOn(process, "kill").mockImplementation(() => {
+			throw new Error("Unexpected process signal in fixture");
+		});
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/** Sends the command as the socket path does: as one admitted mutation. */
+	async function restart(supervisor: SupervisorInternals, activeSessionId = "root") {
+		const { mutationDrain } = supervisor;
+		mutationDrain.begin();
+		try {
+			return await supervisor.handleCommand(client, {
+				type: "restart_session",
+				activeSessionId,
+				sessionId: `${activeSessionId}-session`,
+			});
+		} finally {
+			mutationDrain.end();
+		}
+	}
+
+	function setup(root: Partial<SessionSummary> = {}, child: Partial<SessionSummary> = {}) {
+		const supervisor = makeSupervisor("off");
+		const sessions = join(supervisor.descriptorDir, "..", "sessions");
+		mkdirSync(sessions, { recursive: true });
+		const sessionPath = join(sessions, "root.jsonl");
+		const recent = { lastActivityAt: new Date().toISOString() };
+		const worker = makeWorker("worker", [
+			makeSummary("root", now, { sessionFile: sessionPath, unloadBlocker: null, ...recent, ...root }),
+			makeSummary("child", now, { ...recent, runtimeKind: "subagent", ...child }),
+		]);
+		worker.descriptor.rootActiveSessionId = "root";
+		const other = makeWorker("other", [makeSummary("other-root", now)]);
+		other.descriptor.rootActiveSessionId = "other-root";
+		supervisor.workers.set("worker", worker);
+		supervisor.workers.set("other", other);
+		seedSupervisorRoster(supervisor, worker, other);
+
+		writeFileSync(sessionPath, "saved transcript fixture");
+		const handoff = {
+			sessionPath,
+			config: { cwd: sessions, agentDir: sessions, noTools: true, apiKey: "invented-key" },
+			env: { HERDR_PANE_ID: "original-pane" },
+			cliApiKeyProvider: "original-provider",
+		};
+		worker.client!.requestWorker.mockResolvedValue({
+			type: "response",
+			command: "worker_restart_config",
+			success: true,
+			data: handoff,
+		});
+		Object.assign(worker, { restartConfigCapable: true });
+		const replacement = makeWorker("replacement", [
+			makeSummary("new-root", now, { sessionId: "root-session", sessionFile: sessionPath }),
+		]);
+		replacement.descriptor.rootActiveSessionId = "new-root";
+		const launch = vi.fn(async (_command: DaemonCommand) => {
+			supervisor.workers.set("replacement", replacement);
+			seedSupervisorRoster(supervisor, replacement);
+			return replacement;
+		});
+		Object.assign(supervisor, { launchWorker: launch });
+		return { supervisor, worker, sessionPath, launch, handoff, replacement };
+	}
+
+	function holdLaunch(launch: ReturnType<typeof setup>["launch"]) {
+		const started = createDeferred();
+		const release = createDeferred();
+		const launchReplacement = launch.getMockImplementation()!;
+		launch.mockImplementationOnce(async (command) => {
+			started.resolve();
+			await release.promise;
+			return launchReplacement(command);
+		});
+		return { started, release };
+	}
+
+	describe("#887 replacing one idle session process", () => {
+		it("joins the same opening by ID and by file alias through slow stop and off-fence launch", async () => {
+			const { supervisor, worker, sessionPath, launch, handoff, replacement } = setup();
+			worker.descriptor.sessionFile = join(handoff.config.cwd, "old-root.jsonl");
+			const alias = join(supervisor.descriptorDir, "..", "alias.jsonl");
+			symlinkSync(sessionPath, alias);
+			const stopping = createDeferred();
+			const stopped = createDeferred();
+			const launched = createDeferred();
+			const ready = createDeferred();
+			const launchReplacement = launch.getMockImplementation()!;
+			launch.mockImplementationOnce(async (command) => {
+				launched.resolve();
+				await ready.promise;
+				return launchReplacement(command);
+			});
+			supervisor.stopWorker.mockImplementationOnce(async () => {
+				Object.assign(worker, { stopFinalization: stopped.promise });
+				stopping.resolve();
+				throw new WorkerStopTimeoutError("still running");
+			});
+			const restarting = restart(supervisor);
+			const joined: Promise<unknown>[] = [];
+			try {
+				await Promise.race([stopping.promise, restarting]);
+				expect(launch).not.toHaveBeenCalled();
+				await expect(restart(supervisor)).rejects.toThrow("busy");
+				joined.push(supervisor.createOrReuseWorker("peer", { type: "create", sessionPath: "root-session" }));
+				supervisor.workers.delete("worker");
+				stopped.resolve();
+				await Promise.race([launched.promise, restarting]);
+				expect(supervisor.idleEvictionFence).toBeUndefined();
+				joined.push(supervisor.createOrReuseWorker("peer", { type: "create", sessionPath: alias }));
+				ready.resolve();
+				const result = await restarting;
+				expect(result).toMatchObject({
+					success: true,
+					data: { activeSessionId: "new-root", sessionId: "root-session" },
+				});
+				expect(JSON.stringify(result)).not.toContain("invented-key");
+				expect(await Promise.all(joined)).toEqual([replacement, replacement]);
+				expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+				expect(launch).toHaveBeenCalledExactlyOnceWith({
+					type: "create",
+					sessionPath,
+					config: handoff.config,
+					env: handoff.env,
+					restart: { sessionId: "root-session", cliApiKeyProvider: "original-provider" },
+				});
+				expect(launch.mock.calls[0]?.[0]).not.toHaveProperty("launchEnv");
+			} finally {
+				stopped.resolve();
+				ready.resolve();
+				await Promise.allSettled([restarting, ...joined]);
+			}
+		});
+
+		it.each(["success", "failure"] as const)(
+			"#887 last-detach cleanup waits without fencing and resamples after replacement %s",
+			async (outcome) => {
+				const { supervisor, launch, sessionPath, worker, replacement } = setup();
+				const { started, release } = holdLaunch(launch);
+				const emptySummary = makeSummary("empty-root", now, { messageCount: 0 });
+				const empty = makeWorker("empty", [emptySummary]);
+				empty.descriptor.rootActiveSessionId = "empty-root";
+				mkdirSync(supervisor.descriptorDir, { recursive: true });
+				empty.descriptorPath = join(supervisor.descriptorDir, "empty.json");
+				supervisor.workers.set("empty", empty);
+				seedSupervisorRoster(supervisor, empty);
+				const stopping = createDeferred();
+				const stopped = createDeferred();
+				supervisor.stopWorker.mockImplementationOnce(async () => {
+					stopping.resolve();
+					await stopped.promise;
+					supervisor.workers.delete(worker.descriptor.workerId);
+				});
+				const restarting = restart(supervisor);
+				const pending: Promise<unknown>[] = [restarting];
+				try {
+					await Promise.race([stopping.promise, restarting]);
+					const cleaning = supervisor.evictEmptySessionOnLastDetach("empty-root");
+					pending.push(cleaning);
+					await settleAsyncWork();
+					expect(empty.client!.request).toHaveBeenCalledOnce();
+					stopped.resolve();
+					await Promise.race([started.promise, restarting]);
+					const joined = supervisor.createOrReuseWorker("peer", { type: "create", sessionPath });
+					pending.push(joined);
+					const result = Promise.allSettled([restarting, joined]);
+					await settleAsyncWork();
+					expect(supervisor.idleEvictionFence).toBeUndefined();
+					expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+					expect(empty.client!.request).toHaveBeenCalledOnce();
+
+					if (outcome === "success") {
+						// The saved work arrives after cleanup's first sample, while replacement still holds it back.
+						empty.client!.request.mockResolvedValue(
+							success(undefined, "list", { sessions: [{ ...emptySummary, messageCount: 1 }] }),
+						);
+						release.resolve();
+						expect(await result).toEqual([
+							{ status: "fulfilled", value: expect.objectContaining({ success: true }) },
+							{ status: "fulfilled", value: replacement },
+						]);
+					} else {
+						const error = new Error("fixture replacement failed");
+						release.reject(error);
+						expect(await result).toEqual([
+							{ status: "rejected", reason: error },
+							{ status: "rejected", reason: error },
+						]);
+					}
+					await cleaning;
+					expect(empty.client!.request).toHaveBeenCalledTimes(2);
+					expect(supervisor.workers.has("empty")).toBe(outcome === "success");
+					expect(supervisor.idleEvictionFence).toBeUndefined();
+					expect(launch).toHaveBeenCalledOnce();
+				} finally {
+					stopped.resolve();
+					release.resolve();
+					await Promise.allSettled(pending);
+				}
+			},
+		);
+
+		it.each([
+			["direct", false],
+			["queued", true],
+		] as const)(
+			"#887 lets shutdown reach worker fate during a stalled replacement (%s sweep, force=%s)",
+			async (entry, force) => {
+				const { supervisor, launch, worker } = setup();
+				const { started, release } = holdLaunch(launch);
+				const reload = createDeferred();
+				const restartDraining = createDeferred();
+				const drained = createDeferred();
+				const reachedFence = createDeferred();
+				vi.spyOn(supervisor.settingsManager, "getIdleEvictionMinutes").mockReturnValue(90);
+				vi.spyOn(supervisor.settingsManager, "reload").mockReturnValue(reload.promise);
+				vi.spyOn(supervisor, "persistWorker").mockImplementation(() => undefined);
+				const drain = vi.spyOn(supervisor.mutationDrain, "waitForDrain");
+				if (entry === "queued") {
+					drain.mockImplementationOnce(() => {
+						restartDraining.resolve();
+						return drained.promise;
+					});
+				}
+				const commitWorkerFate = vi.fn(async () => undefined);
+				Object.assign(supervisor, { commitWorkerFate, runCleanupStep: vi.fn(async () => undefined) });
+				supervisor.catalog.stop = vi.fn(async () => undefined);
+				const exit = new Error("test exit");
+				vi.spyOn(process, "exit").mockImplementation(() => {
+					throw exit;
+				});
+
+				// The sweep starts before the restart can take the fence, but its reload holds it back.
+				const sweep = supervisor.runIdleEvictionSweep(now);
+				supervisor.idleEvictionSweep = sweep;
+				const restarting = restart(supervisor);
+				let shutdown: Promise<unknown> | undefined;
+				try {
+					// In the queued case the restart owns the fence but hasn't reserved the replacement yet.
+					await Promise.race([entry === "queued" ? restartDraining.promise : started.promise, restarting]);
+					const acquire = supervisor.acquireIdleEvictionFence.bind(supervisor);
+					const sweepFence = vi.spyOn(supervisor, "acquireIdleEvictionFence").mockImplementationOnce((...args) => {
+						reachedFence.resolve();
+						return acquire(...args);
+					});
+					reload.resolve();
+					await Promise.race([reachedFence.promise, sweep]);
+					expect(sweepFence).toHaveBeenCalledOnce();
+					drained.resolve();
+					await Promise.race([started.promise, restarting]);
+					expect(launch).toHaveBeenCalledOnce();
+
+					shutdown = supervisor.shutdown(0, { kind: "archive", force }).catch((error: unknown) => error);
+					// Drain runnable microtasks without waiting for the launch or timing out on the old code.
+					await settleAsyncWork();
+					expect(commitWorkerFate).toHaveBeenCalledOnce();
+					expect(drain).toHaveBeenCalledOnce();
+					expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+					await expect(shutdown).resolves.toBe(exit);
+				} finally {
+					reload.resolve();
+					drained.resolve();
+					release.resolve();
+					await Promise.allSettled([sweep, restarting, shutdown]);
+				}
+			},
+		);
+
+		it("#887 admits unrelated mutations but not restart during launch, and keeps update draining", async () => {
+			const { supervisor, launch } = setup();
+			const { started, release } = holdLaunch(launch);
+			const write = vi.fn();
+			const prepare = vi.fn(async () => ({
+				formatVersion: 1,
+				createdAt: new Date(now).toISOString(),
+				sessions: [],
+			}));
+			Object.assign(supervisor, {
+				ready: Promise.resolve(),
+				assertSupervisorServing: vi.fn(),
+				assertServingCurrentOwnership: vi.fn(),
+				assertCurrentOwnership: vi.fn(),
+				commandJournal: {
+					lookup: vi.fn(() => undefined),
+					begin: vi.fn(() => ({ status: "new" })),
+					recordResult: vi.fn(),
+				},
+				prepareUpdateRestartFenced: prepare,
+				write,
+			});
+			const send = (id: string, command: DaemonCommand) =>
+				supervisor.handleLine(client, JSON.stringify(createDaemonCommandEnvelope(command, id)));
+			const command = { type: "restart_session", activeSessionId: "root", sessionId: "root-session" } as const;
+			const restarting = send("first", command);
+			const pending = [restarting];
+			try {
+				await Promise.race([started.promise, restarting]);
+				pending.push(send("second", command), send("unrelated", { type: "detach", activeSessionId: "other-root" }));
+				await settleAsyncWork();
+				expect(write).toHaveBeenCalledWith(
+					client,
+					expect.objectContaining({ id: "second", success: false, error: expect.stringContaining("busy") }),
+				);
+				expect(write).toHaveBeenCalledWith(client, expect.objectContaining({ id: "unrelated", success: true }));
+				const updating = send("update", { type: "prepare_update_restart" });
+				pending.push(updating);
+				await settleAsyncWork();
+				expect(supervisor.updateRestartPhase).toBe("draining");
+				expect(prepare).not.toHaveBeenCalled();
+				release.resolve();
+				await Promise.all([restarting, updating]);
+				expect(write.mock.calls.slice(2)).toEqual([
+					[client, expect.objectContaining({ id: "first", success: true })],
+					[client, expect.objectContaining({ id: "update", success: true })],
+				]);
+			} finally {
+				release.resolve();
+				await Promise.allSettled(pending);
+			}
+		});
+
+		it("#887 refuses while an ordinary opening is tracked, without taking the fence", async () => {
+			const { supervisor, launch, sessionPath } = setup();
+			const { started, release } = holdLaunch(launch);
+			const drain = vi.spyOn(supervisor.mutationDrain, "waitForDrain");
+			supervisor.mutationDrain.begin();
+			const opening = supervisor
+				.createOrReuseWorker("peer", { type: "create", sessionPath: `${sessionPath}.new.jsonl` })
+				.finally(() => supervisor.mutationDrain.end());
+			const pending: Promise<unknown>[] = [opening];
+			try {
+				await Promise.race([started.promise, opening]);
+				const refused = vi.fn();
+				pending.push(restart(supervisor).catch(refused));
+				await settleAsyncWork();
+				expect(refused).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("busy") }));
+				expect(drain).not.toHaveBeenCalled();
+				expect(supervisor.idleEvictionFence).toBeUndefined();
+				expect(supervisor.stopWorker).not.toHaveBeenCalled();
+			} finally {
+				release.resolve();
+				await Promise.allSettled(pending);
+			}
+		});
+
+		it.each(["active ID", "file"] as const)("#887 joins the replacement during reclaim by %s", async (selector) => {
+			const { supervisor, launch, sessionPath, replacement } = setup();
+			const { started, release } = holdLaunch(launch);
+			const reclaiming = createDeferred();
+			const reclaimed = createDeferred<boolean>();
+			Object.assign(supervisor, {
+				reclaimStaleWorkerRegistration: vi.fn(() => {
+					reclaiming.resolve();
+					return reclaimed.promise;
+				}),
+			});
+			const opening = supervisor.createOrReuseWorker("peer", {
+				type: "create",
+				sessionPath: selector === "active ID" ? "root-session" : sessionPath,
+			});
+			const pending: Promise<unknown>[] = [opening];
+			try {
+				await Promise.race([reclaiming.promise, opening]);
+				const restarting = restart(supervisor);
+				pending.push(restarting);
+				await Promise.race([started.promise, restarting]);
+				const foreign = supervisor.handleCommand(
+					{ id: "foreign" },
+					{ type: "create", sessionPath, lifecycle: "client_owned" },
+				);
+				pending.push(foreign);
+				const result = Promise.allSettled([opening, foreign]);
+				reclaimed.resolve(false);
+				release.resolve();
+				await restarting;
+				expect(await result).toEqual([
+					{ status: "fulfilled", value: replacement },
+					{ status: "rejected", reason: expect.objectContaining({ code: "session_already_active" }) },
+				]);
+				expect(launch).toHaveBeenCalledOnce();
+			} finally {
+				reclaimed.resolve(false);
+				release.resolve();
+				await Promise.allSettled(pending);
+			}
+		});
+
+		it.each(["legacy worker", "uncertain stop"])("does not launch against a %s", async (risk) => {
+			const { supervisor, worker, launch } = setup();
+			if (risk === "legacy worker") Object.assign(worker, { restartConfigCapable: false });
+			supervisor.stopWorker.mockImplementationOnce(async () => {
+				Object.assign(worker, { stopFinalization: Promise.resolve() });
+				throw new WorkerStopTimeoutError("still running");
+			});
+			await expect(restart(supervisor)).rejects.toThrow(risk === "legacy worker" ? "older" : "still running");
+			expect(launch).not.toHaveBeenCalled();
+			expect(supervisor.stopWorker).toHaveBeenCalledTimes(risk === "legacy worker" ? 0 : 1);
+		});
+	});
+
+	it("refuses an older root but allows a checked root with a passive child", async () => {
+		const old = setup({ unloadBlocker: undefined });
+		await expect(restart(old.supervisor)).rejects.toThrow("does not support");
+		expect(old.supervisor.stopWorker).not.toHaveBeenCalled();
+		const current = setup({}, { activeSessionId: undefined, sessionFile: "/tmp/passive-child.jsonl" });
+		await expect(restart(current.supervisor)).resolves.toMatchObject({ success: true });
+		expect(current.supervisor.stopWorker).toHaveBeenCalledOnce();
+	});
+
+	it("refuses a client-owned worker without stopping or replacing it", async () => {
+		const { supervisor, worker, launch } = setup();
+		worker.descriptor.ownerClientId = client.id;
+		await expect(restart(supervisor)).rejects.toThrow("The session process is not ready to be stopped.");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(launch).not.toHaveBeenCalled();
+	});
+
+	it("refuses a public create with private restart configuration before opening a worker", async () => {
+		const supervisor = makeSupervisor("off");
+		const createOrReuseWorker = vi.fn();
+		const write = vi.fn();
+		Object.assign(supervisor, {
+			ready: Promise.resolve(),
+			assertSupervisorServing: vi.fn(),
+			assertServingCurrentOwnership: vi.fn(),
+			assertCurrentOwnership: vi.fn(),
+			commandJournal: {
+				lookup: vi.fn(() => undefined),
+				begin: vi.fn(() => ({ status: "new" })),
+				recordResult: vi.fn(),
+			},
+			createOrReuseWorker,
+			write,
+		});
+		const command = { type: "create", restart: { sessionId: "root-session" } } as const;
+		const publicClient = { id: "public-window", attachedActiveSessionIds: new Set<string>() };
+		await supervisor.handleLine(publicClient, JSON.stringify(createDaemonCommandEnvelope(command, "public-create")));
+		expect(write).toHaveBeenCalledExactlyOnceWith(
+			publicClient,
+			expect.objectContaining({
+				id: "public-create",
+				command: "create",
+				success: false,
+				error: "Restart configuration is private to the background service.",
+			}),
+		);
+		expect(createOrReuseWorker).not.toHaveBeenCalled();
+	});
+
+	it("refuses a child selector without stopping its parent", async () => {
+		const { supervisor } = setup();
+		await expect(restart(supervisor, "child")).rejects.toThrow("main session");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it.each([true, false])("refuses an unsaved root (noSession: %s)", async (noSession) => {
+		const { supervisor, worker } = setup(noSession ? {} : { sessionFile: undefined });
+		Object.assign(worker.descriptor.createCommand, { noSession });
+		await expect(restart(supervisor)).rejects.toThrow("saved");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("lets one of two admitted restarts finish without waiting for the other's slot", async () => {
+		const { supervisor } = setup();
+		const [first, second] = await Promise.allSettled([restart(supervisor), restart(supervisor)]);
+		expect(first).toMatchObject({ status: "fulfilled", value: { success: true } });
+		expect(second).toMatchObject({
+			status: "rejected",
+			reason: expect.objectContaining({ message: expect.stringContaining("busy") }),
+		});
+		expect(supervisor.stopWorker).toHaveBeenCalledOnce();
+	});
+
+	it("releases an admitted restart when an idle sweep has taken the fence", async () => {
+		const supervisor = makeSupervisor();
+		const worker = makeWorker("worker", [
+			makeSummary("root", now, {
+				unloadBlocker: null,
+				sessionFile: "/tmp/root.jsonl",
+				lastActivityAt: new Date(now).toISOString(),
+			}),
+		]);
+		worker.descriptor.rootActiveSessionId = "root";
+		supervisor.workers.set("worker", worker);
+		seedSupervisorRoster(supervisor, worker);
+		const draining = createDeferred<void>();
+		const drain = supervisor.mutationDrain as typeof supervisor.mutationDrain & {
+			waitForDrain(n: number, signal: AbortSignal, message: string): Promise<void>;
+		};
+		const wait = drain.waitForDrain.bind(drain);
+		vi.spyOn(drain, "waitForDrain").mockImplementationOnce((...args) => {
+			draining.resolve();
+			return wait(...args);
+		});
+		drain.begin();
+		const sweep = supervisor.runIdleEvictionSweep(now);
+		try {
+			await draining.promise;
+			await expect(
+				supervisor.handleCommand(client, {
+					type: "restart_session",
+					activeSessionId: "root",
+					sessionId: "root-session",
+				}),
+			).rejects.toThrow("busy");
+		} finally {
+			drain.end();
+			await sweep;
+		}
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("stops only that session's process, without archiving it, although it was just active and has jobs", async () => {
+		const { supervisor, worker } = setup({ hasRegisteredCronJob: true, hasRegisteredHeartbeat: true });
+		await expect(restart(supervisor)).resolves.toMatchObject({ success: true });
+		expect(supervisor.stopWorker).toHaveBeenCalledExactlyOnceWith(worker, true);
+		expect([...supervisor.workers.keys()]).toEqual(["other", "replacement"]);
+		expect(supervisor.idleEvictionFence).toBeUndefined();
+	});
+
+	it.each([
+		["a busy session", { isSessionActive: true }, {}, "working"],
+		["a busy child session", {}, { isSessionActive: true }, "working"],
+		["a window on the session", { directAttachedClients: 1 }, {}, "Another window"],
+		["a window on a child session", {}, { directAttachedClients: 1 }, "Another window"],
+		["a root that reports a reason", { unloadBlocker: "Not saved." }, {}, "Not saved."],
+		["a child session that reports a reason", {}, { unloadBlocker: "Try again shortly." }, "Try again shortly."],
+	])("refuses %s and stops nothing", async (_name, root, child, reason) => {
+		const { supervisor } = setup(root, child);
+		await expect(restart(supervisor)).rejects.toThrow(reason);
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(supervisor.idleEvictionFence).toBeUndefined();
+	});
+
+	it("refuses jobs that nothing would start again, and a process that is not ready", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-custom-session-dir-"));
+		tempDirs.push(directory);
+		const blind = setup({ hasRegisteredCronJob: true, sessionFile: join(directory, "root.jsonl") });
+		await expect(restart(blind.supervisor)).rejects.toThrow("outside the normal session folder");
+		const recovering = setup();
+		recovering.worker.descriptor.lifecycle = "recovering";
+		await expect(restart(recovering.supervisor)).rejects.toThrow("not ready");
+		expect(blind.supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(recovering.supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("refuses a process that is replaced during the check", async () => {
+		const { supervisor } = setup();
+		const replacement = makeWorker("worker", [makeSummary("root", now)]);
+		Object.assign(supervisor, {
+			refreshWorkerSummaries: vi.fn(async () => {
+				supervisor.workers.set("worker", replacement);
+			}),
+		});
+		await expect(restart(supervisor)).rejects.toThrow("not ready");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+		expect(supervisor.workers.get("worker")).toBe(replacement);
+	});
+
+	it("keeps unrelated mutations moving and last-detach cleanup queued during a slow stop with the sweep off", async () => {
+		const { supervisor, worker } = setup();
+		const empty = makeWorker("empty", [makeSummary("empty-root", now, { messageCount: 0 })]);
+		supervisor.workers.set("empty", empty);
+		seedSupervisorRoster(supervisor, empty);
+		const finalizer = createDeferred<void>();
+		supervisor.stopWorker.mockImplementationOnce(async () => {
+			Object.assign(worker, { stopFinalization: finalizer.promise });
+			throw new WorkerStopTimeoutError("still running");
+		});
+		const restarting = restart(supervisor);
+		await settleAsyncWork();
+		const viewer = {
+			id: "viewer",
+			attachedActiveSessionIds: new Set(["empty-root", "other-root"]),
+			socket: { destroyed: true },
+		};
+		supervisor.clients.add(viewer);
+		const write = vi.fn();
+		Object.assign(supervisor, {
+			ready: Promise.resolve(),
+			assertSupervisorServing: vi.fn(),
+			assertServingCurrentOwnership: vi.fn(),
+			assertCurrentOwnership: vi.fn(),
+			commandJournal: {
+				lookup: vi.fn(() => undefined),
+				begin: vi.fn(() => ({ status: "new" })),
+				recordResult: vi.fn(),
+				acknowledge: vi.fn(),
+			},
+			write,
+		});
+		try {
+			expect(supervisor.stopWorker).toHaveBeenCalledWith(worker, true);
+			const second = vi.fn();
+			void Promise.allSettled([restart(supervisor, "other-root")]).then(second);
+			await settleAsyncWork();
+			expect(second).toHaveBeenCalledWith([
+				{ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("busy") }) },
+			]);
+			await supervisor.handleCommand(viewer, { type: "detach", activeSessionId: "empty-root" });
+			await settleAsyncWork();
+			expect(empty.client!.request).toHaveBeenCalled();
+			expect(supervisor.idleEvictionFence).toBeUndefined();
+			await supervisor.handleLine(
+				viewer,
+				JSON.stringify(createDaemonCommandEnvelope({ type: "detach", activeSessionId: "other-root" }, "unrelated")),
+			);
+			expect(write).toHaveBeenCalledWith(viewer, expect.objectContaining({ id: "unrelated", success: true }));
+			expect(supervisor.stopWorker).toHaveBeenCalledOnce();
+		} finally {
+			supervisor.workers.delete("worker");
+			finalizer.resolve();
+			await restarting;
+		}
+		await settleAsyncWork();
+		expect(supervisor.stopWorker).toHaveBeenCalledWith(empty, true);
+	});
+
+	it("waits for a slow stop to finish, and reports one that does not", async () => {
+		const slow = setup();
+		let finish!: () => void;
+		const started = new Promise<void>((resolveStarted) => {
+			slow.supervisor.stopWorker = vi.fn(async (worker: WorkerFixture) => {
+				Object.assign(worker, {
+					stopFinalization: new Promise<void>((resolve) => {
+						finish = () => {
+							slow.supervisor.workers.delete("worker");
+							resolve();
+						};
+					}),
+				});
+				resolveStarted();
+				throw new WorkerStopTimeoutError("still running");
+			});
+		});
+		const answered = vi.fn();
+		const restarting = restart(slow.supervisor).then(answered);
+		await started;
+		await settleAsyncWork();
+		expect(answered).not.toHaveBeenCalled();
+		expect(slow.supervisor.idleEvictionFence).toBeUndefined();
+		finish();
+		await restarting;
+		expect(answered).toHaveBeenCalledOnce();
+
+		const stuck = setup();
+		stuck.supervisor.stopWorker = vi.fn(async (worker: WorkerFixture) => {
+			Object.assign(worker, { stopFinalization: Promise.resolve() });
+			throw new WorkerStopTimeoutError("still running");
+		});
+		await expect(restart(stuck.supervisor)).rejects.toThrow("still running");
+	});
+
+	it("does not report success when the daemon starts to stop meanwhile", async () => {
+		const { supervisor } = setup();
+		const { mutationDrain } = supervisor as unknown as { mutationDrain: { waitForDrain(): Promise<void> } };
+		const drain = vi.spyOn(mutationDrain, "waitForDrain");
+		const pending = restart(supervisor);
+		supervisor.shuttingDown = true;
+		await expect(pending).rejects.toThrow("restarting or stopping");
+		expect(drain).not.toHaveBeenCalled();
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["stops", { shuttingDown: true }],
+		["prepares an update", { updateRestartPhase: "draining" }],
+	])("stops nothing when the daemon %s while it asks the session", async (_name, change) => {
+		const { supervisor } = setup();
+		Object.assign(supervisor, {
+			refreshWorkerSummaries: vi.fn(async () => void Object.assign(supervisor, change)),
+		});
+		await expect(restart(supervisor)).rejects.toThrow("restarting or stopping");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
+	});
+
+	it("refuses at once while a session is being moved", async () => {
+		const { supervisor } = setup();
+		const moved = new Promise<void>((resolveMoved) => setImmediate(resolveMoved)).then(() => {
+			Object.assign(supervisor, { sessionMoveCount: 0 });
+		});
+		Object.assign(supervisor, { sessionMoveCount: 1, sessionMoves: moved });
+		await expect(restart(supervisor)).rejects.toThrow("being moved");
+		expect(supervisor.stopWorker).not.toHaveBeenCalled();
 	});
 });

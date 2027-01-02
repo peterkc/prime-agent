@@ -340,9 +340,38 @@ describe("daemon protocol helpers", () => {
 		},
 	);
 
+	it.each([
+		[54, undefined],
+		[55, "unload_session"],
+		[55, "restart_session"],
+	] as const)("#887 negotiates restart on schema %s with capability %s", async (schemaRevision, capability) => {
+		expect(DAEMON_SCHEMA_REVISION).toBe(55);
+		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-55-restart-session");
+		const client = new DaemonClient("unused");
+		const wire = vi.fn(async (command: DaemonCommand) => success(command.id, command.type));
+		Object.assign(client, {
+			socket: { destroyed: false },
+			requestWire: wire,
+			helloMessage: {
+				protocol: DAEMON_PROTOCOL_INFO,
+				schemaRevision,
+				serverCapabilities: capability ? [capability] : [],
+			},
+		});
+		const attempt = client.request({ type: "restart_session", activeSessionId: "active", sessionId: "saved" });
+		if (capability === "restart_session") {
+			await expect(attempt).resolves.toMatchObject({ command: "restart_session", success: true });
+		} else {
+			await expect(attempt).rejects.toMatchObject({
+				name: "DaemonCapabilityUnavailableError",
+				capability: "restart_session",
+			});
+			expect(wire).not.toHaveBeenCalled();
+			await expect(client.request({ type: "list" })).resolves.toMatchObject({ command: "list", success: true });
+		}
+	});
+
 	it("#176 gates explicit worker proof on every source command without gating the old commands", async () => {
-		expect(DAEMON_SCHEMA_REVISION).toBe(54);
-		expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-54-agent-message-released");
 		const client = new DaemonClient("unused");
 		const wire = vi.fn(async (input: DaemonCommand) => success(input.id, input.type));
 		const commands: Extract<DaemonCommand, { type: "send_message" | "mesh_send" | "mesh_replace" }>[] = [
@@ -691,6 +720,7 @@ describe("daemon protocol helpers", () => {
 		["mesh_notify", { minProtocol: 7, minSchemaRevision: 37, capability: "mesh_notify" }, false],
 		["mesh_replace", { minProtocol: 7, minSchemaRevision: 35, capability: "mesh_replacement" }, false],
 		["move_saved_session", { minProtocol: 7, minSchemaRevision: 36, capability: "session_move" }, false],
+		["restart_session", { minProtocol: 7, minSchemaRevision: 55, capability: "restart_session" }, false],
 		["delete_rlm_subagent", { minProtocol: 7, capability: "delete_rlm_subagent" }, true],
 		["replace_acp_mcp_servers", { minProtocol: 7, minSchemaRevision: 22, capability: "acp_mcp_servers" }, true],
 		["get_model_catalog", { minProtocol: 7, capability: "model_catalog" }, true],
@@ -913,6 +943,7 @@ describe("daemon protocol helpers", () => {
 			"roster_subscribe",
 			"roster_unsubscribe",
 			"restart_readiness",
+			"restart_session",
 		];
 		const commands = Object.keys(DAEMON_COMMAND_COMPATIBILITY);
 		expect([...DAEMON_COMMAND_TYPES]).toEqual(commands);

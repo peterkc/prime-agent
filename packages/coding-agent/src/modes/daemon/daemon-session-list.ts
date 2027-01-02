@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -63,6 +63,8 @@ export interface SessionSummary {
 	attachedClients: number;
 	/** Clients attached over the direct worker transport; the supervisor adds these to its own count. */
 	directAttachedClients?: number;
+	/** A live worker sends null when checked and clear. Older workers and passive rows omit this. */
+	unloadBlocker?: string | null;
 	messageCount: number;
 	unfinishedActionCount?: number;
 	sessionActions: SessionActionSnapshot;
@@ -257,6 +259,7 @@ interface SummaryComposeFingerprint {
 	unfinishedActionCount: number;
 	attachedClients: number;
 	directAttachedClients: number;
+	unloadBlocker: string | undefined;
 	messageCount: number;
 	// References: memoized upstream (usage), replaced on change (model,
 	// summaryState, streamingMessage), or structural (sessionActions,
@@ -289,6 +292,37 @@ interface SummaryComposeFingerprint {
 	modified: string | undefined;
 	lastActivityAt: string | undefined;
 	firstMessage: string | undefined;
+}
+
+function unloadBlockerFor({ runtime, pendingAttaches }: ActiveSessionState): string | undefined {
+	const { session } = runtime;
+	const child = runtime.metadata?.kind === "subagent";
+	if (!child) {
+		if (session.getAutonomousStatus?.().enabled) return "Turn autonomous mode off first (/autonomous off).";
+		if (session.goalState?.status === "active")
+			return "A restart would pause the active goal. Run /goal pause first.";
+		if (!session.sessionFile || !session.sessionManager.isPersisted() || !existsSync(session.sessionFile)) {
+			return "This session has not been saved to disk yet.";
+		}
+	}
+	const entries = session.sessionManager.getEntries();
+	if (entries.some((entry) => !session.sessionManager.isEntryPersisted(entry.id))) {
+		return child
+			? "A child session has unsaved entries. Restarting would lose them."
+			: "Some session entries are not saved. Restarting would lose them.";
+	}
+	if (child && entries.length > 0 && (!session.sessionFile || !existsSync(session.sessionFile))) {
+		return "The child session file is missing. Restarting would lose its history.";
+	}
+	if (session.hasNonRegenerableNextTurnContext) {
+		return child
+			? "A child session has a note waiting for its next turn."
+			: "A note is waiting for the next turn. Send a message first.";
+	}
+	if (runtime.session.hasBackgroundRefinement || pendingAttaches > 0) {
+		return "A refinement is running, or another window is opening the session. Try again shortly.";
+	}
+	return undefined;
 }
 
 export function summaryForActiveSession(
@@ -345,6 +379,7 @@ export function summaryForActiveSession(
 		unfinishedActionCount: session.unfinishedActionCount,
 		attachedClients: activeSession.clients.size,
 		directAttachedClients,
+		unloadBlocker: unloadBlockerFor(activeSession),
 		messageCount: session.messages.length,
 		usage: session.getOwnUsageSummary?.(),
 		model: session.model as Model<Api> | undefined,
@@ -405,6 +440,7 @@ export function summaryForActiveSession(
 		isRunningTools: session.isStreaming && session.state.pendingToolCalls.size > 0,
 		attachedClients: activeSession.clients.size,
 		...(directAttachedClients > 0 ? { directAttachedClients } : {}),
+		unloadBlocker: fingerprint.unloadBlocker ?? null,
 		messageCount: session.messages.length,
 		unfinishedActionCount: session.unfinishedActionCount,
 		sessionActions: session.getSessionActionSnapshot(),

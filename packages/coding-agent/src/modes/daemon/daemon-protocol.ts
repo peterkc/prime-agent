@@ -94,8 +94,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 52 adds the optional session_import_refused failure info. Older clients show the message and close the window.
 // Revision 53 adds the capability-gated worker promise to send heartbeats until its sessions are closed.
 // Revision 54 adds a worker frame that releases an unsaved agent message's queue. Older supervisors ignore it.
-export const DAEMON_SCHEMA_REVISION = 54;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-54-agent-message-released";
+// Revision 55 adds a capability-gated restart that preserves the worker's startup options.
+export const DAEMON_SCHEMA_REVISION = 55;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-55-restart-session";
 
 export function goalUiFlowId(requestId: unknown): string | undefined {
 	// Reserve the entire prefix, including malformed IDs, before generic UI handling.
@@ -156,6 +157,7 @@ export type DaemonServerCapability =
 	| "mesh_notify"
 	| "mesh_replacement"
 	| "session_move"
+	| "restart_session"
 	| "abort_and_send_queued"
 	| "render_mode"
 	| "restart_readiness"
@@ -456,6 +458,8 @@ export type DaemonCommand =
 	| ({
 			id?: string;
 			type: "create";
+			/** Supervisor-to-worker only: restore the saved model and thinking level. */
+			restart?: { sessionId: string; cliApiKeyProvider?: string };
 			sessionPath?: string;
 			continueRecent?: boolean;
 			noSession?: boolean;
@@ -488,6 +492,7 @@ export type DaemonCommand =
 	| { id?: string; type: "detach"; activeSessionId?: string }
 	| { id?: string; type: "complete_owned_session"; activeSessionId: string }
 	| { id?: string; type: "promote_owned_session"; activeSessionId: string }
+	| { id?: string; type: "restart_session"; activeSessionId: string; sessionId: string }
 	| { id?: string; type: "kill"; activeSessionId: string }
 	| { id?: string; type: "rename"; activeSessionId: string; name: string }
 	| {
@@ -894,6 +899,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	detach: LEGACY_DAEMON_COMMAND,
 	complete_owned_session: CLIENT_OWNED_DAEMON_COMMAND,
 	promote_owned_session: CLIENT_OWNED_DAEMON_COMMAND,
+	restart_session: { minProtocol: 7, minSchemaRevision: 55, capability: "restart_session" },
 	kill: LEGACY_DAEMON_COMMAND,
 	rename: LEGACY_DAEMON_COMMAND,
 	prompt: SESSION_INPUT_ADMISSION_COMMAND,
@@ -1025,6 +1031,7 @@ const SUPERVISOR_ONLY_DAEMON_COMMANDS: ReadonlySet<string> = new Set([
 	"roster_subscribe",
 	"roster_unsubscribe",
 	"restart_readiness",
+	"restart_session",
 ] satisfies DaemonCommandName[]);
 
 /** Commands the supervisor admits: every command in the compatibility table. */
@@ -1055,6 +1062,7 @@ export const DAEMON_COMMAND_PLANE = {
 	detach: "session",
 	complete_owned_session: "control",
 	promote_owned_session: "control",
+	restart_session: "control",
 	kill: "control",
 	rename: "control",
 	prompt: "session",

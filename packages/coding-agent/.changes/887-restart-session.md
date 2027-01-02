@@ -1,0 +1,1 @@
+- Added `/restart` to restart one session's process and continue the session, with its scheduled jobs kept ([#887](https://github.com/peterkc/prime-agent/issues/887)).

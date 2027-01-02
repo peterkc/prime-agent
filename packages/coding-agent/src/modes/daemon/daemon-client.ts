@@ -142,11 +142,11 @@ export interface DaemonTransportClient {
 
 const DEFAULT_DAEMON_REQUEST_TIMEOUT_MS = 30_000;
 // Windows worker startup can exceed 30 seconds under antivirus scanning.
-const WINDOWS_DAEMON_CREATE_TIMEOUT_MS = 120_000;
+const WINDOWS_DAEMON_STARTUP_REQUEST_TIMEOUT_MS = 120_000;
 
 function defaultDaemonRequestTimeout(command: DaemonCommandBody): number {
-	return command.type === "create" && process.platform === "win32"
-		? WINDOWS_DAEMON_CREATE_TIMEOUT_MS
+	return process.platform === "win32" && (command.type === "create" || command.type === "restart_session")
+		? WINDOWS_DAEMON_STARTUP_REQUEST_TIMEOUT_MS
 		: DEFAULT_DAEMON_REQUEST_TIMEOUT_MS;
 }
 

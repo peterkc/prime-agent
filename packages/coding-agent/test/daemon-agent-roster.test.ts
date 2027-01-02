@@ -152,6 +152,8 @@ function makeState(options: {
 				rlmDepth: options.kind === "subagent" ? 1 : 0,
 				sessionName: `name-${options.activeSessionId}`,
 				sessionManager: {
+					isPersisted: () => true,
+					getEntries: () => [],
 					getCwd: () => "/tmp/project",
 					getHeader: () => ({ timestamp: "2026-05-01T00:00:00.000Z" }),
 					getSessionDir: () => "/tmp/sessions",

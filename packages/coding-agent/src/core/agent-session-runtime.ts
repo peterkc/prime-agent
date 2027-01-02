@@ -42,6 +42,7 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	modelOnReplacement?: ModelOnReplacement;
 	/** The --api-key provider, handed on to replacement and subagent runtimes. */
 	cliApiKeyProvider?: string;
+	keepSessionModel?: boolean;
 }) => Promise<CreateAgentSessionRuntimeResult>;
 
 export type AgentSessionRuntimeKind = "top-level" | "subagent";
@@ -939,6 +940,7 @@ export async function createAgentSessionRuntime(
 		runtimeMetadata?: AgentSessionRuntimeMetadata;
 		sessionLease?: SessionLease;
 		cliApiKeyProvider?: string;
+		keepSessionModel?: boolean;
 	},
 ): Promise<AgentSessionRuntime> {
 	const { sessionLease, ...runtimeOptions } = options;

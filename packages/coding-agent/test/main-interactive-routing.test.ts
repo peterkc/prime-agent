@@ -918,6 +918,34 @@ describe("startup model discovery", () => {
 		}
 	}
 
+	test.each([true, false])("#887 restores the saved model and level with an original CLI key: %s", async (hasKey) => {
+		await withKeyScope(async ({ otherModel, base }) => {
+			base.sessionManager.appendModelChange(otherModel.provider, otherModel.id);
+			base.sessionManager.appendThinkingLevelChange("off");
+			const created = await createDefaultRuntimeFactory({ apiKey: "wrong-default-key", provider: "openai" })({
+				...base,
+				keepSessionModel: true,
+				cliApiKeyProvider: hasKey ? provider : undefined,
+				sessionConfig: {
+					model: `${provider}/static-latest`,
+					thinking: "high",
+					apiKey: hasKey ? "cli-key" : undefined,
+					initialGoal: { objective: "Do not replay" },
+					noExtensions: true,
+				},
+			});
+			try {
+				expect(created.session.model?.id).toBe(otherModel.id);
+				expect(created.session.model?.provider).toBe(otherModel.provider);
+				expect(created.session.thinkingLevel).toBe("off");
+				expect(await resolvedKeys(created.services.authStorage)).toEqual(hasKey ? scoped : unbound);
+				expect(created.session.goalState.status).not.toBe("active");
+			} finally {
+				await created.session.disposeAsync({ kernelSnapshot: false });
+			}
+		});
+	});
+
 	test("gives subagents the CLI key only for the provider it was given for (#246)", async () => {
 		await withKeyScope(async ({ fixture, otherModel, base }) => {
 			const root = await createAgentSessionRuntime(createDefaultRuntimeFactory({ noExtensions: true }), {
@@ -1205,6 +1233,50 @@ describe("startup model discovery", () => {
 			expect(fixture.discoveryRequests).toHaveBeenCalledExactlyOnceWith(`${baseUrl}/models`, "Bearer test-key");
 			expect(process.exit).not.toHaveBeenCalled();
 		} finally {
+			if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
+			else Reflect.deleteProperty(process.stdin, "isTTY");
+			fixture.cleanup();
+		}
+	});
+
+	test.each(["restart", "agents_view"] as const)("#887 passes %s from the first window on", async (type) => {
+		const fixture = setup({ catalog: { data: [{ id: "remote", metadata }] } });
+		const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		try {
+			fixture.start();
+			Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+			vi.spyOn(daemonLaunch, "ensureInteractiveDaemonRunning").mockResolvedValue(undefined);
+			const summary = makeSessionSummary({ activeSessionId: "live", cwd: fixture.directory });
+			vi.spyOn(modes.DaemonClient.prototype, "connect").mockResolvedValue(undefined);
+			vi.spyOn(modes.DaemonClient.prototype, "request").mockResolvedValue({
+				type: "response",
+				command: "create",
+				success: true,
+				data: summary,
+			});
+			vi.spyOn(modes.DaemonAgentConnection, "attach").mockResolvedValue({} as modes.DaemonAgentConnection);
+			const source = {
+				activeSessionId: "live",
+				sessionFile: "/tmp/live.jsonl",
+				sessionId: "session-1",
+				cwd: "/tmp",
+			};
+			vi.mocked(modes.InteractiveMode).mockImplementationOnce(
+				class {
+					run = async () => ({ type, fullscreen: true, source });
+				} as unknown as typeof modes.InteractiveMode,
+			);
+			const view = vi.mocked(modes.runAgentsViewMode).mockReset().mockResolvedValue(undefined);
+			await main(["--model", `${provider}/remote`, "--daemon-socket", join(fixture.directory, "test.sock")]);
+			const left = expect.objectContaining(source);
+			expect(view).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					initialSession: left,
+					restart: type === "restart" ? { summary: left, fullscreen: true } : undefined,
+				}),
+			);
+		} finally {
+			vi.mocked(modes.runAgentsViewMode).mockReset();
 			if (ttyDescriptor) Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
 			else Reflect.deleteProperty(process.stdin, "isTTY");
 			fixture.cleanup();

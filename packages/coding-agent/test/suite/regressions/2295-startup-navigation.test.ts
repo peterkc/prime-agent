@@ -96,6 +96,7 @@ describe("back navigation during chat startup", () => {
 			return { state, messages: harness.session.messages };
 		});
 		const mode = {
+			fullscreenEnabled: true,
 			options: { returnToAgentsView: true, agentsViewOwnsStartupNotices: true },
 			init: async () => {
 				if (phase === "catalog") {
@@ -144,6 +145,7 @@ describe("back navigation during chat startup", () => {
 
 		expect(await result).toMatchObject({
 			type: "agents_view",
+			fullscreen: true,
 			source: { sessionId: state.sessionId, cwd: state.cwd },
 		});
 		expect(disposedDuringStartup).toBe(0);

@@ -19,7 +19,7 @@ import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
 import { CotalEndpoint, createSpaceAuth, stripSpaceAuth } from "@cotal-ai/core";
 import { Agent, type AgentEvent, type AgentMessage } from "@earendil-works/pi-agent-core";
@@ -48,6 +48,7 @@ import {
 } from "../src/core/agent-messages.js";
 import { type AgentObserveController, createAgentObserveHostHandlers } from "../src/core/agent-observe.js";
 import { AgentSession } from "../src/core/agent-session.js";
+import type { AgentSessionRuntimeConfig } from "../src/core/agent-session-config.js";
 import {
 	AgentSessionRuntime,
 	type CreateAgentSessionRuntimeFactory,
@@ -86,8 +87,10 @@ import {
 } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { parseCommittedQuestionnaire } from "../src/core/tools/questionnaire-open-state.js";
+import { createDefaultRuntimeFactory } from "../src/main.js";
 import { InProcessAgentConnection } from "../src/modes/agent-connection/in-process-agent-connection.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
+import { workerRosterEntryFromSummary } from "../src/modes/daemon/agent-roster.js";
 import { resolveDirectoryAddress } from "../src/modes/daemon/cotal/address.js";
 import { MeshEndpoints } from "../src/modes/daemon/cotal/mesh-endpoints.js";
 import { DaemonCapabilityUnavailableError } from "../src/modes/daemon/daemon-client.js";
@@ -118,6 +121,7 @@ import {
 	type DaemonWorkerFrameHeader,
 	isDaemonWorkerFrameHeader,
 	ROSTER_HEARTBEAT_INTERVAL_MS,
+	type WorkerRestartConfig,
 } from "../src/modes/daemon/daemon-worker-protocol.js";
 import { RlmSpawnLedger } from "../src/modes/daemon/rlm-ledger.js";
 import {
@@ -1319,6 +1323,8 @@ describe("daemon mode helpers", () => {
 					sessionName: state.activeSessionId,
 					sessionFile: `/tmp/${state.activeSessionId}.jsonl`,
 					sessionManager: {
+						isPersisted: () => true,
+						getEntries: () => [],
 						getCwd: () => "/tmp",
 						getHeader: () => ({ created: new Date(0).toISOString() }),
 						getSessionArtifactDir: () => undefined,
@@ -3146,6 +3152,10 @@ describe("daemon mode helpers", () => {
 				activeSessionId: childState.activeSessionId,
 			});
 			await vi.waitFor(() => expect(childState.pendingAttaches).toBe(1));
+			expect(summaryForActiveSession(childState)).toMatchObject({
+				unloadBlocker: expect.stringContaining("opening the session"),
+				attachedClients: 0,
+			});
 			await expect(internals.passivateIdleChildren(90, Date.parse("2036-08-01T12:00:00Z"), 1)).resolves.toBe(0);
 			expect(internals.sessions.get(childState.activeSessionId)).toBe(childState);
 			expect(parentState.runtime.session.releaseRlmChildSession).not.toHaveBeenCalled();
@@ -3153,6 +3163,7 @@ describe("daemon mode helpers", () => {
 			releaseSnapshot();
 			await attach;
 			expect(childState.pendingAttaches).toBe(0);
+			expect(summaryForActiveSession(childState).unloadBlocker).toBeNull();
 			expect(childState.clients).toContain(client);
 			expect(client.attachedActiveSessionIds).toContain(childState.activeSessionId);
 		} finally {
@@ -4043,6 +4054,7 @@ function makeRuntimeSession(
 		getActiveToolNames: vi.fn(() => []),
 		getContextUsage: vi.fn(() => undefined),
 		setCurrentRecap: vi.fn(),
+		getAutonomousStatus: () => ({ enabled: false }),
 		getDeferredQuestionnaires: () => ({
 			sessionId: sessionManager.getSessionId(),
 			leafId: sessionManager.getLeafId(),
@@ -4994,6 +5006,8 @@ function makeAgentFamilyState(
 			messages: [],
 			state: { pendingToolCalls: new Set(), streamingMessage: undefined },
 			sessionManager: {
+				isPersisted: () => true,
+				getEntries: () => [],
 				getCwd: () => "/tmp",
 				getHeader: () => ({ created: new Date(0).toISOString() }),
 			},
@@ -5873,18 +5887,21 @@ describe("mesh worker persistence", () => {
 		vi.unstubAllEnvs();
 		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 	});
-	function harness(createRuntime?: CreateAgentSessionRuntimeFactory) {
+	function harness(
+		createRuntime?: CreateAgentSessionRuntimeFactory,
+		options: { defaults?: AgentSessionRuntimeConfig; worker?: false } = {},
+	) {
 		const root = mkdtempSync(join(tmpdir(), "prime-mesh-worker-"));
 		roots.push(root);
 		vi.stubEnv(ENV_AGENT_DIR, root); // Default session files follow this variable, not defaultSessionConfig.
 		const daemon = new AgentDaemon(join(root, "worker.sock"), {
-			defaultSessionConfig: { agentDir: root, cwd: root },
+			defaultSessionConfig: { agentDir: root, cwd: root, ...options.defaults },
 			createRuntime:
 				createRuntime ??
 				(async () => {
 					throw new Error("unused");
 				}),
-			worker: { authenticationToken: "token" },
+			worker: options.worker === false ? undefined : { authenticationToken: "token" },
 		});
 		const internals = daemon as unknown as {
 			agentMessageTransport: "native" | "cotal";
@@ -5922,7 +5939,7 @@ describe("mesh worker persistence", () => {
 			new PrivateFrameDecoder(isDaemonWorkerFrameHeader)
 				.push(Buffer.concat(written))
 				.map((frame) => JSON.parse(frame.payload.toString("utf8")));
-		const authenticate = (mode?: string, capabilities = ["mesh_follow_up"]) =>
+		const authenticate = (mode?: string, capabilities = ["mesh_follow_up"], supervisorPid = process.pid) =>
 			internals.handleLine(
 				client,
 				JSON.stringify({
@@ -5930,13 +5947,113 @@ describe("mesh worker persistence", () => {
 					type: "worker_auth",
 					token: "token",
 					supervisorGeneration: "generation",
-					supervisorPid: process.pid,
+					supervisorPid,
 					supervisorSocketPath: join(root, "supervisor.sock"),
 					...(mode ? { agentMessageTransport: mode } : {}),
 					capabilities,
 				}),
 			);
-		return { root, internals, client, socket, written, frames, authenticate };
+		const request = async (command: DaemonCommand | DaemonWorkerCommand) => {
+			await internals.handleLine(client, JSON.stringify(command));
+			return frames().at(-1);
+		};
+		return { root, internals, client, socket, written, frames, authenticate, request };
+	}
+
+	const restartBootProvider = "restart-fixture-boot";
+	const restartSavedProvider = "restart-fixture-saved";
+	const restartSessionOptions: AgentSessionRuntimeConfig = {
+		model: `${restartBootProvider}/boot-model`,
+		thinking: "high",
+		apiKey: "invented-cli-key",
+		noTools: true,
+		noExtensions: true,
+		noSkills: true,
+		noThemes: true,
+		noPromptTemplates: true,
+		noContextFiles: true,
+		telemetryDisabled: true,
+	};
+
+	function restartFixture(defaults: AgentSessionRuntimeConfig = {}) {
+		const h = harness(createDefaultRuntimeFactory(defaults), { defaults });
+		vi.stubEnv("HOME", h.root);
+		vi.stubEnv("USERPROFILE", h.root);
+		vi.stubEnv("PI_OFFLINE", "1");
+		const faux = registerFauxProvider({ provider: restartBootProvider });
+		const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+		const close = async () => {
+			try {
+				await Promise.all(
+					[...h.internals.sessions.values()].map(({ runtime }) => runtime.dispose({ kernelSnapshot: false })),
+				);
+				await waitForCronJobsStateLocks();
+			} finally {
+				kill.mockRestore();
+				faux.unregister();
+			}
+		};
+		const setup = async () => {
+			const provider = { api: faux.api, baseUrl: faux.getModel().baseUrl, apiKey: "invented-provider-fallback" };
+			writeFileSync(
+				join(h.root, "models.json"),
+				JSON.stringify({
+					providers: {
+						[restartBootProvider]: { ...provider, models: [{ id: "boot-model", reasoning: true }] },
+						[restartSavedProvider]: { ...provider, models: [{ id: "saved-model", reasoning: true }] },
+					},
+				}),
+			);
+			AuthStorage.create(join(h.root, "auth.json")).set(restartSavedProvider, {
+				type: "api_key",
+				key: "invented-saved-key",
+			});
+			// The fixture verifies authentication framing without naming any real process.
+			await h.authenticate(undefined, [], 2 ** 40);
+			expect(h.frames().at(-1)).toMatchObject({ command: "worker_auth", success: true });
+		};
+		return { ...h, setup, close };
+	}
+
+	async function openRestartFixtureSession(
+		h: ReturnType<typeof restartFixture>,
+		saved: SessionManager,
+		config = restartSessionOptions,
+	): Promise<ActiveSessionState> {
+		expect(
+			await h.request({ id: "boot", type: "create", sessionPath: saved.getSessionFile()!, config }),
+		).toMatchObject({ id: "boot", success: true });
+		const state = [...h.internals.sessions.values()][0]!;
+		const { modelRegistry } = state.runtime.services;
+		expect(modelRegistry.find(restartBootProvider, "boot-model"), modelRegistry.getError()).toBeDefined();
+		expect(modelRegistry.find(restartSavedProvider, "saved-model"), modelRegistry.getError()).toBeDefined();
+		state.runtime.session.sessionManager.flushNow();
+		return state;
+	}
+
+	async function switchRestartFixtureSession(
+		h: ReturnType<typeof restartFixture>,
+		state: ActiveSessionState,
+		saved: SessionManager,
+	): Promise<void> {
+		expect(
+			await h.request({
+				id: "switch",
+				type: "switch_session",
+				activeSessionId: state.activeSessionId,
+				sessionPath: saved.getSessionFile()!,
+			}),
+		).toMatchObject({ id: "switch", success: true, data: { cancelled: false } });
+		state.runtime.session.sessionManager.flushNow();
+	}
+
+	function restartCapture(state: ActiveSessionState): DaemonWorkerCommand {
+		return {
+			id: "capture",
+			type: "worker_restart_config",
+			activeSessionId: state.activeSessionId,
+			sessionId: state.runtime.session.sessionId,
+		};
 	}
 
 	async function liveFixture(
@@ -5988,6 +6105,345 @@ describe("mesh worker persistence", () => {
 			});
 		return { live, h, state, started, release, aborted, receive };
 	}
+
+	it.each(["known", "unresolved"])("#887 privately captures the current file and %s CLI key owner", async (owner) => {
+		const { live, h, state } = await liveFixture();
+		try {
+			const session = live.session;
+			const provider = session.model!.provider;
+			const runtimeConfig = {
+				cwd: h.root,
+				apiKey: "invented-cli-key",
+				noTools: true,
+				initialGoal: { objective: "Do not replay" },
+				autonomous: { enabled: true },
+			};
+			Object.assign(state, { clientEnv: { HERDR_PANE_ID: "original-pane" } });
+			Object.assign(state.runtime, {
+				metadata: { kind: "top-level", createdAt: 1 },
+				diagnostics: [],
+				runtimeConfig,
+				cliApiKeyProvider: owner === "known" ? provider : undefined,
+				services: { agentDir: h.root, modelRegistry: session.modelRegistry },
+			});
+			session.sessionManager.appendMessage(fauxAssistantMessage("saved reply"));
+			await h.internals.handleLine(
+				h.client,
+				JSON.stringify({
+					id: "capture",
+					type: "worker_restart_config",
+					activeSessionId: state.activeSessionId,
+					sessionId: session.sessionId,
+				}),
+			);
+			const reply: unknown = h.frames().at(-1);
+			if (owner === "known") {
+				expect(reply).toMatchObject({
+					id: "capture",
+					success: true,
+					data: {
+						sessionPath: session.sessionFile,
+						cliApiKeyProvider: provider,
+						env: { HERDR_PANE_ID: "original-pane" },
+						config: {
+							cwd: session.sessionManager.getCwd(),
+							apiKey: "invented-cli-key",
+							noTools: true,
+							autonomous: { enabled: false },
+						},
+					},
+				});
+				expect(JSON.stringify(reply)).not.toContain("Do not replay");
+				expect(session.sessionManager.buildSessionContext()).toMatchObject({
+					model: { provider, modelId: session.model!.id },
+					thinkingLevel: session.thinkingLevel,
+				});
+			} else {
+				expect(reply).toMatchObject({ id: "capture", success: false, error: expect.stringContaining("unknown") });
+				expect(JSON.stringify(reply)).not.toContain("invented-cli-key");
+			}
+		} finally {
+			await live.cleanup();
+		}
+	});
+
+	it.each(["configured", "default"] as const)(
+		"#887 restores switched artifacts with a %s session folder",
+		async (kind) => {
+			const h = restartFixture();
+			try {
+				await h.setup();
+				const sessionDir = kind === "configured" ? `${join(h.root, "boot", "sessions")}${sep}.` : undefined;
+				const boot = SessionManager.create(h.root, sessionDir);
+				boot.appendMessage(fauxAssistantMessage("original history"));
+				const state = await openRestartFixtureSession(h, boot, { ...restartSessionOptions, sessionDir });
+				const before = await h.request(restartCapture(state));
+				expect(before, before?.error).toMatchObject({ success: true });
+				expect(before.data.config.sessionDir).toBe(sessionDir);
+
+				const switched = SessionManager.create(h.root, join(h.root, "switched", "sessions"));
+				switched.appendMessage(fauxAssistantMessage("switched history"));
+				const artifactDir = switched.getSessionArtifactDir()!;
+				mkdirSync(artifactDir, { recursive: true });
+				writeFileSync(join(artifactDir, "restart-fixture"), "artifact from the switched session");
+				await switchRestartFixtureSession(h, state, switched);
+
+				const reply = await h.request(restartCapture(state));
+				expect(reply, reply?.error).toMatchObject({
+					id: "capture",
+					success: true,
+					data: { sessionPath: switched.getSessionFile() },
+				});
+				const handoff: WorkerRestartConfig = reply.data;
+				expect(handoff.config.sessionDir).toBe(kind === "configured" ? switched.getSessionDir() : undefined);
+				expect(handoff.config.systemPrompt).toBeUndefined();
+				expect(handoff.config.appendSystemPrompt).toBeUndefined();
+				const restored = await SessionManager.openAsync(handoff.sessionPath, handoff.config.sessionDir);
+				expect(readFileSync(join(restored.getSessionArtifactDir()!, "restart-fixture"), "utf8")).toBe(
+					"artifact from the switched session",
+				);
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	it("#887 keeps file and literal prompt inputs when restart moves to the switched cwd", async () => {
+		const h = restartFixture();
+		const originalCwd = process.cwd();
+		try {
+			await h.setup();
+			const bootCwd = join(h.root, "boot");
+			const switchedCwd = join(h.root, "switched");
+			for (const [cwd, label] of [
+				[bootCwd, "boot"],
+				[switchedCwd, "switched"],
+			]) {
+				mkdirSync(join(cwd, "nested"), { recursive: true });
+				writeFileSync(join(cwd, "system.md"), `${label} system prompt`);
+				writeFileSync(join(cwd, "append.md"), `${label} append prompt`);
+			}
+			const absolutePrompt = join(bootCwd, "absolute.md");
+			writeFileSync(absolutePrompt, "absolute append prompt");
+			const literal = "Keep this literal instruction.";
+			const systemPrompt = "nested/../system.md";
+			process.chdir(bootCwd);
+			const workerCwd = process.cwd();
+			const boot = SessionManager.create(bootCwd);
+			boot.appendMessage(fauxAssistantMessage("boot history"));
+			const state = await openRestartFixtureSession(h, boot, {
+				...restartSessionOptions,
+				cwd: bootCwd,
+				systemPrompt,
+				appendSystemPrompt: ["./append.md", literal, absolutePrompt],
+			});
+			const switched = SessionManager.create(switchedCwd);
+			switched.appendMessage(fauxAssistantMessage("switched history"));
+			await switchRestartFixtureSession(h, state, switched);
+
+			const reply = await h.request(restartCapture(state));
+			expect(reply, reply?.error).toMatchObject({
+				id: "capture",
+				success: true,
+				data: {
+					config: {
+						cwd: switchedCwd,
+						systemPrompt: `${workerCwd}/${systemPrompt}`,
+						appendSystemPrompt: [`${workerCwd}/./append.md`, literal, absolutePrompt],
+					},
+				},
+			});
+			process.chdir(switchedCwd);
+			expect(readFileSync(reply.data.config.systemPrompt, "utf8")).toBe("boot system prompt");
+			expect(readFileSync(reply.data.config.appendSystemPrompt[0], "utf8")).toBe("boot append prompt");
+		} finally {
+			process.chdir(originalCwd);
+			await h.close();
+		}
+	});
+
+	it("#887 privately opens the saved model and level with the original CLI key owner", async () => {
+		const h = restartFixture({ systemPrompt: "bootstrap prompt must not be inherited" });
+		try {
+			await h.setup();
+			const saved = SessionManager.create(h.root);
+			saved.appendMessage(fauxAssistantMessage("saved reply"));
+			saved.appendModelChange(restartSavedProvider, "saved-model");
+			saved.appendThinkingLevelChange("medium");
+			expect(saved.buildSessionContext().model).toEqual({ provider: restartSavedProvider, modelId: "saved-model" });
+			const create = {
+				type: "create" as const,
+				sessionPath: saved.getSessionFile()!,
+				config: { ...restartSessionOptions, cwd: h.root, agentDir: h.root },
+				restart: { sessionId: saved.getSessionId(), cliApiKeyProvider: restartBootProvider },
+			};
+			expect(
+				await h.request({ ...create, id: "stale", restart: { ...create.restart, sessionId: "different-session" } }),
+			).toMatchObject({ id: "stale", success: false, error: expect.stringContaining("saved session changed") });
+			expect(h.internals.sessions.size).toBe(0);
+			expect(await h.request({ ...create, id: "current" })).toMatchObject({
+				id: "current",
+				success: true,
+				data: {
+					sessionId: saved.getSessionId(),
+					model: { provider: restartSavedProvider, id: "saved-model" },
+					thinkingLevel: "medium",
+				},
+			});
+			const { runtime } = [...h.internals.sessions.values()][0]!;
+			expect(runtime.services.resourceLoader.getSystemPrompt()).toBeUndefined();
+			expect(await runtime.services.authStorage.getApiKey(restartBootProvider)).toBe("invented-cli-key");
+			expect(await runtime.services.authStorage.getApiKey(restartSavedProvider)).toBe("invented-saved-key");
+		} finally {
+			await h.close();
+		}
+	});
+
+	it.each([
+		["unauthenticated", "Worker authentication failed"],
+		["public", "requires the authenticated daemon link"],
+	] as const)("#887 refuses private restart create on a %s client", async (kind, error) => {
+		const fixture = harness(undefined, kind === "public" ? { worker: false } : {});
+		expect(
+			await fixture.request({ id: "private", type: "create", restart: { sessionId: "saved-fixture-session" } }),
+		).toMatchObject({ id: "private", success: false, error: expect.stringContaining(error) });
+		expect(fixture.internals.sessions.size).toBe(0);
+	});
+
+	it.each([
+		["missing settings", undefined, "priority"],
+		["stale settings", "flex", "priority"],
+		["no explicit default tier", undefined, "default"],
+	] as const)(
+		"#887 restores live thinking and requested service tier when the selected branch has %s",
+		async (_scenario, savedTier, requestedTier) => {
+			const h = restartFixture();
+			try {
+				await h.setup();
+				const saved = SessionManager.create(h.root);
+				if (savedTier !== undefined) {
+					saved.appendThinkingLevelChange("medium");
+					saved.appendServiceTierChange(savedTier);
+				}
+				const branchPoint = saved.appendMessage({
+					...fauxAssistantMessage("saved reply"),
+					provider: restartBootProvider,
+					model: "boot-model",
+				});
+				const state = await openRestartFixtureSession(h, saved);
+				const { session } = state.runtime;
+				session.settingsManager.setDefaultThinkingLevel("medium");
+				await session.settingsManager.flush();
+				session.setThinkingLevel("off", { persist: false });
+				session.setServiceTier(requestedTier);
+				expect(await session.navigateTree(branchPoint)).toMatchObject({ cancelled: false });
+				expect(session.thinkingLevel).toBe("off");
+				expect(session.serviceTier).toBe("default");
+				session.sessionManager.flushNow();
+
+				const capture = await h.request(restartCapture(state));
+				expect(capture, capture?.error).toMatchObject({ id: "capture", success: true });
+				const { sessionPath, config, cliApiKeyProvider }: WorkerRestartConfig = capture.data;
+				const branch = SessionManager.open(sessionPath).getBranch();
+				expect(branch.filter((entry) => entry.type === "thinking_level_change").at(-1)).toMatchObject({
+					thinkingLevel: "off",
+				});
+				expect(branch.filter((entry) => entry.type === "service_tier_change").at(-1)).toMatchObject({
+					serviceTier: requestedTier,
+				});
+				await state.runtime.dispose({ kernelSnapshot: false });
+				h.internals.sessions.delete(state.activeSessionId);
+				const reopened = await h.request({
+					id: "reopen",
+					type: "create",
+					sessionPath,
+					config,
+					restart: { sessionId: saved.getSessionId(), cliApiKeyProvider },
+				});
+				expect(reopened, reopened?.error).toMatchObject({
+					id: "reopen",
+					success: true,
+					data: { thinkingLevel: "off" },
+				});
+				const restored = [...h.internals.sessions.values()][0]!;
+				expect(restored.runtime.session.serviceTier).toBe("default");
+				const transcript = readFileSync(sessionPath, "utf8");
+				expect(await h.request(restartCapture(restored))).toMatchObject({ id: "capture", success: true });
+				expect(readFileSync(sessionPath, "utf8")).toBe(transcript);
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	it.each(["delegated child work", "pending input admission"] as const)(
+		"#887 refuses restart capture for an otherwise idle session with %s",
+		async (busyReason) => {
+			const h = restartFixture();
+			try {
+				await h.setup();
+				const saved = SessionManager.create(h.root);
+				saved.appendMessage(fauxAssistantMessage("saved reply"));
+				const state = await openRestartFixtureSession(h, saved);
+				const { session } = state.runtime;
+				const sessionPath = saved.getSessionFile()!;
+				const transcript = readFileSync(sessionPath, "utf8");
+				const blocker =
+					busyReason === "delegated child work"
+						? vi.spyOn(session, "hasRunningRlmChildren").mockReturnValue(true)
+						: vi.spyOn(session, "hasPendingAdmissionWaiters", "get").mockReturnValue(true);
+				try {
+					expect(summaryForActiveSession(state)).toMatchObject({ isSessionActive: false, unloadBlocker: null });
+					expect(await h.request(restartCapture(state))).toMatchObject({
+						id: "capture",
+						success: false,
+						error: expect.stringContaining("is working"),
+					});
+					expect(readFileSync(sessionPath, "utf8")).toBe(transcript);
+				} finally {
+					blocker.mockRestore();
+				}
+				expect(await h.request(restartCapture(state))).toMatchObject({ id: "capture", success: true });
+			} finally {
+				await h.close();
+			}
+		},
+	);
+
+	it("#887 refuses worker restart from a temporary backup model", async () => {
+		const h = restartFixture();
+		try {
+			await h.setup();
+			const saved = SessionManager.create(h.root);
+			saved.appendMessage(fauxAssistantMessage("saved reply"));
+			const sessionPath = saved.getSessionFile()!;
+			const state = await openRestartFixtureSession(h, saved);
+			const { session } = state.runtime;
+			const primary = session.model!;
+			const backup = session.modelRegistry.find(restartSavedProvider, "saved-model")!;
+			session.agent.state.model = backup;
+			// Exercise capture in the temporary routing state without starting a retry or issuing a provider request.
+			Object.assign(session, {
+				_backupModel: {
+					backup,
+					primary,
+					thinkingLevel: session.thinkingLevel,
+					serviceTier: session.agent.state.serviceTier,
+				},
+			});
+			session.sessionManager.flushNow();
+			const savedBefore = readFileSync(sessionPath, "utf8");
+
+			expect(await h.request(restartCapture(state))).toMatchObject({
+				id: "capture",
+				success: false,
+				error: expect.stringContaining("temporary backup model"),
+			});
+			expect(readFileSync(sessionPath, "utf8")).toBe(savedBefore);
+		} finally {
+			await h.close();
+		}
+	});
 
 	it("#673 keeps a mesh message out of the stop record", async () => {
 		const { live, receive } = await liveFixture();
@@ -6389,6 +6845,70 @@ describe("mesh worker persistence", () => {
 			expect(summary).toMatchObject({ hasRecoveredNextTurnContext: true, isSessionActive: false, messageCount: 0 });
 			expect(isEvictableEmptySessionSummary(summary)).toBe(false);
 			expect(isEvictableEmptySessionSummary({ ...summary, hasRecoveredNextTurnContext: false })).toBe(true);
+		} finally {
+			await live.cleanup();
+		}
+	});
+
+	it.each(["_autoRefineOperations", "_refinePlanInFlight", "_serializedPlanInFlight"] as const)(
+		"#887 the session summary shows a background refinement (%s)",
+		async (field) => {
+			const { live, state } = await liveFixture();
+			try {
+				Object.assign(state.runtime, { diagnostics: [] });
+				const session = live.session as unknown as Record<string, unknown>;
+				const before = summaryForActiveSession(state);
+				expect(before.unloadBlocker).toBeNull();
+				const running = Promise.resolve();
+				const operations = session._autoRefineOperations as Set<Promise<void>>;
+				if (field === "_autoRefineOperations") operations.add(running);
+				else session[field] = running;
+				const during = summaryForActiveSession(state);
+				expect(during).toMatchObject({
+					unloadBlocker: expect.stringContaining("A refinement is running"),
+					isSessionActive: false,
+				});
+				// The roster gets no update when it ends, so it never carries this.
+				expect(workerRosterEntryFromSummary(during).summary).not.toHaveProperty("unloadBlocker");
+				operations.clear();
+				session[field] = field === "_autoRefineOperations" ? operations : undefined;
+				expect(summaryForActiveSession(state).unloadBlocker).toBeNull();
+			} finally {
+				await live.cleanup();
+			}
+		},
+	);
+
+	it("#887 the session summary shows autonomous mode, but only for the main session", async () => {
+		const { live, state } = await liveFixture();
+		try {
+			Object.assign(state.runtime, { diagnostics: [] });
+			live.session.sessionManager.appendMessage(fauxAssistantMessage("saved reply"));
+			const blocker = () => summaryForActiveSession(state).unloadBlocker;
+			await live.session.prompt("/autonomous on");
+			expect(state.runtime.metadata?.kind).toBe("subagent");
+			expect(blocker()).toBeNull();
+			Object.assign(state.runtime, { metadata: { kind: "top-level", createdAt: 1 } });
+			expect(blocker()).toContain("/autonomous off");
+			await live.session.prompt("/autonomous off");
+			expect(blocker()).toBeNull();
+		} finally {
+			await live.cleanup();
+		}
+	});
+
+	it.each(["top-level", "subagent"])("#887 blocks a pending extension note on a %s session", async (kind) => {
+		const { live, state } = await liveFixture();
+		try {
+			Object.assign(state.runtime, { diagnostics: [], metadata: { kind, createdAt: 1 } });
+			live.session.sessionManager.appendMessage(fauxAssistantMessage("saved reply"));
+			const notice = { customType: IPYTHON_STATE_RESTORED_CUSTOM_TYPE, content: "restored", display: false };
+			await live.session.sendCustomMessage(notice, { deliverAs: "nextTurn" });
+			expect(JSON.parse(JSON.stringify(summaryForActiveSession(state)))).toMatchObject({ unloadBlocker: null });
+			const note = { customType: "extension-note", content: "pending", display: false };
+			await live.session.sendCustomMessage(note, { deliverAs: "nextTurn" });
+			expect(summaryForActiveSession(state).unloadBlocker).toContain("next turn");
+			expect(live.session.getNextTurnRecoverySnapshot().recovered).toMatchObject([note]);
 		} finally {
 			await live.cleanup();
 		}

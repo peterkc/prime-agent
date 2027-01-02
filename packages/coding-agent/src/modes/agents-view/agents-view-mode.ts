@@ -36,7 +36,7 @@ import { canonicalizePath } from "../../utils/paths.js";
 import { ensureTool } from "../../utils/tools-manager.js";
 import { DaemonAgentConnection } from "../agent-connection/daemon-agent-connection.js";
 import type { AgentConnectionHeartbeat, AgentConnectionSavedSessionInfo } from "../agent-connection/types.js";
-import { DaemonClient, getDaemonSocketCloseReason } from "../daemon/daemon-client.js";
+import { DaemonCapabilityUnavailableError, DaemonClient, getDaemonSocketCloseReason } from "../daemon/daemon-client.js";
 import { DaemonSessionRecoveringError, isDaemonUpdateRestartingError } from "../daemon/daemon-errors.js";
 import {
 	collectDaemonClientEnv,
@@ -149,6 +149,8 @@ export interface AgentsViewModeOptions {
 	initialSession?: SessionSummary;
 	/** When set, the first view is rooted at this session's direct children. */
 	initialScopeKey?: AgentsViewScopeKey;
+	/** When set, restart this session and open it before any view is drawn. */
+	restart?: AgentsViewRestart;
 }
 
 export type AgentsViewRunResult =
@@ -508,9 +510,45 @@ export function resolveAgentsViewOpenCwd(
 	};
 }
 
+/** A session that /restart left, and what its new chat keeps. */
+export interface AgentsViewRestart {
+	summary: SessionSummary;
+	fullscreen: boolean;
+}
+
+const RESTART_MANUAL_REOPEN_WARNING =
+	"The conversation remains saved. Reopening it manually uses this window's options and may change the account.";
+
+async function restartAgentsViewSession(
+	options: AgentsViewModeOptions,
+	{ summary }: AgentsViewRestart,
+): Promise<Extract<AgentsViewRunResult, { type: "open" }>> {
+	if (!options.socketPath) throw new Error("Agents view daemon socket is not configured");
+	const client = await connectAgentsViewDaemonClient(options.socketPath);
+	try {
+		const activeSessionId = getRequiredActiveSessionId(summary);
+		const response = await client.request({ type: "restart_session", activeSessionId, sessionId: summary.sessionId });
+		if (!response.success) return { type: "open", summary, statusMessage: formatError("/restart", response.error) };
+		const replacement = expectSessionSummary(response.data);
+		if (getRequiredActiveSessionId(replacement) === activeSessionId || replacement.sessionId !== summary.sessionId)
+			throw new Error("The background service did not return the replacement session.");
+		return { type: "open", summary: replacement, statusMessage: "Restarted this session's process" };
+	} catch (error) {
+		if (!(error instanceof DaemonCapabilityUnavailableError)) throw error;
+		return {
+			type: "open",
+			summary,
+			statusMessage: "/restart: This older background service does not support safe restart.",
+		};
+	} finally {
+		client.close();
+	}
+}
+
 async function openAgentsViewSession(
 	options: AgentsViewModeOptions,
 	summary: SessionSummary,
+	attachOnly = false,
 ): Promise<OpenedAgentsViewSession> {
 	const socketPath = options.socketPath;
 	if (!socketPath) throw new Error("Agents view daemon socket is not configured");
@@ -524,9 +562,25 @@ async function openAgentsViewSession(
 				reconnectTimeoutMs: options.reconnectTimeoutMs,
 				telemetryDisabled: options.config.telemetryDisabled,
 			});
+			if (attachOnly) {
+				try {
+					const state = await connection.getState();
+					if (
+						state.activeSessionId !== summary.activeSessionId ||
+						state.sessionId !== summary.sessionId ||
+						state.sessionFile !== summary.sessionFile
+					) {
+						throw new Error("The requested session is no longer active.");
+					}
+				} catch (error) {
+					await connection.dispose().catch(() => undefined);
+					throw error;
+				}
+			}
 			return { connection, summary };
 		} catch (error) {
 			client.close();
+			if (attachOnly) throw error;
 			// Recovering takes the saved-session path too; its create/open route retries the recovery.
 			if (
 				!summary.sessionFile ||
@@ -538,7 +592,7 @@ async function openAgentsViewSession(
 		}
 	}
 
-	if (!summary.sessionFile) {
+	if (attachOnly || !summary.sessionFile) {
 		client.close();
 		throw new Error("Cannot open agent without an active runtime or saved session file");
 	}
@@ -628,9 +682,13 @@ async function runAgentsViewLoop(
 	persistentState: AgentsViewPersistentState,
 	promptStashStore: ClientPromptStashStore,
 ): Promise<void> {
+	let nextRestart = options.restart;
 	while (true) {
-		const view = new AgentsViewMode(options, persistentState);
-		const viewResult = await view.run();
+		const restart = nextRestart;
+		nextRestart = undefined;
+		const viewResult = restart
+			? { type: "open" as const, summary: restart.summary }
+			: await new AgentsViewMode(options, persistentState).run();
 		if (viewResult.type === "exit") return;
 		let result: Extract<AgentsViewRunResult, { type: "open" }>;
 		if (viewResult.type === "scope_back") {
@@ -655,11 +713,14 @@ async function runAgentsViewLoop(
 
 		let opened: OpenedAgentsViewSession | undefined;
 		try {
+			if (restart) {
+				result = await restartAgentsViewSession(options, restart);
+			}
 			// An auto-update can fence session opens as "preparing an update
 			// restart" at the exact moment the user hits enter; the restart is a
 			// normal transient state, so wait through it instead of failing.
 			const openedThroughUpdate = await waitThroughDaemonUpdateRestart(
-				() => openAgentsViewSession(options, result.summary),
+				() => openAgentsViewSession(options, result.summary, restart !== undefined),
 				{
 					onWait: (error) => logClientError("Waiting for daemon update restart to finish before opening", error),
 					// An open that resolves after the deadline already failed the
@@ -683,7 +744,7 @@ async function runAgentsViewLoop(
 				opened.cwdFallbackNotice,
 				opened.updateRestartWaitNotice,
 			);
-			if (openStartupNotice) {
+			if (!restart && openStartupNotice) {
 				persistentState.statusMessage = combineAgentsViewStartupNotices(result.statusMessage, openStartupNotice);
 			}
 			const uiServices = await resolveAgentsViewSessionUiServices(options, opened.summary);
@@ -700,7 +761,7 @@ async function runAgentsViewLoop(
 				startupNotice: combineAgentsViewStartupNotices(result.statusMessage, openStartupNotice),
 				verbose: options.verbose,
 				returnToAgentsView: true,
-				forceFullscreen: true,
+				forceFullscreen: restart?.fullscreen ?? true,
 				// The agents view renders the global notices itself, so suppress them in-session.
 				agentsViewOwnsStartupNotices: true,
 				sessionDepth: opened.summary.rlmDepth,
@@ -738,6 +799,12 @@ async function runAgentsViewLoop(
 					persistentState.query = "";
 				}
 				persistentState.backSession = returnedSession;
+				if (interactiveResult.type === "restart") {
+					nextRestart = {
+						summary: returnedSession,
+						fullscreen: interactiveResult.fullscreen === true,
+					};
+				}
 			} catch (error) {
 				// The session opened fine and then threw while running; label it as a
 				// runtime crash so it isn't mixed in with true open failures.
@@ -752,7 +819,11 @@ async function runAgentsViewLoop(
 		} catch (error) {
 			await opened?.connection.dispose().catch(() => undefined);
 			logClientError("Failed to open agent", error);
-			persistentState.statusMessage = formatError("Failed to open agent", error);
+			persistentState.statusMessage = combineAgentsViewStartupNotices(
+				restart ? result.statusMessage : undefined,
+				formatError(restart && !result.statusMessage ? "/restart" : "Failed to open agent", error),
+				restart ? RESTART_MANUAL_REOPEN_WARNING : undefined,
+			);
 		}
 	}
 }

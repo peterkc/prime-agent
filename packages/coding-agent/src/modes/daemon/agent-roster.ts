@@ -37,7 +37,10 @@ export function classifySessionRosterStatus(
 	});
 }
 
-export type RosterSessionSummary = Omit<SessionSummary, "streamingMessage" | "sessionActions" | "diagnostics">;
+export type RosterSessionSummary = Omit<
+	SessionSummary,
+	"streamingMessage" | "sessionActions" | "diagnostics" | "unloadBlocker"
+>;
 
 export interface WorkerRosterEntry {
 	agentId: string;
@@ -73,7 +76,8 @@ export function rosterAgentIdForSummary(
 }
 
 export function workerRosterEntryFromSummary(summary: SessionSummary): WorkerRosterEntry {
-	const { streamingMessage, sessionActions, diagnostics, ...slim } = summary;
+	// No roster update follows the end of an unload blocker, so a row would keep an outdated one.
+	const { streamingMessage, sessionActions, diagnostics, unloadBlocker, ...slim } = summary;
 	return { agentId: rosterAgentIdForSummary(summary), summary: slim };
 }
 

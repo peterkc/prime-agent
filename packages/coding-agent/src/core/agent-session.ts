@@ -9580,6 +9580,15 @@ export class AgentSession {
 		return this._userStopLiftedAt;
 	}
 
+	/** A refinement review or plan runs. It does not count as session activity, because turns can go on meanwhile. */
+	get hasBackgroundRefinement(): boolean {
+		return (
+			this._autoRefineOperations.size > 0 ||
+			this._refinePlanInFlight !== undefined ||
+			this._serializedPlanInFlight !== undefined
+		);
+	}
+
 	get isSessionActive(): boolean {
 		return this._hasLiveBackgroundBashHandles() || this._hasActivityBesidesBackgroundBash();
 	}
@@ -10128,6 +10137,37 @@ export class AgentSession {
 
 	get hasRecoveredNextTurnContext(): boolean {
 		return (this._nextTurnRecovery?.context.recovered.length ?? 0) > 0 || this._recoveredNextTurnMessages.length > 0;
+	}
+
+	/** Saves the in-use model, thinking level, and requested service tier before restart. */
+	saveModelForRestart(): void {
+		if (this._backupModel && modelsAreEqual(this.model, this._backupModel.backup)) {
+			throw new Error("Choose a model with /model before restarting from a temporary backup model.");
+		}
+		const { model: saved, thinkingLevel, serviceTier } = this.sessionManager.buildSessionContext();
+		// Context defaults cannot distinguish a missing entry from an explicit choice.
+		const branch = this.sessionManager.getBranch();
+		const hasThinkingEntry = branch.some((entry) => entry.type === "thinking_level_change");
+		const hasServiceTierEntry = branch.some((entry) => entry.type === "service_tier_change");
+		const model = this.model;
+		if (model && hasResolvedModel(model) && (saved?.provider !== model.provider || saved.modelId !== model.id)) {
+			this.sessionManager.appendModelChange(model.provider, model.id);
+		}
+		if (!hasThinkingEntry || thinkingLevel !== this.thinkingLevel) {
+			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel);
+		}
+		if (!hasServiceTierEntry || serviceTier !== this._serviceTierPreference) {
+			this.sessionManager.appendServiceTierChange(this._serviceTierPreference);
+		}
+		this.sessionManager.flushNow();
+	}
+
+	get hasNonRegenerableNextTurnContext(): boolean {
+		// Avoid building a recovery snapshot on routine idle summary reads.
+		if (!this._pendingNextTurnMessages.length && !this._preparingNextTurn && this.unfinishedActionCount === 0) {
+			return this.hasRecoveredNextTurnContext;
+		}
+		return this.getNextTurnRecoverySnapshot().recovered.length > 0;
 	}
 
 	getPendingNextTurnMessageSnapshots(): readonly CustomMessage[] {
